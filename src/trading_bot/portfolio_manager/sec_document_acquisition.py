@@ -10,6 +10,7 @@ The manually invoked real transport boundary lives in
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -511,6 +512,163 @@ class SECDocumentTransportFailure(SECObservationError):
         super().__init__(reason_code)
 
 
+def _response_socket(response: http.client.HTTPResponse):
+    """Find the socket that backs the actual HTTP response body stream."""
+
+    stream = getattr(response, "fp", None)
+    raw = getattr(stream, "raw", None)
+    sock = getattr(raw, "_sock", None)
+    if sock is None:
+        nested = getattr(stream, "fp", None)
+        raw = getattr(nested, "raw", None)
+        sock = getattr(raw, "_sock", None)
+    if sock is None:
+        raise SECDocumentTransportFailure(
+            "BOUNDED_RESPONSE_SOCKET_UNAVAILABLE",
+            response_bytes_received=0,
+        )
+    return sock
+
+
+def read_bounded_sec_document_response_body(
+    response: http.client.HTTPResponse,
+    *,
+    timeout_seconds: int,
+    deadline: float,
+    max_bytes: int,
+    declared_content_length: int | None,
+    response_metadata: Mapping[str, object],
+    read_chunk_size: int = 64 * 1024,
+) -> bytes:
+    """Read one already-open SEC response with bounded socket operations.
+
+    This helper only consumes an HTTPResponse supplied by its caller. It does
+    not open a connection and is shared with inert socket-pair regression tests.
+    """
+
+    if read_chunk_size <= 0:
+        raise ValueError("read_chunk_size must be positive")
+    if declared_content_length is not None and declared_content_length > max_bytes:
+        raise SECDocumentTransportFailure(
+            "CONTENT_LENGTH_EXCEEDS_PLAN_BOUND",
+            response_bytes_received=0,
+            response_metadata=response_metadata,
+        )
+    body = bytearray()
+    response_socket = None
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SECDocumentTransportFailure(
+                "TOTAL_TIME_LIMIT_REACHED_DURING_BODY_READ",
+                partial_body=bytes(body),
+                response_bytes_received=len(body),
+                response_metadata=response_metadata,
+            )
+        if declared_content_length is not None and response.length == 0:
+            if len(body) != declared_content_length:
+                raise SECDocumentTransportFailure(
+                    "CONTENT_LENGTH_MISMATCH",
+                    partial_body=bytes(body),
+                    response_bytes_received=len(body),
+                    response_metadata=response_metadata,
+                )
+            return bytes(body)
+        if response.isclosed():
+            raise SECDocumentTransportFailure(
+                "HTTP_RESPONSE_CLOSED_BEFORE_BODY_COMPLETION",
+                partial_body=bytes(body),
+                response_bytes_received=len(body),
+                response_metadata=response_metadata,
+            )
+        if response_socket is None:
+            response_socket = _response_socket(response)
+        try:
+            response_socket.settimeout(min(timeout_seconds, remaining))
+        except (OSError, TimeoutError) as error:
+            reason = (
+                "TOTAL_TIME_LIMIT_REACHED_DURING_BODY_READ"
+                if time.monotonic() >= deadline
+                else "SOCKET_READ_FAILED"
+            )
+            raise SECDocumentTransportFailure(
+                reason,
+                partial_body=bytes(body),
+                response_bytes_received=len(body),
+                response_metadata=response_metadata,
+            ) from error
+        try:
+            chunk = response.read(min(read_chunk_size, max_bytes + 1 - len(body)))
+        except (OSError, TimeoutError, http.client.HTTPException) as error:
+            partial = getattr(error, "partial", b"")
+            if isinstance(partial, bytes):
+                body.extend(partial)
+            reason = (
+                (
+                    "TOTAL_TIME_LIMIT_REACHED_DURING_BODY_READ"
+                    if time.monotonic() >= deadline
+                    else "SOCKET_READ_TIMEOUT"
+                )
+                if isinstance(error, TimeoutError)
+                else "SOCKET_READ_FAILED"
+            )
+            raise SECDocumentTransportFailure(
+                reason,
+                partial_body=bytes(body),
+                response_bytes_received=len(body),
+                response_metadata=response_metadata,
+            ) from error
+        body.extend(chunk)
+        if len(body) > max_bytes:
+            raise SECDocumentTransportFailure(
+                "RESPONSE_BYTES_EXCEED_PLAN_BOUND",
+                partial_body=bytes(body),
+                response_bytes_received=len(body),
+                response_metadata=response_metadata,
+            )
+        if declared_content_length is not None and len(body) > declared_content_length:
+            raise SECDocumentTransportFailure(
+                "CONTENT_LENGTH_EXCEEDED",
+                partial_body=bytes(body),
+                response_bytes_received=len(body),
+                response_metadata=response_metadata,
+            )
+        if time.monotonic() >= deadline:
+            raise SECDocumentTransportFailure(
+                "TOTAL_TIME_LIMIT_REACHED_DURING_BODY_READ",
+                partial_body=bytes(body),
+                response_bytes_received=len(body),
+                response_metadata=response_metadata,
+            )
+        if not chunk:
+            if declared_content_length is not None:
+                raise SECDocumentTransportFailure(
+                    "CONTENT_LENGTH_MISMATCH",
+                    partial_body=bytes(body),
+                    response_bytes_received=len(body),
+                    response_metadata=response_metadata,
+                )
+            if response.isclosed():
+                return bytes(body)
+            raise SECDocumentTransportFailure(
+                "HTTP_RESPONSE_EOF_BEFORE_COMPLETION",
+                partial_body=bytes(body),
+                response_bytes_received=len(body),
+                response_metadata=response_metadata,
+            )
+        if declared_content_length is not None and response.length == 0:
+            if len(body) != declared_content_length:
+                raise SECDocumentTransportFailure(
+                    "CONTENT_LENGTH_MISMATCH",
+                    partial_body=bytes(body),
+                    response_bytes_received=len(body),
+                    response_metadata=response_metadata,
+                )
+            return bytes(body)
+        if declared_content_length is None and response.isclosed():
+            return bytes(body)
+
+
 @runtime_checkable
 class SECDocumentTransport(Protocol):
     def get(
@@ -712,43 +870,93 @@ class _IndexTableParser(HTMLParser):
 
 
 class _IndexMetadataParser(HTMLParser):
-    """Collect explicit SEC header label/value pairs without URL inference."""
+    """Read form and filer identity from SEC header structures, not URLs."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self._capture: str | None = None
         self._parts: list[str] = []
         self._pending_label: str | None = None
+        self._form_header_capture = False
+        self._form_header_parts: list[str] = []
+        self._company_name_capture = False
+        self._cik_marker_pending = False
+        self._cik_link_capture = False
+        self._cik_link_parts: list[str] = []
+        self.form_headers: list[str] = []
+        self.filer_ciks: list[str] = []
+        self.legacy_cik_values: list[str] = []
+        self.legacy_form_values: list[str] = []
         self.values: dict[str, list[str]] = {}
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag.lower() != "div":
-            return
-        classes = set((dict(attrs).get("class") or "").split())
-        if classes.intersection({"formLabel", "infoHead"}):
-            self._capture = "label"
-            self._parts = []
-        elif classes.intersection({"formValue", "info"}):
-            self._capture = "value"
-            self._parts = []
+        lowered = tag.lower()
+        values = dict(attrs)
+        classes = set((values.get("class") or "").split())
+        if lowered == "div":
+            if (values.get("id") or "").lower() == "formname":
+                self._form_header_capture = True
+                self._form_header_parts = []
+            elif classes.intersection({"formLabel", "infoHead"}):
+                self._capture = "label"
+                self._parts = []
+            elif classes.intersection({"formValue", "info"}):
+                self._capture = "value"
+                self._parts = []
+        elif lowered == "span" and "companyName" in classes:
+            self._company_name_capture = True
+        elif (
+            lowered == "acronym"
+            and self._company_name_capture
+            and (values.get("title") or "").lower() == "central index key"
+        ):
+            self._cik_marker_pending = True
+        elif lowered == "a" and self._company_name_capture and self._cik_marker_pending:
+            self._cik_link_capture = True
+            self._cik_link_parts = []
 
     def handle_data(self, data: str) -> None:
         if self._capture is not None:
             self._parts.append(data)
+        if self._form_header_capture:
+            self._form_header_parts.append(data)
+        if self._cik_link_capture:
+            self._cik_link_parts.append(data)
 
     def handle_endtag(self, tag: str) -> None:
-        if tag.lower() != "div" or self._capture is None:
-            return
-        value = " ".join("".join(self._parts).split())
-        if self._capture == "label":
-            self._pending_label = value
-        elif self._pending_label:
-            self.values.setdefault(self._pending_label.strip().lower(), []).append(
-                value
-            )
-            self._pending_label = None
-        self._capture = None
-        self._parts = []
+        lowered = tag.lower()
+        if lowered == "a" and self._cik_link_capture:
+            value = " ".join("".join(self._cik_link_parts).split())
+            match = re.match(r"^([0-9]{10})(?:\s|$)", value)
+            self.filer_ciks.append(match.group(1) if match else value)
+            self._cik_link_capture = False
+            self._cik_marker_pending = False
+            self._cik_link_parts = []
+        elif lowered == "span" and self._company_name_capture:
+            self._company_name_capture = False
+            self._cik_marker_pending = False
+        elif lowered == "div":
+            if self._form_header_capture:
+                value = " ".join("".join(self._form_header_parts).split())
+                match = re.match(r"^Form\s+([^\s]+)", value, re.IGNORECASE)
+                self.form_headers.append(match.group(1) if match else value)
+                self._form_header_capture = False
+                self._form_header_parts = []
+            if self._capture is None:
+                return
+            value = " ".join("".join(self._parts).split())
+            if self._capture == "label":
+                self._pending_label = value
+            elif self._pending_label:
+                label = self._pending_label.strip().lower()
+                self.values.setdefault(label, []).append(value)
+                if label == "cik":
+                    self.legacy_cik_values.append(value)
+                if label in {"form", "filing type", "conformed submission type"}:
+                    self.legacy_form_values.append(value)
+                self._pending_label = None
+            self._capture = None
+            self._parts = []
 
 
 def _metadata_value(
@@ -825,12 +1033,20 @@ def verify_sec_filing_index(
     if _canonical_index_row_url(generated[0].href, plan) != plan.instance_document_url:
         raise SECDocumentAcquisitionError("GENERATED_INSTANCE_PATH_MISMATCH")
     metadata = metadata_parser.values
-    header_cik = _metadata_value(metadata, ("cik",), required=True)
-    header_form = _metadata_value(
-        metadata,
-        ("form", "filing type", "conformed submission type"),
-        required=True,
-    )
+    if not metadata_parser.filer_ciks:
+        raise SECDocumentAcquisitionError("INDEX_FILER_CIK_MISSING")
+    if len(metadata_parser.filer_ciks) != 1:
+        raise SECDocumentAcquisitionError("INDEX_FILER_CIK_NOT_UNIQUE")
+    if metadata_parser.legacy_cik_values:
+        raise SECDocumentAcquisitionError("INDEX_CIK_METADATA_CONFLICT")
+    header_cik = metadata_parser.filer_ciks[0]
+    if not metadata_parser.form_headers:
+        raise SECDocumentAcquisitionError("INDEX_FILING_HEADER_FORM_MISSING")
+    if len(metadata_parser.form_headers) != 1:
+        raise SECDocumentAcquisitionError("INDEX_FILING_HEADER_FORM_NOT_UNIQUE")
+    if metadata_parser.legacy_form_values:
+        raise SECDocumentAcquisitionError("INDEX_FORM_METADATA_CONFLICT")
+    header_form = metadata_parser.form_headers[0]
     header_filing_date = _metadata_value(
         metadata, ("filing date", "filed as of date"), required=True
     )
@@ -866,9 +1082,9 @@ def verify_sec_filing_index(
         "index_url": plan.index_url,
         "index_header": {
             "issuer_cik": header_cik,
-            "issuer_cik_source": "SEC_INDEX_HEADER",
+            "issuer_cik_source": "SEC_FILER_IDENTITY",
             "filing_form": header_form,
-            "filing_form_source": "SEC_INDEX_HEADER",
+            "filing_form_source": "SEC_FILING_HEADER",
             "filing_date": header_filing_date,
             "filing_date_source": "SEC_INDEX_HEADER",
             "period_of_report": header_period_end,

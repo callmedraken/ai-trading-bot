@@ -209,3 +209,57 @@ PROSPECTIVE_DEVELOP admission results, pushed paths, remote identity, and
 terminal mapped CI run in the handoff. The source commit cannot contain its own
 resulting commit, admission, or CI identifiers. No real SEC request is
 authorized by this source checkpoint.
+
+### C1 accepted certification and separate source review
+
+C1 is accepted at HEAD `17ee3388d109bb68d474f18bc2e3158fdb8734a4` / tree
+`2caf59d1756029e2229fa9de0e8881deec7b1d92`. Mapped feature FULL run
+`46188194247`, attempt 1, completed terminal SUCCESS across broad-1 through
+broad-7. This certifies C1's portable hosted-checkout fixture,
+unexpected-worktree regression, and B1-owned prepublication selection. The
+original C1 parent and failed run remain immutable.
+
+That certification is separate from the production-source review. The manual
+transport's body loop attempted `settimeout` after the final successful
+Content-Length read closed the response socket. Python 3.14.3 reproduced the
+closed-descriptor `OSError` with an isolated socket pair. The synthetic index
+fixture also used standalone CIK/Form label-value divs rather than the public
+filing-header and filer-identity structure. These findings withheld B1-A source
+acceptance and motivated C2.
+
+### C2 real HTTP completion and SEC index compatibility correction
+
+C2 keeps C1 as the exact parent and factors the bounded HTTPResponse reader
+into the existing inert `sec_document_acquisition.py` module. The manual
+transport and tests use the same reader. Its completion check now recognizes
+exhausted Content-Length, fully consumed chunked framing, or EOF for a
+close-delimited response before making another socket call. It retains exact
+body bytes, declared-length validation, byte limits, partial-response counts,
+timeout/deadline failures, and the response receipt timestamp. Premature EOF,
+malformed chunk framing, timeouts, and exhausted deadlines remain failures.
+
+The lifecycle regression first failed against the extracted pre-correction
+loop: the test observed two `settimeout` calls, and the second raised
+`OSError` on the closed socket after the body `abc` had been read. After the
+completion correction, the targeted response-lifecycle and index-parser tests
+passed. The complete B1 acquisition test module passed **43 tests**. The
+document-evidence and financial-evidence modules passed **30 tests**. The B1
+route/static-manual-boundary tests passed **2 tests**, and the affected source
+authority ownership tests passed **9 tests**. No local FULL was run.
+
+The index fixture now mirrors the public implementation example's
+`div#formName` header and `companyName` filer span with a `Central Index Key`
+link. Verification takes form only from the filing header and CIK only from
+the filer identity; it rejects absent, mismatched, duplicated, and conflicting
+metadata while keeping exact document-row and archive-path checks. The public
+reference is the pinned [fixture](https://github.com/fairquery/edgar-company-facts-filings/blob/8b0b979dada1885881e6028e47d58a715d2c0e52/mcp/scripts/smoke-test.mjs)
+and [parser](https://github.com/fairquery/edgar-company-facts-filings/blob/8b0b979dada1885881e6028e47d58a715d2c0e52/mcp/src/filing-index.ts).
+The exact proposed Apple index HTML was not retrieved, and its XML was not
+downloaded. Exact-page and payload-level compatibility are therefore not
+claimed.
+
+C2 has not invoked the manual real-observation entrypoint, reserved an attempt,
+or contacted SEC/Sharadar. All provider, acquisition, canonical-attempt,
+account, AI, brokerage, scheduler, production, and sealed-data effect counters
+remain zero. C2 source acceptance and publication admission remain pending at
+this validation-record revision.

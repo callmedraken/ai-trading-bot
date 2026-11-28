@@ -236,14 +236,15 @@ def _index(plan: acquisition.SECDocumentAcquisitionPlan) -> bytes:
     )
     body = f'''<!doctype html>
 <html><body>
-<div class="formLabel">CIK</div><div class="formValue">{plan.issuer_cik}</div>
-<div class="formLabel">Accession Number</div>
-<div class="formValue">{plan.accession}</div>
-<div class="formLabel">Form</div><div class="formValue">{plan.filing_form}</div>
-<div class="formLabel">Filing Date</div><div class="formValue">{plan.filing_date}</div>
-<div class="formLabel">Period of Report</div>
-<div class="formValue">{plan.period_end}</div>
-<div class="formLabel">Accepted</div><div class="formValue">2026-11-03 08:05:15</div>
+<div id="formName"><strong>Form {plan.filing_form}</strong> - Filing report: </div>
+<div class="infoHead">Accession Number</div><div class="info">{plan.accession}</div>
+<div class="infoHead">Filing Date</div><div class="info">{plan.filing_date}</div>
+<div class="infoHead">Period of Report</div><div class="info">{plan.period_end}</div>
+<div class="infoHead">Accepted</div><div class="info">2026-11-03 08:05:15</div>
+<span class="companyName">Apple Inc. (Filer)
+<acronym title="Central Index Key">CIK</acronym>:
+<a href="/cgi-bin/browse-edgar?CIK={plan.issuer_cik}">
+{plan.issuer_cik} (see all company filings)</a></span>
 <table class="tableFile" summary="Document Format Files">
 <tr><th>Seq</th><th>Description</th><th>Document</th><th>Type</th><th>Size</th></tr>
 <tr><td>{plan.original_document_sequence}</td>

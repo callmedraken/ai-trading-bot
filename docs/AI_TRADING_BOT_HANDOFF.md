@@ -1,88 +1,60 @@
 # AI Trading Bot - Current Handoff
 
-## Current milestone — PM2D-B1-A-C1 prepublication coverage correction
+## Current milestone — PM2D-B1-A-C2 real HTTP and index compatibility correction
 
-The C1 correction is being prepared on B1-A parent HEAD
-c76b5898625b3dacc3845bee75c25cad065f42fb / tree
-229d869eaa613038cf2b36d69c7a1305d519445a. The exact integrated
-B1-N base is HEAD 89ea13bd32bca897cb0553d2457f66d17be543a0 / tree
-892879f85b15956b5630eba145f0f7c26b2583e1. Its feature mapped FULL run
-46137665359 passed all seven lanes. Develop run 46139221971, attempt 1,
-completed terminal SUCCESS with
-DEVELOP_CERTIFICATION_REUSE=True REASON=exact_feature_certification; test and
-certification jobs were skipped. The current branch is
-feature/robinhood-portfolio-manager-current in
+Integrated B1-N remains HEAD 89ea13bd32bca897cb0553d2457f66d17be543a0 / tree
+892879f85b15956b5630eba145f0f7c26b2583e1. Develop acceptance run 46139221971,
+attempt 1, passed with `DEVELOP_CERTIFICATION_REUSE=True
+REASON=exact_feature_certification`; no tests or certification were repeated on
+develop. The feature branch and worktree remain
+feature/robinhood-portfolio-manager-current and
 F:\AI\worktrees\ai-trading-bot-portfolio-manager-current.
 
-The B1-A candidate's mapped feature run 46172679185, attempt 1, is preserved as
-terminal failure: active tests had 1,325 passed and
-one failed; broad-1 through broad-6 passed; broad-7 had 2,776 passed and one
-failed. The only failure was
-`test_real_source_gate_can_require_exact_integrated_develop[True]`. Hosted CI
-ran on D:, while the test guard expected a fixed F: worktree, so `[True]`
-returned before mocked Git or authority checks. The original `[False]`
-parameter passed through the same early rejection, before `ls-remote`, and did
-not verify the mismatched-develop path.
+C1 is accepted at HEAD 17ee3388d109bb68d474f18bc2e3158fdb8734a4 / tree
+2caf59d1756029e2229fa9de0e8881deec7b1d92. Its mapped FULL run
+46188194247, attempt 1, completed SUCCESS on all seven broad lanes. It fixed
+the hosted checkout fixture, added explicit unexpected-worktree rejection,
+and corrected B1-owned test selection in the existing prepublication route.
+The original B1-A parent c76b5898625b3dacc3845bee75c25cad065f42fb and failed
+run 46172679185 remain preserved.
 
-The local prepublication admission passed and recorded 68 executed modules,
-but its selected pytest set included base, infrastructure-coherence, and
-Arch147 prototype tests without the B1-owned acquisition and evidence
-modules. The omission from pytest argv/executed-test evidence is
-`PREPUBLICATION_COVERAGE_DEFECT`. C1 is being prepared on that exact failed
-parent. It corrects only fixture portability/negative coverage and bounded
-B1 route-owned prepublication selection; acquisition behavior does not change.
+Separate exact-source review found the manual HTTP reader performs another
+socket timeout operation after a complete Content-Length read has closed the
+response stream. Python 3.14.3 reproduced the lifecycle with an isolated
+socket pair. Review also found that the index parser expected synthetic
+standalone CIK/Form label-value divs, while a public SEC-shaped fixture uses a
+filing-header `formName` and a `companyName` filer identity containing the CIK.
+C2 extracts the actual bounded reader into the existing inert B1 module,
+tests it with standard-library HTTPResponse fixtures over local socket pairs,
+and parses those explicit header/filer structures while rejecting missing,
+mismatched, duplicated and conflicting metadata.
 
-B1-A extends B1-N with exact US GAAP 2025/2026 concept mappings and one bounded
-document-level route: GET the official accession index and its exact
-SEC-generated extracted XML instance. The original inline filing document is
-recorded as identity metadata but is not represented as the generated instance
-or fetched. The plan is bounded to two GETs, 1,000,000 index bytes, 5,000,000
-instance bytes, 6,000,000 total response bytes, 10-second socket-operation
-timeout caps, and one shared 30-second monotonic dispatch/body budget. The
-standard HTTPS transport cannot hard-cancel DNS, TLS/setup/header processing,
-or kernel/runtime scheduling. There is no retry. The selected facts retain
-exact QName, namespace, source document, context, unit,
-dimensions, Decimal value and exact annual/discrete-quarter/YTD/instant grain.
-There is no quarterization, total debt, attributable-common net-income
-inference, or fallback between assessed-tax revenue and capex bases.
+The public structure reference is the pinned
+[fixture](https://github.com/fairquery/edgar-company-facts-filings/blob/8b0b979dada1885881e6028e47d58a715d2c0e52/mcp/scripts/smoke-test.mjs)
+and [parser](https://github.com/fairquery/edgar-company-facts-filings/blob/8b0b979dada1885881e6028e47d58a715d2c0e52/mcp/src/filing-index.ts).
+The exact Apple index page and instance XML were not retrieved; parser
+compatibility with those exact bytes is not claimed. No SEC acquisition or
+provider access occurred.
 
-Synthetic acquisition and verification must create clearly identified test
-evidence. The manual real boundary remains disarmed and unreachable from
-startup, pytest, source admission and CI. No real SEC request has been made.
-PM1 remains disarmed, PM2A account reads remain unauthorized, Sharadar remains
-unqualified for exact historical version and entitlement, and Arch149 remains
-sealed.
-
-The proposed first request is Apple Inc., CIK 0000320193, 10-K accession
-0000320193-26-000026, fiscal period end 2026-09-26. Its
-[accession index](https://www.sec.gov/Archives/edgar/data/320193/000032019326000026/0000320193-26-000026-index.htm)
-lists original aapl-20260926.htm sequence 1 and SEC-generated
-aapl-20260926_htm.xml sequence 109, indexed size 1,629,539 bytes. The proposed
-instance URL is
-https://www.sec.gov/Archives/edgar/data/320193/000032019326000026/aapl-20260926_htm.xml.
-The index cannot establish the expected 2026 taxonomy, actual fact QNames,
-contexts and period starts, independent security/share-class mapping, exact
-source receipt, or historical availability. A later review may authorize only
-the two exact index/XML requests based on filing identity, index metadata, and
-bounded source/effect authority. If acquired, namespace and fact metadata are
-reviewed offline from that same preserved XML without another request or
-fallback. Individual fact admission remains separate. This proposal is not
-executable and no real provider request is authorized in this source
-checkpoint.
+The two-request route, 1,000,000/5,000,000-byte response limits, 6,000,000-byte
+aggregate limit, 10-second socket timeout cap, shared 30-second elapsed budget,
+no-retry policy, receipt-time accounting, custody semantics and manual real
+entrypoint authorization are unchanged. PM1 remains disarmed, PM2A account
+reads remain unauthorized, Sharadar remains unqualified, and Arch149 remains
+sealed. The proposed Apple plan remains unexecuted and unauthorized.
 
 See the [B1-A architecture](architecture/152-pm2d-b1-a-practical-operational-financial-acquisition.md)
 and [validation record](validation/arch152-pm2d-b1-a-practical-operational-financial-acquisition.md),
 with B1-N detail in the [predecessor architecture](architecture/152-pm2d-b1-n-reusable-sec-financial-statement-ingestion.md)
 and [validation record](validation/arch152-pm2d-b1-n-reusable-sec-financial-statement-ingestion.md).
 
-**Next step:** finish focused C1 checks, then run `ops.ps1 admit` on the exact
-clean candidate. Admission must pass FEATURE and PROSPECTIVE_DEVELOP; its
-pytest argv and JUnit evidence must include the full B1-owned test set,
-including the acquisition/evidence modules, both integrated-develop parameter
-cases, and the unexpected-worktree regression. After exact review and
-checkpoint GO, publish one ordinary feature push and wait for terminal mapped
-GitHub FULL under the existing B1 slug. Do not run local FULL, integrate
-develop, or execute the proposed SEC request.
+**Next step:** finish the affected acquisition and evidence tests, source
+authority/reachability checks, combined Ruff lint/format and diff checks. Run
+FEATURE and PROSPECTIVE_DEVELOP admission on the exact committed candidate and
+confirm the response lifecycle regressions were selected and executed. Then
+ordinary-push this single corrective descendant and follow its mapped FULL to
+terminal. Do not run local FULL, integrate `develop`, execute the Apple plan,
+or access any provider.
 
 ### Historical predecessor — PM2D-B1-R-C1-C2 SEC response accounting
 

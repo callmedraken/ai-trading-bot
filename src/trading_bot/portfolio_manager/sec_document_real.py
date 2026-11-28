@@ -25,6 +25,7 @@ from trading_bot.portfolio_manager.sec_document_acquisition import (
     dispatch_authorized_sec_document_acquisition,
     is_valid_sec_document_production_boundary,
     load_sec_document_effect_authorization_record,
+    read_bounded_sec_document_response_body,
     sec_document_acquisition_preflight_result,
 )
 from trading_bot.portfolio_manager.sec_native_observation import (
@@ -145,7 +146,7 @@ class _SECReadOnlyDocumentTransport:
         )
         request_path = parsed.path
         response: http.client.HTTPResponse | None = None
-        body = bytearray()
+        body = b""
         status: int | None = None
         content_type: str | None = None
         content_encoding: str | None = None
@@ -212,63 +213,21 @@ class _SECReadOnlyDocumentTransport:
                     response_bytes_received=0,
                     response_metadata=metadata,
                 )
-            response_socket = _response_socket(response)
-            while len(body) <= max_bytes:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise SECDocumentTransportFailure(
-                        "TOTAL_TIME_LIMIT_REACHED_DURING_BODY_READ",
-                        partial_body=bytes(body),
-                        response_bytes_received=len(body),
-                        response_metadata=metadata,
-                    )
-                response_socket.settimeout(min(timeout_seconds, remaining))
-                try:
-                    chunk = response.read(min(64 * 1024, max_bytes + 1 - len(body)))
-                except (OSError, TimeoutError, http.client.HTTPException) as error:
-                    partial = getattr(error, "partial", b"")
-                    if isinstance(partial, bytes):
-                        body.extend(partial)
-                    reason = (
-                        "SOCKET_READ_TIMEOUT"
-                        if isinstance(error, TimeoutError)
-                        else "SOCKET_READ_FAILED"
-                    )
-                    raise SECDocumentTransportFailure(
-                        reason,
-                        partial_body=bytes(body),
-                        response_bytes_received=len(body),
-                        response_metadata=metadata,
-                    ) from error
-                if not chunk:
-                    break
-                body.extend(chunk)
-                if len(body) > max_bytes:
-                    raise SECDocumentTransportFailure(
-                        "RESPONSE_BYTES_EXCEED_PLAN_BOUND",
-                        partial_body=bytes(body),
-                        response_bytes_received=len(body),
-                        response_metadata=metadata,
-                    )
-                if declared_length is not None and len(body) > int(declared_length):
-                    raise SECDocumentTransportFailure(
-                        "CONTENT_LENGTH_EXCEEDED",
-                        partial_body=bytes(body),
-                        response_bytes_received=len(body),
-                        response_metadata=metadata,
-                    )
-            if declared_length is not None and len(body) != int(declared_length):
-                raise SECDocumentTransportFailure(
-                    "CONTENT_LENGTH_MISMATCH",
-                    partial_body=bytes(body),
-                    response_bytes_received=len(body),
-                    response_metadata=metadata,
-                )
+            body = read_bounded_sec_document_response_body(
+                response,
+                timeout_seconds=timeout_seconds,
+                deadline=deadline,
+                max_bytes=max_bytes,
+                declared_content_length=(
+                    int(declared_length) if declared_length is not None else None
+                ),
+                response_metadata=metadata,
+            )
             return SECDocumentTransportResponse(
                 status_code=status,
                 content_type=content_type,
                 content_encoding=content_encoding,
-                body=bytes(body),
+                body=body,
                 final_url=url,
                 received_at=datetime.now(UTC),
                 declared_content_length=declared_length,
@@ -291,27 +250,9 @@ class _SECReadOnlyDocumentTransport:
             }
             raise SECDocumentTransportFailure(
                 reason,
-                partial_body=bytes(body),
+                partial_body=body,
                 response_bytes_received=(len(body) if response is not None else None),
                 response_metadata=metadata,
             ) from error
         finally:
             connection.close()
-
-
-def _response_socket(response: http.client.HTTPResponse):
-    """Find the socket that backs the actual HTTP response body stream."""
-
-    stream = getattr(response, "fp", None)
-    raw = getattr(stream, "raw", None)
-    sock = getattr(raw, "_sock", None)
-    if sock is None:
-        nested = getattr(stream, "fp", None)
-        raw = getattr(nested, "raw", None)
-        sock = getattr(raw, "_sock", None)
-    if sock is None:
-        raise SECDocumentTransportFailure(
-            "BOUNDED_RESPONSE_SOCKET_UNAVAILABLE",
-            response_bytes_received=0,
-        )
-    return sock

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
+import socket
 import subprocess
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -54,31 +57,69 @@ def _plan(**changes: object) -> sec.SECDocumentAcquisitionPlan:
 def _index(
     plan: sec.SECDocumentAcquisitionPlan,
     *,
-    cik: str = CIK,
-    form: str = "10-K",
+    cik: str | None = CIK,
+    form: str | None = "10-K",
     accession: str = ACCESSION,
     filing_date: str = "2026-11-03",
     period_end: str = "2026-09-26",
     generated_href: str | None = None,
     generated_description: str | None = None,
     generated_name: str | None = None,
+    filer_ciks: tuple[str, ...] | None = None,
+    form_headers: tuple[str, ...] | None = None,
+    legacy_cik: str | None = None,
+    legacy_form: str | None = None,
 ) -> bytes:
     generated_href = generated_href or plan.instance_document_url
     generated_description = generated_description or plan.instance_document_description
     generated_name = generated_name or plan.instance_document_name
+    if filer_ciks is None:
+        filer_ciks = (cik,) if cik is not None else ()
+    if form_headers is None:
+        form_headers = (form,) if form is not None else ()
     accession_path = plan.accession.replace("-", "")
     original_viewer_href = (
         f"/ix?doc=/Archives/edgar/data/320193/{accession_path}/"
         f"{plan.original_document_name}"
     )
+    form_markup = "\n".join(
+        f'<div id="formName"><strong>Form {value}</strong> - Annual report: </div>'
+        for value in form_headers
+    )
+    filer_markup = "\n".join(
+        '<span class="companyName">Apple Inc. (Filer) '
+        '<acronym title="Central Index Key">CIK</acronym>: '
+        f'<a href="/cgi-bin/browse-edgar?CIK={value}">'
+        f"{value} (see all company filings)</a></span>"
+        for value in filer_ciks
+    )
+    legacy_metadata = "\n".join(
+        value
+        for value in (
+            (
+                f'<div class="formLabel">CIK</div>'
+                f'<div class="formValue">{legacy_cik}</div>'
+            )
+            if legacy_cik is not None
+            else "",
+            (
+                f'<div class="formLabel">Form</div>'
+                f'<div class="formValue">{legacy_form}</div>'
+            )
+            if legacy_form is not None
+            else "",
+        )
+        if value
+    )
     body = f"""<!doctype html>
 <html><body>
-<div class="formLabel">CIK</div><div class="formValue">{cik}</div>
+{form_markup}
 <div class="formLabel">Accession Number</div><div class="formValue">{accession}</div>
-<div class="formLabel">Form</div><div class="formValue">{form}</div>
-<div class="formLabel">Filing Date</div><div class="formValue">{filing_date}</div>
-<div class="formLabel">Period of Report</div><div class="formValue">{period_end}</div>
-<div class="formLabel">Accepted</div><div class="formValue">2026-11-03 08:05:15</div>
+<div class="infoHead">Filing Date</div><div class="info">{filing_date}</div>
+<div class="infoHead">Period of Report</div><div class="info">{period_end}</div>
+<div class="infoHead">Accepted</div><div class="info">2026-11-03 08:05:15</div>
+{filer_markup}
+{legacy_metadata}
 <table class="tableFile" summary="Document Format Files">
 <tr><th>Seq</th><th>Description</th><th>Document</th><th>Type</th><th>Size</th></tr>
 <tr><td>1</td><td>{plan.original_document_description}</td>
@@ -146,6 +187,224 @@ def _response(
     )
 
 
+def _open_wire_response(
+    wire_bytes: bytes, *, close_peer: bool = True
+) -> tuple[http.client.HTTPResponse, socket.socket, socket.socket]:
+    client, peer = socket.socketpair()
+    connection = http.client.HTTPConnection("inert.invalid")
+    connection.sock = client
+    connection.putrequest("GET", "/")
+    connection.putheader("Connection", "close")
+    connection.endheaders()
+    peer.recv(64 * 1024)
+    peer.sendall(wire_bytes)
+    if close_peer:
+        peer.close()
+    response = connection.getresponse()
+    return response, client, peer
+
+
+def _read_wire_response(
+    response: http.client.HTTPResponse,
+    *,
+    max_bytes: int = 100,
+    timeout_seconds: int = 1,
+    total_time_limit_seconds: float = 1.0,
+    read_chunk_size: int = 64 * 1024,
+) -> bytes:
+    declared_length = response.getheader("Content-Length")
+    return sec.read_bounded_sec_document_response_body(
+        response,
+        timeout_seconds=timeout_seconds,
+        deadline=time.monotonic() + total_time_limit_seconds,
+        max_bytes=max_bytes,
+        declared_content_length=(
+            int(declared_length) if declared_length is not None else None
+        ),
+        response_metadata={"status_code": response.status},
+        read_chunk_size=read_chunk_size,
+    )
+
+
+def test_bounded_http_response_reader_completes_content_length_close_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    timeout_calls: list[int] = []
+    settimeout = socket.socket.settimeout
+
+    def record_settimeout(sock: socket.socket, value: float | None) -> None:
+        timeout_calls.append(sock.fileno())
+        settimeout(sock, value)
+
+    monkeypatch.setattr(socket.socket, "settimeout", record_settimeout)
+    response, client, peer = _open_wire_response(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc"
+    )
+    try:
+        assert _read_wire_response(response, max_bytes=3) == b"abc"
+        assert response.isclosed()
+        assert len(timeout_calls) == 1
+    finally:
+        response.close()
+        client.close()
+        peer.close()
+
+
+def test_bounded_http_response_reader_supports_multiple_content_length_reads() -> None:
+    response, client, peer = _open_wire_response(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nabcde"
+    )
+    try:
+        assert _read_wire_response(response, max_bytes=5, read_chunk_size=2) == b"abcde"
+        assert response.isclosed()
+    finally:
+        response.close()
+        client.close()
+        peer.close()
+
+
+def test_bounded_http_response_reader_completes_valid_chunked_response() -> None:
+    response, client, peer = _open_wire_response(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        b"2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n"
+    )
+    try:
+        assert _read_wire_response(response, max_bytes=5, read_chunk_size=2) == b"abcde"
+        assert response.isclosed()
+    finally:
+        response.close()
+        client.close()
+        peer.close()
+
+
+def test_bounded_http_response_reader_accepts_bounded_close_delimited_response() -> (
+    None
+):
+    response, client, peer = _open_wire_response(
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc"
+    )
+    try:
+        assert _read_wire_response(response, max_bytes=3) == b"abc"
+        assert response.isclosed()
+    finally:
+        response.close()
+        client.close()
+        peer.close()
+
+
+def test_bounded_http_response_reader_rejects_already_closed_response() -> None:
+    response, client, peer = _open_wire_response(
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc"
+    )
+    response.close()
+    try:
+        with pytest.raises(sec.SECDocumentTransportFailure) as error:
+            _read_wire_response(response)
+        assert error.value.reason_code == "HTTP_RESPONSE_CLOSED_BEFORE_BODY_COMPLETION"
+        assert error.value.partial_body == b""
+        assert error.value.response_bytes_received == 0
+    finally:
+        response.close()
+        client.close()
+        peer.close()
+
+
+def test_bounded_http_response_reader_rejects_response_over_byte_limit() -> None:
+    response, client, peer = _open_wire_response(
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabcd"
+    )
+    try:
+        with pytest.raises(sec.SECDocumentTransportFailure) as error:
+            _read_wire_response(response, max_bytes=3)
+        assert error.value.reason_code == "RESPONSE_BYTES_EXCEED_PLAN_BOUND"
+        assert error.value.partial_body == b"abcd"
+        assert error.value.response_bytes_received == 4
+    finally:
+        response.close()
+        client.close()
+        peer.close()
+
+
+def test_bounded_http_response_reader_rejects_truncated_content_length() -> None:
+    response, client, peer = _open_wire_response(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabc"
+    )
+    try:
+        with pytest.raises(sec.SECDocumentTransportFailure) as error:
+            _read_wire_response(response)
+        assert error.value.reason_code == "CONTENT_LENGTH_MISMATCH"
+        assert error.value.partial_body == b"abc"
+        assert error.value.response_bytes_received == 3
+    finally:
+        response.close()
+        client.close()
+        peer.close()
+
+
+@pytest.mark.parametrize(
+    "chunked_body",
+    [b"Z\r\ninvalid\r\n0\r\n\r\n", b"3\r\nab"],
+)
+def test_bounded_http_response_reader_rejects_malformed_or_truncated_chunked_body(
+    chunked_body: bytes,
+) -> None:
+    response, client, peer = _open_wire_response(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        + chunked_body
+    )
+    try:
+        with pytest.raises(sec.SECDocumentTransportFailure):
+            _read_wire_response(response)
+    finally:
+        response.close()
+        client.close()
+        peer.close()
+
+
+def test_bounded_http_response_reader_preserves_bytes_before_socket_timeout() -> None:
+    response, client, peer = _open_wire_response(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nab",
+        close_peer=False,
+    )
+    try:
+        with pytest.raises(sec.SECDocumentTransportFailure) as error:
+            _read_wire_response(
+                response,
+                timeout_seconds=0.05,
+                total_time_limit_seconds=2.0,
+                read_chunk_size=2,
+            )
+        assert error.value.reason_code == "SOCKET_READ_TIMEOUT"
+        assert error.value.partial_body == b"ab"
+        assert error.value.response_bytes_received == 2
+    finally:
+        response.close()
+        client.close()
+        peer.close()
+
+
+def test_bounded_http_response_reader_fails_when_deadline_expires_during_read() -> None:
+    response, client, peer = _open_wire_response(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nab",
+        close_peer=False,
+    )
+    try:
+        with pytest.raises(sec.SECDocumentTransportFailure) as error:
+            _read_wire_response(
+                response,
+                timeout_seconds=1,
+                total_time_limit_seconds=0.05,
+                read_chunk_size=2,
+            )
+        assert error.value.reason_code == "TOTAL_TIME_LIMIT_REACHED_DURING_BODY_READ"
+        assert error.value.partial_body == b"ab"
+        assert error.value.response_bytes_received == 2
+    finally:
+        response.close()
+        client.close()
+        peer.close()
+
+
 def test_plan_uses_canonical_identity_and_distinguishes_generated_instance() -> None:
     plan = _plan()
     manifest = plan.to_manifest()
@@ -199,7 +458,8 @@ def test_index_verification_proves_exact_original_and_generated_rows() -> None:
     assert verification["issuer_cik"] == CIK
     assert verification["accession"] == ACCESSION
     assert verification["filing_form"] == "10-K"
-    assert verification["index_header"]["issuer_cik_source"] == "SEC_INDEX_HEADER"
+    assert verification["index_header"]["issuer_cik_source"] == "SEC_FILER_IDENTITY"
+    assert verification["index_header"]["filing_form_source"] == "SEC_FILING_HEADER"
     assert verification["index_header"]["accession_source"] == "SEC_INDEX_HEADER"
     assert verification["index_header"]["accepted_raw"] == "2026-11-03 08:05:15"
     assert verification["index_header"]["accepted_is_publication_time"] is False
@@ -233,6 +493,42 @@ def test_index_verification_proves_exact_original_and_generated_rows() -> None:
 )
 def test_index_verification_rejects_wrong_header_or_document_row(
     kwargs: dict[str, str], expected_code: str
+) -> None:
+    plan = _plan()
+    with pytest.raises(sec.SECDocumentAcquisitionError, match=expected_code):
+        sec.verify_sec_filing_index(_index(plan, **kwargs), plan)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_code"),
+    [
+        ({"cik": None, "legacy_cik": CIK}, "INDEX_FILER_CIK_MISSING"),
+        ({"filer_ciks": (CIK, CIK)}, "INDEX_FILER_CIK_NOT_UNIQUE"),
+        (
+            {"filer_ciks": (CIK, "0000320194")},
+            "INDEX_FILER_CIK_NOT_UNIQUE",
+        ),
+        (
+            {"legacy_cik": "0000320194"},
+            "INDEX_CIK_METADATA_CONFLICT",
+        ),
+        ({"form_headers": ()}, "INDEX_FILING_HEADER_FORM_MISSING"),
+        (
+            {"form_headers": ("10-K", "10-K")},
+            "INDEX_FILING_HEADER_FORM_NOT_UNIQUE",
+        ),
+        (
+            {"legacy_form": "10-Q"},
+            "INDEX_FORM_METADATA_CONFLICT",
+        ),
+        (
+            {"form_headers": (), "legacy_form": "10-K"},
+            "INDEX_FILING_HEADER_FORM_MISSING",
+        ),
+    ],
+)
+def test_index_verification_requires_unique_filer_and_filing_header_metadata(
+    kwargs: dict[str, object], expected_code: str
 ) -> None:
     plan = _plan()
     with pytest.raises(sec.SECDocumentAcquisitionError, match=expected_code):

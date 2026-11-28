@@ -261,5 +261,33 @@ claimed.
 C2 has not invoked the manual real-observation entrypoint, reserved an attempt,
 or contacted SEC/Sharadar. All provider, acquisition, canonical-attempt,
 account, AI, brokerage, scheduler, production, and sealed-data effect counters
-remain zero. C2 source acceptance and publication admission remain pending at
-this validation-record revision.
+remain zero.
+
+C2 was published at HEAD `82a6bb64973c2b48475365eabbf069bad3bed98c` / tree
+`2b1cffc7fc2c225354229943b4a8ac586cdbae60`, directly from C1. Exact-source
+admission passed FEATURE and PROSPECTIVE_DEVELOP with `IDENTITY_STABLE=True`;
+its selected JUnit evidence includes both B1 document modules, all 11 response
+lifecycle cases, the filing-index compatibility cases, and the integrated-
+develop positive/negative plus unexpected-worktree authority cases. The
+admission run recorded **3,023 passed, 1 skipped**. A combined focused run of
+the acquisition/evidence/financial-evidence modules and affected ownership and
+authority tests recorded **147 passed**. Whole-repository Ruff check, Ruff
+format check, and `git diff --check` passed.
+
+Mapped GitHub FULL run `46198325718`, attempt 1, is terminal SUCCESS on the
+exact source commit. `source-static`, `active-tests`, `source-gates`, and all
+seven lanes (`broad-1` through `broad-7`) passed. Local FULL was not run.
+
+The additional no-effect source-authority diagnostic called
+`sec_source_is_currently_admitted` twice against the exact published HEAD in
+non-integrated feature-source mode, which runs the current FEATURE and
+PROSPECTIVE_DEVELOP evaluators while allowing the feature branch to remain
+separate from `develop`. Both calls passed and took **155.128 seconds** and
+**135.354 seconds**, respectively (**290.482 seconds** total). That is not
+practically compatible with the fixed 30-second shared dispatch/body budget;
+the two checks alone exceed it by **260.482 seconds**, before provider work.
+The actual `require_integrated_develop=True` production guard was not opened,
+and remains closed because the feature is not integrated. No authorization
+check was bypassed and the 30-second budget was not changed. B1-A real
+acquisition readiness remains withheld pending a separate reviewed solution
+to source-authority evaluation time.

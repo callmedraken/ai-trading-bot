@@ -238,6 +238,25 @@ index parser only recognized the standalone synthetic CIK/Form label-value
 shape. C2 addresses these separately; no real SEC request or XML download is
 part of the correction.
 
+The C2 correction is published at HEAD
+`82a6bb64973c2b48475365eabbf069bad3bed98c` / tree
+`2b1cffc7fc2c225354229943b4a8ac586cdbae60`, a direct child of C1. Its mapped
+feature FULL run `46198325718`, attempt 1, is terminal SUCCESS across
+broad-1 through broad-7. FEATURE and PROSPECTIVE_DEVELOP prepublication
+admission passed on that exact clean source; the selected JUnit evidence
+includes the new response lifecycle and index compatibility regressions. The
+source correction is accepted. The exact Apple page and generated XML remain
+unverified, and B1-A real acquisition is still not ready.
+
+The no-effect source-authority timing diagnostic evaluated FEATURE and
+PROSPECTIVE_DEVELOP twice against the exact published source in non-integrated
+feature-source mode: 155.128 seconds and 135.354 seconds. This exceeds the
+existing shared 30-second budget before provider operations. The actual
+integrated-develop gate remains closed until integration, which this checkpoint
+does not perform. A separate review must resolve authority-check performance
+without bypassing checks or increasing the frozen budget before any real
+acquisition is considered.
+
 PM1 remains disarmed and preview-only. PM2A real account reads remain
 unauthorized. Sharadar remains unqualified for exact historical version and
 entitlement/retention. Arch149 remains sealed.

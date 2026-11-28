@@ -1,6 +1,6 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM2D-B1-A-C2 real HTTP and index compatibility correction
+## Current milestone — PM2D-B1-A-C2 accepted correction; acquisition remains held
 
 The accepted integrated B1-N base is HEAD
 89ea13bd32bca897cb0553d2457f66d17be543a0 / tree
@@ -31,15 +31,36 @@ public SEC-shaped implementation fixture places Form in `div#formName` and CIK
 in the `companyName` filer identity section. C2 corrects both while retaining
 exact metadata checks and the existing manual-effect boundary.
 
-The C2 source parent is C1 HEAD 17ee3388d109bb68d474f18bc2e3158fdb8734a4 /
-tree 2caf59d1756029e2229fa9de0e8881deec7b1d92. The correction tests the shared
-bounded reader with inert standard-library HTTPResponse objects over local
-socket pairs and uses the existing B1 acquisition/evidence test ownership.
+The C2 corrective source commit is HEAD
+82a6bb64973c2b48475365eabbf069bad3bed98c / tree
+2b1cffc7fc2c225354229943b4a8ac586cdbae60, a direct child of C1
+17ee3388d109bb68d474f18bc2e3158fdb8734a4. Its mapped feature run
+46198325718, attempt 1, completed terminal SUCCESS: source-static,
+active-tests, source-gates and all seven FULL lanes passed. The exact-source
+prepublication admission passed FEATURE and PROSPECTIVE_DEVELOP with
+IDENTITY_STABLE=True; its JUnit evidence records 3,023 passed and one skipped,
+including all 11 new HTTP response lifecycle cases and the SEC index
+compatibility cases. Focused tests passed 147 cases. Whole-repository Ruff
+check, Ruff format check, and `git diff --check` passed. No local FULL ran.
+
+The correction tests the shared bounded reader with inert standard-library
+HTTPResponse objects over local socket pairs and uses the existing B1
+acquisition/evidence test ownership.
 Public markup evidence is the pinned public implementation's
 [SEC-shaped fixture](https://github.com/fairquery/edgar-company-facts-filings/blob/8b0b979dada1885881e6028e47d58a715d2c0e52/mcp/scripts/smoke-test.mjs)
 and [parser](https://github.com/fairquery/edgar-company-facts-filings/blob/8b0b979dada1885881e6028e47d58a715d2c0e52/mcp/src/filing-index.ts).
 The exact Apple index HTML and generated XML were not retrieved in C2, so this
 is structural compatibility evidence, not page-level Apple validation.
+
+A separate no-effect source-authority timing diagnostic on the exact published
+C2 source ran the shared FEATURE/PROSPECTIVE evaluator twice, using the
+non-integrated feature-source mode because the feature branch remains separate
+from `develop`: 155.128 seconds and 135.354 seconds. Their 290.482-second sum
+exceeds the existing 30-second dispatch/body budget before either provider
+operation is counted. The actual integrated-develop gate remains closed on
+this unintegrated branch. B1-A's real acquisition readiness therefore remains
+withheld; do not raise the budget or bypass authority checks in this
+checkpoint.
 
 B1-A continues to select one document-level route: the exact accession index
 and its SEC-generated extracted XBRL instance. The plan remains bounded to two
@@ -70,12 +91,12 @@ The prior offline ODFL discovery remains in the
 [B1-N architecture](architecture/152-pm2d-b1-n-reusable-sec-financial-statement-ingestion.md)
 and its [validation record](validation/arch152-pm2d-b1-n-reusable-sec-financial-statement-ingestion.md).
 
-**Next step:** finish affected focused tests and combined Ruff/diff checks,
-then run `ops.ps1 admit` on the exact committed candidate. Verify FEATURE and
-PROSPECTIVE_DEVELOP and confirm the new response-lifecycle tests are selected
-and executed. Publish one ordinary feature push on the existing B1 route and
-wait for terminal mapped GitHub FULL. Do not run local FULL, integrate
-`develop`, or contact SEC or Sharadar.
+**Next step:** run a separate no-effect design/performance review of the
+current source-authority evaluator so both required post-intent checks can fit
+the frozen 30-second budget together with provider operations. Keep the
+authority checks and budget unchanged until that review is accepted. Do not
+reserve an attempt, invoke the manual transport, integrate `develop`, or
+contact SEC or Sharadar.
 
 ### Historical predecessor — PM2D-B1-N reusable SEC financial statement ingestion
 

@@ -1,6 +1,6 @@
 # AI Trading Bot - Current Handoff
 
-## Current milestone — PM2D-B1-A-C2 real HTTP and index compatibility correction
+## Current milestone — PM2D-B1-A-C2 accepted correction; acquisition remains held
 
 Integrated B1-N remains HEAD 89ea13bd32bca897cb0553d2457f66d17be543a0 / tree
 892879f85b15956b5630eba145f0f7c26b2583e1. Develop acceptance run 46139221971,
@@ -24,10 +24,20 @@ response stream. Python 3.14.3 reproduced the lifecycle with an isolated
 socket pair. Review also found that the index parser expected synthetic
 standalone CIK/Form label-value divs, while a public SEC-shaped fixture uses a
 filing-header `formName` and a `companyName` filer identity containing the CIK.
-C2 extracts the actual bounded reader into the existing inert B1 module,
-tests it with standard-library HTTPResponse fixtures over local socket pairs,
-and parses those explicit header/filer structures while rejecting missing,
-mismatched, duplicated and conflicting metadata.
+C2 is published as HEAD 82a6bb64973c2b48475365eabbf069bad3bed98c / tree
+2b1cffc7fc2c225354229943b4a8ac586cdbae60, directly descending from C1
+17ee3388d109bb68d474f18bc2e3158fdb8734a4. The shared bounded reader uses
+standard-library HTTPResponse fixtures over local socket pairs, and the index
+parser reads the explicit filing-header/filer-identity structures while
+rejecting missing, mismatched, duplicated and conflicting metadata.
+
+Feature run 46198325718, attempt 1, is terminal SUCCESS: source-static,
+active-tests, source-gates and broad-1 through broad-7 all passed. Exact-source
+admission passed FEATURE and PROSPECTIVE_DEVELOP with IDENTITY_STABLE=True;
+JUnit evidence records 3,023 passed and one skipped, including all 11 new
+response lifecycle regressions and the index regressions. The focused run
+passed 147 tests; whole-repository Ruff check/format and diff check passed. No
+local FULL ran.
 
 The public structure reference is the pinned
 [fixture](https://github.com/fairquery/edgar-company-facts-filings/blob/8b0b979dada1885881e6028e47d58a715d2c0e52/mcp/scripts/smoke-test.mjs)
@@ -35,6 +45,15 @@ and [parser](https://github.com/fairquery/edgar-company-facts-filings/blob/8b0b9
 The exact Apple index page and instance XML were not retrieved; parser
 compatibility with those exact bytes is not claimed. No SEC acquisition or
 provider access occurred.
+
+The separate no-effect source-authority diagnostic passed both current source
+contexts in 155.128 seconds and 135.354 seconds. It used feature-source mode
+because this branch is not integrated into `develop`; the actual integrated-
+develop authority condition remains closed. Those two checks alone exceed the
+fixed 30-second shared budget by 260.482 seconds, before provider-operation
+time. B1-A real acquisition readiness remains withheld pending a separate
+review to bring source-authority evaluation within the frozen budget; that
+review must not bypass the authority checks or increase the budget.
 
 The two-request route, 1,000,000/5,000,000-byte response limits, 6,000,000-byte
 aggregate limit, 10-second socket timeout cap, shared 30-second elapsed budget,
@@ -48,13 +67,10 @@ and [validation record](validation/arch152-pm2d-b1-a-practical-operational-finan
 with B1-N detail in the [predecessor architecture](architecture/152-pm2d-b1-n-reusable-sec-financial-statement-ingestion.md)
 and [validation record](validation/arch152-pm2d-b1-n-reusable-sec-financial-statement-ingestion.md).
 
-**Next step:** finish the affected acquisition and evidence tests, source
-authority/reachability checks, combined Ruff lint/format and diff checks. Run
-FEATURE and PROSPECTIVE_DEVELOP admission on the exact committed candidate and
-confirm the response lifecycle regressions were selected and executed. Then
-ordinary-push this single corrective descendant and follow its mapped FULL to
-terminal. Do not run local FULL, integrate `develop`, execute the Apple plan,
-or access any provider.
+**Next step:** perform a separate no-effect design/performance review of the
+current source-authority evaluator against the unchanged 30-second shared
+budget. Keep real acquisition, the Apple plan, integration, and all provider
+access closed pending that review and separate authorization.
 
 ### Historical predecessor — PM2D-B1-R-C1-C2 SEC response accounting
 

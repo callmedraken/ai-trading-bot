@@ -60,6 +60,16 @@ _EXPECTED_BRANCH = "feature/robinhood-portfolio-manager-current"
 _EXPECTED_ORIGIN = "https://github.com/callmedraken/ai-trading-bot.git"
 
 
+@runtime_checkable
+class SECSourceIdentityPlan(Protocol):
+    """Minimal plan identity accepted by shared current SEC source gates."""
+
+    expected_source_head: str
+    expected_source_tree: str
+
+    def source_matches(self, head: str, tree: str) -> bool: ...
+
+
 class SECObservationError(ValueError):
     """A fixed, non-provider-specific native-input or plan error."""
 
@@ -969,11 +979,37 @@ def parse_native_xbrl_revenue(
 
 
 def load_sec_source_admission_record(
-    path: str | Path, plan: SECObservationPlan
+    path: str | Path, plan: SECSourceIdentityPlan
 ) -> SECSourceAdmission:
     """Load and validate the actual successful prepublication admission report."""
 
-    report, raw, digest, record_path = _read_external_json_record(path)
+    _report, raw, _digest, record_path = _read_external_json_record(path)
+    return validate_sec_source_admission_record_bytes(
+        raw, plan, evidence_path=str(record_path)
+    )
+
+
+def validate_sec_source_admission_record_bytes(
+    raw: bytes,
+    plan: SECSourceIdentityPlan,
+    *,
+    evidence_path: str | None = None,
+) -> SECSourceAdmission:
+    """Validate exact preserved admission bytes using the existing B1-R rules."""
+
+    if type(raw) is not bytes or not raw or len(raw) > _MAX_AUTHORITY_RECORD_BYTES:
+        raise SECObservationError("admission evidence bytes are missing or oversized")
+    try:
+        report = json.loads(
+            raw.decode("utf-8", errors="strict"),
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeError, ValueError, json.JSONDecodeError):
+        raise SECObservationError("admission evidence JSON is invalid") from None
+    if not isinstance(report, dict):
+        raise SECObservationError("admission evidence root must be an object")
+    digest = hashlib.sha256(raw).hexdigest()
     if (
         report.get("schema") != _PREPUBLICATION_ADMISSION_SCHEMA
         or report.get("kind") != "source_gate"
@@ -1042,7 +1078,7 @@ def load_sec_source_admission_record(
         feature="PASS",
         prospective_develop="PASS",
         evidence_sha256=digest,
-        evidence_path=str(record_path),
+        evidence_path=evidence_path,
         evidence_bytes=raw,
     )
 
@@ -1995,7 +2031,19 @@ def is_valid_sec_production_boundary(
     )
 
 
-def _current_source_is_admitted(plan: SECObservationPlan) -> bool:
+def sec_source_is_currently_admitted(
+    plan: SECSourceIdentityPlan, *, require_integrated_develop: bool = False
+) -> bool:
+    """Public exact-current-source check shared by bounded SEC successors."""
+
+    return _current_source_is_admitted(
+        plan, require_integrated_develop=require_integrated_develop
+    )
+
+
+def _current_source_is_admitted(
+    plan: SECSourceIdentityPlan, *, require_integrated_develop: bool = False
+) -> bool:
     """Recheck the exact clean feature source under both current contexts."""
 
     root = Path(__file__).resolve().parents[3]
@@ -2039,22 +2087,26 @@ def _current_source_is_admitted(plan: SECObservationPlan) -> bool:
         develop_ref = "refs/heads/develop"
         if set(refs) != {feature_ref, develop_ref} or refs[feature_ref] != head:
             return False
-        ancestor = subprocess.run(
-            (
-                "git",
-                "-C",
-                str(root),
-                "merge-base",
-                "--is-ancestor",
-                refs[develop_ref],
-                head,
-            ),
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        if ancestor.returncode != 0:
-            return False
+        if require_integrated_develop:
+            if refs[develop_ref] != head:
+                return False
+        else:
+            ancestor = subprocess.run(
+                (
+                    "git",
+                    "-C",
+                    str(root),
+                    "merge-base",
+                    "--is-ancestor",
+                    refs[develop_ref],
+                    head,
+                ),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if ancestor.returncode != 0:
+                return False
         from scripts import current_source_authority
 
         if Path(current_source_authority.__file__).resolve().parents[1] != root:

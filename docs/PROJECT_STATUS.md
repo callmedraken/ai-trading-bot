@@ -1,71 +1,79 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM2D-B1-N reusable SEC financial statement ingestion
+## Current milestone — PM2D-B1-A practical operational financial acquisition
 
-The accepted PM2D-B1-R-C2 parent is HEAD
-`85d2cc1aec12d172d0225eac61bda770becdbbc7` / tree
-`acf07f52d33f15fad7e391329076c015b844ce77`. Feature mapped FULL run
-`46130743708`, attempt 1, completed SUCCESS across all seven lanes. Develop
-acceptance run `46131689560`, attempt 1, completed SUCCESS with
-`DEVELOP_CERTIFICATION_REUSE=True REASON=exact_feature_certification`; all test
-and certification jobs were skipped. This is the current B1-N base; older C1
-parent references below remain historical chronology.
+B1-A source work is in progress from integrated B1-N feature HEAD
+89ea13bd32bca897cb0553d2457f66d17be543a0 / tree
+892879f85b15956b5630eba145f0f7c26b2583e1. The accepted feature mapped FULL
+run 46137665359 passed all seven lanes. Develop run 46139221971, attempt 1,
+completed terminal SUCCESS with
+DEVELOP_CERTIFICATION_REUSE=True REASON=exact_feature_certification; all test
+and certification jobs were skipped. The active feature branch is
+feature/robinhood-portfolio-manager-current at
+F:\AI\worktrees\ai-trading-bot-portfolio-manager-current. The existing mapped
+B1 FULL route remains the sole checkpoint route.
 
-B1-N extends the existing source-only B1 route with reusable financial
-statement extraction from an already-held, exact-digest SEC instance. The
-public-library review selected no dependency: EdgarTools' numeric and
-standardization conveniences do not establish the exact decimal and accounting
-basis required here, while Arelle would add a broader taxonomy/runtime
-dependency closure and needs an explicit offline taxonomy package. The
-checkpoint retains the existing B1 mapped FULL route and does not change B1's
-fake-provider boundary or B1-R's real transport.
+B1-A selects one document-level SEC route: the accession index plus its
+SEC-generated extracted XBRL instance. The generated XML is distinguished from
+the original inline filing document. The plan is two exact GETs, up to
+1,000,000 index bytes and 5,000,000 XML bytes, 6,000,000 total response bytes,
+10-second socket-operation timeout caps, and one shared 30-second monotonic
+dispatch/body budget. The standard HTTPS transport cannot hard-cancel DNS,
+TLS/setup/header processing or kernel/runtime scheduling. No retry is allowed.
+The manual real entrypoint is isolated from startup,
+pytest, source admission, and CI. This source checkpoint performs no real SEC
+or Sharadar request, credential/account read, AI request, broker/order effect,
+production mutation, or sealed-data access.
 
-The offline discovery artifact is the 1,350,303-byte Old Dominion Freight Line
-instance with SHA-256
-`96437a6d33f26d4f559afcd7e7b14ebafd9f84fcee909520c16f11467f0a06b0`, original
-10-K accession `0001564590-19-004755`, `odfl-20181231.xml`, sequence 11, annual
-context `C_0000878927_20180101_20181231`. The initial hypothesis of
-`RevenueFromContractWithCustomerExcludingAssessedTax` found zero facts; the
-consolidated fact uses the distinct
-`RevenueFromContractWithCustomerIncludingAssessedTax` concept and is
-`4043695000` USD, without dimensions. Separate dimensional LTL and other-
-service facts are `3982658000` USD and `61037000` USD. This is discovery
-evidence, not production observation or current investment research. No
-additional SEC request is authorized, and the canonical real-observation
-attempt remains unconsumed.
+The parser preserves B1-N's original 2018 mapping/API and adds exact 2025 and
+2026 US GAAP namespaces. The modern reviewed concept set keeps the two
+assessed-tax revenue bases separate; preserves generic NetIncomeLoss without
+attributing it to common shareholders; keeps PPE payments distinct from
+productive-asset payments; and maps named current/noncurrent debt and
+finance-lease facts without an aggregate. Exact context, period grain,
+dimensions, unit algebra, signed Decimal values, precision, QName and document
+provenance remain bound. No quarterly inference or TTM is added.
 
-The frozen B1-R `SECObservationPlan` requires
-`RevenueFromContractWithCustomerExcludingAssessedTax`; this ODFL
-IncludingAssessedTax fact cannot use that plan. B1-N does not retarget B1-R.
-Any future acquisition must match the frozen concept or use a separately
-reviewed successor plan/source.
+The route comparison and exact mapping boundary are in the
+[B1-A architecture](architecture/152-pm2d-b1-a-practical-operational-financial-acquisition.md)
+and
+[validation record](validation/arch152-pm2d-b1-a-practical-operational-financial-acquisition.md).
+The prior offline ODFL discovery and B1-N contracts remain in the
+[B1-N architecture](architecture/152-pm2d-b1-n-reusable-sec-financial-statement-ingestion.md)
+and
+[validation record](validation/arch152-pm2d-b1-n-reusable-sec-financial-statement-ingestion.md).
 
-Offline extraction also identifies exact mapped operating income, diluted EPS,
-operating cash flow, cash, assets, liabilities, stockholders' equity, and
-standalone productive-asset-payment and debt concepts. Generic `NetIncomeLoss`
-does not establish PM2B attributable-to-common income. PPE-specific capital
-expenditure is missing; `PaymentsToAcquireProductiveAssets` remains its own
-field. Debt concepts remain separate and are not combined into a synthetic
-total. Value-level contexts, precision, unsupported concepts, and exact
-outcomes are in the B1-N validation record.
+The proposed first real plan is Apple Inc., CIK 0000320193, original 10-K
+accession 0000320193-26-000026, with period end 2026-09-26. The official
+[accession index](https://www.sec.gov/Archives/edgar/data/320193/000032019326000026/0000320193-26-000026-index.htm)
+lists the original HTML document at sequence 1 and the SEC-generated
+aapl-20260926_htm.xml at sequence 109, size 1,629,539 bytes. The proposed
+instance URL is
+https://www.sec.gov/Archives/edgar/data/320193/000032019326000026/aapl-20260926_htm.xml.
+The index does not establish the expected namespace, fact QNames, exact context
+IDs, period starts, security/share-class mapping, or historical availability.
+A later review may authorize only the exact index/XML requests from the filing
+identity, index metadata, and bounded source/effect authority. If acquired, the
+same preserved XML is reviewed offline for namespace and fact metadata without
+another request or fallback. Individual fact admission remains a separate
+review step.
 
-ODFL operational admission remains blocked. The discovery file is not a B1-R
-consumed response and has no trusted response-receipt record, independent
-issuer-to-security/share-class mapping, or exact PM2C membership binding. No
-PM2C SourceFact or operational snapshot is emitted. No timestamp may be
-inferred from filing metadata or file modification time. Historical
-reconstruction remains blocked without a witness for public availability of
-the exact source version at the requested cutoff.
+**Next step:** finish the implementation, route ownership, exact-diff review,
+focused checks, and current status/handoff closeout. Then complete exact-source
+prepublication FEATURE and PROSPECTIVE_DEVELOP admission, one ordinary feature
+push, and the terminal mapped GitHub FULL under the existing B1 slug. Do not
+run local FULL, integrate develop, or execute the proposed SEC request.
 
-See the [B1-N architecture](architecture/152-pm2d-b1-n-reusable-sec-financial-statement-ingestion.md)
-and [validation record](validation/arch152-pm2d-b1-n-reusable-sec-financial-statement-ingestion.md)
-for the extraction contract, pinned public-library review, exact offline
-results, supported/unavailable fields, bridge readiness, and prerequisites.
-Next, finish the narrow custody-bridge correction, focused verification, and
-combined Ruff/diff checks, then complete exact-source review,
-FEATURE and PROSPECTIVE_DEVELOP admission, one ordinary feature push, and the
-terminal mapped GitHub FULL. Do not run local FULL, integrate `develop`, or
-make a real provider request in this checkpoint.
+### Historical predecessor — PM2D-B1-N reusable SEC financial statement ingestion
+
+B1-N is integrated at HEAD 89ea13bd32bca897cb0553d2457f66d17be543a0 / tree
+892879f85b15956b5630eba145f0f7c26b2583e1, with feature FULL run 46137665359
+and develop exact-feature certification reuse run 46139221971. It added
+digest-verified offline extraction from the existing owner-held ODFL 2018
+native instance. The data remains discovery-only: no PM2C operational fact,
+receipt, security mapping, or snapshot was created. The frozen B1-R
+ExcludingAssessedTax plan was not retargeted. See the linked B1-N architecture
+and validation records above.
 
 ### Historical predecessor — PM2D-B1-R-C1-C2 SEC observation boundary
 

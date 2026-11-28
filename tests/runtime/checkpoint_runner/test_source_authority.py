@@ -539,8 +539,13 @@ def _contexts(monkeypatch, *, develop_red=False):
     (
         "src/trading_bot/portfolio_manager/sec_financial_evidence.py",
         "src/trading_bot/portfolio_manager/sec_financial_statements.py",
+        "src/trading_bot/portfolio_manager/sec_document_acquisition.py",
+        "src/trading_bot/portfolio_manager/sec_document_evidence.py",
+        "src/trading_bot/portfolio_manager/sec_document_" + "real.py",
         "tests/portfolio_manager/test_sec_financial_evidence.py",
         "tests/portfolio_manager/test_sec_financial_statements.py",
+        "tests/portfolio_manager/test_sec_document_acquisition.py",
+        "tests/portfolio_manager/test_sec_document_evidence.py",
     ),
 )
 def test_feature_authority_reads_each_b1_owned_path_at_shared_pm_source_owner(

@@ -1,6 +1,6 @@
 """Bounded, offline extraction of normalized facts from native SEC XBRL XML.
 
-This module intentionally supports one dated US GAAP namespace at a time. It
+This module accepts only its explicitly mapped US GAAP namespace versions. It
 does not interpret inline XBRL, resolve schemas or taxonomies, fetch filings, or
 turn the extracted data into operational evidence.
 """
@@ -37,6 +37,13 @@ MAX_UNITS = 10_000
 MAX_DIMENSIONS_PER_CONTEXT = 32
 MAX_FACT_TEXT_CHARS = MAX_INSTANCE_BYTES
 US_GAAP_2018 = "http://fasb.org/us-gaap/2018-01-31"
+US_GAAP_2025 = "http://fasb.org/us-gaap/2025"
+US_GAAP_2026 = "http://fasb.org/us-gaap/2026"
+SEC_FINANCIAL_SUPPORTED_NAMESPACES = (
+    US_GAAP_2018,
+    US_GAAP_2025,
+    US_GAAP_2026,
+)
 SEC_FINANCIAL_FIELD_NAMESPACE = US_GAAP_2018
 ISO4217 = "http://www.xbrl.org/2003/iso4217"
 XBRLI = "http://www.xbrl.org/2003/instance"
@@ -370,8 +377,88 @@ SEC_FINANCIAL_FIELD_DEFINITIONS = (
         SECFinancialUnit(_USD),
     ),
 )
+
+# The FASB 2025 and 2026 guides identify the exact namespace URIs above. This
+# shared modern set is limited to reviewed common financial concepts plus
+# separately named current/noncurrent debt and finance-lease facts. It does not
+# map generic debt totals or legacy capital-lease aggregate concepts. The same
+# local names are explicitly accepted only under these two exact namespaces.
+# Period and unit expectations remain those of the 2018 field definitions and
+# are checked against every extracted fact.
+SEC_FINANCIAL_MODERN_CONCEPTS = (
+    (
+        SECFinancialField.REVENUE_INCLUDING_ASSESSED_TAX,
+        "RevenueFromContractWithCustomerIncludingAssessedTax",
+    ),
+    (
+        SECFinancialField.REVENUE_EXCLUDING_ASSESSED_TAX,
+        "RevenueFromContractWithCustomerExcludingAssessedTax",
+    ),
+    (SECFinancialField.OPERATING_INCOME, "OperatingIncomeLoss"),
+    (SECFinancialField.NET_INCOME, "NetIncomeLoss"),
+    (SECFinancialField.DILUTED_EPS, "EarningsPerShareDiluted"),
+    (
+        SECFinancialField.OPERATING_CASH_FLOW,
+        "NetCashProvidedByUsedInOperatingActivities",
+    ),
+    (
+        SECFinancialField.CAPITAL_EXPENDITURES_PROPERTY_PLANT_EQUIPMENT,
+        "PaymentsToAcquirePropertyPlantAndEquipment",
+    ),
+    (
+        SECFinancialField.PAYMENTS_TO_ACQUIRE_PRODUCTIVE_ASSETS,
+        "PaymentsToAcquireProductiveAssets",
+    ),
+    (
+        SECFinancialField.CASH_AND_CASH_EQUIVALENTS,
+        "CashAndCashEquivalentsAtCarryingValue",
+    ),
+    (SECFinancialField.TOTAL_ASSETS, "Assets"),
+    (SECFinancialField.TOTAL_LIABILITIES, "Liabilities"),
+    (SECFinancialField.STOCKHOLDERS_EQUITY, "StockholdersEquity"),
+    (SECFinancialField.LONG_TERM_DEBT_CURRENT, "LongTermDebtCurrent"),
+    (SECFinancialField.LONG_TERM_DEBT_NONCURRENT, "LongTermDebtNoncurrent"),
+    (
+        SECFinancialField.LONG_TERM_DEBT_AND_FINANCE_LEASE_OBLIGATIONS_CURRENT,
+        "LongTermDebtAndFinanceLeaseObligationsCurrent",
+    ),
+    (
+        SECFinancialField.LONG_TERM_DEBT_AND_FINANCE_LEASE_OBLIGATIONS_NONCURRENT,
+        "LongTermDebtAndFinanceLeaseObligationsNoncurrent",
+    ),
+)
+_FIELD_BY_VALUE = {
+    definition.field: definition for definition in SEC_FINANCIAL_FIELD_DEFINITIONS
+}
+
+
+def _modern_field_definitions(
+    namespace: str,
+) -> tuple[SECFinancialFieldDefinition, ...]:
+    """Build version-specific definitions from explicitly reviewed QNames."""
+
+    return tuple(
+        SECFinancialFieldDefinition(
+            field,
+            namespace,
+            concept,
+            _FIELD_BY_VALUE[field].period_kind,
+            _FIELD_BY_VALUE[field].unit,
+        )
+        for field, concept in SEC_FINANCIAL_MODERN_CONCEPTS
+    )
+
+
+SEC_FINANCIAL_MODERN_FIELD_DEFINITIONS = (
+    *_modern_field_definitions(US_GAAP_2025),
+    *_modern_field_definitions(US_GAAP_2026),
+)
+_ALL_FIELD_DEFINITIONS = (
+    *SEC_FINANCIAL_FIELD_DEFINITIONS,
+    *SEC_FINANCIAL_MODERN_FIELD_DEFINITIONS,
+)
 _FIELD_BY_QNAME = {
-    (spec.namespace, spec.concept): spec for spec in SEC_FINANCIAL_FIELD_DEFINITIONS
+    (spec.namespace, spec.concept): spec for spec in _ALL_FIELD_DEFINITIONS
 }
 _FIELD_BY_LOCAL_NAME = {spec.concept: spec for spec in SEC_FINANCIAL_FIELD_DEFINITIONS}
 _UNSUPPORTED_CONCEPT_LOCAL_NAMES = frozenset(
@@ -381,18 +468,41 @@ _UNSUPPORTED_CONCEPT_LOCAL_NAMES = frozenset(
         "OperatingLeaseLiability",
     }
 )
-_FIELD_BY_VALUE = {
-    definition.field: definition for definition in SEC_FINANCIAL_FIELD_DEFINITIONS
+_FIELD_BY_NAMESPACE_AND_FIELD = {
+    (definition.namespace, definition.field): definition
+    for definition in _ALL_FIELD_DEFINITIONS
 }
+
+
+def financial_field_definitions_for_namespace(
+    namespace: str,
+) -> tuple[SECFinancialFieldDefinition, ...]:
+    """Return only the exact mappings explicitly supported for ``namespace``."""
+
+    if not isinstance(namespace, str):
+        raise ValueError("unsupported SEC US GAAP namespace")
+    definitions = tuple(
+        definition
+        for definition in _ALL_FIELD_DEFINITIONS
+        if definition.namespace == namespace
+    )
+    if not definitions:
+        raise ValueError("unsupported SEC US GAAP namespace")
+    return definitions
 
 
 def financial_field_definition(
     field: SECFinancialField,
+    *,
+    namespace: str = SEC_FINANCIAL_FIELD_NAMESPACE,
 ) -> SECFinancialFieldDefinition:
-    """Return one exact immutable source mapping, if this field is supported."""
+    """Return the exact field mapping for the requested taxonomy namespace.
+
+    The default remains the original 2018 mapping for API compatibility.
+    """
 
     try:
-        return _FIELD_BY_VALUE[field]
+        return _FIELD_BY_NAMESPACE_AND_FIELD[(namespace, field)]
     except (KeyError, TypeError) as error:
         raise ValueError("unknown SEC financial field") from error
 
@@ -517,6 +627,7 @@ def extract_sec_financial_statement_bytes(
     accession: str,
     document_name: str,
     expected_cik: str,
+    expected_us_gaap_namespace: str | None = None,
 ) -> SECFinancialStatementReport:
     """Verify and extract one native XBRL instance entirely from supplied bytes."""
 
@@ -547,6 +658,11 @@ def extract_sec_financial_statement_bytes(
         raise SECFinancialInputError("DOCUMENT_NAME_INVALID")
     if not isinstance(expected_cik, str) or not _CIK.fullmatch(expected_cik):
         raise SECFinancialInputError("EXPECTED_CIK_INVALID")
+    if expected_us_gaap_namespace is not None and (
+        not isinstance(expected_us_gaap_namespace, str)
+        or expected_us_gaap_namespace not in SEC_FINANCIAL_SUPPORTED_NAMESPACES
+    ):
+        raise SECFinancialInputError("EXPECTED_US_GAAP_NAMESPACE_UNSUPPORTED")
 
     target = _BoundedTarget()
     parser = ET.XMLParser(target=target)
@@ -628,7 +744,7 @@ def extract_sec_financial_statement_bytes(
                 source_fact_id=raw_fact.attributes.get("id"),
                 reason_code=(
                     "UNSUPPORTED_CONCEPT_NAMESPACE"
-                    if raw_fact.namespace != US_GAAP_2018
+                    if raw_fact.namespace not in SEC_FINANCIAL_SUPPORTED_NAMESPACES
                     else "CONCEPT_BASIS_NOT_MAPPED"
                 ),
                 period_kind=context.period_kind if context else None,
@@ -642,14 +758,15 @@ def extract_sec_financial_statement_bytes(
         )
 
     for raw_fact in raw_facts:
-        spec = _FIELD_BY_LOCAL_NAME[raw_fact.concept]
+        local_name_spec = _FIELD_BY_LOCAL_NAME[raw_fact.concept]
         context_id = raw_fact.attributes.get("contextRef")
         fact_id = raw_fact.attributes.get("id")
         context = contexts.get(context_id) if context_id is not None else None
-        if raw_fact.namespace != US_GAAP_2018:
+        spec = _FIELD_BY_QNAME.get((raw_fact.namespace, raw_fact.concept))
+        if spec is None:
             unsupported.append(
                 SECUnsupportedObservation(
-                    spec.field,
+                    local_name_spec.field,
                     raw_fact.namespace,
                     raw_fact.concept,
                     context_id,
@@ -662,8 +779,25 @@ def extract_sec_financial_statement_bytes(
                 )
             )
             continue
-        if (raw_fact.namespace, raw_fact.concept) not in _FIELD_BY_QNAME:
-            raise SECFinancialInputError("XBRL_CONCEPT_MAPPING_INVALID")
+        if (
+            expected_us_gaap_namespace is not None
+            and raw_fact.namespace != expected_us_gaap_namespace
+        ):
+            unsupported.append(
+                SECUnsupportedObservation(
+                    spec.field,
+                    raw_fact.namespace,
+                    raw_fact.concept,
+                    context_id,
+                    fact_id,
+                    "US_GAAP_EXPECTED_NAMESPACE_MISMATCH",
+                    period_kind=context.period_kind if context else None,
+                    period_start=context.period_start if context else None,
+                    period_end=context.period_end if context else None,
+                    dimensions=context.dimensions if context else None,
+                )
+            )
+            continue
         if not context_id or context_id not in contexts:
             raise SECFinancialInputError("XBRL_FACT_CONTEXT_REFERENCE_INVALID")
         context = contexts[context_id]
@@ -822,6 +956,7 @@ def extract_sec_financial_statement(
     accession: str,
     document_name: str,
     expected_cik: str,
+    expected_us_gaap_namespace: str | None = None,
 ) -> SECFinancialStatementReport:
     """Read one verified local file and delegate to the public bytes extractor."""
 
@@ -833,6 +968,7 @@ def extract_sec_financial_statement(
         accession=accession,
         document_name=document_name,
         expected_cik=expected_cik,
+        expected_us_gaap_namespace=expected_us_gaap_namespace,
     )
 
 
@@ -871,7 +1007,11 @@ def select_fact(
     blocking_unsupported = tuple(
         item
         for item in unsupported
-        if item.reason_code != "US_GAAP_NAMESPACE_NOT_MAPPED"
+        if item.reason_code
+        not in {
+            "US_GAAP_NAMESPACE_NOT_MAPPED",
+            "US_GAAP_EXPECTED_NAMESPACE_MISMATCH",
+        }
     )
     if blocking_unsupported:
         return SECFinancialFieldResult(
@@ -896,6 +1036,7 @@ def select_fact(
         )
     semantic_variants = {
         (
+            fact.namespace,
             fact.concept,
             fact.period_kind,
             fact.period_start,

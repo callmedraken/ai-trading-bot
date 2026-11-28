@@ -9,6 +9,11 @@ import pytest
 from trading_bot.portfolio_manager.sec_financial_statements import (
     SEC_FINANCIAL_FIELD_DEFINITIONS,
     SEC_FINANCIAL_FIELD_NAMESPACE,
+    SEC_FINANCIAL_MODERN_CONCEPTS,
+    SEC_FINANCIAL_MODERN_FIELD_DEFINITIONS,
+    SEC_FINANCIAL_SUPPORTED_NAMESPACES,
+    US_GAAP_2025,
+    US_GAAP_2026,
     SECFinancialField,
     SECFinancialFieldStatus,
     SECFinancialInputError,
@@ -17,6 +22,7 @@ from trading_bot.portfolio_manager.sec_financial_statements import (
     extract_sec_financial_statement,
     extract_sec_financial_statement_bytes,
     financial_field_definition,
+    financial_field_definitions_for_namespace,
     select_fact,
 )
 
@@ -107,6 +113,7 @@ def _document(
  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
  xmlns:iso4217="http://www.xbrl.org/2003/iso4217"
  xmlns:us-gaap="{us_gaap_namespace}"
+ xmlns:us-gaap-alt="http://fasb.org/us-gaap/2026"
  xmlns:test="https://example.test/axis"
  xmlns:custom="https://example.test/custom">
 {contexts}
@@ -124,6 +131,18 @@ def _extract(raw_bytes: bytes):
         accession=_ACCESSION,
         document_name="odfl-20181231.xml",
         expected_cik=_CIK,
+    )
+
+
+def _extract_for_namespace(raw_bytes: bytes, namespace: str):
+    return extract_sec_financial_statement_bytes(
+        raw_bytes,
+        expected_sha256=sha256(raw_bytes).hexdigest(),
+        expected_length=len(raw_bytes),
+        accession=_ACCESSION,
+        document_name="odfl-20181231.xml",
+        expected_cik=_CIK,
+        expected_us_gaap_namespace=namespace,
     )
 
 
@@ -409,6 +428,302 @@ def test_mapping_is_exactly_scoped_and_unknown_namespace_is_unavailable() -> Non
     assert definition.namespace == SEC_FINANCIAL_FIELD_NAMESPACE
     assert definition.namespace == "http://fasb.org/us-gaap/2018-01-31"
     assert len(SEC_FINANCIAL_FIELD_DEFINITIONS) == len(SECFinancialField)
+
+
+def test_modern_namespace_maps_are_explicit_and_2018_lookup_remains_default() -> None:
+    assert SEC_FINANCIAL_SUPPORTED_NAMESPACES == (
+        SEC_FINANCIAL_FIELD_NAMESPACE,
+        US_GAAP_2025,
+        US_GAAP_2026,
+    )
+    assert len(SEC_FINANCIAL_MODERN_FIELD_DEFINITIONS) == 2 * len(
+        SEC_FINANCIAL_MODERN_CONCEPTS
+    )
+
+    for namespace in (US_GAAP_2025, US_GAAP_2026):
+        definitions = financial_field_definitions_for_namespace(namespace)
+        assert len(definitions) == len(SEC_FINANCIAL_MODERN_CONCEPTS)
+        assert all(definition.namespace == namespace for definition in definitions)
+        assert (
+            tuple((definition.field, definition.concept) for definition in definitions)
+            == SEC_FINANCIAL_MODERN_CONCEPTS
+        )
+        for definition in definitions:
+            assert financial_field_definition(definition.field).namespace == (
+                SEC_FINANCIAL_FIELD_NAMESPACE
+            )
+            assert (
+                financial_field_definition(
+                    definition.field,
+                    namespace=namespace,
+                )
+                == definition
+            )
+    with pytest.raises(ValueError, match="unsupported SEC US GAAP namespace"):
+        financial_field_definitions_for_namespace("http://fasb.org/us-gaap/2024")
+    with pytest.raises(ValueError, match="unknown SEC financial field"):
+        financial_field_definition(
+            SECFinancialField.OPERATING_INCOME, namespace="http://fasb.org/us-gaap/2024"
+        )
+
+
+def test_legacy_debt_aggregates_remain_unmapped_in_modern_taxonomies() -> None:
+    raw = _document(
+        _fact(
+            "LongTermDebtAndCapitalLeaseObligations",
+            "instant",
+            "45000000",
+            fact_id="modern-legacy-capital-lease-aggregate",
+        )
+        + _fact(
+            "LongTermDebt",
+            "instant",
+            "45000000",
+            fact_id="modern-unmapped-long-term-debt",
+        )
+        + _fact(
+            "DebtAndCapitalLeaseObligations",
+            "instant",
+            "45000000",
+            fact_id="modern-unmapped-total-debt",
+        ),
+        us_gaap_namespace=US_GAAP_2025,
+    )
+    report = _extract_for_namespace(raw, US_GAAP_2025)
+    debt = select_fact(
+        report,
+        SECFinancialField.LONG_TERM_DEBT_AND_CAPITAL_LEASE_OBLIGATIONS,
+        period_start=None,
+        period_end=date(2018, 12, 31),
+    )
+    assert debt.status is SECFinancialFieldStatus.UNAVAILABLE
+    assert debt.unsupported[0].reason_code == "US_GAAP_NAMESPACE_NOT_MAPPED"
+    total_debt = select_fact(
+        report,
+        SECFinancialField.LONG_TERM_DEBT,
+        period_start=None,
+        period_end=date(2018, 12, 31),
+    )
+    assert total_debt.status is SECFinancialFieldStatus.UNAVAILABLE
+    assert total_debt.unsupported[0].reason_code == "US_GAAP_NAMESPACE_NOT_MAPPED"
+    assert report.unsupported_concepts[0].concept == "DebtAndCapitalLeaseObligations"
+    assert report.unsupported_concepts[0].reason_code == "CONCEPT_BASIS_NOT_MAPPED"
+    with pytest.raises(ValueError, match="unknown SEC financial field"):
+        financial_field_definition(
+            SECFinancialField.LONG_TERM_DEBT_AND_CAPITAL_LEASE_OBLIGATIONS,
+            namespace=US_GAAP_2025,
+        )
+
+
+@pytest.mark.parametrize("namespace", (US_GAAP_2025, US_GAAP_2026))
+def test_modern_facts_preserve_exact_qname_metadata_and_separate_bases(
+    namespace: str,
+) -> None:
+    raw = _document(
+        _fact(
+            "RevenueFromContractWithCustomerIncludingAssessedTax",
+            "annual",
+            "-4043695000.25",
+            fact_id="modern-including-tax",
+        )
+        + _fact(
+            "RevenueFromContractWithCustomerExcludingAssessedTax",
+            "annual",
+            "3999000000",
+            fact_id="modern-excluding-tax",
+        )
+        + _fact(
+            "OperatingIncomeLoss",
+            "annual",
+            "817051000",
+            fact_id="modern-operating-income",
+        )
+        + _fact(
+            "NetIncomeLoss",
+            "annual",
+            "605668000",
+            fact_id="modern-generic-net-income",
+        )
+        + _fact(
+            "PaymentsToAcquirePropertyPlantAndEquipment",
+            "annual",
+            "200000000",
+            fact_id="modern-ppe-payments",
+        )
+        + _fact(
+            "PaymentsToAcquireProductiveAssets",
+            "annual",
+            "588292000",
+            fact_id="modern-productive-asset-payments",
+        )
+        + _fact(
+            "LongTermDebtCurrent",
+            "instant",
+            "200000000",
+            fact_id="modern-long-term-debt-current",
+        )
+        + _fact(
+            "LongTermDebtNoncurrent",
+            "instant",
+            "600000000",
+            fact_id="modern-long-term-debt-noncurrent",
+        )
+        + _fact(
+            "LongTermDebtAndFinanceLeaseObligationsCurrent",
+            "instant",
+            "220000000",
+            fact_id="modern-finance-lease-current",
+        )
+        + _fact(
+            "LongTermDebtAndFinanceLeaseObligationsNoncurrent",
+            "instant",
+            "620000000",
+            fact_id="modern-finance-lease-noncurrent",
+        )
+        + _fact(
+            "Assets",
+            "instant",
+            "12000000000",
+            fact_id="modern-assets",
+        ),
+        us_gaap_namespace=namespace,
+    )
+    report = _extract_for_namespace(raw, namespace)
+
+    including = report.field_result(SECFinancialField.REVENUE_INCLUDING_ASSESSED_TAX)
+    excluding = report.field_result(SECFinancialField.REVENUE_EXCLUDING_ASSESSED_TAX)
+    assert including.facts[0].namespace == namespace
+    assert including.facts[0].concept.endswith("IncludingAssessedTax")
+    assert including.facts[0].value == Decimal("-4043695000.25")
+    assert including.facts[0].decimals == "-3"
+    assert including.facts[0].dimensions == ()
+    assert including.facts[0].context_id == "annual"
+    assert including.facts[0].source_fact_id == "modern-including-tax"
+    assert excluding.facts[0].namespace == namespace
+    assert excluding.facts[0].concept.endswith("ExcludingAssessedTax")
+    assert excluding.facts[0].value == Decimal("3999000000")
+
+    generic_income = report.field_result(SECFinancialField.NET_INCOME).facts[0]
+    assert generic_income.concept == "NetIncomeLoss"
+    assert generic_income.field is SECFinancialField.NET_INCOME
+    assert (
+        report.field_result(
+            SECFinancialField.CAPITAL_EXPENDITURES_PROPERTY_PLANT_EQUIPMENT
+        )
+        .facts[0]
+        .concept
+        == "PaymentsToAcquirePropertyPlantAndEquipment"
+    )
+    assert (
+        report.field_result(SECFinancialField.PAYMENTS_TO_ACQUIRE_PRODUCTIVE_ASSETS)
+        .facts[0]
+        .concept
+        == "PaymentsToAcquireProductiveAssets"
+    )
+    assets = report.field_result(SECFinancialField.TOTAL_ASSETS).facts[0]
+    assert assets.namespace == namespace
+    assert assets.period_kind is SECFinancialPeriodKind.INSTANT
+    assert assets.period_start is None
+    assert assets.value == Decimal("12000000000")
+    for field in (
+        SECFinancialField.LONG_TERM_DEBT_CURRENT,
+        SECFinancialField.LONG_TERM_DEBT_NONCURRENT,
+        SECFinancialField.LONG_TERM_DEBT_AND_FINANCE_LEASE_OBLIGATIONS_CURRENT,
+        SECFinancialField.LONG_TERM_DEBT_AND_FINANCE_LEASE_OBLIGATIONS_NONCURRENT,
+    ):
+        assert report.field_result(field).facts[0].namespace == namespace
+
+
+def test_expected_namespace_mismatch_is_typed_and_does_not_discard_other_fields() -> (
+    None
+):
+    raw = _document(
+        _fact(
+            "OperatingIncomeLoss",
+            "annual",
+            "817051000",
+            fact_id="expected-2025",
+        )
+        + _fact(
+            "OperatingIncomeLoss",
+            "annual",
+            "817051000",
+            fact_id="unexpected-2026-same-field",
+            namespace="us-gaap-alt",
+        )
+        + _fact(
+            "Assets",
+            "instant",
+            "12000000000",
+            fact_id="unexpected-2026",
+            namespace="us-gaap-alt",
+        ),
+        us_gaap_namespace=US_GAAP_2025,
+    )
+    report = _extract_for_namespace(raw, US_GAAP_2025)
+
+    operating_income = select_fact(
+        report,
+        SECFinancialField.OPERATING_INCOME,
+        period_start=date(2018, 1, 1),
+        period_end=date(2018, 12, 31),
+    )
+    assert operating_income.status is SECFinancialFieldStatus.AVAILABLE
+    assert operating_income.facts[0].namespace == US_GAAP_2025
+    assert any(
+        item.field is SECFinancialField.OPERATING_INCOME
+        and item.reason_code == "US_GAAP_EXPECTED_NAMESPACE_MISMATCH"
+        and item.namespace == US_GAAP_2026
+        for item in report.unsupported_observations
+    )
+    assets = select_fact(
+        report,
+        SECFinancialField.TOTAL_ASSETS,
+        period_start=None,
+        period_end=date(2018, 12, 31),
+    )
+    assert assets.status is SECFinancialFieldStatus.UNAVAILABLE
+    assert assets.reason_code == "EXACT_GRAIN_HAS_UNMAPPED_NAMESPACE_CANDIDATE"
+    assert assets.unsupported[0].reason_code == "US_GAAP_EXPECTED_NAMESPACE_MISMATCH"
+    assert assets.unsupported[0].namespace == US_GAAP_2026
+
+
+def test_same_concept_from_two_supported_namespaces_is_ambiguous() -> None:
+    raw = _document(
+        _fact(
+            "OperatingIncomeLoss",
+            "annual",
+            "817051000",
+            fact_id="operating-income-2025",
+        )
+        + _fact(
+            "OperatingIncomeLoss",
+            "annual",
+            "817051000",
+            fact_id="operating-income-2026",
+            namespace="us-gaap-alt",
+        ),
+        us_gaap_namespace=US_GAAP_2025,
+    )
+    report = _extract(raw)
+    selected = select_fact(
+        report,
+        SECFinancialField.OPERATING_INCOME,
+        period_start=date(2018, 1, 1),
+        period_end=date(2018, 12, 31),
+    )
+    assert selected.status is SECFinancialFieldStatus.AMBIGUOUS
+    assert {fact.namespace for fact in selected.conflicts} == {
+        US_GAAP_2025,
+        US_GAAP_2026,
+    }
+
+
+def test_expected_namespace_must_be_one_of_the_reviewed_versions() -> None:
+    raw = _document(_fact("OperatingIncomeLoss", "annual", "5"))
+    with pytest.raises(SECFinancialInputError) as error:
+        _extract_for_namespace(raw, "http://fasb.org/us-gaap/2024")
+    assert error.value.reason_code == "EXPECTED_US_GAAP_NAMESPACE_UNSUPPORTED"
 
 
 def test_wrong_unit_and_wrong_period_are_typed_unavailable_at_exact_grain() -> None:

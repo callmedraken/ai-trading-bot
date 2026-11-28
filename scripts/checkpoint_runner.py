@@ -610,6 +610,9 @@ ARCH152_PM2D_B1_SOURCE_PATHS: Final = (
     "src/trading_bot/portfolio_manager/sec_real_observation.py",
     "src/trading_bot/portfolio_manager/sec_financial_evidence.py",
     "src/trading_bot/portfolio_manager/sec_financial_statements.py",
+    "src/trading_bot/portfolio_manager/sec_document_acquisition.py",
+    "src/trading_bot/portfolio_manager/sec_document_evidence.py",
+    "src/trading_bot/portfolio_manager/sec_document_" + "real.py",
 )
 ARCH152_PM2D_B1_TEST_PATHS: Final = (
     "tests/portfolio_manager/test_source_qualification.py",
@@ -617,6 +620,8 @@ ARCH152_PM2D_B1_TEST_PATHS: Final = (
     "tests/portfolio_manager/test_sec_native_observation.py",
     "tests/portfolio_manager/test_sec_financial_evidence.py",
     "tests/portfolio_manager/test_sec_financial_statements.py",
+    "tests/portfolio_manager/test_sec_document_acquisition.py",
+    "tests/portfolio_manager/test_sec_document_evidence.py",
 )
 ARCH152_PM2D_B1_PATHS: Final = (
     *ARCH152_PM2D_B1_SOURCE_PATHS,
@@ -634,6 +639,8 @@ ARCH152_PM2D_B1_PATHS: Final = (
     "docs/validation/arch152-pm2d-b1-r-real-fundamental-observation-readiness.md",
     "docs/architecture/152-pm2d-b1-n-reusable-sec-financial-statement-ingestion.md",
     "docs/validation/arch152-pm2d-b1-n-reusable-sec-financial-statement-ingestion.md",
+    "docs/architecture/152-pm2d-b1-a-practical-operational-financial-acquisition.md",
+    "docs/validation/arch152-pm2d-b1-a-practical-operational-financial-acquisition.md",
     "docs/PROJECT_STATUS.md",
     "docs/AI_TRADING_BOT_HANDOFF.md",
 )
@@ -29471,8 +29478,82 @@ def _arch152_pm1_authority_check(repo_root: Path) -> tuple[str, ...]:
     return tuple(failures)
 
 
+def _arch152_pm2d_b1_dispatcher_reachability_failures(
+    repo_root: Path,
+) -> tuple[str, ...]:
+    """Keep the authorized SEC document dispatcher at its manual boundary."""
+
+    dispatcher = "dispatch_authorized_" + "sec_document_acquisition"
+    private_runner = "_acquire_" + "sec_documents"
+    acquisition_path = (
+        "src/trading_bot/portfolio_manager/sec_document_" + "acquisition.py"
+    )
+    real_document_path = "src/trading_bot/portfolio_manager/sec_document_" + "real.py"
+    allowed_source_paths = {acquisition_path, real_document_path}
+    failures: list[str] = []
+    for search_root in (repo_root / "src" / "trading_bot", repo_root / "scripts"):
+        for path in search_root.rglob("*.py"):
+            relative_path = path.relative_to(repo_root).as_posix()
+            if relative_path in allowed_source_paths:
+                if relative_path == real_document_path:
+                    try:
+                        source = path.read_text(encoding="utf-8")
+                    except (OSError, UnicodeError):
+                        failures.append(
+                            "SEC document dispatcher reachability scan failed"
+                        )
+                        break
+                    if private_runner in source:
+                        failures.append(
+                            "private SEC acquisition helper crosses module boundary: "
+                            + relative_path
+                        )
+                continue
+            try:
+                source = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                failures.append("SEC document dispatcher reachability scan failed")
+                break
+            if dispatcher in source:
+                failures.append(
+                    "authorized SEC document dispatcher is reachable from "
+                    "non-boundary source: " + relative_path
+                )
+            if private_runner in source:
+                failures.append(
+                    "private SEC acquisition helper crosses module boundary: "
+                    + relative_path
+                )
+    for path in (repo_root / "tests").rglob("*.py"):
+        try:
+            test_source = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            failures.append("SEC document dispatcher pytest scan failed")
+            break
+        if dispatcher in test_source or private_runner in test_source:
+            failures.append(
+                "authorized SEC document dispatcher is reachable from pytest: "
+                + path.relative_to(repo_root).as_posix()
+            )
+    workflows_root = repo_root / ".github" / "workflows"
+    for path in workflows_root.rglob("*"):
+        if not path.is_file():
+            continue
+        try:
+            workflow_source = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            failures.append("SEC document dispatcher CI scan failed")
+            break
+        if dispatcher in workflow_source or private_runner in workflow_source:
+            failures.append(
+                "authorized SEC document dispatcher is reachable from CI: "
+                + path.relative_to(repo_root).as_posix()
+            )
+    return tuple(failures)
+
+
 def _arch152_pm2d_b1_authority_check(repo_root: Path) -> tuple[str, ...]:
-    """Keep B1 fake-only and B1-R readiness on its mapped FULL source route."""
+    """Keep B1 fake-only, B1-R, and B1-A real observation paths isolated."""
     from scripts import run_test_certification as certification
 
     specs = _checkpoint_specs()
@@ -29559,17 +29640,22 @@ def _arch152_pm2d_b1_authority_check(repo_root: Path) -> tuple[str, ...]:
         if not (repo_root / relative).is_file():
             failures.append("Architecture 152-PM2D-B1 route is missing " + relative)
     real_observer = "trading_bot.portfolio_manager." + "sec_real_observation"
+    real_document_observer = "trading_bot.portfolio_manager.sec_document_" + "real"
     native_core = "src/trading_bot/portfolio_manager/sec_native_observation.py"
+    real_document_path = "src/trading_bot/portfolio_manager/sec_document_" + "real.py"
     observer_calls = (
         "observe_sec_" + "once(",
         "_observe_sec_once" + "_with_transport(",
         "_SECReadOnly" + "Transport().get(",
+        "observe_sec_documents_" + "once(",
     )
     for search_root in (repo_root / "src" / "trading_bot", repo_root / "scripts"):
         for path in search_root.rglob("*.py"):
-            if path.as_posix().endswith(
-                "src/trading_bot/portfolio_manager/sec_real_observation.py"
-            ):
+            relative_path = path.relative_to(repo_root).as_posix()
+            if relative_path in {
+                "src/trading_bot/portfolio_manager/sec_real_observation.py",
+                real_document_path,
+            }:
                 continue
             try:
                 source = path.read_text(encoding="utf-8")
@@ -29578,8 +29664,13 @@ def _arch152_pm2d_b1_authority_check(repo_root: Path) -> tuple[str, ...]:
                 break
             if (
                 real_observer in source
+                or real_document_observer in source
                 or re.search(
                     r"(?m)^\s*(?:from|import)\s+[\w.]*sec_real_observation\b",
+                    source,
+                )
+                or re.search(
+                    r"(?m)^\s*(?:from|import)\s+[\w.]*sec_document_" + r"real\b",
                     source,
                 )
                 or (
@@ -29601,13 +29692,17 @@ def _arch152_pm2d_b1_authority_check(repo_root: Path) -> tuple[str, ...]:
         if (
             real_observer in test_source
             or "sec_real_observation" in test_source
+            or real_document_observer in test_source
+            or "sec_document_" + "real" in test_source
             or ("observe_sec_" + "once(") in test_source
+            or ("observe_sec_documents_" + "once(") in test_source
             or "_SECReadOnlyTransport" in test_source
         ):
             failures.append(
                 "native SEC real-observation entry is reachable from pytest"
             )
             break
+    failures.extend(_arch152_pm2d_b1_dispatcher_reachability_failures(repo_root))
     workflow = (repo_root / ".github/workflows/checkpoint-source-gates.yml").read_text(
         encoding="utf-8"
     )

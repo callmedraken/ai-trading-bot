@@ -1,0 +1,713 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from trading_bot.portfolio_manager import sec_document_acquisition as sec
+from trading_bot.portfolio_manager import sec_native_observation as native_sec
+from trading_bot.portfolio_manager.sec_native_observation import (
+    SECSourceAdmission,
+    validate_sec_source_admission_record_bytes,
+)
+
+NOW = datetime(2026, 11, 28, 20, 0, tzinfo=UTC)
+HEAD = "1" * 40
+TREE = "2" * 40
+CIK = "0000320193"
+ACCESSION = "0000320193-26-000026"
+ARCHIVE = "https://www.sec.gov/Archives/edgar/data/320193/000032019326000026"
+
+
+def _plan(**changes: object) -> sec.SECDocumentAcquisitionPlan:
+    values: dict[str, object] = {
+        "expected_source_head": HEAD,
+        "expected_source_tree": TREE,
+        "issuer_cik": CIK,
+        "accession": ACCESSION,
+        "filing_form": "10-K",
+        "filing_date": datetime(2026, 11, 3).date(),
+        "period_end": datetime(2026, 9, 26).date(),
+        "index_url": f"{ARCHIVE}/{ACCESSION}-index.htm",
+        "original_document_name": "aapl-20260926.htm",
+        "original_document_sequence": "1",
+        "original_document_type": "10-K",
+        "original_document_description": "10-K",
+        "original_document_url": f"{ARCHIVE}/aapl-20260926.htm",
+        "instance_document_name": "aapl-20260926_htm.xml",
+        "instance_document_sequence": "109",
+        "instance_document_type": "XML",
+        "instance_document_description": "EXTRACTED XBRL INSTANCE DOCUMENT",
+        "instance_document_url": f"{ARCHIVE}/aapl-20260926_htm.xml",
+        "instance_document_size_bytes": 7,
+        "user_agent": "AI Trading Bot research contact@example.com",
+    }
+    values.update(changes)
+    return sec.SECDocumentAcquisitionPlan(**values)  # type: ignore[arg-type]
+
+
+def _index(
+    plan: sec.SECDocumentAcquisitionPlan,
+    *,
+    cik: str = CIK,
+    form: str = "10-K",
+    accession: str = ACCESSION,
+    filing_date: str = "2026-11-03",
+    period_end: str = "2026-09-26",
+    generated_href: str | None = None,
+    generated_description: str | None = None,
+    generated_name: str | None = None,
+) -> bytes:
+    generated_href = generated_href or plan.instance_document_url
+    generated_description = generated_description or plan.instance_document_description
+    generated_name = generated_name or plan.instance_document_name
+    accession_path = plan.accession.replace("-", "")
+    original_viewer_href = (
+        f"/ix?doc=/Archives/edgar/data/320193/{accession_path}/"
+        f"{plan.original_document_name}"
+    )
+    body = f"""<!doctype html>
+<html><body>
+<div class="formLabel">CIK</div><div class="formValue">{cik}</div>
+<div class="formLabel">Accession Number</div><div class="formValue">{accession}</div>
+<div class="formLabel">Form</div><div class="formValue">{form}</div>
+<div class="formLabel">Filing Date</div><div class="formValue">{filing_date}</div>
+<div class="formLabel">Period of Report</div><div class="formValue">{period_end}</div>
+<div class="formLabel">Accepted</div><div class="formValue">2026-11-03 08:05:15</div>
+<table class="tableFile" summary="Document Format Files">
+<tr><th>Seq</th><th>Description</th><th>Document</th><th>Type</th><th>Size</th></tr>
+<tr><td>1</td><td>{plan.original_document_description}</td>
+<td><a href="{original_viewer_href}">{plan.original_document_name}</a></td>
+<td>{plan.original_document_type}</td><td>2,147,001</td></tr>
+</table>
+<table class="tableFile" summary="Data Files">
+<tr><th>Seq</th><th>Description</th><th>Document</th><th>Type</th><th>Size</th></tr>
+<tr><td>{plan.instance_document_sequence}</td><td>{generated_description}</td>
+<td><a href="{generated_href}">{generated_name}</a></td>
+<td>XML</td><td>{plan.instance_document_size_bytes:,}</td></tr>
+</table>
+</body></html>"""
+    return body.encode("utf-8")
+
+
+def _admission(plan: sec.SECDocumentAcquisitionPlan) -> SECSourceAdmission:
+    evidence = b"synthetic source admission record"
+    return SECSourceAdmission(
+        source_head=plan.expected_source_head,
+        source_tree=plan.expected_source_tree,
+        feature="PASS",
+        prospective_develop="PASS",
+        evidence_sha256=hashlib.sha256(evidence).hexdigest(),
+        evidence_path="synthetic-admission.json",
+        evidence_bytes=evidence,
+    )
+
+
+def _authorization(
+    plan: sec.SECDocumentAcquisitionPlan,
+    admission: SECSourceAdmission,
+    *,
+    expires_at: datetime | None = None,
+) -> sec.SECDocumentAuthorization:
+    evidence = b"synthetic effect review record"
+    return sec.SECDocumentAuthorization(
+        authorization_id="test-review-1",
+        approved_plan_id=plan.plan_id,
+        approved_source_head=plan.expected_source_head,
+        approved_source_tree=plan.expected_source_tree,
+        approved_attempt_id=plan.attempt_id,  # type: ignore[arg-type]
+        source_admission_sha256=admission.evidence_sha256,
+        reviewed_by="test-reviewer",
+        issued_at=NOW - timedelta(minutes=1),
+        expires_at=expires_at or NOW + timedelta(minutes=10),
+        review_record_sha256=hashlib.sha256(evidence).hexdigest(),
+        authorization_record_path="synthetic-effect-authorization.json",
+        authorization_record_bytes=evidence,
+    )
+
+
+def _response(
+    url: str, body: bytes, content_type: str, received_at: datetime = NOW
+) -> sec.SECDocumentTransportResponse:
+    return sec.SECDocumentTransportResponse(
+        status_code=200,
+        content_type=content_type,
+        content_encoding="identity",
+        body=body,
+        final_url=url,
+        received_at=received_at,
+        declared_content_length=str(len(body)),
+        body_complete=True,
+    )
+
+
+def test_plan_uses_canonical_identity_and_distinguishes_generated_instance() -> None:
+    plan = _plan()
+    manifest = plan.to_manifest()
+    assert manifest["plan_id"] == plan.plan_id
+    assert manifest["request_count"] == 2
+    assert plan.requested_endpoints == (plan.index_url, plan.instance_document_url)
+    assert manifest["original_document"]["provenance"] == (
+        "ORIGINAL_FILER_SUBMITTED_INLINE_XBRL_DOCUMENT"
+    )
+    assert manifest["generated_instance"]["artifact_kind"] == (
+        "SEC_GENERATED_EXTRACTED_XBRL_INSTANCE"
+    )
+    assert manifest["generated_instance"]["provenance"] == (
+        "SEC_GENERATED_EXTRACTED_INSTANCE_NOT_ORIGINAL_EX101_INS"
+    )
+    assert plan.attempt_id == sec.canonical_sec_document_attempt_id(plan)
+
+
+def test_custody_output_override_cannot_change_canonical_attempt_identity(
+    tmp_path: Path,
+) -> None:
+    plan = _plan()
+    first = sec.SECDocumentFileEvidenceStore(plan, root_override=tmp_path / "first")
+    second = sec.SECDocumentFileEvidenceStore(plan, root_override=tmp_path / "second")
+
+    assert first.attempt_root != second.attempt_root
+    assert plan.attempt_id == sec.canonical_sec_document_attempt_id(plan)
+    assert plan.plan_id == _plan().plan_id
+    assert not sec.is_valid_sec_document_production_boundary(plan, first)
+    assert sec.is_valid_sec_document_production_boundary(
+        plan, sec.SECDocumentFileEvidenceStore(plan)
+    )
+
+
+def test_plan_accepts_exact_10q_document_pair() -> None:
+    plan = _plan(
+        filing_form="10-Q",
+        original_document_name="aapl-20260627.htm",
+        original_document_type="10-Q",
+        original_document_description="10-Q",
+        original_document_url=f"{ARCHIVE}/aapl-20260627.htm",
+        instance_document_name="aapl-20260627_htm.xml",
+        instance_document_url=f"{ARCHIVE}/aapl-20260627_htm.xml",
+    )
+    assert plan.filing_form == "10-Q"
+
+
+def test_index_verification_proves_exact_original_and_generated_rows() -> None:
+    plan = _plan()
+    verification = sec.verify_sec_filing_index(_index(plan), plan)
+    assert verification["issuer_cik"] == CIK
+    assert verification["accession"] == ACCESSION
+    assert verification["filing_form"] == "10-K"
+    assert verification["index_header"]["issuer_cik_source"] == "SEC_INDEX_HEADER"
+    assert verification["index_header"]["accession_source"] == "SEC_INDEX_HEADER"
+    assert verification["index_header"]["accepted_raw"] == "2026-11-03 08:05:15"
+    assert verification["index_header"]["accepted_is_publication_time"] is False
+    assert verification["generated_instance"]["sequence"] == "109"
+    assert verification["generated_instance"]["artifact_kind"] == (
+        "SEC_GENERATED_EXTRACTED_XBRL_INSTANCE"
+    )
+    assert verification["generated_instance"]["provenance"] == (
+        "SEC_GENERATED_EXTRACTED_INSTANCE_NOT_ORIGINAL_EX101_INS"
+    )
+    assert verification["verified_before_instance_request_intent"] is True
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_code"),
+    [
+        ({"cik": "0000320194"}, "INDEX_HEADER_CIK_MISMATCH"),
+        ({"form": "10-Q"}, "INDEX_HEADER_FORM_MISMATCH"),
+        ({"accession": "0000320193-26-000027"}, "INDEX_HEADER_ACCESSION_MISMATCH"),
+        ({"filing_date": "2026-11-04"}, "INDEX_HEADER_FILING_DATE_MISMATCH"),
+        ({"period_end": "2026-09-27"}, "INDEX_HEADER_PERIOD_MISMATCH"),
+        (
+            {"generated_description": "EX-101.INS"},
+            "EXACT_DOCUMENT_ROWS_NOT_UNIQUE",
+        ),
+        (
+            {"generated_href": f"{ARCHIVE}/other-accession/aapl-20260926_htm.xml"},
+            "GENERATED_INSTANCE_PATH_MISMATCH",
+        ),
+    ],
+)
+def test_index_verification_rejects_wrong_header_or_document_row(
+    kwargs: dict[str, str], expected_code: str
+) -> None:
+    plan = _plan()
+    with pytest.raises(sec.SECDocumentAcquisitionError, match=expected_code):
+        sec.verify_sec_filing_index(_index(plan, **kwargs), plan)
+
+
+def test_successful_synthetic_path_custodies_exactly_two_gets(
+    tmp_path: Path,
+) -> None:
+    plan = _plan()
+    admission = _admission(plan)
+    authorization = _authorization(plan, admission)
+    index_body = _index(plan)
+    instance_body = b"<xbrl/>"
+    transport = sec.SECInertDocumentFakeTransport(
+        plan,
+        (
+            _response(plan.index_url, index_body, "text/html; charset=utf-8"),
+            _response(plan.instance_document_url, instance_body, "application/xml"),
+        ),
+    )
+    store = sec.SECDocumentFileEvidenceStore(plan, root_override=tmp_path / "custody")
+
+    result = sec.acquire_sec_documents_synthetically(
+        plan, admission, authorization, transport, store, now=lambda: NOW
+    )
+
+    assert (
+        result.outcome
+        is sec.SECDocumentAcquisitionOutcome.DOCUMENTS_ACQUIRED_FOR_REVIEW
+    )
+    assert result.mode == "FAKE"
+    assert [call["url"] for call in transport.calls] == [
+        plan.index_url,
+        plan.instance_document_url,
+    ]
+    assert all(call["url"] != plan.original_document_url for call in transport.calls)
+    assert result.counters.provider_invocations == 2
+    assert result.counters.request_intents == 2
+    assert result.counters.response_documents == 2
+    assert result.counters.response_bytes == len(index_body) + len(instance_body)
+    assert result.counters.response_bytes_received == len(index_body) + len(
+        instance_body
+    )
+    assert result.counters.source_facts_created == 0
+    assert result.source_fact_created is False
+    assert result.public_availability_witness == "UNPROVEN"
+    assert result.security_identity_witness == "UNPROVEN"
+    assert len(result.requests) == 2
+    for request in result.requests:
+        folder = Path(request.intent_path).parent
+        assert Path(request.intent_path).is_file()
+        assert Path(request.raw_path).is_file()
+        assert Path(request.receipt_path).is_file()
+        assert Path(request.terminal_path).is_file()
+        assert (
+            request.response_sha256
+            == hashlib.sha256(Path(request.raw_path).read_bytes()).hexdigest()
+        )
+        assert (
+            json.loads(Path(request.receipt_path).read_text())["receipt_semantics"]
+            == "LOCAL_FIRST_RECEIPT_NOT_PUBLICATION_TIME"
+        )
+        assert json.loads(Path(request.terminal_path).read_text())["mode"] == "FAKE"
+        assert folder.is_dir()
+    plan_record = json.loads((Path(result.attempt_root) / "plan.json").read_text())
+    manifest_record = json.loads(
+        (Path(result.attempt_root) / "manifest-verification.json").read_text()
+    )
+    terminal_record = json.loads(
+        (Path(result.attempt_root) / "terminal.json").read_text()
+    )
+    assert plan_record["mode"] == "FAKE"
+    assert (
+        manifest_record["index_response_sha256"]
+        == hashlib.sha256(index_body).hexdigest()
+    )
+    assert terminal_record["outcome"] == result.outcome.value
+    assert (
+        result.manifest_verification_sha256
+        == hashlib.sha256(
+            (Path(result.attempt_root) / "manifest-verification.json").read_bytes()
+        ).hexdigest()
+    )
+
+
+def test_mismatched_index_stops_before_second_intent_or_get(tmp_path: Path) -> None:
+    plan = _plan()
+    admission = _admission(plan)
+    transport = sec.SECInertDocumentFakeTransport(
+        plan,
+        (
+            _response(
+                plan.index_url,
+                _index(plan, generated_href=f"{ARCHIVE}/wrong.xml"),
+                "text/html",
+            ),
+            _response(plan.instance_document_url, b"<xbrl/>", "application/xml"),
+        ),
+    )
+    store = sec.SECDocumentFileEvidenceStore(plan, root_override=tmp_path / "custody")
+
+    result = sec.acquire_sec_documents_synthetically(
+        plan,
+        admission,
+        _authorization(plan, admission),
+        transport,
+        store,
+        now=lambda: NOW,
+    )
+
+    assert result.outcome is sec.SECDocumentAcquisitionOutcome.MANIFEST_REJECTED
+    assert result.counters.provider_invocations == 1
+    assert result.counters.request_intents == 1
+    assert len(transport.calls) == 1
+    assert (Path(result.attempt_root) / "requests" / "02-instance").exists() is False
+    request_terminal = json.loads(Path(result.requests[0].terminal_path).read_text())
+    assert request_terminal["status"] == sec.SECRequestStatus.RESPONSE_REJECTED.value
+
+
+def test_redirect_or_bad_index_response_has_no_fallback_request(
+    tmp_path: Path,
+) -> None:
+    plan = _plan()
+    admission = _admission(plan)
+    transport = sec.SECInertDocumentFakeTransport(
+        plan,
+        (
+            sec.SECDocumentTransportResponse(
+                status_code=302,
+                content_type="text/html",
+                content_encoding="identity",
+                body=b"redirect body",
+                final_url="https://www.sec.gov/redirect-target",
+                received_at=NOW,
+                declared_content_length="13",
+                body_complete=True,
+            ),
+            _response(plan.instance_document_url, b"<xbrl/>", "application/xml"),
+        ),
+    )
+    store = sec.SECDocumentFileEvidenceStore(plan, root_override=tmp_path / "custody")
+
+    result = sec.acquire_sec_documents_synthetically(
+        plan,
+        admission,
+        _authorization(plan, admission),
+        transport,
+        store,
+        now=lambda: NOW,
+    )
+
+    assert result.outcome is sec.SECDocumentAcquisitionOutcome.INDEX_REJECTED
+    assert result.reason_code == "FINAL_URL_MISMATCH_OR_REDIRECT"
+    assert result.counters.provider_invocations == 1
+    assert len(transport.calls) == 1
+
+
+def test_instance_response_over_limit_is_bounded_and_never_retried(
+    tmp_path: Path,
+) -> None:
+    plan = _plan(max_instance_bytes=20)
+    admission = _admission(plan)
+    instance_body = b"<xbrl>" + b"x" * 17
+    assert len(instance_body) == 23
+    transport = sec.SECInertDocumentFakeTransport(
+        plan,
+        (
+            _response(plan.index_url, _index(plan), "text/html"),
+            _response(plan.instance_document_url, instance_body, "application/xml"),
+        ),
+    )
+    store = sec.SECDocumentFileEvidenceStore(plan, root_override=tmp_path / "custody")
+
+    result = sec.acquire_sec_documents_synthetically(
+        plan,
+        admission,
+        _authorization(plan, admission),
+        transport,
+        store,
+        now=lambda: NOW,
+    )
+
+    assert result.outcome is sec.SECDocumentAcquisitionOutcome.INSTANCE_REJECTED
+    assert result.reason_code == "RESPONSE_BYTES_OUTSIDE_PLAN_BOUND"
+    assert result.counters.provider_invocations == 2
+    assert result.counters.response_bytes == len(_index(plan))
+    assert result.counters.response_bytes_received == len(_index(plan)) + len(
+        instance_body
+    )
+    stored_instance = Path(result.requests[1].raw_path).read_bytes()
+    assert len(stored_instance) == plan.max_instance_bytes + 1
+    assert len(transport.calls) == 2
+
+
+def test_total_time_limit_stops_before_the_first_durable_intent(
+    tmp_path: Path,
+) -> None:
+    plan = _plan(total_time_limit_seconds=1)
+    admission = _admission(plan)
+    transport = sec.SECInertDocumentFakeTransport(
+        plan, (_response(plan.index_url, _index(plan), "text/html"),)
+    )
+    store = sec.SECDocumentFileEvidenceStore(plan, root_override=tmp_path / "custody")
+    ticks = iter((0.0, 1.1))
+
+    result = sec.acquire_sec_documents_synthetically(
+        plan,
+        admission,
+        _authorization(plan, admission),
+        transport,
+        store,
+        now=lambda: NOW,
+        monotonic=lambda: next(ticks),
+    )
+
+    assert result.outcome is sec.SECDocumentAcquisitionOutcome.PROVIDER_FAILED
+    assert result.reason_code == "TOTAL_TIME_LIMIT_REACHED_BEFORE_NEXT_REQUEST"
+    assert result.counters.request_intents == 0
+    assert result.counters.provider_invocations == 0
+    assert transport.calls == ()
+
+
+def test_expired_authorization_after_index_creates_no_second_provider_call(
+    tmp_path: Path,
+) -> None:
+    plan = _plan()
+    admission = _admission(plan)
+    transport = sec.SECInertDocumentFakeTransport(
+        plan,
+        (
+            _response(plan.index_url, _index(plan), "text/html"),
+            _response(plan.instance_document_url, b"<xbrl/>", "application/xml"),
+        ),
+    )
+    store = sec.SECDocumentFileEvidenceStore(plan, root_override=tmp_path / "custody")
+    calls = 0
+
+    def shifting_clock() -> datetime:
+        nonlocal calls
+        calls += 1
+        return NOW if calls <= 7 else NOW + timedelta(minutes=2)
+
+    result = sec.acquire_sec_documents_synthetically(
+        plan,
+        admission,
+        _authorization(plan, admission, expires_at=NOW + timedelta(seconds=1)),
+        transport,
+        store,
+        now=shifting_clock,
+    )
+
+    assert (
+        result.outcome is sec.SECDocumentAcquisitionOutcome.EFFECT_AUTHORIZATION_FAILED
+    )
+    assert result.counters.provider_invocations == 1
+    assert result.counters.request_intents == 2
+    assert len(transport.calls) == 1
+    second_receipt = json.loads(Path(result.requests[1].receipt_path).read_text())
+    second_terminal = json.loads(Path(result.requests[1].terminal_path).read_text())
+    assert second_receipt["not_dispatched"] is True
+    assert second_terminal["status"] == sec.SECRequestStatus.NOT_DISPATCHED.value
+
+
+def test_already_expired_authorization_has_no_custody_or_transport_call(
+    tmp_path: Path,
+) -> None:
+    plan = _plan()
+    admission = _admission(plan)
+    transport = sec.SECInertDocumentFakeTransport(
+        plan, (_response(plan.index_url, _index(plan), "text/html"),)
+    )
+    store = sec.SECDocumentFileEvidenceStore(plan, root_override=tmp_path / "custody")
+    authorization = _authorization(
+        plan, admission, expires_at=NOW - timedelta(seconds=1)
+    )
+
+    result = sec.acquire_sec_documents_synthetically(
+        plan, admission, authorization, transport, store, now=lambda: NOW
+    )
+
+    assert (
+        result.outcome is sec.SECDocumentAcquisitionOutcome.EFFECT_AUTHORIZATION_FAILED
+    )
+    assert result.counters.provider_invocations == 0
+    assert result.counters.request_intents == 0
+    assert transport.calls == ()
+    assert Path(result.attempt_root).exists() is False
+
+
+def test_source_admission_bytes_use_the_current_strict_source_owned_contract() -> None:
+    plan = _plan()
+    state = {
+        "head": plan.expected_source_head,
+        "tree": plan.expected_source_tree,
+        "branch": "feature/robinhood-portfolio-manager-current",
+        "porcelain": "",
+    }
+    report = {
+        "schema": "ai-trading-bot-checkpoint-runner/v1",
+        "kind": "source_gate",
+        "checkpoint": "arch132-r3n-prepublication-admission",
+        "mode": "FULL",
+        "phase": "all",
+        "status": "PASS",
+        "authority_checked": True,
+        "authority_failures": [],
+        "identity_stable": True,
+        "started_from": state,
+        "finished_at": state,
+        "commands": [
+            {"name": name, "exit_code": 0}
+            for name in (
+                "git_diff_check",
+                "ruff_check",
+                "ruff_format",
+                "pytest",
+            )
+        ],
+        "production_effects": "NOT_RUN",
+        "provider_effects": "NOT_RUN",
+        "scheduler_mutation": "NOT_RUN",
+        "broker_live_effects": "NOT_RUN",
+    }
+    raw = json.dumps(report, separators=(",", ":")).encode()
+
+    admission = validate_sec_source_admission_record_bytes(raw, plan)
+
+    assert admission.source_head == plan.expected_source_head
+    assert admission.source_tree == plan.expected_source_tree
+    assert admission.evidence_bytes == raw
+    assert admission.evidence_sha256 == hashlib.sha256(raw).hexdigest()
+
+
+def test_two_request_effect_authorization_bytes_are_exact_plan_bound() -> None:
+    plan = _plan()
+    admission = _admission(plan)
+    record = {
+        "schema": "arch152-pm2d-b1-a-sec-document-effect-authorization/v1",
+        "decision": "APPROVED",
+        "authorization_id": "review-123",
+        "plan_id": plan.plan_id,
+        "approved_source_head": plan.expected_source_head,
+        "approved_source_tree": plan.expected_source_tree,
+        "approved_attempt_id": str(plan.attempt_id),
+        "source_admission_sha256": admission.evidence_sha256,
+        "reviewed_by": "reviewer-123",
+        "issued_at": (NOW - timedelta(minutes=1)).isoformat(),
+        "expires_at": (NOW + timedelta(minutes=10)).isoformat(),
+        "max_requests": 2,
+        "max_requests_per_endpoint": 1,
+        "automatic_retry": False,
+    }
+    raw = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+
+    authorization = sec.validate_sec_document_effect_authorization_record_bytes(
+        raw, plan, admission, NOW
+    )
+
+    assert authorization.matches(plan, admission, NOW)
+    assert authorization.authorization_record_bytes == raw
+    assert authorization.review_record_sha256 == hashlib.sha256(raw).hexdigest()
+    bad_record = dict(record, max_requests=1)
+    with pytest.raises(sec.SECDocumentAcquisitionError):
+        sec.validate_sec_document_effect_authorization_record_bytes(
+            json.dumps(bad_record).encode(), plan, admission, NOW
+        )
+
+
+@pytest.mark.parametrize("develop_head_matches", [True, False])
+def test_real_source_gate_can_require_exact_integrated_develop(
+    monkeypatch: pytest.MonkeyPatch, develop_head_matches: bool
+) -> None:
+    plan = _plan()
+    develop_head = HEAD if develop_head_matches else "3" * 40
+
+    def fake_git(
+        command: tuple[str, ...], **_: object
+    ) -> subprocess.CompletedProcess[str]:
+        operation = command[3]
+        if operation == "rev-parse":
+            output = HEAD
+        elif operation == "show":
+            output = TREE
+        elif operation == "branch":
+            output = "feature/robinhood-portfolio-manager-current"
+        elif operation == "remote":
+            output = "https://github.com/callmedraken/ai-trading-bot.git"
+        elif operation == "status":
+            output = ""
+        elif operation == "ls-remote":
+            output = (
+                f"{HEAD}\trefs/heads/feature/robinhood-portfolio-manager-current\n"
+                f"{develop_head}\trefs/heads/develop\n"
+            )
+        elif operation == "merge-base":
+            return subprocess.CompletedProcess(command, 0, "", "")
+        else:
+            raise AssertionError(f"unexpected git command: {command}")
+        return subprocess.CompletedProcess(command, 0, output, "")
+
+    monkeypatch.setattr(native_sec.subprocess, "run", fake_git)
+    from scripts import current_source_authority
+
+    evaluated_contexts: list[object] = []
+
+    def fake_evaluate(*_args: object, **kwargs: object) -> SimpleNamespace:
+        evaluated_contexts.append(kwargs["publication_context"])
+        return SimpleNamespace(passed=True, head=HEAD, tree=TREE)
+
+    monkeypatch.setattr(
+        current_source_authority,
+        "evaluate_source_authority",
+        fake_evaluate,
+    )
+
+    assert (
+        native_sec.sec_source_is_currently_admitted(
+            plan, require_integrated_develop=True
+        )
+        is develop_head_matches
+    )
+    assert len(evaluated_contexts) == (2 if develop_head_matches else 0)
+
+
+def test_fake_transport_cannot_be_replaced_by_a_network_capable_protocol(
+    tmp_path: Path,
+) -> None:
+    plan = _plan()
+    admission = _admission(plan)
+    transport = object()
+    store = sec.SECDocumentFileEvidenceStore(plan, root_override=tmp_path / "custody")
+
+    result = sec.acquire_sec_documents_synthetically(
+        plan,
+        admission,
+        _authorization(plan, admission),
+        transport,  # type: ignore[arg-type]
+        store,
+        now=lambda: NOW,
+    )
+
+    assert (
+        result.outcome is sec.SECDocumentAcquisitionOutcome.EFFECT_AUTHORIZATION_FAILED
+    )
+    assert result.counters.provider_invocations == 0
+    assert Path(result.attempt_root).exists() is False
+
+
+def test_custody_store_refuses_instance_intent_before_manifest_verification(
+    tmp_path: Path,
+) -> None:
+    plan = _plan()
+    store = sec.SECDocumentFileEvidenceStore(plan, root_override=tmp_path / "custody")
+    assert store.reserve_attempt(plan, mode="FAKE") is True
+
+    with pytest.raises(
+        ValueError, match="outside the two-request plan|exact index verification"
+    ):
+        store.write_request_intent(
+            2,
+            "instance",
+            {
+                "plan_id": plan.plan_id,
+                "attempt_id": str(plan.attempt_id),
+                "mode": "FAKE",
+                "ordinal": 2,
+                "label": "instance",
+                "method": "GET",
+                "endpoint": plan.instance_document_url,
+                "accept_header": "application/xml",
+                "accept_encoding": "identity",
+                "request_parameters": [],
+                "automatic_retry": False,
+                "max_request_attempts_for_endpoint": 1,
+                "manifest_verification_sha256": None,
+            },
+        )

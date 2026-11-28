@@ -559,6 +559,18 @@ def test_arch152_pm2d_b1_is_source_only_and_diff_selected_on_pm_branch():
         in runner.ARCH152_PM2D_B1_SOURCE_PATHS
     )
     assert (
+        "src/trading_bot/portfolio_manager/sec_document_acquisition.py"
+        in runner.ARCH152_PM2D_B1_SOURCE_PATHS
+    )
+    assert (
+        "src/trading_bot/portfolio_manager/sec_document_evidence.py"
+        in runner.ARCH152_PM2D_B1_SOURCE_PATHS
+    )
+    assert (
+        "src/trading_bot/portfolio_manager/sec_document_" + "real.py"
+        in runner.ARCH152_PM2D_B1_SOURCE_PATHS
+    )
+    assert (
         "src/trading_bot/portfolio_manager/sec_" + "real_observation.py"
         in runner.ARCH152_PM2D_B1_SOURCE_PATHS
     )
@@ -576,6 +588,14 @@ def test_arch152_pm2d_b1_is_source_only_and_diff_selected_on_pm_branch():
     )
     assert (
         "docs/validation/arch152-pm2d-b1-n-reusable-sec-financial-statement-ingestion.md"
+        in runner.ARCH152_PM2D_B1_PATHS
+    )
+    assert (
+        "docs/architecture/152-pm2d-b1-a-practical-operational-financial-acquisition.md"
+        in runner.ARCH152_PM2D_B1_PATHS
+    )
+    assert (
+        "docs/validation/arch152-pm2d-b1-a-practical-operational-financial-acquisition.md"
         in runner.ARCH152_PM2D_B1_PATHS
     )
     assert "tests/portfolio_manager" in certification.FULL_DIRECTORIES
@@ -653,6 +673,53 @@ def test_arch152_pm2d_b1_is_source_only_and_diff_selected_on_pm_branch():
         is None
     )
     assert runner._arch152_pm2d_b1_authority_check(repo) == ()
+
+
+def test_arch152_pm2d_b1_dispatcher_is_limited_to_manual_boundary(
+    tmp_path: Path,
+) -> None:
+    dispatcher = "dispatch_authorized_" + "sec_document_acquisition"
+    private_runner = "_acquire_" + "sec_documents"
+    acquisition = (
+        tmp_path
+        / "src"
+        / "trading_bot"
+        / "portfolio_manager"
+        / ("sec_document_" + "acquisition.py")
+    )
+    manual_real = (
+        tmp_path
+        / "src"
+        / "trading_bot"
+        / "portfolio_manager"
+        / ("sec_document_" + "real.py")
+    )
+    acquisition.parent.mkdir(parents=True)
+    manual_real.write_text(f"{dispatcher}()\n", encoding="utf-8")
+    acquisition.write_text(f"def {dispatcher}():\n    pass\n", encoding="utf-8")
+    assert runner._arch152_pm2d_b1_dispatcher_reachability_failures(tmp_path) == ()
+    manual_real.write_text(f"{dispatcher}()\n{private_runner}()\n", encoding="utf-8")
+    private_failures = runner._arch152_pm2d_b1_dispatcher_reachability_failures(
+        tmp_path
+    )
+    assert len(private_failures) == 1
+    assert "private SEC acquisition helper" in private_failures[0]
+    manual_real.write_text(f"{dispatcher}()\n", encoding="utf-8")
+
+    app = tmp_path / "src" / "trading_bot" / "app.py"
+    admission = tmp_path / "scripts" / "admit.py"
+    pytest_source = tmp_path / "tests" / "test_dispatch.py"
+    ci_workflow = tmp_path / ".github" / "workflows" / "dispatch.yml"
+    for path in (app, admission, pytest_source, ci_workflow):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"{dispatcher}()\n", encoding="utf-8")
+
+    failures = runner._arch152_pm2d_b1_dispatcher_reachability_failures(tmp_path)
+    assert len(failures) == 4
+    assert any("src/trading_bot/app.py" in item for item in failures)
+    assert any("scripts/admit.py" in item for item in failures)
+    assert any("tests/test_dispatch.py" in item for item in failures)
+    assert any(".github/workflows/dispatch.yml" in item for item in failures)
 
 
 def test_current_commit_changed_paths_uses_nul_delimited_no_rename_diff(

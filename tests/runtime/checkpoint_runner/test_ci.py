@@ -1763,6 +1763,25 @@ def test_prepublication_admission_selects_infrastructure_coherence_tests(
     expected_arch147 = tuple(
         dict.fromkeys((*expected, *runner.ARCH147_PROTOTYPE_TESTS))
     )
+    expected_b1 = tuple(
+        dict.fromkeys(
+            (
+                *runner.ARCH132_R3N_ADMISSION_TESTS,
+                *runner.ARCH152_PM2D_B1_TEST_PATHS,
+            )
+        )
+    )
+    expected_b1_infrastructure = tuple(
+        dict.fromkeys(
+            (
+                *runner.ARCH132_R3N_ADMISSION_TESTS,
+                *runner.PREPUBLICATION_INFRASTRUCTURE_COHERENCE_TESTS,
+                *runner.ARCH152_PM2D_B1_TEST_PATHS,
+                *runner.ARCH147_PROTOTYPE_TESTS,
+            )
+        )
+    )
+    expected_all = expected_b1_infrastructure
     assert runner._prepublication_admission_tests(("src/example.py",)) == base_tests
     assert (
         runner._prepublication_admission_tests(("docs/PROJECT_STATUS.md",))
@@ -1797,6 +1816,24 @@ def test_prepublication_admission_selects_infrastructure_coherence_tests(
         # module, so workflow/generator edits cannot omit it from admission.
         assert "tests/runtime/checkpoint_runner/test_ci.py" in selected
 
+    for path in (
+        *runner.ARCH152_PM2D_B1_SOURCE_PATHS,
+        *runner.ARCH152_PM2D_B1_TEST_PATHS,
+    ):
+        selected = runner._prepublication_admission_tests((path,))
+        assert selected == expected_b1
+        for b1_test in runner.ARCH152_PM2D_B1_TEST_PATHS:
+            assert selected.count(b1_test) == 1
+
+    combined = runner._prepublication_admission_tests(
+        (
+            "scripts/checkpoint_runner.py",
+            runner.ARCH152_PM2D_B1_SOURCE_PATHS[0],
+            runner.ARCH147_PROTOTYPE_TESTS[0],
+        )
+    )
+    assert combined == expected_all
+
     source = runner.PrepublicationSource(
         candidate={"head": "a" * 40, "tree": "b" * 40},
         base_head="c" * 40,
@@ -1828,6 +1865,22 @@ def test_prepublication_admission_selects_infrastructure_coherence_tests(
     )
     assert passed
     assert captured["tests"] == expected_arch147
+
+    b1_candidate = replace(
+        source,
+        changed_paths=(
+            *runner.ARCH152_PM2D_B1_SOURCE_PATHS,
+            *runner.ARCH152_PM2D_B1_TEST_PATHS,
+            "scripts/checkpoint_runner.py",
+            "tests/runtime/checkpoint_runner/test_ci.py",
+        ),
+    )
+    monkeypatch.setattr(runner, "_prepublication_source", lambda _: b1_candidate)
+    passed, _ = runner.prepublication_admission(
+        repo_root=tmp_path, evidence_root=tmp_path / "evidence"
+    )
+    assert passed
+    assert captured["tests"] == expected_b1_infrastructure
 
 
 def _r3n_admission_fixture(monkeypatch):

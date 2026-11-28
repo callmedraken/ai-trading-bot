@@ -604,15 +604,30 @@ def test_two_request_effect_authorization_bytes_are_exact_plan_bound() -> None:
 
 @pytest.mark.parametrize("develop_head_matches", [True, False])
 def test_real_source_gate_can_require_exact_integrated_develop(
-    monkeypatch: pytest.MonkeyPatch, develop_head_matches: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, develop_head_matches: bool
 ) -> None:
+    hosted_checkout = tmp_path / "independent-hosted-checkout"
+    native_module_path = (
+        hosted_checkout
+        / "src"
+        / "trading_bot"
+        / "portfolio_manager"
+        / "sec_native_observation.py"
+    )
+    monkeypatch.setattr(native_sec, "__file__", str(native_module_path))
+    expected_root = Path(native_sec.__file__).resolve().parents[3]
+    monkeypatch.setattr(native_sec, "_EXPECTED_WORKTREE", expected_root)
+
     plan = _plan()
     develop_head = HEAD if develop_head_matches else "3" * 40
+    git_operations: list[str] = []
 
     def fake_git(
         command: tuple[str, ...], **_: object
     ) -> subprocess.CompletedProcess[str]:
         operation = command[3]
+        git_operations.append(operation)
+        assert Path(command[2]) == expected_root
         if operation == "rev-parse":
             output = HEAD
         elif operation == "show":
@@ -637,6 +652,11 @@ def test_real_source_gate_can_require_exact_integrated_develop(
     monkeypatch.setattr(native_sec.subprocess, "run", fake_git)
     from scripts import current_source_authority
 
+    authority_module_path = hosted_checkout / "scripts" / "current_source_authority.py"
+    monkeypatch.setattr(
+        current_source_authority, "__file__", str(authority_module_path)
+    )
+
     evaluated_contexts: list[object] = []
 
     def fake_evaluate(*_args: object, **kwargs: object) -> SimpleNamespace:
@@ -655,7 +675,60 @@ def test_real_source_gate_can_require_exact_integrated_develop(
         )
         is develop_head_matches
     )
-    assert len(evaluated_contexts) == (2 if develop_head_matches else 0)
+    assert git_operations == [
+        "rev-parse",
+        "show",
+        "branch",
+        "remote",
+        "status",
+        "ls-remote",
+    ]
+    expected_contexts = (
+        [
+            current_source_authority.PublicationContext.FEATURE,
+            current_source_authority.PublicationContext.PROSPECTIVE_DEVELOP,
+        ]
+        if develop_head_matches
+        else []
+    )
+    assert evaluated_contexts == expected_contexts
+
+
+def test_real_source_gate_rejects_unexpected_worktree_before_git_or_authority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import current_source_authority
+
+    git_calls: list[tuple[str, ...]] = []
+    evaluated_contexts: list[object] = []
+
+    def fake_git(
+        command: tuple[str, ...], **_: object
+    ) -> subprocess.CompletedProcess[str]:
+        git_calls.append(command)
+        raise AssertionError("unexpected worktree must be rejected before Git")
+
+    def fake_evaluate(*_args: object, **kwargs: object) -> SimpleNamespace:
+        evaluated_contexts.append(kwargs["publication_context"])
+        raise AssertionError("unexpected worktree must be rejected before authority")
+
+    expected_root = Path(native_sec.__file__).resolve().parents[3]
+    monkeypatch.setattr(native_sec, "_EXPECTED_WORKTREE", expected_root / "unexpected")
+    monkeypatch.setattr(native_sec.subprocess, "run", fake_git)
+    monkeypatch.setattr(
+        current_source_authority,
+        "evaluate_source_authority",
+        fake_evaluate,
+    )
+
+    assert (
+        native_sec.sec_source_is_currently_admitted(
+            _plan(), require_integrated_develop=True
+        )
+        is False
+    )
+    assert git_calls == []
+    assert evaluated_contexts == []
 
 
 def test_fake_transport_cannot_be_replaced_by_a_network_capable_protocol(

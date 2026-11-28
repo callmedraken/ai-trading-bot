@@ -21,6 +21,11 @@ DEVELOP_CERTIFICATION_REUSE=True REASON=exact_feature_certification; all
 test and certification jobs were skipped. B1-A keeps the existing mapped B1
 FULL route and does not integrate develop.
 
+The general prepublication admission selects the B1-owned test modules whenever
+any path in the existing B1 source or test path tuples changes. This exercises
+the acquisition and evidence regressions before publication without adding a
+second route or running local FULL.
+
 ## 2. Acquisition route
 
 The primary route is the SEC filing accession index plus its listed SEC-generated

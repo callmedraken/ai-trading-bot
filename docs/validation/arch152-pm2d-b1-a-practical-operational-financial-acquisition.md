@@ -22,6 +22,11 @@ The existing B1 fake-provider contract, B1-R single-document observer, and
 B1-N 2018 parser API remain compatible. The real B1-A entry is not reachable
 from startup, pytest, source admission, or CI.
 
+The general prepublication admission selects the B1-owned test modules whenever
+any path in the existing B1 source or test path tuples changes. The candidate's
+checkpoint-runner change also selects the bounded infrastructure-coherence
+bundle; the mapped B1 FULL remains GitHub-owned.
+
 ## 2. Acquisition-route review
 
 The selected route is the accession index plus the SEC-generated extracted
@@ -139,7 +144,7 @@ is only a candidate symbol-corroboration source. No PM2C membership is admitted.
 
 ## 5. Focused verification and publication
 
-The final focused B1, B1-R, B1-N, PM2C, and route-ownership bundle passed
+The initial focused B1, B1-R, B1-N, PM2C, and route-ownership bundle passed
 **229 tests**. The evidence fixtures re-opened and re-parsed synthetic custody
 bytes before snapshot admission. The synthetic annual 10-K case admitted three
 fields—excluding-assessed-tax revenue, operating income, and total assets—into
@@ -165,6 +170,39 @@ module. Affected Ruff check/format and `git diff --check` passed. No local FULL
 was run. The mapped GitHub FULL remains the canonical broad certification, and
 develop exact-source reuse prevents duplicate broad certification; do not
 integrate develop in this checkpoint.
+
+### B1-A-C1 prepublication coverage correction
+
+The B1-A candidate was published as parent HEAD
+c76b5898625b3dacc3845bee75c25cad065f42fb / tree
+229d869eaa613038cf2b36d69c7a1305d519445a. Its mapped feature run
+46172679185, attempt 1, is preserved as terminal failure: active tests had
+1,325 passed and one failed; broad-1 through broad-6 passed; broad-7 had
+2,776 passed and one failed. The only failing test was
+`test_real_source_gate_can_require_exact_integrated_develop[True]`: the test's
+production guard compared the physical checkout to a fixed F: worktree path,
+so hosted CI on D: returned before exercising the mocked Git and authority
+behavior. The original `[False]` parameter also passed at this early guard,
+before `ls-remote`; it did not exercise the intended mismatched-develop path.
+The fixture also lacked a separate regression for rejecting an unexpected
+worktree before Git or authority dispatch. The earlier local prepublication
+admission itself passed, but its report at
+`F:\AI\temp\pm2d-b1-a-admit-90f4db8d6a0a45bc89807d6dfbb0f5bf\arch132-r3n-prepublication-admission\source-gate-20261128T174323.513327Z\report.json`
+recorded 68 executed modules but omitted
+`tests/portfolio_manager/test_sec_document_acquisition.py` and
+`tests/portfolio_manager/test_sec_document_evidence.py` from pytest selection
+and executed-test evidence. The selector had included the base admission,
+infrastructure-coherence, and Arch147 prototype tests, but not the B1-owned
+test paths. This is a `PREPUBLICATION_COVERAGE_DEFECT`; the passing admission
+report and terminal-red CI run remain preserved.
+
+B1-A-C1 is limited to making the fixture derive its expected root from the
+loaded module path while retaining an explicit unexpected-worktree rejection,
+and routing B1-owned tests into prepublication selection when an existing B1
+source or test path changes. Exact admission must show the B1 modules and the
+two integrated-develop parameter cases plus unexpected-worktree regression in
+the actual pytest invocation and JUnit evidence. No production acquisition
+behavior changes, and no local FULL or real provider request is part of C1.
 
 After publication, report the exact commit, FEATURE and
 PROSPECTIVE_DEVELOP admission results, pushed paths, remote identity, and

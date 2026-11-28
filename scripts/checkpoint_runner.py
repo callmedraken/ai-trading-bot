@@ -1245,6 +1245,9 @@ def _prepublication_admission_tests(changed_paths: Sequence[str]) -> tuple[str, 
         if _prepublication_requires_infrastructure_coherence(changed_paths)
         else (*ARCH132_R3N_ADMISSION_TESTS,)
     )
+    b1_paths = (*ARCH152_PM2D_B1_SOURCE_PATHS, *ARCH152_PM2D_B1_TEST_PATHS)
+    if any(path in b1_paths for path in changed_paths):
+        tests = (*tests, *ARCH152_PM2D_B1_TEST_PATHS)
     if _prepublication_requires_arch147_prototype(changed_paths):
         tests = (*tests, *ARCH147_PROTOTYPE_TESTS)
     return tuple(dict.fromkeys(tests))

@@ -1,17 +1,37 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM2D-B1-A practical operational financial acquisition
+## Current milestone — PM2D-B1-A-C1 prepublication coverage correction
 
-B1-A source work is in progress from integrated B1-N feature HEAD
-89ea13bd32bca897cb0553d2457f66d17be543a0 / tree
-892879f85b15956b5630eba145f0f7c26b2583e1. The accepted feature mapped FULL
-run 46137665359 passed all seven lanes. Develop run 46139221971, attempt 1,
+The C1 correction is being prepared on B1-A parent HEAD
+c76b5898625b3dacc3845bee75c25cad065f42fb / tree
+229d869eaa613038cf2b36d69c7a1305d519445a. The integrated
+B1-N base is HEAD 89ea13bd32bca897cb0553d2457f66d17be543a0 / tree
+892879f85b15956b5630eba145f0f7c26b2583e1. Its accepted feature mapped FULL run
+46137665359 passed all seven lanes. Develop run 46139221971, attempt 1,
 completed terminal SUCCESS with
 DEVELOP_CERTIFICATION_REUSE=True REASON=exact_feature_certification; all test
 and certification jobs were skipped. The active feature branch is
 feature/robinhood-portfolio-manager-current at
 F:\AI\worktrees\ai-trading-bot-portfolio-manager-current. The existing mapped
 B1 FULL route remains the sole checkpoint route.
+
+The B1-A candidate's mapped feature run 46172679185, attempt 1, is preserved as
+terminal failure: active tests had 1,325 passed and
+one failed; broad-1 through broad-6 passed; broad-7 had 2,776 passed and one
+failed. The only failure was
+`test_real_source_gate_can_require_exact_integrated_develop[True]`. Hosted CI
+ran on D:, while the test guard expected a fixed F: worktree, so `[True]`
+returned before mocked Git or authority checks. The original `[False]`
+parameter passed through the same early rejection, before `ls-remote`, and did
+not verify the mismatched-develop path.
+
+The local prepublication admission passed and recorded 68 executed modules,
+but its selected pytest set included base, infrastructure-coherence, and
+Arch147 prototype tests without the B1-owned acquisition and evidence
+modules. The omission from pytest argv/executed-test evidence is
+`PREPUBLICATION_COVERAGE_DEFECT`. C1 is being prepared on that exact failed
+parent. It corrects only fixture portability/negative coverage and bounded
+B1 route-owned prepublication selection; acquisition behavior does not change.
 
 B1-A selects one document-level SEC route: the accession index plus its
 SEC-generated extracted XBRL instance. The generated XML is distinguished from
@@ -58,11 +78,14 @@ same preserved XML is reviewed offline for namespace and fact metadata without
 another request or fallback. Individual fact admission remains a separate
 review step.
 
-**Next step:** finish the implementation, route ownership, exact-diff review,
-focused checks, and current status/handoff closeout. Then complete exact-source
-prepublication FEATURE and PROSPECTIVE_DEVELOP admission, one ordinary feature
-push, and the terminal mapped GitHub FULL under the existing B1 slug. Do not
-run local FULL, integrate develop, or execute the proposed SEC request.
+**Next step:** finish focused C1 checks, then run `ops.ps1 admit` on the exact
+clean candidate. Admission must pass FEATURE and PROSPECTIVE_DEVELOP; its
+pytest argv and JUnit evidence must include the full B1-owned test set,
+including the acquisition/evidence modules, both integrated-develop parameter
+cases, and the unexpected-worktree regression. After exact review and
+checkpoint GO, publish one ordinary feature push and wait for terminal mapped
+GitHub FULL under the existing B1 slug. Do not run local FULL, integrate
+develop, or execute the proposed SEC request.
 
 ### Historical predecessor — PM2D-B1-N reusable SEC financial statement ingestion
 

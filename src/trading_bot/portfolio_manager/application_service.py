@@ -8,9 +8,11 @@ from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from decimal import ROUND_HALF_EVEN, Context, Decimal
 from enum import StrEnum
 from pathlib import Path
 from threading import Condition, Event, Lock
+from time import monotonic
 from typing import Protocol
 from uuid import UUID
 
@@ -53,6 +55,171 @@ class WorkerHealth(StrEnum):
     RUNNING = "RUNNING"
     STOPPING = "STOPPING"
     FAILED = "FAILED"
+
+
+class ResearchRunStatus(StrEnum):
+    """Cached state of the process-local research worker."""
+
+    IDLE = "IDLE"
+    WAITING = "WAITING"
+    RUNNING = "RUNNING"
+    COMPLETE = "COMPLETE"
+    UNAVAILABLE = "UNAVAILABLE"
+    FAILED = "FAILED"
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchProgress:
+    """Small, JSON-free progress record safe for the Qt thread to read."""
+
+    status: ResearchRunStatus
+    generation: int = 0
+    completed: int = 0
+    total: int = 1
+    message: str = ""
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.status, ResearchRunStatus):
+            raise TypeError("status must be ResearchRunStatus")
+        for name in ("generation", "completed", "total"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        if self.total == 0:
+            raise ValueError("total must be positive")
+        if not isinstance(self.message, str):
+            raise TypeError("message must be a string")
+        for name in ("started_at", "completed_at"):
+            value = getattr(self, name)
+            if value is not None:
+                object.__setattr__(self, name, normalize_utc(value, name))
+
+
+@dataclass(frozen=True, slots=True)
+class FreshnessDisplay:
+    """Observation freshness derived from the injected service clock."""
+
+    status: str
+    observed_at: datetime | None
+    age_seconds: float | None
+    maximum_age_seconds: float
+
+    def __post_init__(self) -> None:
+        if self.status not in {"UNKNOWN", "FRESH", "STALE"}:
+            raise ValueError("unsupported freshness status")
+        if self.observed_at is not None:
+            object.__setattr__(
+                self, "observed_at", normalize_utc(self.observed_at, "observed_at")
+            )
+        if self.age_seconds is not None and self.age_seconds < 0:
+            raise ValueError("age_seconds must be nonnegative")
+        if self.maximum_age_seconds <= 0:
+            raise ValueError("maximum_age_seconds must be positive")
+
+
+@dataclass(frozen=True, slots=True)
+class UnavailabilityDisplay:
+    """A sanitized reason why a research slot or proposal is unavailable."""
+
+    scope: str
+    code: str
+    message: str
+
+    def __post_init__(self) -> None:
+        for name in ("scope", "code", "message"):
+            if (
+                not isinstance(getattr(self, name), str)
+                or not getattr(self, name).strip()
+            ):
+                raise ValueError(f"{name} must be nonblank")
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchView:
+    """Presentation-only research facts extracted from an admitted evaluation."""
+
+    provider_id: str
+    provider_version: str
+    evidence_available: bool
+    symbols: tuple[str, ...] = ()
+    unavailable: tuple[UnavailabilityDisplay, ...] = ()
+    snapshot_id: str | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("provider_id", "provider_version"):
+            if (
+                not isinstance(getattr(self, name), str)
+                or not getattr(self, name).strip()
+            ):
+                raise ValueError(f"{name} must be nonblank")
+        if not isinstance(self.evidence_available, bool):
+            raise TypeError("evidence_available must be a bool")
+        symbols = tuple(self.symbols)
+        if any(not isinstance(value, str) or not value.strip() for value in symbols):
+            raise TypeError("symbols must contain nonblank strings")
+        unavailable = tuple(self.unavailable)
+        if any(not isinstance(value, UnavailabilityDisplay) for value in unavailable):
+            raise TypeError("unavailable must contain UnavailabilityDisplay values")
+        object.__setattr__(self, "symbols", symbols)
+        object.__setattr__(self, "unavailable", unavailable)
+
+
+@dataclass(frozen=True, slots=True)
+class AllocationDisplay:
+    """Descriptive current holdings allocation; no target is inferred."""
+
+    symbol: str
+    quantity: str
+    market_value: str | None
+    weight: str | None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.symbol, str) or not self.symbol.strip():
+            raise ValueError("symbol must be nonblank")
+        if not isinstance(self.quantity, str) or not self.quantity.strip():
+            raise ValueError("quantity must be nonblank")
+
+
+@dataclass(frozen=True, slots=True)
+class PerformanceDisplay:
+    """Optional descriptive performance/benchmark facts supplied by a pipeline."""
+
+    benchmark: str
+    portfolio_return: str
+    benchmark_return: str
+    excess_return: str | None = None
+    period: str | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("benchmark", "portfolio_return", "benchmark_return"):
+            if (
+                not isinstance(getattr(self, name), str)
+                or not getattr(self, name).strip()
+            ):
+                raise ValueError(f"{name} must be nonblank")
+
+
+@dataclass(frozen=True, slots=True)
+class RiskSummary:
+    """Aggregated display facts; deterministic risk remains owned by ``risk.py``."""
+
+    approved: int
+    blocked: int
+    unavailable: int
+    reasons: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if any(
+            type(value) is not int or value < 0
+            for value in (self.approved, self.blocked, self.unavailable)
+        ):
+            raise ValueError("risk counts must be nonnegative integers")
+        reasons = tuple(self.reasons)
+        if any(not isinstance(value, str) or not value.strip() for value in reasons):
+            raise TypeError("reasons must contain nonblank strings")
+        object.__setattr__(self, "reasons", reasons)
 
 
 class ObservationSource(Protocol):
@@ -212,6 +379,8 @@ class PipelineEvaluation:
 class HistoryEntry:
     stored: StoredOutcome
     presentation: OutcomePresentation
+    research: ResearchView | None = None
+    performance: PerformanceDisplay | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,6 +394,13 @@ class PortfolioManagerSnapshot:
     research_health: WorkerHealth
     diagnostic: str | None = None
     mode: str = "SYNTHETIC / DISARMED"
+    progress: ResearchProgress = ResearchProgress(ResearchRunStatus.IDLE)
+    freshness: FreshnessDisplay = FreshnessDisplay("UNKNOWN", None, None, 300.0)
+    research: ResearchView | None = None
+    allocation: tuple[AllocationDisplay, ...] = ()
+    risk: RiskSummary = RiskSummary(0, 0, 0)
+    performance: PerformanceDisplay | None = None
+    unavailable: tuple[UnavailabilityDisplay, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.lifecycle, ServiceLifecycle):
@@ -243,7 +419,57 @@ class PortfolioManagerSnapshot:
             raise TypeError("monitor_health must be WorkerHealth")
         if not isinstance(self.research_health, WorkerHealth):
             raise TypeError("research_health must be WorkerHealth")
+        if not isinstance(self.progress, ResearchProgress):
+            raise TypeError("progress must be ResearchProgress")
+        if not isinstance(self.freshness, FreshnessDisplay):
+            raise TypeError("freshness must be FreshnessDisplay")
+        if self.research is not None and not isinstance(self.research, ResearchView):
+            raise TypeError("research must be ResearchView or None")
+        allocation = tuple(self.allocation)
+        if any(not isinstance(item, AllocationDisplay) for item in allocation):
+            raise TypeError("allocation must contain AllocationDisplay values")
+        if not isinstance(self.risk, RiskSummary):
+            raise TypeError("risk must be RiskSummary")
+        if self.performance is not None and not isinstance(
+            self.performance, PerformanceDisplay
+        ):
+            raise TypeError("performance must be PerformanceDisplay or None")
+        unavailable = tuple(self.unavailable)
+        if any(not isinstance(item, UnavailabilityDisplay) for item in unavailable):
+            raise TypeError("unavailable must contain UnavailabilityDisplay values")
         object.__setattr__(self, "history", history)
+        object.__setattr__(self, "allocation", allocation)
+        object.__setattr__(self, "unavailable", unavailable)
+
+    @property
+    def research_progress(self) -> ResearchProgress:
+        """Compatibility spelling for presentation consumers."""
+        return self.progress
+
+    @property
+    def observation_freshness(self) -> FreshnessDisplay:
+        """Compatibility spelling for presentation consumers."""
+        return self.freshness
+
+    @property
+    def research_view(self) -> ResearchView | None:
+        return self.research
+
+    @property
+    def allocation_view(self) -> tuple[AllocationDisplay, ...]:
+        return self.allocation
+
+    @property
+    def risk_summary(self) -> RiskSummary:
+        return self.risk
+
+    @property
+    def performance_view(self) -> PerformanceDisplay | None:
+        return self.performance
+
+    @property
+    def unavailability(self) -> tuple[UnavailabilityDisplay, ...]:
+        return self.unavailable
 
 
 class PortfolioManagerApplicationService:
@@ -263,6 +489,8 @@ class PortfolioManagerApplicationService:
         observation_source: ObservationSource,
         pipeline: EvaluationPipeline,
         monitoring_interval: float = 1.0,
+        research_interval: float = 0.0,
+        freshness_limit: float = 300.0,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         if not isinstance(account_binding, AccountBinding):
@@ -279,12 +507,26 @@ class PortfolioManagerApplicationService:
             or not 0.01 <= monitoring_interval <= 3600
         ):
             raise ValueError("monitoring_interval must be from 0.01 to 3600 seconds")
+        if (
+            isinstance(research_interval, bool)
+            or not isinstance(research_interval, (int, float))
+            or not 0 <= research_interval <= 3600
+        ):
+            raise ValueError("research_interval must be from 0 to 3600 seconds")
+        if (
+            isinstance(freshness_limit, bool)
+            or not isinstance(freshness_limit, (int, float))
+            or not 0.01 <= freshness_limit <= 86400
+        ):
+            raise ValueError("freshness_limit must be from 0.01 to 86400 seconds")
         if clock is not None and not callable(clock):
             raise TypeError("clock must be callable")
         self._binding = account_binding
         self._source = observation_source
         self._pipeline = pipeline
         self._interval = float(monitoring_interval)
+        self._research_interval = float(research_interval)
+        self._freshness_limit = float(freshness_limit)
         self._clock = clock or (lambda: datetime.now(UTC))
         self._store = PortfolioManagerStore(state_root, account_binding.fingerprint)
         self._lock = Lock()
@@ -294,7 +536,13 @@ class PortfolioManagerApplicationService:
         self._preview_admission = Lock()
         self._desktop_workers = DesktopWorkers()
         self._stop = self._desktop_workers.stop_event
+        self._last_research_monotonic: float | None = None
         self._generation = 0
+        self._observation_revision = 0
+        self._manual_request_seq = 0
+        self._manual_observed_seq = 0
+        self._manual_research_ready_seq = 0
+        self._manual_research_consumed_seq = 0
         self._snapshot = PortfolioManagerSnapshot(
             lifecycle=ServiceLifecycle.STOPPED,
             account_fingerprint=account_binding.fingerprint,
@@ -303,6 +551,7 @@ class PortfolioManagerApplicationService:
             history=(),
             monitor_health=WorkerHealth.STOPPED,
             research_health=WorkerHealth.STOPPED,
+            freshness=FreshnessDisplay("UNKNOWN", None, None, self._freshness_limit),
         )
 
     @property
@@ -310,9 +559,67 @@ class PortfolioManagerApplicationService:
         """Expose only the selected PM account's durable namespace path."""
         return self._store.path
 
+    @property
+    def research_interval(self) -> float:
+        """Current in-process cadence; no OS scheduler is installed or changed."""
+        return self._research_interval
+
+    @property
+    def schedule_interval(self) -> float:
+        """Alias emphasizing that this is process-local scheduling only."""
+        return self.research_interval
+
+    def set_research_interval(self, seconds: float) -> None:
+        """Change the process-local cadence for subsequent research runs."""
+        if (
+            isinstance(seconds, bool)
+            or not isinstance(seconds, (int, float))
+            or not 0 <= seconds <= 3600
+        ):
+            raise ValueError("research interval must be from 0 to 3600 seconds")
+        with self._condition:
+            self._research_interval = float(seconds)
+            self._condition.notify_all()
+
+    def set_schedule_interval(self, seconds: float) -> None:
+        self.set_research_interval(seconds)
+
+    def refresh(self) -> bool:
+        """Request an immediate observation without blocking the caller/UI thread."""
+        with self._condition:
+            if self._snapshot.lifecycle not in {
+                ServiceLifecycle.STARTING,
+                ServiceLifecycle.RUNNING,
+            }:
+                return False
+            self._manual_request_seq += 1
+            if self._snapshot.progress.status not in {
+                ResearchRunStatus.RUNNING,
+            }:
+                self._snapshot = replace(
+                    self._snapshot,
+                    progress=replace(
+                        self._snapshot.progress,
+                        status=ResearchRunStatus.WAITING,
+                        message="Manual refresh requested",
+                    ),
+                )
+            self._condition.notify_all()
+            return True
+
+    def request_refresh(self) -> bool:
+        """Named alias for callers that treat refresh as a queued request."""
+        return self.refresh()
+
     def snapshot(self) -> PortfolioManagerSnapshot:
         with self._condition:
             self._refresh_lifecycle_locked()
+            self._snapshot = replace(
+                self._snapshot,
+                freshness=_freshness(
+                    self._snapshot.observation, self._clock(), self._freshness_limit
+                ),
+            )
             return self._snapshot
 
     def start(self) -> bool:
@@ -329,6 +636,12 @@ class PortfolioManagerApplicationService:
             ):
                 return False
             self._generation = 0
+            self._observation_revision = 0
+            self._manual_request_seq = 0
+            self._manual_observed_seq = 0
+            self._manual_research_ready_seq = 0
+            self._manual_research_consumed_seq = 0
+            self._last_research_monotonic = None
             self._snapshot = replace(
                 self._snapshot,
                 lifecycle=ServiceLifecycle.STARTING,
@@ -337,6 +650,15 @@ class PortfolioManagerApplicationService:
                 monitor_health=WorkerHealth.STARTING,
                 research_health=WorkerHealth.STARTING,
                 diagnostic=None,
+                progress=ResearchProgress(ResearchRunStatus.WAITING),
+                freshness=FreshnessDisplay(
+                    "UNKNOWN", None, None, self._freshness_limit
+                ),
+                research=None,
+                allocation=(),
+                risk=RiskSummary(0, 0, 0),
+                performance=None,
+                unavailable=(),
             )
             try:
                 started, _ = self._desktop_workers.start_workers(
@@ -373,8 +695,8 @@ class PortfolioManagerApplicationService:
     def stop(self) -> None:
         """Prevent new preview admissions; worker reconciliation remains async."""
         with self._condition:
-            # Start clears this event under the same short state lock; setting
-            # it here prevents Stop racing with that reset during Start.
+            # The shared stop event is set under the same short state lock as
+            # Start's worker handoff, preventing Stop from racing with reset.
             self._stop.set()
             if self._snapshot.lifecycle not in {
                 ServiceLifecycle.BLOCKED,
@@ -406,7 +728,26 @@ class PortfolioManagerApplicationService:
     def _monitor_loop(self, stop: Event) -> None:
         self._set_worker_health("monitor_health", WorkerHealth.RUNNING)
         try:
+            first_observation = True
             while not stop.is_set():
+                with self._condition:
+                    request_seq_at_start = self._manual_request_seq
+                    if (
+                        not first_observation
+                        and request_seq_at_start == self._manual_observed_seq
+                    ):
+                        deadline = monotonic() + self._interval
+                        while (
+                            not stop.is_set()
+                            and request_seq_at_start == self._manual_request_seq
+                        ):
+                            remaining = deadline - monotonic()
+                            if remaining <= 0:
+                                break
+                            self._condition.wait(timeout=min(remaining, 0.5))
+                        if stop.is_set():
+                            break
+                first_observation = False
                 observation = self._source.observe()
                 if not isinstance(observation, PortfolioObservation):
                     raise TypeError("observation source returned an invalid value")
@@ -424,7 +765,14 @@ class PortfolioManagerApplicationService:
                             and _stable_observation_record(current)
                             == _stable_observation_record(observation)
                         )
+                        manual_refresh_requested = (
+                            request_seq_at_start > self._manual_observed_seq
+                        )
+                        if manual_refresh_requested:
+                            self._manual_observed_seq = request_seq_at_start
+                            self._manual_research_ready_seq = request_seq_at_start
                         if not same_snapshot:
+                            self._observation_revision += 1
                             if not same_financial_facts:
                                 self._generation += 1
                             diagnostic = _account_diagnostic(
@@ -438,11 +786,42 @@ class PortfolioManagerApplicationService:
                                     if same_financial_facts
                                     else None
                                 ),
+                                allocation=_allocation_display(observation),
+                                freshness=_freshness(
+                                    observation,
+                                    self._clock(),
+                                    self._freshness_limit,
+                                ),
                                 diagnostic=diagnostic,
+                                unavailable=(
+                                    self._snapshot.unavailable
+                                    if same_financial_facts
+                                    else (
+                                        ()
+                                        if diagnostic is None
+                                        else (
+                                            UnavailabilityDisplay(
+                                                "observation",
+                                                diagnostic,
+                                                (
+                                                    "Observation is not eligible "
+                                                    "for research"
+                                                ),
+                                            ),
+                                        )
+                                    )
+                                ),
                             )
-                            self._condition.notify_all()
-                if stop.wait(self._interval):
-                    break
+                        if manual_refresh_requested:
+                            self._snapshot = replace(
+                                self._snapshot,
+                                progress=ResearchProgress(
+                                    ResearchRunStatus.WAITING,
+                                    generation=self._generation,
+                                    message="Manual refresh queued for research",
+                                ),
+                            )
+                        self._condition.notify_all()
         except Exception:
             self._fail("PORTFOLIO_OBSERVATION_FAILED", "monitor_health")
             return
@@ -463,27 +842,120 @@ class PortfolioManagerApplicationService:
                 self._snapshot = replace(self._snapshot, history=history)
                 self._condition.notify_all()
             consumed_generation = 0
+            retry_after_stale_completion = False
             while not stop.is_set():
                 with self._condition:
-                    while not stop.is_set() and self._generation <= consumed_generation:
-                        self._condition.wait(timeout=0.5)
+                    manual_seq: int | None = None
+                    while not stop.is_set():
+                        periodic_due = (
+                            self._research_interval > 0
+                            and self._last_research_monotonic is not None
+                            and monotonic() - self._last_research_monotonic
+                            >= self._research_interval
+                        )
+                        if (
+                            self._manual_research_ready_seq
+                            > self._manual_research_consumed_seq
+                        ):
+                            manual_seq = self._manual_research_ready_seq
+                        if retry_after_stale_completion:
+                            break
+                        if self._generation > consumed_generation:
+                            break
+                        if manual_seq is not None:
+                            break
+                        if periodic_due:
+                            break
+                        timeout = 0.5
+                        if (
+                            self._research_interval > 0
+                            and self._last_research_monotonic is not None
+                        ):
+                            timeout = min(
+                                timeout,
+                                max(
+                                    0.0,
+                                    self._research_interval
+                                    - (monotonic() - self._last_research_monotonic),
+                                ),
+                            )
+                        self._condition.wait(timeout=timeout)
                     if stop.is_set():
                         break
+                    retry_after_stale_completion = False
                     generation = self._generation
+                    observation_revision = self._observation_revision
                     observation = self._snapshot.observation
                 if observation is None:
                     continue
-                consumed_generation = generation
+                if generation > consumed_generation:
+                    consumed_generation = generation
                 diagnostic = _account_diagnostic(observation, self._binding.fingerprint)
                 if diagnostic is not None:
                     with self._condition:
-                        self._snapshot = replace(self._snapshot, diagnostic=diagnostic)
+                        self._snapshot = replace(
+                            self._snapshot,
+                            diagnostic=diagnostic,
+                            progress=ResearchProgress(
+                                ResearchRunStatus.UNAVAILABLE,
+                                generation=generation,
+                                completed=0,
+                                message=diagnostic,
+                            ),
+                            unavailable=(
+                                UnavailabilityDisplay(
+                                    "observation",
+                                    diagnostic,
+                                    "Observation is not eligible for research",
+                                ),
+                            ),
+                        )
+                        if manual_seq is not None:
+                            self._manual_research_consumed_seq = max(
+                                self._manual_research_consumed_seq, manual_seq
+                            )
                     continue
+
+                if (
+                    self._research_interval > 0
+                    and self._last_research_monotonic is not None
+                ):
+                    remaining = self._research_interval - (
+                        monotonic() - self._last_research_monotonic
+                    )
+                    if remaining > 0 and stop.wait(remaining):
+                        break
+
+                started_at = normalize_utc(self._clock(), "research_started_at")
+                with self._condition:
+                    self._snapshot = replace(
+                        self._snapshot,
+                        progress=ResearchProgress(
+                            ResearchRunStatus.RUNNING,
+                            generation=generation,
+                            completed=0,
+                            message="Evaluating admitted research inputs",
+                            started_at=started_at,
+                        ),
+                    )
 
                 try:
                     decision_at = normalize_utc(self._clock(), "decision_at")
                     evaluation = self._pipeline(observation, decision_at=decision_at)
                 except Exception:
+                    with self._condition:
+                        self._snapshot = replace(
+                            self._snapshot,
+                            progress=ResearchProgress(
+                                ResearchRunStatus.FAILED,
+                                generation=generation,
+                                message="PORTFOLIO_RESEARCH_FAILED",
+                                started_at=started_at,
+                                completed_at=normalize_utc(
+                                    self._clock(), "research_completed_at"
+                                ),
+                            ),
+                        )
                     self._fail("PORTFOLIO_RESEARCH_FAILED", "research_health")
                     return
                 if not isinstance(evaluation, PipelineEvaluation):
@@ -519,10 +991,13 @@ class PortfolioManagerApplicationService:
                         if (
                             stop.is_set()
                             or generation != self._generation
+                            or observation_revision != self._observation_revision
                             or current is None
+                            or current.snapshot_id != observation.snapshot_id
                             or _stable_observation_record(current)
                             != _stable_observation_record(observation)
                         ):
+                            retry_after_stale_completion = True
                             continue
                     try:
                         stored, inserted = self._store.record_outcome(
@@ -543,7 +1018,14 @@ class PortfolioManagerApplicationService:
                         if inserted
                         else _presentation_from_stored(stored)
                     )
-                    entry = HistoryEntry(stored, presentation)
+                    entry = HistoryEntry(
+                        stored,
+                        presentation,
+                        _research_view_from_payload(
+                            evaluation.audit_payload, presentation
+                        ),
+                        _performance_display(evaluation.audit_payload),
+                    )
                     with self._condition:
                         existing = next(
                             (
@@ -556,12 +1038,38 @@ class PortfolioManagerApplicationService:
                         history = self._snapshot.history
                         if existing is None:
                             history = history + (entry,)
+                        if manual_seq is not None:
+                            self._manual_research_consumed_seq = max(
+                                self._manual_research_consumed_seq, manual_seq
+                            )
                         self._snapshot = replace(
                             self._snapshot,
                             latest=presentation,
                             history=history[-_HISTORY_LIMIT:],
                             diagnostic=None,
+                            progress=ResearchProgress(
+                                ResearchRunStatus.COMPLETE,
+                                generation=generation,
+                                completed=1,
+                                message="Research and preview complete",
+                                started_at=started_at,
+                                completed_at=normalize_utc(
+                                    self._clock(), "research_completed_at"
+                                ),
+                            ),
+                            research=_research_view_from_payload(
+                                evaluation.audit_payload,
+                                evaluation.presentation,
+                            ),
+                            allocation=_allocation_display(observation),
+                            risk=_risk_summary(evaluation.presentation),
+                            performance=_performance_display(evaluation.audit_payload),
+                            unavailable=_unavailable_from_evaluation(
+                                evaluation.audit_payload,
+                                evaluation.presentation,
+                            ),
                         )
+                        self._last_research_monotonic = monotonic()
                         self._condition.notify_all()
         except Exception:
             self._fail("PORTFOLIO_RESEARCH_FAILED", "research_health")
@@ -579,7 +1087,17 @@ class PortfolioManagerApplicationService:
         entries = []
         for stored in stored_outcomes:
             try:
-                entries.append(HistoryEntry(stored, _presentation_from_stored(stored)))
+                presentation = _presentation_from_stored(stored)
+                payload = json.loads(stored.payload_json)
+                audit = payload.get("audit", {})
+                entries.append(
+                    HistoryEntry(
+                        stored,
+                        presentation,
+                        _research_view_from_payload(audit, presentation),
+                        _performance_display(audit),
+                    )
+                )
             except Exception:
                 raise
         return tuple(entries)
@@ -598,6 +1116,11 @@ class PortfolioManagerApplicationService:
                 self._snapshot,
                 lifecycle=ServiceLifecycle.BLOCKED,
                 diagnostic=diagnostic,
+                progress=ResearchProgress(
+                    ResearchRunStatus.FAILED,
+                    generation=self._generation,
+                    message=diagnostic,
+                ),
                 **{field: WorkerHealth.FAILED},
             )
             self._condition.notify_all()
@@ -611,6 +1134,196 @@ class PortfolioManagerApplicationService:
             and not self._workers_alive_locked()
         ):
             self._snapshot = replace(self._snapshot, lifecycle=ServiceLifecycle.STOPPED)
+
+
+def _freshness(
+    observation: PortfolioObservation | None,
+    now: datetime,
+    maximum_age_seconds: float,
+) -> FreshnessDisplay:
+    if observation is None:
+        return FreshnessDisplay("UNKNOWN", None, None, maximum_age_seconds)
+    observed_at = normalize_utc(observation.observed_at, "observed_at")
+    now_utc = normalize_utc(now, "freshness_now")
+    age = max(0.0, (now_utc - observed_at).total_seconds())
+    return FreshnessDisplay(
+        "FRESH" if age <= maximum_age_seconds else "STALE",
+        observed_at,
+        age,
+        maximum_age_seconds,
+    )
+
+
+def _allocation_display(
+    observation: PortfolioObservation | None,
+) -> tuple[AllocationDisplay, ...]:
+    if observation is None:
+        return ()
+    equity = observation.broker_reported_equity or observation.locally_computed_equity
+    rows: list[AllocationDisplay] = []
+    for position in observation.positions:
+        market_value = position.market_value
+        weight = None
+        if market_value is not None and equity is not None and equity > 0:
+            # This is descriptive UI arithmetic, not an optimizer input.
+            weight = _display_number(_decimal_ratio(market_value, equity))
+        rows.append(
+            AllocationDisplay(
+                str(position.symbol),
+                _display_number(position.quantity),
+                None if market_value is None else _display_number(market_value),
+                weight,
+            )
+        )
+    return tuple(rows)
+
+
+def _research_view_from_payload(
+    payload: dict[str, object], presentation: OutcomePresentation
+) -> ResearchView | None:
+    raw = payload.get("research")
+    if not isinstance(raw, dict):
+        return None
+    provider_id = raw.get("provider_id", "UNKNOWN_RESEARCH")
+    provider_version = raw.get("provider_version", "UNKNOWN")
+    if not isinstance(provider_id, str) or not provider_id.strip():
+        provider_id = "UNKNOWN_RESEARCH"
+    if not isinstance(provider_version, str) or not provider_version.strip():
+        provider_version = "UNKNOWN"
+    symbols: list[str] = []
+    for collection_name in ("quotes", "signals"):
+        collection = raw.get(collection_name, ())
+        if isinstance(collection, list):
+            for item in collection:
+                if isinstance(item, dict) and isinstance(item.get("symbol"), str):
+                    symbol = item["symbol"]
+                    if symbol not in symbols:
+                        symbols.append(symbol)
+    snapshot = payload.get("research_snapshot")
+    snapshot_id = raw.get("snapshot_id")
+    if isinstance(snapshot, dict):
+        candidate_id = snapshot.get("snapshot_id") or snapshot.get("id")
+        if candidate_id is not None:
+            snapshot_id = candidate_id
+        slots = snapshot.get("slots", ())
+        if isinstance(slots, list):
+            for slot in slots:
+                if not isinstance(slot, dict):
+                    continue
+                symbol = slot.get("symbol") or slot.get("subject")
+                if isinstance(symbol, str) and symbol.strip() and symbol not in symbols:
+                    symbols.append(symbol)
+    unavailable = _unavailable_records(payload.get("unavailable"))
+    return ResearchView(
+        provider_id,
+        provider_version,
+        bool(raw.get("evidence_available", False)),
+        tuple(symbols),
+        unavailable,
+        str(snapshot_id)
+        if snapshot_id is not None
+        else (
+            str(raw.get("input_id"))
+            if raw.get("input_id") is not None
+            else str(presentation.research_input_id)
+        ),
+    )
+
+
+def _unavailable_records(value: object) -> tuple[UnavailabilityDisplay, ...]:
+    if not isinstance(value, list):
+        return ()
+    records: list[UnavailabilityDisplay] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        symbol = item.get("symbol", "research")
+        code = item.get("code", "UNAVAILABLE")
+        message = item.get("message", "Research input unavailable")
+        if all(
+            isinstance(value, str) and value.strip()
+            for value in (symbol, code, message)
+        ):
+            records.append(UnavailabilityDisplay(symbol, code, message))
+    return tuple(records)
+
+
+def _unavailable_from_evaluation(
+    payload: dict[str, object], presentation: OutcomePresentation
+) -> tuple[UnavailabilityDisplay, ...]:
+    records = list(_unavailable_records(payload.get("unavailable")))
+    for decision in presentation.decisions:
+        if decision.risk_status != "UNAVAILABLE":
+            continue
+        code = decision.risk_reasons[0] if decision.risk_reasons else "UNAVAILABLE"
+        candidate = UnavailabilityDisplay(
+            decision.symbol,
+            code,
+            decision.rationale,
+        )
+        if candidate not in records:
+            records.append(candidate)
+    return tuple(records)
+
+
+def _risk_summary(presentation: OutcomePresentation) -> RiskSummary:
+    approved = sum(
+        item.risk_status == "PREVIEW_ONLY" for item in presentation.decisions
+    )
+    blocked = sum(item.risk_status == "BLOCKED" for item in presentation.decisions)
+    unavailable = sum(
+        item.risk_status == "UNAVAILABLE" for item in presentation.decisions
+    )
+    reasons: list[str] = []
+    for item in presentation.decisions:
+        for reason in item.risk_reasons:
+            if reason not in reasons:
+                reasons.append(reason)
+    for item in presentation.preview_legs:
+        for reason in item.reasons:
+            if reason not in reasons:
+                reasons.append(reason)
+    return RiskSummary(approved, blocked, unavailable, tuple(reasons))
+
+
+def _performance_display(payload: dict[str, object]) -> PerformanceDisplay | None:
+    raw = payload.get("performance")
+    if not isinstance(raw, dict):
+        return None
+    benchmark = raw.get("benchmark")
+    portfolio_return = raw.get("portfolio_return")
+    benchmark_return = raw.get("benchmark_return")
+    if not all(
+        isinstance(value, str) and value.strip()
+        for value in (benchmark, portfolio_return, benchmark_return)
+    ):
+        return None
+    excess = raw.get("excess_return")
+    period = raw.get("period")
+    return PerformanceDisplay(
+        benchmark,
+        portfolio_return,
+        benchmark_return,
+        excess if isinstance(excess, str) else None,
+        period if isinstance(period, str) else None,
+    )
+
+
+def _display_number(value: object) -> str:
+    if value is None:
+        return "Unknown"
+    if hasattr(value, "is_finite") and not value.is_finite():
+        return "Unknown"
+    rendered = format(value, "f")
+    if "." in rendered:
+        rendered = rendered.rstrip("0").rstrip(".")
+    return rendered or "0"
+
+
+def _decimal_ratio(numerator: Decimal, denominator: Decimal) -> Decimal:
+    """Compute a display ratio with an explicit, stable arithmetic context."""
+    context = Context(prec=28, rounding=ROUND_HALF_EVEN)
+    return context.divide(numerator, denominator)
 
 
 def _account_diagnostic(

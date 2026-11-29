@@ -394,6 +394,100 @@ def test_exact_head_reuse_is_returned_unchanged(tmp_path, monkeypatch):
     }
 
 
+@pytest.mark.parametrize(
+    "selected_checkpoint",
+    [runner.ARCH152_PM1_NAME, runner.ARCH152_PM2D_B1_NAME],
+)
+def test_b1_feature_full_uses_exact_source_static_route_proof(
+    monkeypatch, selected_checkpoint
+):
+    run = _run(FEATURE_RUN, CERTIFIED, runner.ARCH152_PM2D_B1_BRANCH)
+    range_record = {
+        "base": BASE,
+        "head": CERTIFIED,
+        "tree": CERTIFIED_TREE,
+        "branch": runner.ARCH152_PM2D_B1_BRANCH,
+        "source": "GITHUB_PUSH",
+        "changed_paths": ["src/selected-route.py"],
+    }
+    publication_route = {
+        "artifact_id": 7001,
+        "range": range_record,
+        "checkpoint": selected_checkpoint,
+        "profile": "full",
+    }
+    route_calls = []
+
+    def prove_route(lookup, **kwargs):
+        route_calls.append((lookup, kwargs))
+        return publication_route
+
+    monkeypatch.setattr(runner, "verify_source_static_publication_route", prove_route)
+    job_page = _feature_jobs()
+
+    def lookup(endpoint):
+        if endpoint == f"repos/{REPOSITORY}/actions/runs/{FEATURE_RUN}":
+            return run
+        if endpoint == (
+            f"repos/{REPOSITORY}/actions/runs/{FEATURE_RUN}/attempts/1/"
+            "jobs?per_page=100"
+        ):
+            return {"total_count": len(job_page), "jobs": job_page}
+        raise AssertionError(endpoint)
+
+    result = successor._prove_feature_full(
+        lookup,
+        prefix=f"repos/{REPOSITORY}",
+        workflow={"id": WORKFLOW_ID, "name": "Checkpoint Source Gates"},
+        repository=REPOSITORY,
+        repository_id=7,
+        specs=runner._checkpoint_specs(),
+        head=CERTIFIED,
+        tree=CERTIFIED_TREE,
+        branch=runner.ARCH152_PM2D_B1_BRANCH,
+        run=run,
+        current_run_id=CURRENT_RUN,
+        runner=runner,
+    )
+
+    assert result is not None
+    assert result["checkpoint"] == selected_checkpoint
+    assert result["publication_route"] == publication_route
+    assert route_calls and route_calls[0][1]["run"]["run_attempt"] == 1
+
+
+def test_b1_feature_full_missing_source_static_route_is_ineligible(monkeypatch):
+    run = _run(FEATURE_RUN, CERTIFIED, runner.ARCH152_PM2D_B1_BRANCH)
+    monkeypatch.setattr(
+        runner,
+        "verify_source_static_publication_route",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            ValueError("source-static route unavailable")
+        ),
+    )
+
+    def lookup(endpoint):
+        if endpoint == f"repos/{REPOSITORY}/actions/runs/{FEATURE_RUN}":
+            return run
+        raise AssertionError(endpoint)
+
+    result = successor._prove_feature_full(
+        lookup,
+        prefix=f"repos/{REPOSITORY}",
+        workflow={"id": WORKFLOW_ID, "name": "Checkpoint Source Gates"},
+        repository=REPOSITORY,
+        repository_id=7,
+        specs=runner._checkpoint_specs(),
+        head=CERTIFIED,
+        tree=CERTIFIED_TREE,
+        branch=runner.ARCH152_PM2D_B1_BRANCH,
+        run=run,
+        current_run_id=CURRENT_RUN,
+        runner=runner,
+    )
+    assert result is None
+
+
 def test_run_42358983502_reuses_real_distributed_full_with_docs_only_descendant(
     tmp_path, monkeypatch
 ):

@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import io
 import json
 import os
 import re
@@ -18,18 +19,25 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Final
 from uuid import uuid4
 
 from scripts.current_source_authority import (
     AuthorityResult,
     PublicationContext,
+    PublicationRange,
+    PublicationRangeError,
     SourceAuthorityEvaluationSession,
     evaluate_source_authority,
+    hosted_push_range,
+    local_feature_range,
+    range_from_git_objects,
+    range_from_record,
 )
 from scripts.run_test_certification import (
     CANONICAL_RUFF_ROOTS,
@@ -1394,6 +1402,226 @@ def _github_ci_metadata(endpoint: str) -> object:
     if len(result.stdout) > 2_000_000:
         raise ValueError("GitHub metadata exceeds the bounded lookup")
     return json.loads(result.stdout)
+
+
+def _github_ci_source_static_artifact(endpoint: str) -> bytes:
+    """Read one bounded binary source-static artifact archive."""
+    if (
+        re.fullmatch(
+            r"repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/artifacts/[1-9][0-9]*/zip",
+            endpoint,
+        )
+        is None
+    ):
+        raise ValueError("invalid source-static artifact endpoint")
+    result = subprocess.run(
+        ("gh", "api", "--hostname", "github.com", endpoint),
+        capture_output=True,
+        timeout=30,
+        check=True,
+    )
+    if len(result.stdout) > 50_000_000:
+        raise ValueError("GitHub source-static artifact exceeds the bound")
+    return result.stdout
+
+
+def _github_ci_source_static_lookup(endpoint: str) -> object:
+    """Use the immutable metadata reader plus the bounded binary artifact reader."""
+    if re.fullmatch(
+        r"repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/artifacts/[1-9][0-9]*/zip",
+        endpoint,
+    ):
+        return _github_ci_source_static_artifact(endpoint)
+    return _github_ci_metadata(endpoint)
+
+
+def _verify_source_static_publication_route(
+    lookup: Callable[[str], object],
+    *,
+    repo_root: Path,
+    repository: str,
+    repository_id: int,
+    run: Mapping[str, object],
+) -> dict[str, object]:
+    """Prove the B1 route from its exact existing source-static artifact."""
+    run_id = run.get("id")
+    attempt = run.get("run_attempt")
+    head = run.get("head_sha")
+    branch = run.get("head_branch")
+    if (
+        repository != SOURCE_REPOSITORY
+        or type(repository_id) is not int
+        or repository_id <= 0
+        or type(run_id) is not int
+        or run_id <= 0
+        or type(attempt) is not int
+        or attempt <= 0
+        or type(head) is not str
+        or re.fullmatch(r"[0-9a-f]{40}", head) is None
+        or branch != ARCH152_PM2D_B1_BRANCH
+        or run.get("event") != "push"
+    ):
+        raise ValueError("source-static route run identity is invalid")
+
+    artifact_page = lookup(
+        f"repos/{repository}/actions/runs/{run_id}/artifacts?per_page=100"
+    )
+    if (
+        type(artifact_page) is not dict
+        or type(artifact_page.get("artifacts")) is not list
+        or type(artifact_page.get("total_count")) is not int
+        or artifact_page["total_count"] != len(artifact_page["artifacts"])
+        or len(artifact_page["artifacts"]) > 100
+    ):
+        raise ValueError("source-static artifact list is incomplete")
+    candidates = [
+        item
+        for item in artifact_page["artifacts"]
+        if type(item) is dict and item.get("name") == "checkpoint-source-gate-static"
+    ]
+    if len(candidates) != 1:
+        raise ValueError("source-static artifact is missing or ambiguous")
+    artifact = candidates[0]
+    artifact_id = artifact.get("id")
+    workflow_run = artifact.get("workflow_run")
+    if (
+        type(artifact_id) is not int
+        or artifact_id <= 0
+        or artifact.get("expired") is not False
+        or type(workflow_run) is not dict
+        or type(workflow_run.get("id")) is not int
+        or workflow_run.get("id") != run_id
+        or type(workflow_run.get("repository_id")) is not int
+        or workflow_run.get("repository_id") != repository_id
+        or type(workflow_run.get("head_repository_id")) is not int
+        or workflow_run.get("head_repository_id") != repository_id
+        or workflow_run.get("head_sha") != head
+        or workflow_run.get("head_branch") != branch
+    ):
+        raise ValueError("source-static artifact provenance is mismatched")
+    archive = lookup(f"repos/{repository}/actions/artifacts/{artifact_id}/zip")
+    if type(archive) is not bytes or not archive or len(archive) > 50_000_000:
+        raise ValueError("source-static artifact archive is unavailable")
+
+    reports: list[dict[str, object]] = []
+    with zipfile.ZipFile(io.BytesIO(archive)) as zipped:
+        entries = zipped.infolist()
+        if (
+            len(entries) > 2_000
+            or sum(item.file_size for item in entries) > 100_000_000
+        ):
+            raise ValueError("source-static artifact contents exceed the bound")
+        seen_names: set[str] = set()
+        for entry in entries:
+            name = entry.filename
+            path = PurePosixPath(name)
+            if (
+                name in seen_names
+                or path.is_absolute()
+                or any(part in {"", ".", ".."} for part in path.parts)
+            ):
+                raise ValueError("source-static artifact path is malformed")
+            seen_names.add(name)
+            if path.name != "report.json" or entry.is_dir():
+                continue
+            if entry.file_size > 2_000_000:
+                raise ValueError("source-static report exceeds the bound")
+            report = json.loads(zipped.read(entry).decode("utf-8", errors="strict"))
+            if (
+                type(report) is dict
+                and report.get("kind") == "ci_change_classification"
+            ):
+                reports.append(report)
+    if len(reports) != 1:
+        raise ValueError("source-static classification report is missing or ambiguous")
+    report = reports[0]
+    route = report.get("publication_route")
+    source_before = report.get("source_before")
+    source_after = report.get("source_after")
+    if (
+        report.get("schema") != SCHEMA
+        or report.get("status") != "PASS"
+        or report.get("identity_stable") is not True
+        or type(source_before) is not dict
+        or type(source_after) is not dict
+        or type(route) is not dict
+        or set(route) != {"schema", "checkpoint", "profile", "range", "hosted_run"}
+        or route.get("schema") != _PUBLICATION_ROUTE_SCHEMA
+    ):
+        raise ValueError("source-static publication route evidence is invalid")
+    recorded_range = route.get("range")
+    verified_range = range_from_git_objects(repo_root, recorded_range)
+    changed_paths = list(verified_range.changed_paths)
+    hosted_run = route.get("hosted_run")
+    expected_hosted_run = {
+        "run_id": run_id,
+        "run_attempt": attempt,
+        "repository_id": repository_id,
+        "repository": repository,
+        "event": "push",
+        "head": head,
+        "tree": verified_range.tree,
+        "branch": branch,
+    }
+    if (
+        hosted_run != expected_hosted_run
+        or verified_range.source != "GITHUB_PUSH"
+        or verified_range.head != head
+        or verified_range.branch != branch
+        or source_before.get("head") != head
+        or source_before.get("tree") != verified_range.tree
+        or source_before.get("branch") != branch
+        or source_before.get("porcelain") != ""
+        or source_after != source_before
+        or report.get("base") != verified_range.base
+        or type(report.get("changed_paths")) is not list
+        or report.get("changed_paths") != changed_paths
+        or report.get("mode") != classify_changed_paths(changed_paths)
+    ):
+        raise ValueError("source-static route does not match classification report")
+    checkpoint = resolve_ci_checkpoint(
+        _checkpoint_specs(),
+        branch,
+        "push",
+        changed_paths=verified_range.changed_paths,
+    )
+    profile = resolve_ci_certification_profile(checkpoint)
+    if (
+        checkpoint != route.get("checkpoint")
+        or profile != route.get("profile")
+        or profile != "full"
+    ):
+        raise ValueError("source-static route checkpoint or profile is mismatched")
+    return {
+        "artifact_id": artifact_id,
+        "range": verified_range.to_record(),
+        "checkpoint": checkpoint,
+        "profile": profile,
+        "hosted_run": expected_hosted_run,
+    }
+
+
+def verify_source_static_publication_route(
+    lookup: Callable[[str], object],
+    *,
+    repo_root: Path,
+    repository: str,
+    repository_id: int,
+    run: Mapping[str, object],
+) -> dict[str, object]:
+    """Return only fully verified route evidence; malformed API data fails closed."""
+    try:
+        return _verify_source_static_publication_route(
+            lookup,
+            repo_root=repo_root,
+            repository=repository,
+            repository_id=repository_id,
+            run=run,
+        )
+    except Exception:
+        raise ValueError(
+            "source-static publication route evidence unavailable"
+        ) from None
 
 
 def find_reusable_ci_certification(
@@ -22316,6 +22544,7 @@ class PrepublicationSource:
     changed_paths: tuple[str, ...]
     mode: str | None
     failures: tuple[str, ...]
+    feature_publication_range: PublicationRange | None = None
 
 
 def _prepublication_source(repo_root: Path) -> PrepublicationSource:
@@ -22324,6 +22553,7 @@ def _prepublication_source(repo_root: Path) -> PrepublicationSource:
     state: dict[str, object] = {}
     base_head = base_tree = mode = None
     changed: tuple[str, ...] = ()
+    feature_publication_range = None
     try:
         state = _git_state(repo_root)
         if repo_root.resolve() != _REPOSITORY_ROOT.resolve():
@@ -22340,6 +22570,23 @@ def _prepublication_source(repo_root: Path) -> PrepublicationSource:
         origin = _git_output(repo_root, "remote", "get-url", "origin")
         if origin not in SOURCE_ORIGIN_URLS:
             failures.append("R3N origin identity drift")
+        if branch == ARCH152_PM2D_B1_BRANCH:
+            try:
+                feature_publication_range = local_feature_range(
+                    repo_root,
+                    expected_branch=ARCH152_PM2D_B1_BRANCH,
+                    allowed_origins=SOURCE_ORIGIN_URLS,
+                )
+                if feature_publication_range.head != state.get(
+                    "head"
+                ) or feature_publication_range.tree != state.get("tree"):
+                    raise PublicationRangeError(
+                        "feature publication range source identity drift"
+                    )
+            except (OSError, RuntimeError, ValueError) as exc:
+                failures.append(
+                    "R3N feature publication range unavailable: " + type(exc).__name__
+                )
         base_head = _remote_branch_head(repo_root, "develop")
         if not re.fullmatch("[0-9a-f]{40}", base_head):
             failures.append("R3N reviewed develop identity unavailable")
@@ -22399,7 +22646,13 @@ def _prepublication_source(repo_root: Path) -> PrepublicationSource:
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, SyntaxError) as exc:
         failures.append(f"R3N admission unavailable: {type(exc).__name__}")
     return PrepublicationSource(
-        state, base_head, base_tree, changed, mode, tuple(failures)
+        state,
+        base_head,
+        base_tree,
+        changed,
+        mode,
+        tuple(failures),
+        feature_publication_range,
     )
 
 
@@ -25518,12 +25771,41 @@ def verify_checkpoint(
     repo_root: Path,
     evidence_root: Path,
     ruff_version: Mapping[str, object] | None = None,
+    feature_publication_range: PublicationRange | None = None,
 ) -> tuple[bool, Path]:
     state_before = _git_state(repo_root)
     if state_before["porcelain"]:
         raise RuntimeError(
             f"source gate requires a clean worktree; found: {state_before['porcelain']}"
         )
+    route_failure: str | None = None
+    if (
+        spec.name != ARCH132_R3N_ADMISSION_NAME
+        and feature_publication_range is not None
+    ):
+        raise RuntimeError("feature publication range is valid only for R3N admission")
+    if (
+        spec.name == ARCH132_R3N_ADMISSION_NAME
+        and state_before.get("branch") == ARCH152_PM2D_B1_BRANCH
+    ):
+        try:
+            if feature_publication_range is None:
+                raise PublicationRangeError("feature publication range is missing")
+            recorded = range_from_record(
+                repo_root, feature_publication_range.to_record()
+            )
+            live = local_feature_range(
+                repo_root,
+                expected_branch=ARCH152_PM2D_B1_BRANCH,
+                allowed_origins=SOURCE_ORIGIN_URLS,
+            )
+            if (
+                recorded != feature_publication_range
+                or live != feature_publication_range
+            ):
+                raise PublicationRangeError("feature publication range changed")
+        except (OSError, RuntimeError, ValueError) as exc:
+            route_failure = "feature publication range invalid: " + type(exc).__name__
 
     evidence_dir = evidence_root / spec.name / f"source-gate-{_stamp()}"
     command_dir = evidence_dir / "commands"
@@ -25603,6 +25885,26 @@ def verify_checkpoint(
         and state_before["tree"] == state_after["tree"]
         and not state_after["porcelain"]
     )
+    if (
+        route_failure is None
+        and spec.name == ARCH132_R3N_ADMISSION_NAME
+        and state_before.get("branch") == ARCH152_PM2D_B1_BRANCH
+    ):
+        try:
+            route_after = local_feature_range(
+                repo_root,
+                expected_branch=ARCH152_PM2D_B1_BRANCH,
+                allowed_origins=SOURCE_ORIGIN_URLS,
+            )
+            if route_after != feature_publication_range:
+                route_failure = "feature publication range changed during admission"
+        except (OSError, RuntimeError, ValueError) as exc:
+            route_failure = (
+                "feature publication range recheck failed: " + type(exc).__name__
+            )
+    if route_failure is not None:
+        authority_failures = (*authority_failures, route_failure)
+        identity_stable = False
     passed = (
         commands_pass
         and (not authority_checked or not authority_failures)
@@ -25624,6 +25926,17 @@ def verify_checkpoint(
         "started_from": state_before,
         "finished_at": state_after,
         "identity_stable": identity_stable,
+        **(
+            {
+                "feature_publication_range": (
+                    feature_publication_range.to_record()
+                    if route_failure is None and feature_publication_range is not None
+                    else None
+                )
+            }
+            if spec.name == ARCH132_R3N_ADMISSION_NAME
+            else {}
+        ),
         "authority_failures": list(authority_failures),
         "commands": [asdict(outcome) for outcome in outcomes],
         "production_effects": "NOT_RUN",
@@ -25694,6 +26007,7 @@ def prepublication_admission(
         repo_root=repo_root,
         evidence_root=evidence_root,
         ruff_version=version,
+        feature_publication_range=source.feature_publication_range,
     )
 
 
@@ -25730,7 +26044,10 @@ def _docs_only_prepublication_admission(
         if outcomes[0].exit_code:
             failures.append("R3N docs-only range diff check failed")
         else:
-            for result in _prepublication_authority_results(repo_root):
+            for result in _prepublication_authority_results(
+                repo_root,
+                feature_publication_range=source.feature_publication_range,
+            ):
                 contexts[result.context.value] = {
                     "status": "PASS" if result.passed else "FAIL",
                     "head": result.head,
@@ -25763,6 +26080,11 @@ def _docs_only_prepublication_admission(
             "mode": "DOCS_ONLY",
             "base": {"head": source.base_head, "tree": source.base_tree},
             "changed_paths": list(source.changed_paths),
+            "feature_publication_range": (
+                source.feature_publication_range.to_record()
+                if source.feature_publication_range is not None
+                else None
+            ),
             "started_from": source.candidate,
             "finished_at": final.candidate,
             "identity_stable": stable,
@@ -25994,6 +26316,43 @@ def classify_changed_paths(paths: Sequence[str]) -> str:
     return "FULL"
 
 
+_PUBLICATION_ROUTE_SCHEMA = "arch152-pm2d-b1-hosted-publication-route/v1"
+
+
+def _hosted_publication_identity(route: PublicationRange) -> dict[str, object]:
+    """Bind a B1 range to the exact current GitHub push attempt."""
+    values = {
+        "run_id": os.environ.get("GITHUB_RUN_ID"),
+        "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
+        "repository_id": os.environ.get("GITHUB_REPOSITORY_ID"),
+    }
+    parsed: dict[str, int] = {}
+    for key, value in values.items():
+        if not isinstance(value, str) or re.fullmatch(r"[1-9][0-9]*", value) is None:
+            raise ValueError("hosted publication run identity is unavailable")
+        parsed[key] = int(value)
+    repository = os.environ.get("GITHUB_REPOSITORY")
+    branch = os.environ.get("GITHUB_REF_NAME")
+    if (
+        os.environ.get("GITHUB_EVENT_NAME") != "push"
+        or os.environ.get("GITHUB_SERVER_URL") != "https://github.com"
+        or repository != SOURCE_REPOSITORY
+        or os.environ.get("GITHUB_REF") != f"refs/heads/{route.branch}"
+        or branch != route.branch
+        or os.environ.get("GITHUB_SHA") != route.head
+        or route.branch != ARCH152_PM2D_B1_BRANCH
+    ):
+        raise ValueError("hosted publication source identity is mismatched")
+    return {
+        **parsed,
+        "repository": repository,
+        "event": "push",
+        "head": route.head,
+        "tree": route.tree,
+        "branch": route.branch,
+    }
+
+
 def _ci_changes(repo_root: Path, head: str) -> dict[str, object]:
     """Read a closed event base; unavailable/unknown ranges always run FULL."""
     fallback = {
@@ -26009,6 +26368,48 @@ def _ci_changes(repo_root: Path, head: str) -> dict[str, object]:
         if not isinstance(event, dict):
             return fallback
         event_name = os.environ.get("GITHUB_EVENT_NAME")
+        if (
+            event_name == "push"
+            and os.environ.get("GITHUB_REF_NAME") == ARCH152_PM2D_B1_BRANCH
+        ):
+            route = hosted_push_range(
+                repo_root,
+                event=event,
+                event_name=event_name,
+                github_ref=os.environ.get("GITHUB_REF", ""),
+                github_ref_name=os.environ.get("GITHUB_REF_NAME", ""),
+                github_sha=os.environ.get("GITHUB_SHA", ""),
+                allowed_origins=SOURCE_ORIGIN_URLS,
+            )
+            if route.head != head:
+                return fallback
+            hosted_identity = _hosted_publication_identity(route)
+            checkpoint = resolve_ci_checkpoint(
+                _checkpoint_specs(),
+                route.branch,
+                "push",
+                changed_paths=route.changed_paths,
+            )
+            profile = resolve_ci_certification_profile(checkpoint)
+            if checkpoint is None or profile != "full":
+                return fallback
+            paths = list(route.changed_paths)
+            mode = classify_changed_paths(paths)
+            return {
+                "mode": mode,
+                "base": route.base,
+                "changed_paths": paths,
+                "reason": "all changed paths under docs/"
+                if mode == "DOCS_ONLY"
+                else "non-docs or empty diff",
+                "publication_route": {
+                    "schema": _PUBLICATION_ROUTE_SCHEMA,
+                    "checkpoint": checkpoint,
+                    "profile": profile,
+                    "range": route.to_record(),
+                    "hosted_run": hosted_identity,
+                },
+            }
         if event_name == "push":
             base = event.get("before")
             if base == "0" * 40:
@@ -26090,6 +26491,102 @@ def _ci_changes(repo_root: Path, head: str) -> dict[str, object]:
         return fallback
 
 
+def resolve_hosted_source_gate_route(
+    repo_root: Path, classification_report: Path
+) -> dict[str, object]:
+    """Resolve hosted routing from the classifier's exact source-static record."""
+    branch = os.environ.get("GITHUB_REF_NAME", "")
+    event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+    if event_name == "push" and branch == ARCH152_PM2D_B1_BRANCH:
+        fallback = {"route": "FULL", "checkpoint": None, "profile": None}
+        try:
+            report = json.loads(classification_report.read_text(encoding="utf-8"))
+            if (
+                type(report) is not dict
+                or report.get("schema") != SCHEMA
+                or report.get("kind") != "ci_change_classification"
+                or report.get("status") != "PASS"
+                or report.get("identity_stable") is not True
+            ):
+                return fallback
+            route = report.get("publication_route")
+            if type(route) is not dict or set(route) != {
+                "schema",
+                "checkpoint",
+                "profile",
+                "range",
+                "hosted_run",
+            }:
+                return fallback
+            if route.get("schema") != _PUBLICATION_ROUTE_SCHEMA:
+                return fallback
+            git_state = _git_state(repo_root)
+            for key in ("head", "tree", "branch", "porcelain"):
+                if (
+                    report.get("source_before", {}).get(key) != git_state[key]
+                    or report.get("source_after", {}).get(key) != git_state[key]
+                ):
+                    return fallback
+            recorded_range = range_from_record(repo_root, route.get("range"))
+            event = json.loads(
+                Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8")
+            )
+            event_range = hosted_push_range(
+                repo_root,
+                event=event,
+                event_name=event_name,
+                github_ref=os.environ.get("GITHUB_REF", ""),
+                github_ref_name=branch,
+                github_sha=os.environ.get("GITHUB_SHA", ""),
+                allowed_origins=SOURCE_ORIGIN_URLS,
+            )
+            if recorded_range != event_range:
+                return fallback
+            changed_paths = list(event_range.changed_paths)
+            if (
+                report.get("base") != event_range.base
+                or type(report.get("changed_paths")) is not list
+                or report.get("changed_paths") != changed_paths
+                or report.get("mode") != classify_changed_paths(changed_paths)
+            ):
+                return fallback
+            if route.get("hosted_run") != _hosted_publication_identity(event_range):
+                return fallback
+            checkpoint = resolve_ci_checkpoint(
+                _checkpoint_specs(),
+                branch,
+                event_name,
+                changed_paths=event_range.changed_paths,
+            )
+            profile = resolve_ci_certification_profile(checkpoint)
+            if (
+                checkpoint is None
+                or route.get("checkpoint") != checkpoint
+                or route.get("profile") != profile
+                or profile != "full"
+            ):
+                return fallback
+            return {"route": "ACTIVE", "checkpoint": checkpoint, "profile": profile}
+        except (
+            OSError,
+            UnicodeError,
+            KeyError,
+            TypeError,
+            ValueError,
+            RuntimeError,
+        ):
+            return fallback
+    changed_paths = _current_commit_changed_paths(repo_root)
+    checkpoint = resolve_ci_checkpoint(
+        _checkpoint_specs(), branch, event_name, changed_paths=changed_paths
+    )
+    return {
+        "route": "ACTIVE" if checkpoint is not None else "FULL",
+        "checkpoint": checkpoint,
+        "profile": resolve_ci_certification_profile(checkpoint),
+    }
+
+
 def verify_ci_changes(
     *,
     repo_root: Path,
@@ -26146,6 +26643,7 @@ def verify_ci_changes(
     if not docs_only and os.environ.get("GITHUB_OUTPUT"):
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
             output.write(f"mode={changes['mode'] if passed else 'FULL'}\n")
+            output.write(f"evidence={report_path}\n")
     print(f"MODE={changes['mode']} EVIDENCE={report_path}")
     print(f"OVERALL={'PASS' if passed else 'FAIL'}")
     return passed, report_path
@@ -27816,30 +28314,24 @@ def _arch134_readonly_diagnostic_batch_workflow_successor(workflow: str) -> bool
 _batch_workflow_is_reviewed = _arch134_readonly_diagnostic_batch_workflow_successor
 
 
-def _arch147_current_batch_workflow_is_reviewed(workflow: str) -> bool:
-    """Project the current route onto the frozen R3M predecessor predicate."""
-    from scripts.distributed_full import predecessor_workflow
-
-    if workflow.count("  certification-full:\n") != 1:
-        return False
-    try:
-        predecessor = predecessor_workflow(workflow)
-    except ValueError:
-        return False
-    # Normalize only the reviewed current selector before reconstructing its
-    # exact historical predecessor; current CI uses the shared NUL-safe reader.
+def _project_current_hosted_route_to_predecessor(workflow: str) -> str:
+    """Replace only the reviewed range-backed selector with its old projection."""
     current_selector = (
         "          import os\n"
         "          from pathlib import Path\n"
         "          from scripts import checkpoint_runner as runner\n"
         "\n"
-        "          changed_paths = runner._current_commit_changed_paths(Path.cwd())\n"
-        "          checkpoint = runner.resolve_ci_checkpoint(\n"
-        "              runner._checkpoint_specs(),\n"
-        '              os.environ.get("GITHUB_REF_NAME", ""),\n'
-        '              os.environ.get("GITHUB_EVENT_NAME", ""),\n'
-        "              changed_paths=changed_paths,\n"
+        "          decision = runner.resolve_hosted_source_gate_route(\n"
+        '              Path.cwd(), Path(os.environ["SOURCE_GATE_REPORT"])\n'
         "          )\n"
+        '          with open(os.environ["GITHUB_OUTPUT"], "a", '
+        'encoding="utf-8") as handle:\n'
+        "              handle.write(f\"route={decision['route']}\\n\")\n"
+        "              handle.write(f\"checkpoint={decision['checkpoint'] or ''}"
+        '\\n")\n'
+        '              handle.write(f"certification_profile='
+        "{decision['profile'] or ''}"
+        '\\n")\n'
     )
     predecessor_selector = (
         "          import os\n"
@@ -27856,10 +28348,40 @@ def _arch147_current_batch_workflow_is_reviewed(workflow: str) -> bool:
         '              os.environ.get("GITHUB_EVENT_NAME", ""),\n'
         "              changed_paths=changed_paths,\n"
         "          )\n"
+        '          route = "ACTIVE" if checkpoint is not None else "FULL"\n'
+        "          certification_profile = runner.resolve_ci_certification_profile("
+        "checkpoint)\n"
+        '          with open(os.environ["GITHUB_OUTPUT"], "a", '
+        'encoding="utf-8") as handle:\n'
+        '              handle.write(f"route={route}\\n")\n'
+        "              handle.write(f\"checkpoint={checkpoint or ''}\\n\")\n"
+        '              handle.write(f"certification_profile='
+        "{certification_profile or ''}"
+        '\\n")\n'
     )
-    if predecessor.count(current_selector) != 1:
+    current_route_env = (
+        "        env:\n"
+        "          SOURCE_GATE_REPORT: ${{ steps.changes.outputs.evidence }}\n"
+    )
+    if workflow.count(current_selector) != 1 or workflow.count(current_route_env) != 1:
+        raise ValueError("current hosted route projection is unavailable or ambiguous")
+    return workflow.replace(current_selector, predecessor_selector, 1).replace(
+        current_route_env, "", 1
+    )
+
+
+def _arch147_current_batch_workflow_is_reviewed(workflow: str) -> bool:
+    """Project the current route onto the frozen R3M predecessor predicate."""
+    from scripts.distributed_full import predecessor_workflow
+
+    if workflow.count("  certification-full:\n") != 1:
         return False
-    predecessor = predecessor.replace(current_selector, predecessor_selector, 1)
+    try:
+        predecessor = _project_current_hosted_route_to_predecessor(
+            predecessor_workflow(workflow)
+        )
+    except ValueError:
+        return False
     triggers = (
         "name: Checkpoint Source Gates\n\non:\n  push:\n    branches:\n"
         "      - develop\n"
@@ -28149,21 +28671,44 @@ def _arch134_r3n_prepublication_authority_check(repo_root: Path) -> tuple[str, .
     failures = list(_arch132_r3n_admission_authority_check(repo_root))
     if failures:
         return tuple(failures)
-    for result in _prepublication_authority_results(repo_root):
+    for result in _prepublication_authority_results(
+        repo_root,
+    ):
         failures.extend(
             result.context.value + ": " + failure for failure in result.failures
         )
     return tuple(failures)
 
 
-def _prepublication_authority_results(repo_root: Path) -> tuple[AuthorityResult, ...]:
+def _prepublication_authority_results(
+    repo_root: Path,
+    *,
+    feature_publication_range: PublicationRange | None = None,
+) -> tuple[AuthorityResult, ...]:
     session = SourceAuthorityEvaluationSession()
-    results = tuple(
-        evaluate_source_authority(
-            repo_root, publication_context=context, session=session
-        )
-        for context in PublicationContext
+    feature = evaluate_source_authority(
+        repo_root,
+        publication_context=PublicationContext.FEATURE,
+        session=session,
     )
+    prospective = evaluate_source_authority(
+        repo_root,
+        publication_context=PublicationContext.PROSPECTIVE_DEVELOP,
+        session=session,
+    )
+    if (
+        feature_publication_range is not None
+        and feature.publication_range != feature_publication_range
+    ):
+        feature = AuthorityResult(
+            feature.context,
+            feature.head,
+            feature.tree,
+            (),
+            (*feature.failures, "feature publication range changed during admission"),
+            feature.publication_range,
+        )
+    results = (feature, prospective)
     for result in results:
         print(
             f"{result.context.value}_AUTHORITY={'PASS' if result.passed else 'FAIL'} "
@@ -29169,8 +29714,8 @@ def _arch150_d1_intraday_data_custody_authority_check(
     row = f"              {ARCH150_D1_INTRADAY_DATA_CUSTODY_SOURCE_NAME} {chr(96)}\n"
     if (
         workflow.count(row) != 1
-        or "runner._current_commit_changed_paths(Path.cwd())" not in workflow
-        or "changed_paths=changed_paths" not in workflow
+        or "runner.resolve_hosted_source_gate_route(" not in workflow
+        or "SOURCE_GATE_REPORT: ${{ steps.changes.outputs.evidence }}" not in workflow
         or not _arch147_current_batch_workflow_is_reviewed(workflow)
     ):
         failures.append("Architecture 150 D1 active CI projection drift")
@@ -29619,7 +30164,7 @@ def _arch152_pm2d_b1_authority_check(repo_root: Path) -> tuple[str, ...]:
     row = f"              {ARCH152_PM2D_B1_NAME} {chr(96)}\n"
     if (
         workflow.count(row) != 1
-        or "runner._current_commit_changed_paths(Path.cwd())" not in workflow
+        or "runner.resolve_hosted_source_gate_route(" not in workflow
         or not _arch147_current_batch_workflow_is_reviewed(workflow)
         or not _arch147_batch_workflow_is_reviewed(workflow)
     ):
@@ -30474,6 +31019,8 @@ _PRE_DISTRIBUTED_FIND_REUSABLE = find_reusable_ci_certification
 def _distributed_find_reusable_ci_certification(specs, **kwargs):
     from scripts.distributed_full import find_reusable
 
+    if kwargs.get("lookup") is _github_ci_metadata:
+        kwargs["lookup"] = _github_ci_source_static_lookup
     return find_reusable(_PRE_DISTRIBUTED_FIND_REUSABLE, specs, **kwargs)
 
 

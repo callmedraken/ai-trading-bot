@@ -1,13 +1,14 @@
 # AI Trading Bot - Current Handoff
 
-## Current milestone — PM2D-B1-A-C3 authority performance candidate; acquisition remains held
+## Current milestone — PM2D-B1-A-C3-C1 route correction; acquisition remains held
 
 The candidate parent is accepted C2 HEAD
 82a6bb64973c2b48475365eabbf069bad3bed98c / tree
 2b1cffc7fc2c225354229943b4a8ac586cdbae60. C3 reuses exact-source authority
 work across one FEATURE/PROSPECTIVE_DEVELOP session and bounded AST/Git-object
 data. It leaves the production integrated-develop guard, authority sets,
-checkpoint routing, mapped FULL ownership, and acquisition limits unchanged.
+mapped FULL ownership, and acquisition limits unchanged. Expanded C3-C1 adds
+current-source publication-range routing for the existing shared B1 branch.
 
 Direct no-effect local timings on the C2 Git identity with C3 working-tree
 changes were 21.946s cold and 12.957s warm, with zero authority failures and
@@ -25,6 +26,37 @@ combined). Only 4.170s remains before remote-reference checks, SEC transport,
 parsing, and custody; the direct measurement omitted remote-reference checks.
 The combined post-intent workload misses the 10-second target by 15.830s. Real
 acquisition readiness remains NO-GO.
+
+C3-C1 local FEATURE selection now binds the live remote feature base to the
+exact clean candidate. Hosted B1 push selection uses the validated event
+`before..after` range bound to the event commit, checkout HEAD/tree and exact
+run identity. The existing source-static classification report carries that
+range, and post-publication develop/distributed reuse verifies its exact
+source-static artifact and recomputes the immutable object range. This is a
+production authority/workflow route correction; it does not change SEC
+authorization, attempt/intent behavior, transport, timers, or effect grants.
+
+The first C3 prepublication admission is preserved as FAILURE at
+`F:\AI\worktrees\arch152-pm2d-b1-a-c3-admission-retry-03e6270a9ae64645a0d15cd3adf0ab59\arch132-r3n-prepublication-admission\source-gate-20261129T032701.074561Z\report.json`;
+its FEATURE and PROSPECTIVE_DEVELOP authorities passed with stable source
+identity, but 14 selected tests failed on stale admission fakes and Git-state
+fixtures. C3-C1 updates those fixtures and explicitly tests that one session is
+shared within each context pair and discarded between invocations. The earlier
+fixture-only verification passed 708 tests; expanded routing verification now
+passes the three original coverage modules (648 passed), the focused hosted
+route/projection cases (6 passed), and the source-static artifact matrix (36
+passed), plus four corrupt-archive rejection cases. The additional
+source-authority, develop-reuse and SEC module run passed 214 tests; after the
+final lazy-import adjustment, SEC/native route and pin confirmations passed
+107 tests and SEC document acquisition passed 52 tests. These counts overlap.
+Ruff check, Ruff format check and diff check pass. The C3 performance
+implementation and its 25.830-second
+post-intent result are unchanged, so real acquisition remains NO-GO. C3-C1
+must descend directly from C3 HEAD
+`b4d5b6bb73f5cb369d99b535d16eabc1d57a8a97`; the corrective tip remains
+unpublished and unadmitted pending independent diff review. The existing B1 mapped FULL is
+GitHub-owned after publication. No develop integration or real SEC acquisition
+is authorized.
 
 Publication requires clean-candidate FEATURE and PROSPECTIVE_DEVELOP admission
 and the existing mapped B1 FULL gate; their exact identities are reported in

@@ -2,6 +2,8 @@
 
 from collections.abc import Callable
 from copy import deepcopy
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 FULL_JOB_NAMES = tuple(f"certification-full (broad-{index})" for index in range(1, 8))
@@ -235,13 +237,20 @@ def _find_reusable_topology(predecessor: Callable, specs: Any, **kwargs: Any) ->
                 raise ValueError("Irrelevant canonical route was not skipped")
             binding = skipped[0]
             from scripts.checkpoint_runner import (
+                ARCH152_PM2D_B1_BRANCH,
                 REVIEWED_SKIPPED_CERTIFICATION_JOB,
                 resolve_ci_certification_profile,
                 resolve_ci_checkpoint,
             )
 
             run = runs[binding["run_id"]]
-            checkpoint = resolve_ci_checkpoint(specs, run["head_branch"], "push")
+            if run.get("head_branch") == ARCH152_PM2D_B1_BRANCH:
+                route = run.get("_source_static_publication_route")
+                if type(route) is not dict:
+                    raise ValueError("Missing exact B1 source-static route proof")
+                checkpoint = route.get("checkpoint")
+            else:
+                checkpoint = resolve_ci_checkpoint(specs, run["head_branch"], "push")
             expected = f"certification-tests ({checkpoint} / full)"
             if resolve_ci_certification_profile(checkpoint) != "full" or binding[
                 "name"
@@ -322,17 +331,99 @@ def find_reusable(predecessor: Callable, specs: Any, **kwargs: Any) -> dict:
     original timestamps. No attempt-1 API evidence is modified or replaced.
     """
     from scripts.checkpoint_runner import (
+        ARCH152_PM1_NAME,
+        ARCH152_PM2D_B1_BRANCH,
+        ARCH152_PM2D_B1_NAME,
+        SOURCE_REPOSITORY,
+        _github_ci_metadata,
+        _github_ci_source_static_lookup,
         resolve_ci_certification_profile,
         resolve_ci_checkpoint,
+        verify_source_static_publication_route,
     )
 
     lookup = kwargs["lookup"]
     runs = {}
     details = {}
     job_views = {}
+    route_proofs = {}
+    route_choice: str | None = None
+    route_aware_specs = dict(specs)
+
+    def bind_route_checkpoint(checkpoint: str) -> None:
+        nonlocal route_choice
+        if route_choice is not None and route_choice != checkpoint:
+            raise ValueError("Ambiguous B1 source-static route checkpoints")
+        if checkpoint not in {ARCH152_PM1_NAME, ARCH152_PM2D_B1_NAME}:
+            raise ValueError("Unsupported B1 source-static checkpoint")
+        route_choice = checkpoint
+        other = (
+            ARCH152_PM1_NAME
+            if checkpoint == ARCH152_PM2D_B1_NAME
+            else ARCH152_PM2D_B1_NAME
+        )
+        route_aware_specs[other] = replace(
+            route_aware_specs[other],
+            remote_branch=f"route-proof-disabled/{other}",
+        )
 
     def project_run(run):
-        checkpoint = resolve_ci_checkpoint(specs, run.get("head_branch"), "push")
+        branch = run.get("head_branch")
+        route = None
+        if branch == ARCH152_PM2D_B1_BRANCH:
+            run_id = run.get("id")
+            head = run.get("head_sha")
+            repository = run.get("repository")
+            head_repository = run.get("head_repository")
+            repository_id = repository.get("id") if type(repository) is dict else None
+            if (
+                type(run_id) is not int
+                or type(head) is not str
+                or type(repository) is not dict
+                or repository.get("full_name") != SOURCE_REPOSITORY
+                or type(repository_id) is not int
+                or type(head_repository) is not dict
+                or head_repository.get("full_name") != SOURCE_REPOSITORY
+                or head_repository.get("id") != repository_id
+            ):
+                raise ValueError("Invalid B1 feature-run identity")
+            cache_key = (
+                run_id,
+                run.get("run_attempt"),
+                head,
+                branch,
+                repository_id,
+            )
+            route = route_proofs.get(cache_key)
+            if route is None:
+                route_lookup = (
+                    _github_ci_source_static_lookup
+                    if lookup is _github_ci_metadata
+                    else lookup
+                )
+                commit = lookup(f"repos/{SOURCE_REPOSITORY}/git/commits/{head}")
+                if (
+                    type(commit) is not dict
+                    or commit.get("sha") != head
+                    or type(commit.get("tree")) is not dict
+                    or type(commit["tree"].get("sha")) is not str
+                ):
+                    raise ValueError("B1 feature commit identity is unavailable")
+                route = verify_source_static_publication_route(
+                    route_lookup,
+                    repo_root=Path(__file__).resolve().parents[1],
+                    repository=SOURCE_REPOSITORY,
+                    repository_id=repository_id,
+                    run=run,
+                )
+                if route["range"]["tree"] != commit["tree"]["sha"]:
+                    raise ValueError("B1 source-static route tree mismatch")
+                route_proofs[cache_key] = route
+            run = {**run, "_source_static_publication_route": route}
+            checkpoint = route["checkpoint"]
+            bind_route_checkpoint(checkpoint)
+        else:
+            checkpoint = resolve_ci_checkpoint(specs, branch, "push")
         if (
             type(run.get("run_attempt")) is int
             and run["run_attempt"] == 2
@@ -386,7 +477,7 @@ def find_reusable(predecessor: Callable, specs: Any, **kwargs: Any) -> dict:
 
     try:
         result = _find_reusable_topology(
-            predecessor, specs, **{**kwargs, "lookup": current_attempt_view}
+            predecessor, route_aware_specs, **{**kwargs, "lookup": current_attempt_view}
         )
     except (KeyError, ValueError, TypeError, IndexError):
         return {"reuse": False, "reason": "provenance_not_proven"}
@@ -395,4 +486,16 @@ def find_reusable(predecessor: Callable, specs: Any, **kwargs: Any) -> dict:
         result["run_attempt"] = details[run_id]["run_attempt"]
         result["run"] = details[run_id]
         result["jobs"] = job_views[run_id]
+        if details[run_id].get("head_branch") == ARCH152_PM2D_B1_BRANCH:
+            key = (
+                run_id,
+                details[run_id].get("run_attempt"),
+                details[run_id].get("head_sha"),
+                details[run_id].get("head_branch"),
+                details[run_id].get("repository", {}).get("id"),
+            )
+            proof = route_proofs.get(key)
+            if type(proof) is not dict:
+                return {"reuse": False, "reason": "provenance_not_proven"}
+            result["publication_route"] = proof
     return result

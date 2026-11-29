@@ -11,7 +11,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from scripts.current_source_authority import PublicationRange
 
+from scripts import checkpoint_runner as runner
 from trading_bot.portfolio_manager import sec_document_acquisition as sec
 from trading_bot.portfolio_manager import sec_native_observation as native_sec
 from trading_bot.portfolio_manager.sec_native_observation import (
@@ -839,6 +841,14 @@ def test_source_admission_bytes_use_the_current_strict_source_owned_contract() -
         "identity_stable": True,
         "started_from": state,
         "finished_at": state,
+        "feature_publication_range": {
+            "base": "3" * 40,
+            "head": HEAD,
+            "tree": TREE,
+            "branch": "feature/robinhood-portfolio-manager-current",
+            "source": "LOCAL_LIVE_FEATURE",
+            "changed_paths": [runner.ARCH152_PM2D_B1_SOURCE_PATHS[0]],
+        },
         "commands": [
             {"name": name, "exit_code": 0}
             for name in (
@@ -861,6 +871,74 @@ def test_source_admission_bytes_use_the_current_strict_source_owned_contract() -
     assert admission.source_tree == plan.expected_source_tree
     assert admission.evidence_bytes == raw
     assert admission.evidence_sha256 == hashlib.sha256(raw).hexdigest()
+    assert admission.publication_range is not None
+    assert admission.publication_range.changed_paths == (
+        runner.ARCH152_PM2D_B1_SOURCE_PATHS[0],
+    )
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["missing", "head", "tree", "branch", "base", "paths", "duplicate", "source"],
+)
+def test_source_admission_rejects_substituted_or_stale_publication_range(mutation):
+    plan = _plan()
+    state = {
+        "head": plan.expected_source_head,
+        "tree": plan.expected_source_tree,
+        "branch": "feature/robinhood-portfolio-manager-current",
+        "porcelain": "",
+    }
+    route = {
+        "base": "3" * 40,
+        "head": plan.expected_source_head,
+        "tree": plan.expected_source_tree,
+        "branch": "feature/robinhood-portfolio-manager-current",
+        "source": "LOCAL_LIVE_FEATURE",
+        "changed_paths": [runner.ARCH152_PM2D_B1_SOURCE_PATHS[0]],
+    }
+    if mutation == "missing":
+        route = None
+    elif mutation == "head":
+        route["head"] = "4" * 40
+    elif mutation == "tree":
+        route["tree"] = "4" * 40
+    elif mutation == "branch":
+        route["branch"] = "feature/other"
+    elif mutation == "base":
+        route["base"] = plan.expected_source_head
+    elif mutation == "paths":
+        route["changed_paths"] = ["README.md"]
+    elif mutation == "duplicate":
+        route["changed_paths"].append(route["changed_paths"][0])
+    else:
+        route["source"] = {"invalid": True}
+    report = {
+        "schema": "ai-trading-bot-checkpoint-runner/v1",
+        "kind": "source_gate",
+        "checkpoint": "arch132-r3n-prepublication-admission",
+        "mode": "FULL",
+        "phase": "all",
+        "status": "PASS",
+        "authority_checked": True,
+        "authority_failures": [],
+        "identity_stable": True,
+        "started_from": state,
+        "finished_at": state,
+        "feature_publication_range": route,
+        "commands": [
+            {"name": name, "exit_code": 0}
+            for name in ("git_diff_check", "ruff_check", "ruff_format", "pytest")
+        ],
+        "production_effects": "NOT_RUN",
+        "provider_effects": "NOT_RUN",
+        "scheduler_mutation": "NOT_RUN",
+        "broker_live_effects": "NOT_RUN",
+    }
+    with pytest.raises(native_sec.SECObservationError):
+        validate_sec_source_admission_record_bytes(
+            json.dumps(report, separators=(",", ":")).encode(), plan
+        )
 
 
 def test_two_request_effect_authorization_bytes_are_exact_plan_bound() -> None:
@@ -915,6 +993,22 @@ def test_real_source_gate_can_require_exact_integrated_develop(
     monkeypatch.setattr(native_sec, "_EXPECTED_WORKTREE", expected_root)
 
     plan = _plan()
+    route = PublicationRange(
+        base="3" * 40,
+        head=HEAD,
+        tree=TREE,
+        branch="feature/robinhood-portfolio-manager-current",
+        source="LOCAL_LIVE_FEATURE",
+        changed_paths=(runner.ARCH152_PM2D_B1_SOURCE_PATHS[0],),
+    )
+    admission = SECSourceAdmission(
+        HEAD,
+        TREE,
+        "PASS",
+        "PASS",
+        "d" * 64,
+        publication_range=route,
+    )
     develop_head = HEAD if develop_head_matches else "3" * 40
     git_operations: list[str] = []
 
@@ -959,6 +1053,21 @@ def test_real_source_gate_can_require_exact_integrated_develop(
     def fake_evaluate(*_args: object, **kwargs: object) -> SimpleNamespace:
         evaluated_contexts.append(kwargs["publication_context"])
         evaluated_sessions.append(kwargs["session"])
+        if (
+            kwargs["publication_context"]
+            is current_source_authority.PublicationContext.FEATURE
+        ):
+            assert kwargs["changed_paths"] == route.changed_paths
+            assert kwargs["publication_range_record"] == route.to_record()
+            return SimpleNamespace(
+                passed=True,
+                head=HEAD,
+                tree=TREE,
+                publication_range=route,
+            )
+        else:
+            assert "changed_paths" not in kwargs
+            assert "publication_range_record" not in kwargs
         return SimpleNamespace(passed=True, head=HEAD, tree=TREE)
 
     monkeypatch.setattr(
@@ -969,11 +1078,11 @@ def test_real_source_gate_can_require_exact_integrated_develop(
 
     assert (
         native_sec.sec_source_is_currently_admitted(
-            plan, require_integrated_develop=True
+            plan, require_integrated_develop=True, admission=admission
         )
         is develop_head_matches
     )
-    assert git_operations == [
+    expected_git_operations = [
         "rev-parse",
         "show",
         "branch",
@@ -981,6 +1090,9 @@ def test_real_source_gate_can_require_exact_integrated_develop(
         "status",
         "ls-remote",
     ]
+    if develop_head_matches:
+        expected_git_operations.append("ls-remote")
+    assert git_operations == expected_git_operations
     expected_contexts = (
         [
             current_source_authority.PublicationContext.FEATURE,

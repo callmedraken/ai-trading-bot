@@ -9,7 +9,9 @@ from types import SimpleNamespace
 from uuid import UUID, uuid5
 
 import pytest
+from scripts.current_source_authority import PublicationRange
 
+from scripts import checkpoint_runner as runner
 from trading_bot.portfolio_manager import sec_native_observation as sec
 
 NOW = datetime(2026, 11, 27, 12, tzinfo=UTC)
@@ -242,7 +244,9 @@ def _run(
     authorization: sec.SECObservationAuthorization | None = None,
     monotonic_values: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0, 0.0),
 ) -> sec.SECObservationResult:
-    monkeypatch.setattr(sec, "_current_source_is_admitted", lambda _: True)
+    monkeypatch.setattr(
+        sec, "_current_source_is_admitted", lambda *_args, **_kwargs: True
+    )
     values = iter(monotonic_values)
     return sec._observe_sec_once_with_transport(
         plan,
@@ -253,6 +257,97 @@ def _run(
         now=lambda: NOW,
         monotonic=lambda: next(values),
     )
+
+
+def test_feature_range_admission_is_rechecked_with_same_record_around_intent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = _plan()
+    route = PublicationRange(
+        base="3" * 40,
+        head=HEAD,
+        tree=TREE,
+        branch=sec._EXPECTED_BRANCH,
+        source="LOCAL_LIVE_FEATURE",
+        changed_paths=("src/trading_bot/portfolio_manager/sec_native_observation.py",),
+    )
+    admission = sec.SECSourceAdmission(
+        HEAD,
+        TREE,
+        "PASS",
+        "PASS",
+        "d" * 64,
+        publication_range=route,
+    )
+    store = MemoryEvidenceStore()
+    transport = FakeTransport(plan, store)
+    checks: list[tuple[object, object]] = []
+
+    def source_check(candidate, *, admission=None, **_kwargs):
+        checks.append((candidate, admission))
+        return admission is not None
+
+    monkeypatch.setattr(sec, "_current_source_is_admitted", source_check)
+    result = sec._observe_sec_once_with_transport(
+        plan,
+        admission,
+        _authorization(plan),
+        transport,
+        store,
+        now=lambda: NOW,
+    )
+
+    assert len(checks) == 2
+    assert all(
+        candidate is plan and checked is admission for candidate, checked in checks
+    )
+    assert result.counters.provider_invocations == 1
+    assert result.counters.request_intents == 1
+
+
+def test_changed_feature_range_after_intent_stops_before_provider_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = _plan()
+    route = PublicationRange(
+        base="3" * 40,
+        head=HEAD,
+        tree=TREE,
+        branch=sec._EXPECTED_BRANCH,
+        source="LOCAL_LIVE_FEATURE",
+        changed_paths=("src/trading_bot/portfolio_manager/sec_native_observation.py",),
+    )
+    admission = sec.SECSourceAdmission(
+        HEAD,
+        TREE,
+        "PASS",
+        "PASS",
+        "d" * 64,
+        publication_range=route,
+    )
+    store = MemoryEvidenceStore()
+    transport = FakeTransport(plan, store)
+    checks = []
+
+    def source_check(candidate, *, admission=None, **_kwargs):
+        checks.append(admission)
+        return len(checks) == 1
+
+    monkeypatch.setattr(sec, "_current_source_is_admitted", source_check)
+    result = sec._observe_sec_once_with_transport(
+        plan,
+        admission,
+        _authorization(plan),
+        transport,
+        store,
+        now=lambda: NOW,
+    )
+
+    assert checks == [admission, admission]
+    assert result.outcome is sec.SECObservationOutcome.SOURCE_ADMISSION_FAILED
+    assert result.counters.request_intents == 1
+    assert result.counters.provider_invocations == 0
+    assert not transport.calls
 
 
 def test_plan_binds_only_one_exact_annual_usd_revenue_observation() -> None:
@@ -593,7 +688,9 @@ def test_authorization_expiry_during_source_admission_stops_before_reservation(
     store = MemoryEvidenceStore()
     transport = FakeTransport(plan, store)
     moments = iter((NOW, NOW + timedelta(minutes=11)))
-    monkeypatch.setattr(sec, "_current_source_is_admitted", lambda _: True)
+    monkeypatch.setattr(
+        sec, "_current_source_is_admitted", lambda *_args, **_kwargs: True
+    )
     result = sec._observe_sec_once_with_transport(
         plan,
         sec.SECSourceAdmission(HEAD, TREE, "PASS", "PASS", "d" * 64),
@@ -618,7 +715,9 @@ def test_authorization_evidence_change_after_intent_stops_before_provider_call(
     plan = _plan()
     store = MemoryEvidenceStore()
     transport = FakeTransport(plan, store)
-    monkeypatch.setattr(sec, "_current_source_is_admitted", lambda _: True)
+    monkeypatch.setattr(
+        sec, "_current_source_is_admitted", lambda *_args, **_kwargs: True
+    )
     rechecks = iter((True, False))
     authorization = replace(_authorization(plan), source_admission_sha256="d" * 64)
     result = sec._observe_sec_once_with_transport(
@@ -646,7 +745,9 @@ def test_current_source_admission_failure_precedes_attempt_reservation(
     plan = _plan()
     store = MemoryEvidenceStore()
     transport = FakeTransport(plan, store)
-    monkeypatch.setattr(sec, "_current_source_is_admitted", lambda _: False)
+    monkeypatch.setattr(
+        sec, "_current_source_is_admitted", lambda *_args, **_kwargs: False
+    )
     result = sec._observe_sec_once_with_transport(
         plan,
         sec.SECSourceAdmission(HEAD, TREE, "PASS", "PASS", "d" * 64),
@@ -823,7 +924,9 @@ def test_response_custody_digest_mismatch_is_rejected_and_counted(
     plan = _plan()
     store = WrongDigestStore()
     transport = FakeTransport(plan, store)
-    monkeypatch.setattr(sec, "_current_source_is_admitted", lambda _: True)
+    monkeypatch.setattr(
+        sec, "_current_source_is_admitted", lambda *_args, **_kwargs: True
+    )
     result = sec._observe_sec_once_with_transport(
         plan,
         sec.SECSourceAdmission(HEAD, TREE, "PASS", "PASS", "d" * 64),
@@ -865,7 +968,9 @@ def test_real_path_requires_receipt_timestamp_before_response_custody(
     plan = _plan()
     store = MemoryEvidenceStore()
     transport = MissingReceiptTransport(plan, store)
-    monkeypatch.setattr(sec, "_current_source_is_admitted", lambda _: True)
+    monkeypatch.setattr(
+        sec, "_current_source_is_admitted", lambda *_args, **_kwargs: True
+    )
     result = sec._observe_sec_once_with_transport(
         plan,
         sec.SECSourceAdmission(HEAD, TREE, "PASS", "PASS", "d" * 64),
@@ -908,7 +1013,9 @@ def test_real_path_rejects_receipt_outside_the_local_request_window(
     plan = _plan()
     store = MemoryEvidenceStore()
     transport = FutureReceiptTransport(plan, store)
-    monkeypatch.setattr(sec, "_current_source_is_admitted", lambda _: True)
+    monkeypatch.setattr(
+        sec, "_current_source_is_admitted", lambda *_args, **_kwargs: True
+    )
     result = sec._observe_sec_once_with_transport(
         plan,
         sec.SECSourceAdmission(HEAD, TREE, "PASS", "PASS", "d" * 64),
@@ -954,6 +1061,14 @@ def _admission_report(plan: sec.SECObservationPlan) -> dict[str, object]:
         "identity_stable": True,
         "started_from": state,
         "finished_at": state,
+        "feature_publication_range": {
+            "base": "3" * 40,
+            "head": plan.expected_source_head,
+            "tree": plan.expected_source_tree,
+            "branch": sec._EXPECTED_BRANCH,
+            "source": "LOCAL_LIVE_FEATURE",
+            "changed_paths": [runner.ARCH152_PM2D_B1_SOURCE_PATHS[0]],
+        },
         "commands": [
             {"name": name, "exit_code": 0}
             for name in ("git_diff_check", "ruff_check", "ruff_format", "pytest")

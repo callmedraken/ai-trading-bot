@@ -23,11 +23,14 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 from uuid import UUID, uuid5
 
 from trading_bot.domain._validation import normalize_utc
+
+if TYPE_CHECKING:
+    from scripts.current_source_authority import PublicationRange
 
 _GIT_ID = re.compile(r"^[0-9a-f]{40}$")
 _CIK = re.compile(r"^[0-9]{10}$")
@@ -378,6 +381,7 @@ class SECSourceAdmission:
     evidence_sha256: str
     evidence_path: str | None = None
     evidence_bytes: bytes | None = field(default=None, repr=False)
+    publication_range: PublicationRange | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if not _GIT_ID.fullmatch(self.source_head) or not _GIT_ID.fullmatch(
@@ -395,6 +399,21 @@ class SECSourceAdmission:
             or hashlib.sha256(self.evidence_bytes).hexdigest() != self.evidence_sha256
         ):
             raise ValueError("admission bytes must match their exact SHA-256")
+        if self.publication_range is not None:
+            from scripts.current_source_authority import PublicationRange
+
+            if (
+                type(self.publication_range) is not PublicationRange
+                or self.publication_range.head != self.source_head
+                or self.publication_range.tree != self.source_tree
+                or self.publication_range.branch != _EXPECTED_BRANCH
+                or self.publication_range.source
+                not in {"LOCAL_LIVE_FEATURE", "LOCAL_LIVE_DEVELOP_NEW_BRANCH"}
+                or not self.publication_range.changed_paths
+            ):
+                raise ValueError(
+                    "admission publication range must bind the exact feature source"
+                )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1038,6 +1057,56 @@ def validate_sec_source_admission_record_bytes(
             raise SECObservationError(
                 "admission report is not bound to the exact clean source"
             )
+    range_record = report.get("feature_publication_range")
+    if type(range_record) is not dict or set(range_record) != {
+        "base",
+        "head",
+        "tree",
+        "branch",
+        "source",
+        "changed_paths",
+    }:
+        raise SECObservationError("admission feature publication range is missing")
+    paths = range_record.get("changed_paths")
+    if (
+        not isinstance(range_record.get("base"), str)
+        or not _GIT_ID.fullmatch(range_record["base"])
+        or range_record["base"] == plan.expected_source_head
+        or range_record.get("head") != plan.expected_source_head
+        or range_record.get("tree") != plan.expected_source_tree
+        or range_record.get("branch") != _EXPECTED_BRANCH
+        or type(range_record.get("source")) is not str
+        or range_record.get("source")
+        not in {"LOCAL_LIVE_FEATURE", "LOCAL_LIVE_DEVELOP_NEW_BRANCH"}
+        or type(paths) is not list
+        or not paths
+        or any(type(path) is not str or not path for path in paths)
+        or len(paths) != len(set(paths))
+    ):
+        raise SECObservationError("admission feature publication range is malformed")
+    from scripts.current_source_authority import PublicationRange
+
+    from scripts import checkpoint_runner as runner
+
+    routed_checkpoint = runner.resolve_ci_checkpoint(
+        runner._checkpoint_specs(),
+        _EXPECTED_BRANCH,
+        "push",
+        changed_paths=paths,
+    )
+    if (
+        routed_checkpoint != runner.ARCH152_PM2D_B1_NAME
+        or runner.resolve_ci_certification_profile(routed_checkpoint) != "full"
+    ):
+        raise SECObservationError("admission range does not select B1 FULL authority")
+    publication_range = PublicationRange(
+        base=range_record["base"],
+        head=range_record["head"],
+        tree=range_record["tree"],
+        branch=range_record["branch"],
+        source=range_record["source"],
+        changed_paths=tuple(paths),
+    )
     commands = report.get("commands")
     if not isinstance(commands, list):
         raise SECObservationError("admission command evidence is missing")
@@ -1080,6 +1149,7 @@ def validate_sec_source_admission_record_bytes(
         evidence_sha256=digest,
         evidence_path=evidence_path,
         evidence_bytes=raw,
+        publication_range=publication_range,
     )
 
 
@@ -1325,7 +1395,7 @@ def _observe_sec_once_with_transport(
             "EXPLICIT_TRANSPORT_AND_CREATE_ONCE_EVIDENCE_STORE_REQUIRED",
             counters,
         )
-    if not _current_source_is_admitted(plan):
+    if not _current_source_is_admitted(plan, admission=admission):
         return _result(
             plan,
             SECObservationOutcome.SOURCE_ADMISSION_FAILED,
@@ -1453,7 +1523,7 @@ def _observe_sec_once_with_transport(
                 )
             # The durable intent is the persisted attempt-accounting increment
             # and is written before the transport call below.
-            if not _current_source_is_admitted(plan):
+            if not _current_source_is_admitted(plan, admission=admission):
                 return _finish_result(
                     plan,
                     evidence_store,
@@ -2032,22 +2102,36 @@ def is_valid_sec_production_boundary(
 
 
 def sec_source_is_currently_admitted(
-    plan: SECSourceIdentityPlan, *, require_integrated_develop: bool = False
+    plan: SECSourceIdentityPlan,
+    *,
+    require_integrated_develop: bool = False,
+    admission: SECSourceAdmission | None = None,
 ) -> bool:
     """Public exact-current-source check shared by bounded SEC successors."""
 
     return _current_source_is_admitted(
-        plan, require_integrated_develop=require_integrated_develop
+        plan,
+        require_integrated_develop=require_integrated_develop,
+        admission=admission,
     )
 
 
 def _current_source_is_admitted(
-    plan: SECSourceIdentityPlan, *, require_integrated_develop: bool = False
+    plan: SECSourceIdentityPlan,
+    *,
+    require_integrated_develop: bool = False,
+    admission: SECSourceAdmission | None = None,
 ) -> bool:
     """Recheck the exact clean feature source under both current contexts."""
 
     root = Path(__file__).resolve().parents[3]
     if root != _EXPECTED_WORKTREE:
+        return False
+    if (
+        type(admission) is not SECSourceAdmission
+        or admission.publication_range is None
+        or not plan.source_matches(admission.source_head, admission.source_tree)
+    ):
         return False
     try:
 
@@ -2107,6 +2191,7 @@ def _current_source_is_admitted(
             )
             if ancestor.returncode != 0:
                 return False
+        route_record = admission.publication_range.to_record()
         from scripts import current_source_authority
 
         if Path(current_source_authority.__file__).resolve().parents[1] != root:
@@ -2115,6 +2200,8 @@ def _current_source_is_admitted(
         feature = current_source_authority.evaluate_source_authority(
             root,
             publication_context=current_source_authority.PublicationContext.FEATURE,
+            changed_paths=admission.publication_range.changed_paths,
+            publication_range_record=route_record,
             session=session,
         )
         prospective = current_source_authority.evaluate_source_authority(
@@ -2122,9 +2209,20 @@ def _current_source_is_admitted(
             publication_context=current_source_authority.PublicationContext.PROSPECTIVE_DEVELOP,
             session=session,
         )
-        return all(
-            result.passed and result.head == head and result.tree == tree
-            for result in (feature, prospective)
+        final_remote = git(
+            "ls-remote",
+            "--refs",
+            "origin",
+            "refs/heads/feature/robinhood-portfolio-manager-current",
+            "refs/heads/develop",
+        )
+        return (
+            final_remote == remote
+            and feature.publication_range == admission.publication_range
+            and all(
+                result.passed and result.head == head and result.tree == tree
+                for result in (feature, prospective)
+            )
         )
     except (
         OSError,

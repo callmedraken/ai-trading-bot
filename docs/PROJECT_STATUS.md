@@ -1,14 +1,15 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM2D-B1-A-C3 authority performance candidate; acquisition remains held
+## Current milestone — PM2D-B1-A-C3-C1 route correction; acquisition remains held
 
 C3 starts from the accepted C2 feature source HEAD
 82a6bb64973c2b48475365eabbf069bad3bed98c / tree
 2b1cffc7fc2c225354229943b4a8ac586cdbae60. It shares the context-independent
 authority result across one FEATURE/PROSPECTIVE_DEVELOP pair, reuses exact-source
 AST and immutable Git-object work only within bounded/content-keyed caches, and
-does not alter the production integrated-develop guard, authority sets, routing,
-certification topology, or the SEC request/time limits.
+does not alter the production integrated-develop guard, authority sets,
+certification topology, or the SEC request/time limits. Expanded C3-C1 corrects
+the current shared-feature publication range used for B1 routing.
 
 The no-effect local candidate workload returned zero authority failures and
 unchanged Git HEAD/tree/branch/porcelain before and after (the worktree held
@@ -30,6 +31,39 @@ pre-timer pair took 22.025s, then the two warmed post-intent pairs took
 custody; the direct pair did not include remote-reference checks. The combined
 post-intent workload misses the 10-second target by 15.830s. Do not claim real
 acquisition readiness or begin a real observation on this result.
+
+C3-C1 local FEATURE routing now verifies the exact live remote feature base to
+candidate range. Hosted B1 push routing verifies the event's `before..after`
+range against event commit, checkout HEAD/tree, origin and run identity. The
+existing source-static classification report records that range; later develop
+and distributed FULL reuse require the matching source-static artifact and
+recompute the range from immutable Git objects. This changes current authority
+and workflow routing. It does not change SEC authorization, attempt/intent
+boundaries, effect grants, transport, or timer placement.
+
+### C3-C1 — admission compatibility correction (unpublished)
+
+C3-C1 updates admission-test fixtures to match the invocation-scoped
+`SourceAuthorityEvaluationSession` contract and the evaluator's pre/post
+source-identity reads, and adds the bounded production publication-range route
+correction described above. It does not change the protected-effect contract
+or SEC acquisition semantics.
+The preserved first C3 admission remains a failure: FEATURE and
+PROSPECTIVE_DEVELOP passed with stable identity, while 14 selected tests failed
+because test fakes and source-drift snapshots had not been updated. The earlier
+fixture-only verification passed 708 tests. After the route expansion, the
+three original coverage modules pass (648 passed); focused hosted route and
+workflow projection cases pass (6 passed), as does the source-static artifact
+matrix passed 36 tests, with four additional corrupt-archive rejection cases.
+The additional source-authority, develop-reuse and SEC run passed 214 tests;
+post-lazy-import route/pin confirmation passed 107, and SEC document
+acquisition passed 52. These test counts overlap. Ruff check, Ruff format check,
+and diff check pass. The C3 optimization miss remains 25.830s post-intent, so
+real acquisition is NO-GO. The C3-C1 candidate must use direct parent C3
+HEAD `b4d5b6bb73f5cb369d99b535d16eabc1d57a8a97` / tree
+`3e8591ca85f31cd8a0628a1360397c5e3a7e9411`. Fresh canonical admission and the
+existing mapped B1 FULL remain pending independent diff review and subsequent
+admission; no develop integration or provider request is authorized.
 
 No SEC, Apple index/XML, Sharadar, account, broker, scheduler, AI, attempt-
 reservation, or sealed Arch149 access occurred. PM1 remains disarmed and PM2A

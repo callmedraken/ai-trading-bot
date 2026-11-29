@@ -1590,7 +1590,7 @@ def _acquire_sec_documents(
             _Counters(),
         )
     if mode == "REAL" and not sec_source_is_currently_admitted(
-        plan, require_integrated_develop=True
+        plan, require_integrated_develop=True, admission=admission
     ):
         return _result(
             plan,
@@ -1710,7 +1710,7 @@ def _acquire_sec_documents(
             )
         counters.request_intents += 1
         live_source_ok = mode != "REAL" or sec_source_is_currently_admitted(
-            plan, require_integrated_develop=True
+            plan, require_integrated_develop=True, admission=admission
         )
         if not live_source_ok or not _authorization_is_current(
             plan,

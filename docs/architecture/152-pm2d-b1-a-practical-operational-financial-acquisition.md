@@ -26,6 +26,23 @@ any path in the existing B1 source or test path tuples changes. This exercises
 the acquisition and evidence regressions before publication without adding a
 second route or running local FULL.
 
+### C3-C1 current publication-range routing correction
+
+For this shared feature branch, local FEATURE admission selects the checkpoint
+from the exact live `origin/feature/robinhood-portfolio-manager-current` base
+through the clean candidate HEAD. Hosted push routing derives the same
+rename-free range from the event's exact `before..after` commits and binds it to
+the checked-out HEAD/tree and push identity. The existing source-static
+classification report records that range; later develop or distributed FULL
+reuse must verify the exact report from the matching source-static artifact and
+recompute the immutable Git-object range before selecting B1. Missing or
+mismatched evidence falls back or fails reuse closed. This corrects
+latest-commit-only publication routing while retaining B1's mapped seven-lane
+FULL route and the current authority/effect checks. It does not change SEC
+request authorization, attempt/intent boundaries, request limits, or timing.
+The measured 25.830-second post-intent authority workload still misses its
+target, so real acquisition remains NO-GO and no provider request is authorized.
+
 ## 2. Acquisition route
 
 The primary route is the SEC filing accession index plus its listed SEC-generated

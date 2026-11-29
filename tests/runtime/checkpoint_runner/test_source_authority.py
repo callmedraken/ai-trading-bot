@@ -639,12 +639,21 @@ def test_feature_authority_reads_each_b1_owned_path_at_shared_pm_source_owner(
     )
     changed_paths = (changed_path,)
     path_reads = []
+    route = current.PublicationRange(
+        base="c" * 40,
+        head="a" * 40,
+        tree="b" * 40,
+        branch=runner.ARCH152_PM2D_B1_BRANCH,
+        source="LOCAL_LIVE_FEATURE",
+        changed_paths=changed_paths,
+    )
 
-    def read_paths(repo):
+    def read_range(repo, **_kwargs):
         path_reads.append(repo)
-        return changed_paths
+        return route
 
-    monkeypatch.setattr(runner, "_current_commit_changed_paths", read_paths)
+    monkeypatch.setattr(current, "local_feature_range", read_range)
+    monkeypatch.setattr(current, "range_from_record", lambda _repo, _record: route)
 
     selected = current.evaluate_source_authority(
         ROOT, publication_context=current.PublicationContext.FEATURE
@@ -660,11 +669,13 @@ def test_feature_authority_reads_each_b1_owned_path_at_shared_pm_source_owner(
 
     assert selected.passed
     assert selected.checkpoints == (runner.ARCH152_PM2D_B1_NAME,)
-    assert fallback.passed
-    assert fallback.checkpoints == (runner.ARCH152_PM1_NAME,)
+    assert not fallback.passed
+    assert fallback.checkpoints == ()
+    assert any("path diff unavailable" in failure for failure in fallback.failures)
     assert prospective.passed
     assert prospective.checkpoints == tuple(selected_specs)
-    assert path_reads == [ROOT]
+    assert path_reads == [ROOT, ROOT, ROOT, ROOT]
+    assert selected.publication_range == route
 
 
 def test_feature_authority_fails_closed_when_shared_pm_diff_is_unavailable(monkeypatch):
@@ -687,10 +698,10 @@ def test_feature_authority_fails_closed_when_shared_pm_diff_is_unavailable(monke
     }
     monkeypatch.setattr(runner, "_checkpoint_specs", lambda: selected_specs)
 
-    def unavailable(_repo):
+    def unavailable(_repo, **_kwargs):
         raise RuntimeError("path diff unavailable")
 
-    monkeypatch.setattr(runner, "_current_commit_changed_paths", unavailable)
+    monkeypatch.setattr(current, "local_feature_range", unavailable)
     result = current.evaluate_source_authority(
         ROOT, publication_context=current.PublicationContext.FEATURE
     )
@@ -699,6 +710,56 @@ def test_feature_authority_fails_closed_when_shared_pm_diff_is_unavailable(monke
     assert result.checkpoints == ()
     assert (
         "shared Portfolio Manager checkpoint path diff unavailable" in result.failures
+    )
+
+
+def test_recorded_feature_range_is_revalidated_after_callbacks(monkeypatch):
+    state = {
+        "head": "a" * 40,
+        "tree": "b" * 40,
+        "branch": runner.ARCH152_PM2D_B1_BRANCH,
+        "porcelain": "",
+    }
+    monkeypatch.setattr(runner, "_git_state", lambda _: state.copy())
+    monkeypatch.setattr(current, "current_authority_check", lambda _: ())
+    registered = runner._checkpoint_specs()
+
+    def inert(_repo):
+        return ()
+
+    specs = {
+        name: replace(registered[name], authority_check=inert)
+        for name in (runner.ARCH152_PM1_NAME, runner.ARCH152_PM2D_B1_NAME)
+    }
+    monkeypatch.setattr(runner, "_checkpoint_specs", lambda: specs)
+    route = current.PublicationRange(
+        base="c" * 40,
+        head=state["head"],
+        tree=state["tree"],
+        branch=runner.ARCH152_PM2D_B1_BRANCH,
+        source="LOCAL_LIVE_FEATURE",
+        changed_paths=(runner.ARCH152_PM2D_B1_SOURCE_PATHS[0],),
+    )
+    changed_route = replace(route, changed_paths=("README.md",))
+    record = route.to_record()
+    reads = []
+
+    def verify_record(_repo, value):
+        reads.append(value)
+        return route if len(reads) == 1 else changed_route
+
+    monkeypatch.setattr(current, "range_from_record", verify_record)
+    result = current.evaluate_source_authority(
+        ROOT,
+        publication_context=current.PublicationContext.FEATURE,
+        changed_paths=route.changed_paths,
+        publication_range_record=record,
+    )
+
+    assert len(reads) == 2 and all(value is record for value in reads)
+    assert not result.passed
+    assert any(
+        "range changed during authority evaluation" in item for item in result.failures
     )
 
 
@@ -712,7 +773,6 @@ def test_prepublication_authority_results_preserves_generic_evaluator_boundary(
         pytest.fail("shared-branch route selection belongs in the source evaluator")
 
     monkeypatch.setattr(runner, "_git_state", forbidden)
-    monkeypatch.setattr(runner, "_current_commit_changed_paths", forbidden)
 
     def evaluate(_root, *, publication_context, session):
         seen.append(publication_context)

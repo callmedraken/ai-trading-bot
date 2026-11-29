@@ -17,6 +17,7 @@ def _historical_workflow_view(workflow: str) -> str:
     from scripts.distributed_full import predecessor_workflow
 
     workflow = predecessor_workflow(workflow)
+    workflow = runner._project_current_hosted_route_to_predecessor(workflow)
     historical_names = set(runner.ACTIVE_CI_CHECKPOINTS)
     current_successors = tuple(
         name

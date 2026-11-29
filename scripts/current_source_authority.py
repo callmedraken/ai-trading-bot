@@ -1,19 +1,371 @@
-"""One deterministic static-authority evaluator for publication and CI.
+"""Current source authority and source-bound publication range validation.
 
-Only repository source and immutable Git objects are read here. Reporting,
-focused tests, remote identity admission and canonical certification are callers.
+Authority evaluation reads repository source and immutable Git objects. The
+publication-range helpers additionally verify live remote identity and exact
+hosted push metadata; reporting and canonical certification remain callers.
 """
 
 from __future__ import annotations
 
 import ast
 import re
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+import subprocess
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 
 from scripts import source_authority as ownership
+
+_GIT_ID = re.compile(r"[0-9a-f]{40}\Z")
+
+
+class PublicationRangeError(ValueError):
+    """A publication range could not be bound to its exact source identity."""
+
+
+@dataclass(frozen=True, slots=True)
+class PublicationRange:
+    """Immutable path range bound to one clean checked-out source tree."""
+
+    base: str
+    head: str
+    tree: str
+    branch: str
+    source: str
+    changed_paths: tuple[str, ...]
+
+    def to_record(self) -> dict[str, Any]:
+        record = asdict(self)
+        record["changed_paths"] = list(self.changed_paths)
+        return record
+
+
+def _run(repo_root: Path, *args: str, check: bool = True) -> str:
+    try:
+        completed = subprocess.run(
+            ("git", *args),
+            cwd=repo_root,
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise PublicationRangeError("Git range evidence unavailable") from None
+    if check and completed.returncode:
+        raise PublicationRangeError("Git range evidence unavailable")
+    try:
+        return completed.stdout.decode("utf-8", errors="strict").strip()
+    except UnicodeError:
+        raise PublicationRangeError("Git range evidence is not UTF-8") from None
+
+
+def _valid_commit(value: object, *, allow_zero: bool = False) -> bool:
+    return (
+        type(value) is str
+        and _GIT_ID.fullmatch(value) is not None
+        and (allow_zero or value != "0" * 40)
+    )
+
+
+def _range(
+    repo_root: Path,
+    *,
+    base: str,
+    expected_head: str,
+    branch: str,
+    source: str,
+) -> PublicationRange:
+    if (
+        not _valid_commit(base)
+        or not _valid_commit(expected_head)
+        or base == expected_head
+    ):
+        raise PublicationRangeError("publication range identity is invalid or empty")
+    head = _run(repo_root, "rev-parse", "--verify", "HEAD").lower()
+    tree = _run(repo_root, "rev-parse", "--verify", "HEAD^{tree}").lower()
+    porcelain = _run(repo_root, "status", "--porcelain=v1", "--untracked-files=all")
+    if head != expected_head or porcelain:
+        raise PublicationRangeError("publication range source is not exact and clean")
+    if _run(repo_root, "cat-file", "-t", base) != "commit":
+        raise PublicationRangeError("publication range base is not a commit")
+    _run(repo_root, "merge-base", "--is-ancestor", base, head)
+    try:
+        completed = subprocess.run(
+            ("git", "diff", "--name-only", "-z", "--no-renames", base, head, "--"),
+            cwd=repo_root,
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise PublicationRangeError("publication range paths unavailable") from None
+    if completed.returncode:
+        raise PublicationRangeError("publication range paths unavailable")
+    try:
+        raw = completed.stdout.decode("utf-8", errors="strict")
+    except UnicodeError:
+        raise PublicationRangeError("publication range paths are not UTF-8") from None
+    if not raw or not raw.endswith("\x00"):
+        raise PublicationRangeError("publication range paths are empty or malformed")
+    paths = tuple(raw[:-1].split("\x00"))
+    if any(not path for path in paths) or len(paths) != len(set(paths)):
+        raise PublicationRangeError("publication range paths are malformed")
+    if (
+        _run(repo_root, "rev-parse", "--verify", "HEAD").lower() != head
+        or _run(repo_root, "rev-parse", "--verify", "HEAD^{tree}").lower() != tree
+        or _run(repo_root, "status", "--porcelain=v1", "--untracked-files=all")
+    ):
+        raise PublicationRangeError("publication range source changed during check")
+    return PublicationRange(
+        base=base,
+        head=head,
+        tree=tree,
+        branch=branch,
+        source=source,
+        changed_paths=paths,
+    )
+
+
+def local_feature_range(
+    repo_root: Path,
+    *,
+    expected_branch: str,
+    allowed_origins: frozenset[str] | set[str] | tuple[str, ...],
+    develop_ref: str = "refs/heads/develop",
+) -> PublicationRange:
+    """Bind local FEATURE routing to the live remote feature tip and candidate."""
+    branch = _run(repo_root, "branch", "--show-current")
+    origin = _run(repo_root, "remote", "get-url", "origin")
+    if branch != expected_branch or origin not in allowed_origins:
+        raise PublicationRangeError("local feature branch or origin identity drift")
+    ref = f"refs/heads/{branch}"
+    raw = _run(repo_root, "ls-remote", "--refs", "origin", ref)
+    lines = raw.splitlines()
+    base_ref = ref
+    source = "LOCAL_LIVE_FEATURE"
+    if len(lines) == 1:
+        fields = lines[0].split("\t")
+        if len(fields) != 2 or fields[1] != ref or not _valid_commit(fields[0]):
+            raise PublicationRangeError("live feature reference is malformed")
+        base = fields[0]
+    elif not lines:
+        # Preserve the reviewed new-branch rule only for an exact direct child
+        # of the live develop tip. The hosted event validator proves creation.
+        raw_develop = _run(repo_root, "ls-remote", "--refs", "origin", develop_ref)
+        develop_lines = raw_develop.splitlines()
+        if len(develop_lines) != 1:
+            raise PublicationRangeError("live feature base is unavailable")
+        fields = develop_lines[0].split("\t")
+        if len(fields) != 2 or fields[1] != develop_ref or not _valid_commit(fields[0]):
+            raise PublicationRangeError("live develop reference is malformed")
+        base = fields[0]
+        base_ref = develop_ref
+        source = "LOCAL_LIVE_DEVELOP_NEW_BRANCH"
+        head = _run(repo_root, "rev-parse", "--verify", "HEAD").lower()
+        parents = _run(repo_root, "rev-list", "--parents", "-n", "1", head).split()
+        if parents != [head, base]:
+            raise PublicationRangeError("new feature is not one exact develop child")
+    else:
+        raise PublicationRangeError("live feature reference is ambiguous")
+    result = _range(
+        repo_root,
+        base=base,
+        expected_head=_run(repo_root, "rev-parse", "--verify", "HEAD").lower(),
+        branch=branch,
+        source=source,
+    )
+    repeated = _run(repo_root, "ls-remote", "--refs", "origin", base_ref).splitlines()
+    if (
+        repeated != [f"{base}\t{base_ref}"]
+        or _run(repo_root, "branch", "--show-current") != branch
+        or _run(repo_root, "remote", "get-url", "origin") != origin
+    ):
+        raise PublicationRangeError("live feature reference changed during check")
+    return result
+
+
+def hosted_push_range(
+    repo_root: Path,
+    *,
+    event: object,
+    event_name: str,
+    github_ref: str,
+    github_ref_name: str,
+    github_sha: str,
+    allowed_origins: frozenset[str] | set[str] | tuple[str, ...],
+) -> PublicationRange:
+    """Bind a hosted push route to its exact GitHub before/after event."""
+    if type(event) is not dict or event_name != "push":
+        raise PublicationRangeError("exact push event is required")
+    before = event.get("before")
+    after = event.get("after")
+    ref = event.get("ref")
+    head_commit = event.get("head_commit")
+    origin = _run(repo_root, "remote", "get-url", "origin")
+    tree = _run(repo_root, "rev-parse", "--verify", "HEAD^{tree}").lower()
+    if (
+        not _valid_commit(before, allow_zero=True)
+        or not _valid_commit(after)
+        or event.get("forced") is not False
+        or event.get("deleted") is not False
+        or not isinstance(ref, str)
+        or not ref.startswith("refs/heads/")
+        or ref != github_ref
+        or ref.removeprefix("refs/heads/") != github_ref_name
+        or after != github_sha
+        or origin not in allowed_origins
+        or type(head_commit) is not dict
+        or head_commit.get("id") != after
+        or head_commit.get("tree_id") != tree
+    ):
+        raise PublicationRangeError("push event identity is invalid or mismatched")
+    new_branch = before == "0" * 40
+    if new_branch:
+        if event.get("created") is not True:
+            raise PublicationRangeError("new-branch push identity is invalid")
+        develop_ref = "refs/heads/develop"
+        raw_develop = _run(repo_root, "ls-remote", "--refs", "origin", develop_ref)
+        lines = raw_develop.splitlines()
+        if len(lines) != 1:
+            raise PublicationRangeError("new-branch develop base is unavailable")
+        fields = lines[0].split("\t")
+        if len(fields) != 2 or fields[1] != develop_ref or not _valid_commit(fields[0]):
+            raise PublicationRangeError("new-branch develop base is malformed")
+        before = fields[0]
+        parents = _run(repo_root, "rev-list", "--parents", "-n", "1", after).split()
+        if parents != [after, before]:
+            raise PublicationRangeError("new branch is not an exact develop child")
+    elif event.get("created") is not False:
+        raise PublicationRangeError("ordinary push creation flag is invalid")
+    result = _range(
+        repo_root,
+        base=before,
+        expected_head=after,
+        branch=github_ref_name,
+        source="GITHUB_PUSH",
+    )
+    if _run(repo_root, "remote", "get-url", "origin") != origin:
+        raise PublicationRangeError("hosted origin changed during range check")
+    if new_branch:
+        develop_ref = "refs/heads/develop"
+        current_develop = _run(
+            repo_root, "ls-remote", "--refs", "origin", develop_ref
+        ).splitlines()
+        if current_develop != [f"{before}\t{develop_ref}"]:
+            raise PublicationRangeError("new-branch develop base changed during check")
+    return result
+
+
+def range_from_record(repo_root: Path, value: object) -> PublicationRange:
+    """Recompute and verify a previously recorded immutable range."""
+    if type(value) is not dict:
+        raise PublicationRangeError("publication range record is missing")
+    base = value.get("base")
+    head = value.get("head")
+    tree = value.get("tree")
+    branch = value.get("branch")
+    source = value.get("source")
+    paths = value.get("changed_paths")
+    if (
+        not _valid_commit(base)
+        or not _valid_commit(head)
+        or not _valid_commit(tree)
+        or type(branch) is not str
+        or not branch
+        or type(source) is not str
+        or source
+        not in {
+            "LOCAL_LIVE_FEATURE",
+            "LOCAL_LIVE_DEVELOP_NEW_BRANCH",
+            "GITHUB_PUSH",
+        }
+        or type(paths) is not list
+        or not paths
+        or any(type(path) is not str for path in paths)
+    ):
+        raise PublicationRangeError("publication range record is malformed")
+    verified = _range(
+        repo_root,
+        base=base,
+        expected_head=head,
+        branch=branch,
+        source=source,
+    )
+    if verified.tree != tree or list(verified.changed_paths) != paths:
+        raise PublicationRangeError("publication range record does not match Git")
+    return verified
+
+
+def range_from_git_objects(repo_root: Path, value: object) -> PublicationRange:
+    """Verify a recorded publication range after HEAD has advanced elsewhere."""
+    if type(value) is not dict:
+        raise PublicationRangeError("publication range record is missing")
+    base = value.get("base")
+    head = value.get("head")
+    tree = value.get("tree")
+    branch = value.get("branch")
+    source = value.get("source")
+    paths = value.get("changed_paths")
+    if (
+        not _valid_commit(base)
+        or not _valid_commit(head)
+        or not _valid_commit(tree)
+        or base == head
+        or type(branch) is not str
+        or not branch
+        or type(source) is not str
+        or source
+        not in {
+            "LOCAL_LIVE_FEATURE",
+            "LOCAL_LIVE_DEVELOP_NEW_BRANCH",
+            "GITHUB_PUSH",
+        }
+        or type(paths) is not list
+        or not paths
+        or any(type(path) is not str or not path for path in paths)
+        or len(paths) != len(set(paths))
+    ):
+        raise PublicationRangeError("publication range record is malformed")
+    if (
+        _run(repo_root, "cat-file", "-t", base) != "commit"
+        or _run(repo_root, "cat-file", "-t", head) != "commit"
+    ):
+        raise PublicationRangeError("publication range commit is unavailable")
+    actual_tree = _run(repo_root, "rev-parse", "--verify", f"{head}^{{tree}}").lower()
+    if actual_tree != tree:
+        raise PublicationRangeError("publication range tree does not match Git")
+    _run(repo_root, "merge-base", "--is-ancestor", base, head)
+    try:
+        completed = subprocess.run(
+            ("git", "diff", "--name-only", "-z", "--no-renames", base, head, "--"),
+            cwd=repo_root,
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise PublicationRangeError("publication range paths unavailable") from None
+    if completed.returncode:
+        raise PublicationRangeError("publication range paths unavailable")
+    try:
+        raw = completed.stdout.decode("utf-8", errors="strict")
+    except UnicodeError:
+        raise PublicationRangeError("publication range paths are not UTF-8") from None
+    if not raw or not raw.endswith("\x00"):
+        raise PublicationRangeError("publication range paths are empty or malformed")
+    actual_paths = raw[:-1].split("\x00")
+    if actual_paths != paths:
+        raise PublicationRangeError("publication range paths do not match Git")
+    return PublicationRange(
+        base=base,
+        head=head,
+        tree=tree,
+        branch=branch,
+        source=source,
+        changed_paths=tuple(paths),
+    )
 
 
 class PublicationContext(StrEnum):
@@ -28,6 +380,7 @@ class AuthorityResult:
     tree: str
     checkpoints: tuple[str, ...]
     failures: tuple[str, ...]
+    publication_range: object | None = None
 
     @property
     def passed(self) -> bool:
@@ -390,6 +743,8 @@ def _runtime_authority_identity(repo_root: Path) -> tuple[object, ...]:
         id(ownership.parse_authority_source),
         id(ownership.historical_blob),
         id(runner._checkpoint_specs),
+        id(local_feature_range),
+        id(range_from_record),
         id(runner.preflight_checkpoint),
         id(runner._arch147_p6_authority_check),
         id(runner._arch147_p5b_authority_check),
@@ -412,6 +767,7 @@ def _evaluate_source_authority(
     publication_context: PublicationContext,
     checkpoints: Sequence | None = None,
     changed_paths: Sequence[str] | None = None,
+    publication_range_record: Mapping[str, object] | None = None,
     session: SourceAuthorityEvaluationSession | None = None,
 ) -> AuthorityResult:
     """Apply FEATURE or PROSPECTIVE_DEVELOP to the same static implementation.
@@ -486,17 +842,37 @@ def _evaluate_source_authority(
         if session is not None:
             session._current_failures = tuple(shared_failures)
     specs = runner._checkpoint_specs()
+    route_evidence = None
+    route_record_supplied = publication_range_record is not None
     if checkpoints is None:
         if context is PublicationContext.FEATURE:
             route_paths = changed_paths
             route_unavailable = False
-            if (
-                route_paths is None
-                and before["branch"] == runner.ARCH152_PM2D_B1_BRANCH
-            ):
+            if before["branch"] == runner.ARCH152_PM2D_B1_BRANCH:
                 try:
-                    route_paths = runner._current_commit_changed_paths(candidate_source)
-                except (OSError, RuntimeError):
+                    route_evidence = (
+                        range_from_record(candidate_source, publication_range_record)
+                        if publication_range_record is not None
+                        else local_feature_range(
+                            candidate_source,
+                            expected_branch=runner.ARCH152_PM2D_B1_BRANCH,
+                            allowed_origins=runner.SOURCE_ORIGIN_URLS,
+                        )
+                    )
+                    if (
+                        route_evidence.head != before["head"]
+                        or route_evidence.tree != before["tree"]
+                        or route_evidence.branch != runner.ARCH152_PM2D_B1_BRANCH
+                        or (
+                            changed_paths is not None
+                            and tuple(changed_paths) != route_evidence.changed_paths
+                        )
+                    ):
+                        raise PublicationRangeError(
+                            "publication range source or path identity drift"
+                        )
+                    route_paths = route_evidence.changed_paths
+                except (OSError, RuntimeError, ValueError):
                     failures.append(
                         "shared Portfolio Manager checkpoint path diff unavailable"
                     )
@@ -561,8 +937,34 @@ def _evaluate_source_authority(
     ):
         failures.append("authority evaluation changed candidate authority inputs")
         session.invalidate("authority evaluation changed candidate authority inputs")
+    if route_evidence is not None:
+        try:
+            route_after = (
+                range_from_record(candidate_source, publication_range_record)
+                if route_record_supplied
+                else local_feature_range(
+                    candidate_source,
+                    expected_branch=runner.ARCH152_PM2D_B1_BRANCH,
+                    allowed_origins=runner.SOURCE_ORIGIN_URLS,
+                )
+            )
+        except (OSError, RuntimeError, ValueError):
+            route_after = None
+        if route_after != route_evidence:
+            failures.append(
+                "feature publication range changed during authority evaluation"
+            )
+            if session is not None:
+                session.invalidate(
+                    "feature publication range changed during authority evaluation"
+                )
     return AuthorityResult(
-        context, str(before["head"]), str(before["tree"]), names, tuple(failures)
+        context,
+        str(before["head"]),
+        str(before["tree"]),
+        names,
+        tuple(failures),
+        route_evidence,
     )
 
 
@@ -572,6 +974,7 @@ def evaluate_source_authority(
     publication_context: PublicationContext,
     checkpoints: Sequence | None = None,
     changed_paths: Sequence[str] | None = None,
+    publication_range_record: Mapping[str, object] | None = None,
     session: SourceAuthorityEvaluationSession | None = None,
 ) -> AuthorityResult:
     """Run one source check with invocation-scoped exact-input reuse."""
@@ -583,5 +986,6 @@ def evaluate_source_authority(
                 publication_context=publication_context,
                 checkpoints=checkpoints,
                 changed_paths=changed_paths,
+                publication_range_record=publication_range_record,
                 session=session,
             )

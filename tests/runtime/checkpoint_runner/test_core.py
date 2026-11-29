@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import io
 import json
 import subprocess
 import sys
+import zipfile
 from dataclasses import replace
 from pathlib import Path
 
@@ -1820,12 +1822,14 @@ def test_batch_source_drift_fails(tmp_path, monkeypatch, drift):
     monkeypatch.setattr(
         current_source_authority, "current_authority_check", lambda _: ()
     )
+    drifted_state = {**_clean_source(), **drift}
     states = iter(
         [
-            _clean_source(),
-            _clean_source(),
-            _clean_source(),
-            {**_clean_source(), **drift},
+            _clean_source(),  # verify_batch before the shared source gate
+            _clean_source(),  # evaluator entry
+            _clean_source(),  # after the common authority check
+            drifted_state,  # evaluator exit detects the source change
+            drifted_state,  # verify_batch confirms the changed final identity
         ]
     )
     monkeypatch.setattr(runner, "_git_state", lambda repo: next(states))
@@ -1839,6 +1843,9 @@ def test_batch_source_drift_fails(tmp_path, monkeypatch, drift):
     report = json.loads(path.read_text())
     assert not report["identity_stable"]
     assert all(p["status"] == "FAIL" for p in report["participants"].values())
+    assert report["authority_failures"]["first"] == [
+        "authority evaluation changed candidate Git state"
+    ]
 
 
 def test_batch_dirty_source_rejected_before_commands_or_authority(
@@ -2740,3 +2747,660 @@ def test_b1_rejects_protected_dispatch_or_mapping_drift(monkeypatch):
 
 def test_no_b2_operator_dispatch_is_registered():
     assert not any(name.startswith("arch146-b2") for name in runner._checkpoint_specs())
+
+
+# Publication range route regressions use the existing checkpoint-runner test owner.
+PublicationRangeError = current_source_authority.PublicationRangeError
+local_feature_range = current_source_authority.local_feature_range
+hosted_push_range = current_source_authority.hosted_push_range
+range_from_record = current_source_authority.range_from_record
+range_from_git_objects = current_source_authority.range_from_git_objects
+
+
+def _git(repo: Path, *args: str) -> str:
+    result = subprocess.run(
+        ("git", *args), cwd=repo, check=True, capture_output=True, text=True
+    )
+    return result.stdout.strip()
+
+
+def _commit(repo: Path, relative: str, content: str) -> str:
+    path = repo / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    _git(repo, "add", "--", relative)
+    _git(repo, "commit", "-m", f"add {relative}")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _repo(
+    tmp_path: Path,
+    source_path: str = "src/trading_bot/portfolio_manager/sec_document_acquisition.py",
+) -> tuple[Path, Path, str, str, str]:
+    origin = tmp_path / "origin.git"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(
+        ("git", "init", "--bare", str(origin)), check=True, capture_output=True
+    )
+    subprocess.run(("git", "init", str(repo)), check=True, capture_output=True)
+    _git(repo, "checkout", "-b", runner.ARCH152_PM2D_B1_BRANCH)
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "remote", "add", "origin", str(origin))
+    base = _commit(repo, source_path, "base\n")
+    _git(repo, "push", "--set-upstream", "origin", "HEAD")
+    first = _commit(repo, source_path, "source\n")
+    head = _commit(repo, "docs/route-fixture.md", "fixture\n")
+    return repo, origin, base, first, head
+
+
+def _single_route_commit_repo(
+    tmp_path: Path, source_path: str
+) -> tuple[Path, Path, str, str]:
+    origin = tmp_path / "single-origin.git"
+    repo = tmp_path / "single-repo"
+    repo.mkdir()
+    subprocess.run(
+        ("git", "init", "--bare", str(origin)), check=True, capture_output=True
+    )
+    subprocess.run(("git", "init", str(repo)), check=True, capture_output=True)
+    _git(repo, "checkout", "-b", runner.ARCH152_PM2D_B1_BRANCH)
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "remote", "add", "origin", str(origin))
+    base = _commit(repo, "README.md", "base\n")
+    _git(repo, "push", "--set-upstream", "origin", "HEAD")
+    head = _commit(repo, source_path, "single route change\n")
+    return repo, origin, base, head
+
+
+def _new_branch_repo(tmp_path: Path) -> tuple[Path, Path, str, str]:
+    origin = tmp_path / "new-origin.git"
+    repo = tmp_path / "new-repo"
+    repo.mkdir()
+    subprocess.run(
+        ("git", "init", "--bare", str(origin)), check=True, capture_output=True
+    )
+    subprocess.run(("git", "init", str(repo)), check=True, capture_output=True)
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "remote", "add", "origin", str(origin))
+    _git(repo, "checkout", "-b", "develop")
+    develop = _commit(repo, "README.md", "base\n")
+    _git(repo, "push", "--set-upstream", "origin", "develop")
+    _git(repo, "checkout", "-b", "feature/robinhood-new-route-test")
+    head = _commit(repo, "src/b1.py", "source\n")
+    return repo, origin, develop, head
+
+
+def test_local_range_uses_live_feature_base_across_source_then_fixture_commits(
+    tmp_path,
+):
+    repo, origin, base, first, head = _repo(tmp_path)
+
+    result = local_feature_range(
+        repo,
+        expected_branch=runner.ARCH152_PM2D_B1_BRANCH,
+        allowed_origins={str(origin)},
+    )
+
+    assert result.base == base
+    assert result.head == head
+    assert result.tree == _git(repo, "rev-parse", "HEAD^{tree}")
+    assert result.changed_paths == (
+        "docs/route-fixture.md",
+        "src/trading_bot/portfolio_manager/sec_document_acquisition.py",
+    )
+    assert first != head
+    specs = runner._checkpoint_specs()
+    assert (
+        runner.resolve_ci_checkpoint(
+            specs,
+            runner.ARCH152_PM2D_B1_BRANCH,
+            "push",
+            changed_paths=result.changed_paths,
+        )
+        == runner.ARCH152_PM2D_B1_NAME
+    )
+    assert (
+        runner.resolve_ci_checkpoint(
+            specs,
+            runner.ARCH152_PM2D_B1_BRANCH,
+            "push",
+            changed_paths=runner._current_commit_changed_paths(repo),
+        )
+        == runner.ARCH152_PM1_NAME
+    )
+    record = result.to_record()
+    assert range_from_record(repo, record) == result
+
+
+@pytest.mark.parametrize(
+    "source_path,expected_checkpoint",
+    [
+        (runner.ARCH152_PM2D_B1_SOURCE_PATHS[0], runner.ARCH152_PM2D_B1_NAME),
+        (runner.ARCH152_PM1_SOURCE_PATHS[0], runner.ARCH152_PM1_NAME),
+    ],
+)
+def test_local_single_commit_range_selects_exact_b1_or_pm1_route(
+    tmp_path, source_path, expected_checkpoint
+):
+    repo, origin, base, head = _single_route_commit_repo(tmp_path, source_path)
+    result = local_feature_range(
+        repo,
+        expected_branch=runner.ARCH152_PM2D_B1_BRANCH,
+        allowed_origins={str(origin)},
+    )
+
+    assert result.base == base
+    assert result.head == head
+    assert result.changed_paths == (source_path,)
+    assert (
+        runner.resolve_ci_checkpoint(
+            runner._checkpoint_specs(),
+            runner.ARCH152_PM2D_B1_BRANCH,
+            "push",
+            changed_paths=result.changed_paths,
+        )
+        == expected_checkpoint
+    )
+
+
+def test_hosted_push_range_binds_exact_event_and_full_two_commit_range(tmp_path):
+    repo, _origin, base, first, head = _repo(tmp_path)
+
+    result = hosted_push_range(
+        repo,
+        event={
+            "before": base,
+            "after": head,
+            "ref": f"refs/heads/{runner.ARCH152_PM2D_B1_BRANCH}",
+            "created": False,
+            "deleted": False,
+            "forced": False,
+            "head_commit": {
+                "id": head,
+                "tree_id": _git(repo, "rev-parse", "HEAD^{tree}"),
+            },
+        },
+        event_name="push",
+        github_ref=f"refs/heads/{runner.ARCH152_PM2D_B1_BRANCH}",
+        github_ref_name=runner.ARCH152_PM2D_B1_BRANCH,
+        github_sha=head,
+        allowed_origins={str(_origin)},
+    )
+
+    assert first != head
+    assert (
+        "src/trading_bot/portfolio_manager/sec_document_acquisition.py"
+        in result.changed_paths
+    )
+    assert "docs/route-fixture.md" in result.changed_paths
+    assert (
+        runner.resolve_ci_checkpoint(
+            runner._checkpoint_specs(),
+            runner.ARCH152_PM2D_B1_BRANCH,
+            "push",
+            changed_paths=result.changed_paths,
+        )
+        == runner.ARCH152_PM2D_B1_NAME
+    )
+
+
+def test_range_diff_preserves_renames_and_paths_with_spaces(tmp_path):
+    repo, origin, base, _first, head = _repo(tmp_path)
+    new_path = repo / "docs/sec-document-contract.md"
+    new_path.parent.mkdir(parents=True, exist_ok=True)
+    _git(
+        repo,
+        "mv",
+        "src/trading_bot/portfolio_manager/sec_document_acquisition.py",
+        "docs/sec-document-contract.md",
+    )
+    strange_path = "docs/contract with spaces.md"
+    (repo / strange_path).write_text("line-safe\n", encoding="utf-8")
+    _git(repo, "add", "--all")
+    _git(repo, "commit", "-m", "move source into documentation")
+    head = _git(repo, "rev-parse", "HEAD")
+    result = hosted_push_range(
+        repo,
+        event={
+            "before": base,
+            "after": head,
+            "ref": f"refs/heads/{runner.ARCH152_PM2D_B1_BRANCH}",
+            "created": False,
+            "deleted": False,
+            "forced": False,
+            "head_commit": {
+                "id": head,
+                "tree_id": _git(repo, "rev-parse", "HEAD^{tree}"),
+            },
+        },
+        event_name="push",
+        github_ref=f"refs/heads/{runner.ARCH152_PM2D_B1_BRANCH}",
+        github_ref_name=runner.ARCH152_PM2D_B1_BRANCH,
+        github_sha=head,
+        allowed_origins={str(origin)},
+    )
+
+    assert (
+        "src/trading_bot/portfolio_manager/sec_document_acquisition.py"
+        in result.changed_paths
+    )
+    assert "docs/sec-document-contract.md" in result.changed_paths
+    assert strange_path in result.changed_paths
+
+
+def test_local_new_branch_accepts_only_exact_live_develop_child(tmp_path):
+    repo, origin, develop, head = _new_branch_repo(tmp_path)
+
+    result = local_feature_range(
+        repo,
+        expected_branch="feature/robinhood-new-route-test",
+        allowed_origins={str(origin)},
+    )
+    assert result.base == develop
+    assert result.head == head
+    assert result.source == "LOCAL_LIVE_DEVELOP_NEW_BRANCH"
+
+    _commit(repo, "docs/second-commit.md", "second\n")
+    with pytest.raises(PublicationRangeError, match="exact develop child"):
+        local_feature_range(
+            repo,
+            expected_branch="feature/robinhood-new-route-test",
+            allowed_origins={str(origin)},
+        )
+
+
+def test_hosted_new_branch_uses_only_exact_develop_child(tmp_path):
+    repo, origin, develop, head = _new_branch_repo(tmp_path)
+    result = hosted_push_range(
+        repo,
+        event={
+            "before": "0" * 40,
+            "after": head,
+            "ref": "refs/heads/feature/robinhood-new-route-test",
+            "created": True,
+            "deleted": False,
+            "forced": False,
+            "head_commit": {
+                "id": head,
+                "tree_id": _git(repo, "rev-parse", "HEAD^{tree}"),
+            },
+        },
+        event_name="push",
+        github_ref="refs/heads/feature/robinhood-new-route-test",
+        github_ref_name="feature/robinhood-new-route-test",
+        github_sha=head,
+        allowed_origins={str(origin)},
+    )
+    assert result.base == develop
+    assert result.changed_paths == ("src/b1.py",)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["event_name", "ref", "sha", "after", "created", "forced", "deleted"],
+)
+def test_hosted_push_range_rejects_event_identity_drift(tmp_path, mutation):
+    repo, _origin, base, _first, head = _repo(tmp_path)
+    event = {
+        "before": base,
+        "after": head,
+        "ref": f"refs/heads/{runner.ARCH152_PM2D_B1_BRANCH}",
+        "created": False,
+        "deleted": False,
+        "forced": False,
+        "head_commit": {
+            "id": head,
+            "tree_id": _git(repo, "rev-parse", "HEAD^{tree}"),
+        },
+    }
+    event_name = "push"
+    github_ref = event["ref"]
+    github_sha = head
+    if mutation == "event_name":
+        event_name = "pull_request"
+    elif mutation == "ref":
+        event["ref"] = "refs/heads/other"
+    elif mutation == "sha":
+        github_sha = base
+    elif mutation == "after":
+        event["after"] = base
+    elif mutation == "created":
+        event["created"] = True
+    elif mutation == "forced":
+        event["forced"] = True
+    else:
+        event["deleted"] = True
+
+    with pytest.raises(PublicationRangeError):
+        hosted_push_range(
+            repo,
+            event=event,
+            event_name=event_name,
+            github_ref=github_ref,
+            github_ref_name=runner.ARCH152_PM2D_B1_BRANCH,
+            github_sha=github_sha,
+            allowed_origins={str(_origin)},
+        )
+
+
+def test_record_rejects_stale_or_substituted_paths(tmp_path):
+    repo, _origin, _base, _first, _head = _repo(tmp_path)
+    result = local_feature_range(
+        repo,
+        expected_branch=runner.ARCH152_PM2D_B1_BRANCH,
+        allowed_origins={str(tmp_path / "origin.git")},
+    )
+    record = result.to_record()
+    record["changed_paths"] = ["docs/only.md"]
+
+    with pytest.raises(PublicationRangeError):
+        range_from_record(repo, record)
+
+
+def test_local_range_rejects_dirty_candidate(tmp_path):
+    repo, origin, _base, _first, _head = _repo(tmp_path)
+    (repo / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
+
+    with pytest.raises(PublicationRangeError, match="clean"):
+        local_feature_range(
+            repo,
+            expected_branch=runner.ARCH152_PM2D_B1_BRANCH,
+            allowed_origins={str(origin)},
+        )
+
+
+def test_recorded_range_verifies_from_immutable_objects_after_head_advances(tmp_path):
+    repo, origin, _base, _first, _head = _repo(tmp_path)
+    record = local_feature_range(
+        repo,
+        expected_branch=runner.ARCH152_PM2D_B1_BRANCH,
+        allowed_origins={str(origin)},
+    ).to_record()
+    _git(repo, "checkout", "-b", "develop", record["head"])
+    _commit(repo, "docs/later-develop-descendant.md", "later\n")
+
+    assert range_from_git_objects(repo, record).to_record() == record
+    with pytest.raises(PublicationRangeError, match="exact and clean"):
+        range_from_record(repo, record)
+
+    wrong_tree = {**record, "tree": "1" * 40}
+    with pytest.raises(PublicationRangeError, match="tree"):
+        range_from_git_objects(repo, wrong_tree)
+    wrong_paths = {**record, "changed_paths": ["docs/substituted.md"]}
+    with pytest.raises(PublicationRangeError, match="paths"):
+        range_from_git_objects(repo, wrong_paths)
+    base_tree = _git(repo, "rev-parse", f"{record['base']}^{{tree}}")
+    unrelated_base = _git(repo, "commit-tree", base_tree, "-m", "unrelated base")
+    wrong_base = {**record, "base": unrelated_base}
+    with pytest.raises(PublicationRangeError):
+        range_from_git_objects(repo, wrong_base)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "valid",
+        "missing",
+        "ambiguous",
+        "wrong_artifact_run",
+        "wrong_attempt",
+        "wrong_paths",
+        "wrong_report_base",
+        "wrong_report_paths",
+        "wrong_report_mode",
+        "corrupt_archive",
+    ],
+)
+@pytest.mark.parametrize(
+    "source_path,expected_checkpoint",
+    [
+        (
+            runner.ARCH152_PM2D_B1_SOURCE_PATHS[0],
+            runner.ARCH152_PM2D_B1_NAME,
+        ),
+        (runner.ARCH152_PM1_SOURCE_PATHS[0], runner.ARCH152_PM1_NAME),
+    ],
+)
+@pytest.mark.parametrize("run_attempt", [1, 2])
+def test_source_static_route_artifact_is_exact_and_postpublication_reusable(
+    tmp_path, mutation, source_path, expected_checkpoint, run_attempt
+):
+    repo, origin, base, _first, head = _repo(tmp_path, source_path=source_path)
+    ref = f"refs/heads/{runner.ARCH152_PM2D_B1_BRANCH}"
+    event = {
+        "before": base,
+        "after": head,
+        "ref": ref,
+        "created": False,
+        "deleted": False,
+        "forced": False,
+        "head_commit": {
+            "id": head,
+            "tree_id": _git(repo, "rev-parse", "HEAD^{tree}"),
+        },
+    }
+    route_range = hosted_push_range(
+        repo,
+        event=event,
+        event_name="push",
+        github_ref=ref,
+        github_ref_name=runner.ARCH152_PM2D_B1_BRANCH,
+        github_sha=head,
+        allowed_origins={str(origin)},
+    )
+    source_state = runner._git_state(repo)
+    run_id = 42360000002
+    hosted_run = {
+        "run_id": run_id,
+        "run_attempt": run_attempt,
+        "repository_id": 7,
+        "repository": runner.SOURCE_REPOSITORY,
+        "event": "push",
+        "head": head,
+        "tree": route_range.tree,
+        "branch": runner.ARCH152_PM2D_B1_BRANCH,
+    }
+    publication_route = {
+        "schema": runner._PUBLICATION_ROUTE_SCHEMA,
+        "checkpoint": expected_checkpoint,
+        "profile": "full",
+        "range": route_range.to_record(),
+        "hosted_run": hosted_run,
+    }
+    if mutation == "wrong_attempt":
+        publication_route["hosted_run"] = {
+            **hosted_run,
+            "run_attempt": run_attempt + 1,
+        }
+    elif mutation == "wrong_paths":
+        publication_route["range"] = {
+            **route_range.to_record(),
+            "changed_paths": ["docs/substituted.md"],
+        }
+    report = {
+        "schema": runner.SCHEMA,
+        "kind": "ci_change_classification",
+        "status": "PASS",
+        "identity_stable": True,
+        "base": route_range.base,
+        "changed_paths": list(route_range.changed_paths),
+        "mode": runner.classify_changed_paths(route_range.changed_paths),
+        "source_before": source_state,
+        "source_after": source_state,
+        "publication_route": publication_route,
+    }
+    if mutation == "wrong_report_base":
+        report["base"] = "d" * 40
+    elif mutation == "wrong_report_paths":
+        report["changed_paths"] = ["docs/substituted.md"]
+    elif mutation == "wrong_report_mode":
+        report["mode"] = "DOCS_ONLY"
+    archive_bytes = io.BytesIO()
+    with zipfile.ZipFile(
+        archive_bytes, "w", compression=zipfile.ZIP_DEFLATED
+    ) as zipped:
+        zipped.writestr(
+            "ai-trading-bot-checkpoints/ci-changes/report.json",
+            json.dumps(report),
+        )
+    archive = archive_bytes.getvalue()
+    if mutation == "corrupt_archive":
+        with zipfile.ZipFile(io.BytesIO(archive)) as zipped:
+            entry = zipped.getinfo("ai-trading-bot-checkpoints/ci-changes/report.json")
+        name_length = int.from_bytes(
+            archive[entry.header_offset + 26 : entry.header_offset + 28], "little"
+        )
+        extra_length = int.from_bytes(
+            archive[entry.header_offset + 28 : entry.header_offset + 30], "little"
+        )
+        data_start = entry.header_offset + 30 + name_length + extra_length
+        corrupt = bytearray(archive)
+        corrupt[data_start + entry.compress_size // 2] ^= 0xFF
+        archive = bytes(corrupt)
+    artifact = {
+        "id": 7001,
+        "name": "checkpoint-source-gate-static",
+        "expired": False,
+        "workflow_run": {
+            "id": run_id,
+            "repository_id": 7,
+            "head_repository_id": 7,
+            "head_sha": head,
+            "head_branch": runner.ARCH152_PM2D_B1_BRANCH,
+        },
+    }
+    artifact_items = [artifact]
+    if mutation == "missing":
+        artifact_items = []
+    elif mutation == "ambiguous":
+        artifact_items.append({**artifact, "id": 7002})
+    elif mutation == "wrong_artifact_run":
+        artifact_items[0] = {
+            **artifact,
+            "workflow_run": {**artifact["workflow_run"], "id": run_id + 1},
+        }
+
+    def lookup(endpoint):
+        if endpoint == (
+            f"repos/{runner.SOURCE_REPOSITORY}/actions/runs/{run_id}/artifacts?per_page=100"
+        ):
+            return {"total_count": len(artifact_items), "artifacts": artifact_items}
+        if endpoint == (f"repos/{runner.SOURCE_REPOSITORY}/actions/artifacts/7001/zip"):
+            return archive
+        raise AssertionError(f"unexpected route proof lookup: {endpoint}")
+
+    run = {
+        "id": run_id,
+        "run_attempt": run_attempt,
+        "head_sha": head,
+        "head_branch": runner.ARCH152_PM2D_B1_BRANCH,
+        "event": "push",
+    }
+    _git(repo, "checkout", "-b", "develop", head)
+    _commit(repo, "docs/published-descendant.md", "later develop\n")
+    if mutation != "valid":
+        with pytest.raises((ValueError, RuntimeError, KeyError, TypeError)):
+            runner.verify_source_static_publication_route(
+                lookup,
+                repo_root=repo,
+                repository=runner.SOURCE_REPOSITORY,
+                repository_id=7,
+                run=run,
+            )
+        return
+    proof = runner.verify_source_static_publication_route(
+        lookup,
+        repo_root=repo,
+        repository=runner.SOURCE_REPOSITORY,
+        repository_id=7,
+        run=run,
+    )
+    assert proof["checkpoint"] == expected_checkpoint
+    assert proof["profile"] == "full"
+    assert proof["range"] == route_range.to_record()
+
+
+def test_hosted_range_rejects_origin_change_during_validation(monkeypatch, tmp_path):
+    repo, origin, base, _first, head = _repo(tmp_path)
+    original = current_source_authority._run
+    calls = 0
+
+    def changing_origin(repo_root, *arguments, **kwargs):
+        nonlocal calls
+        if arguments == ("remote", "get-url", "origin"):
+            calls += 1
+            if calls > 1:
+                return "https://unexpected.invalid/repository.git"
+        return original(repo_root, *arguments, **kwargs)
+
+    monkeypatch.setattr(current_source_authority, "_run", changing_origin)
+    event = {
+        "before": base,
+        "after": head,
+        "ref": f"refs/heads/{runner.ARCH152_PM2D_B1_BRANCH}",
+        "created": False,
+        "deleted": False,
+        "forced": False,
+        "head_commit": {
+            "id": head,
+            "tree_id": _git(repo, "rev-parse", "HEAD^{tree}"),
+        },
+    }
+
+    with pytest.raises(PublicationRangeError, match="origin changed"):
+        hosted_push_range(
+            repo,
+            event=event,
+            event_name="push",
+            github_ref=event["ref"],
+            github_ref_name=runner.ARCH152_PM2D_B1_BRANCH,
+            github_sha=head,
+            allowed_origins={str(origin)},
+        )
+
+
+def test_hosted_new_branch_rejects_live_develop_base_drift(monkeypatch, tmp_path):
+    repo, origin, develop, head = _new_branch_repo(tmp_path)
+    original = current_source_authority._run
+    calls = 0
+    develop_ref = "refs/heads/develop"
+
+    def changing_develop(repo_root, *arguments, **kwargs):
+        nonlocal calls
+        result = original(repo_root, *arguments, **kwargs)
+        if arguments == ("ls-remote", "--refs", "origin", develop_ref):
+            calls += 1
+            if calls > 1:
+                return f"{'1' * 40}\t{develop_ref}"
+        return result
+
+    monkeypatch.setattr(current_source_authority, "_run", changing_develop)
+    event = {
+        "before": "0" * 40,
+        "after": head,
+        "ref": "refs/heads/feature/robinhood-new-route-test",
+        "created": True,
+        "deleted": False,
+        "forced": False,
+        "head_commit": {
+            "id": head,
+            "tree_id": _git(repo, "rev-parse", "HEAD^{tree}"),
+        },
+    }
+
+    with pytest.raises(PublicationRangeError, match="develop base changed"):
+        hosted_push_range(
+            repo,
+            event=event,
+            event_name="push",
+            github_ref=event["ref"],
+            github_ref_name="feature/robinhood-new-route-test",
+            github_sha=head,
+            allowed_origins={str(origin)},
+        )
+
+    assert calls == 2

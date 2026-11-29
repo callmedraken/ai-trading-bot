@@ -11,9 +11,11 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from scripts.current_source_authority import PublicationRange
 from scripts.distributed_full import FULL_JOB_NAMES
 
 from scripts import checkpoint_runner as runner
+from scripts import current_source_authority
 from scripts import source_authority as ownership
 
 from .helpers import (
@@ -82,6 +84,128 @@ def test_ci_classification_uses_exact_event_base_and_nul_paths(
         ("merge-base", "--is-ancestor", base, head),
         ("git", "diff", "--name-only", "-z", "--no-renames", base, head, "--"),
     ]
+
+
+def test_hosted_b1_route_uses_reported_full_push_range_and_fails_closed(
+    tmp_path, monkeypatch
+):
+    repo = tmp_path / "hosted-route"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.run(
+            ("git", *args),
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    git("init")
+    git("config", "user.name", "Routing Test")
+    git("config", "user.email", "routing@example.invalid")
+    git("checkout", "-b", runner.ARCH152_PM2D_B1_BRANCH)
+    git("remote", "add", "origin", "https://github.com/example/untrusted.git")
+    (repo / "README.md").write_text("base\n", encoding="utf-8")
+    git("add", "README.md")
+    git("commit", "-m", "base")
+    base = git("rev-parse", "HEAD")
+    source_path = runner.ARCH152_PM2D_B1_SOURCE_PATHS[0]
+    source = repo / source_path
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text("source\n", encoding="utf-8")
+    git("add", "--", source_path)
+    git("commit", "-m", "B1 source")
+    (repo / "docs" / "later-fixture.md").parent.mkdir(parents=True)
+    (repo / "docs" / "later-fixture.md").write_text("fixture\n", encoding="utf-8")
+    git("add", "--", "docs/later-fixture.md")
+    git("commit", "-m", "later fixture")
+    head = git("rev-parse", "HEAD")
+    tree = git("rev-parse", "HEAD^{tree}")
+    ref = f"refs/heads/{runner.ARCH152_PM2D_B1_BRANCH}"
+    event = {
+        "before": base,
+        "after": head,
+        "ref": ref,
+        "created": False,
+        "deleted": False,
+        "forced": False,
+        "head_commit": {"id": head, "tree_id": tree},
+    }
+    event_path = tmp_path / "hosted-event.json"
+    event_path.write_text(json.dumps(event), encoding="utf-8")
+    output_path = tmp_path / "github-output.txt"
+    for key, value in {
+        "GITHUB_EVENT_PATH": str(event_path),
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": ref,
+        "GITHUB_REF_NAME": runner.ARCH152_PM2D_B1_BRANCH,
+        "GITHUB_SHA": head,
+        "GITHUB_REPOSITORY": runner.SOURCE_REPOSITORY,
+        "GITHUB_REPOSITORY_ID": "7",
+        "GITHUB_SERVER_URL": "https://github.com",
+        "GITHUB_RUN_ID": "42360000001",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_OUTPUT": str(output_path),
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    original = current_source_authority._run
+
+    def canonical_origin(repo_root, *arguments, **kwargs):
+        if arguments == ("remote", "get-url", "origin"):
+            return "https://github.com/callmedraken/ai-trading-bot.git"
+        return original(repo_root, *arguments, **kwargs)
+
+    monkeypatch.setattr(current_source_authority, "_run", canonical_origin)
+    passed, report_path = runner.verify_ci_changes(
+        repo_root=repo, evidence_root=tmp_path / "evidence"
+    )
+    assert passed
+    output = output_path.read_text(encoding="utf-8")
+    assert f"evidence={report_path}" in output
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    route = report["publication_route"]
+    assert route["checkpoint"] == runner.ARCH152_PM2D_B1_NAME
+    assert route["profile"] == "full"
+    assert route["range"]["head"] == head
+    assert route["range"]["tree"] == tree
+    assert route["range"]["changed_paths"] == [
+        "docs/later-fixture.md",
+        source_path,
+    ]
+    decision = runner.resolve_hosted_source_gate_route(repo, report_path)
+    assert decision == {
+        "route": "ACTIVE",
+        "checkpoint": runner.ARCH152_PM2D_B1_NAME,
+        "profile": "full",
+    }
+
+    from copy import deepcopy
+
+    for field, substituted in (
+        ("base", "f" * 40),
+        ("changed_paths", ["docs/substituted.md"]),
+        ("mode", "DOCS_ONLY"),
+    ):
+        tampered = deepcopy(report)
+        tampered[field] = substituted
+        tampered_path = tmp_path / f"tampered-{field}.json"
+        tampered_path.write_text(json.dumps(tampered), encoding="utf-8")
+        assert runner.resolve_hosted_source_gate_route(repo, tampered_path) == {
+            "route": "FULL",
+            "checkpoint": None,
+            "profile": None,
+        }
+
+    missing_route_path = tmp_path / "missing-route-report.json"
+    report.pop("publication_route")
+    missing_route_path.write_text(json.dumps(report), encoding="utf-8")
+    assert runner.resolve_hosted_source_gate_route(repo, missing_route_path) == {
+        "route": "FULL",
+        "checkpoint": None,
+        "profile": None,
+    }
 
 
 @pytest.mark.parametrize(
@@ -432,7 +556,9 @@ def test_ci_docs_gate_evidence_range_check_and_output(
     if docs_only:
         assert not output.exists()
     else:
-        assert output.read_text() == f"mode={mode if expected else 'FULL'}\n"
+        assert output.read_text() == (
+            f"mode={mode if expected else 'FULL'}\nevidence={path}\n"
+        )
 
 
 def test_docs_gate_rejects_dirty_source(tmp_path, monkeypatch):
@@ -463,14 +589,15 @@ def test_ci_workflow_fast_route_full_fallback_and_slim_artifacts():
     assert workflow.count("AI_TRADING_BOT_SOURCE_GATE_PHASE: static") == 2
     assert workflow.count("AI_TRADING_BOT_SOURCE_GATE_PHASE: tests") == 2
     assert "shard: [0, 1, 2, 3]" in workflow
-    assert "resolve_ci_checkpoint(" in workflow
+    assert "resolve_hosted_source_gate_route(" in workflow
+    assert "SOURCE_GATE_REPORT: ${{ steps.changes.outputs.evidence }}" in workflow
     assert (
         "  source-gates:\n"
         "    needs: [source-static, active-tests, full-tests, certification-tests, "
         "certification-full]\n"
         "    if: always()\n" in workflow
     )
-    assert "resolve_ci_certification_profile(" in workflow
+    assert "decision['profile']" in workflow
     assert workflow.count("  certification-tests:\n") == 1
     assert ".\\scripts\\run_test_certification.py `" in workflow
     assert "CANONICAL_CERTIFICATION_WALL_SECONDS=" in workflow
@@ -842,8 +969,9 @@ def test_arch152_pm2d_b1_route_is_in_the_current_active_workflow_projection():
     assert name in runner.CURRENT_ACTIVE_CI_CHECKPOINTS
     assert runner.CURRENT_ACTIVE_CI_CHECKPOINTS.count(name) == 1
     assert runner.CI_CERTIFICATION_PROFILES[name] == "full"
-    selector = "runner._current_commit_changed_paths(Path.cwd())"
+    selector = "runner.resolve_hosted_source_gate_route("
     assert workflow.count(selector) == 1
+    assert "SOURCE_GATE_REPORT: ${{ steps.changes.outputs.evidence }}" in workflow
     assert runner._arch147_current_batch_workflow_is_reviewed(workflow)
     assert runner._arch147_batch_workflow_is_reviewed(workflow)
     assert not runner._arch147_current_batch_workflow_is_reviewed(
@@ -2908,13 +3036,17 @@ def test_local_admission_rejects_incomplete_or_invalid_path_bytes(monkeypatch, r
 
 
 def _docs_admission_execution_fixture(monkeypatch):
-    from scripts.current_source_authority import AuthorityResult
+    from scripts.current_source_authority import (
+        AuthorityResult,
+        SourceAuthorityEvaluationSession,
+    )
 
     from scripts import run_test_certification as certification
 
     root, context = _r3n_admission_fixture(monkeypatch)
     context["changed"] = ("docs/example.md", "docs/nested/a file.md")
     contexts = []
+    sessions = []
     steps = []
 
     def forbidden(*args, **kwargs):
@@ -2940,9 +3072,11 @@ def _docs_admission_execution_fixture(monkeypatch):
             _outcome(step.name, context.get("range_exit", 0)), argv=step.argv
         )
 
-    def evaluate(repo, *, publication_context):
+    def evaluate(repo, *, publication_context, session):
         assert repo == root
+        assert type(session) is SourceAuthorityEvaluationSession
         contexts.append(publication_context)
+        sessions.append(session)
         return AuthorityResult(
             publication_context,
             "a" * 40,
@@ -2955,20 +3089,23 @@ def _docs_admission_execution_fixture(monkeypatch):
 
     monkeypatch.setattr(runner, "_execute_step", execute)
     monkeypatch.setattr(runner, "evaluate_source_authority", evaluate)
-    return root, context, contexts, steps
+    return root, context, contexts, steps, sessions
 
 
 @pytest.mark.parametrize("red", [None, *runner.PublicationContext])
 def test_docs_only_public_admission_requires_both_authorities_without_python_work(
     monkeypatch, tmp_path, capsys, red
 ):
-    root, context, contexts, steps = _docs_admission_execution_fixture(monkeypatch)
+    root, context, contexts, steps, sessions = _docs_admission_execution_fixture(
+        monkeypatch
+    )
     context["red"] = red
     passed, path = runner.prepublication_admission(
         repo_root=root, evidence_root=tmp_path / "evidence"
     )
     assert passed is (red is None)
     assert contexts == list(runner.PublicationContext)
+    assert len(sessions) == 2 and sessions[0] is sessions[1]
     assert len(steps) == 1
     report = json.loads(path.read_text())
     assert report["mode"] == "DOCS_ONLY"
@@ -3001,13 +3138,45 @@ def test_docs_only_public_admission_requires_both_authorities_without_python_wor
     assert report["status"] == ("PASS" if red is None else "FAIL")
 
 
+def test_prepublication_authority_session_is_shared_per_pair_and_not_persisted(
+    monkeypatch, tmp_path
+):
+    from scripts.current_source_authority import (
+        AuthorityResult,
+        PublicationContext,
+        SourceAuthorityEvaluationSession,
+    )
+
+    sessions = []
+
+    def evaluate(repo, *, publication_context, session):
+        assert repo == tmp_path
+        assert type(session) is SourceAuthorityEvaluationSession
+        sessions.append(session)
+        return AuthorityResult(publication_context, "a" * 40, "b" * 40, (), ())
+
+    monkeypatch.setattr(runner, "evaluate_source_authority", evaluate)
+
+    first = runner._prepublication_authority_results(tmp_path)
+    second = runner._prepublication_authority_results(tmp_path)
+
+    assert tuple(result.context for result in first) == tuple(PublicationContext)
+    assert tuple(result.context for result in second) == tuple(PublicationContext)
+    assert len(sessions) == 4
+    assert sessions[0] is sessions[1]
+    assert sessions[2] is sessions[3]
+    assert sessions[0] is not sessions[2]
+
+
 @pytest.mark.parametrize(
     "failure", ["range", "branch", "tree", "dirty", "live_base", "authority_source"]
 )
 def test_docs_only_admission_rejects_range_and_identity_drift(
     monkeypatch, tmp_path, failure
 ):
-    root, context, contexts, steps = _docs_admission_execution_fixture(monkeypatch)
+    root, context, contexts, steps, sessions = _docs_admission_execution_fixture(
+        monkeypatch
+    )
     execute = runner._execute_step
 
     def changed(step, **kwargs):
@@ -3042,8 +3211,12 @@ def test_docs_only_admission_rejects_range_and_identity_drift(
     assert not passed and report["status"] == "FAIL"
     if failure == "range":
         assert contexts == []
+        assert sessions == []
     elif failure != "authority_source":
         assert report["identity_stable"] is False
+    if sessions:
+        assert len(contexts) == len(sessions) == 2
+        assert sessions[0] is sessions[1]
     assert len(steps) == 1 and report["executed_tests"] == []
 
 
@@ -3062,7 +3235,11 @@ def test_full_public_admission_retains_ordinary_complete_verifier(
         version = kwargs.pop("ruff_version")
         assert version["expected"] == version["actual"] == "ruff 0.17.3"
         assert version["exit_code"] == 0
-        assert kwargs == {"repo_root": root, "evidence_root": tmp_path}
+        assert kwargs == {
+            "repo_root": root,
+            "evidence_root": tmp_path,
+            "feature_publication_range": None,
+        }
         assert spec.tests == runner.ARCH132_R3N_ADMISSION_TESTS
         assert spec.ruff_paths == (".",)
         assert (
@@ -3083,6 +3260,77 @@ def test_full_public_admission_retains_ordinary_complete_verifier(
     assert len(captured) == 1
 
 
+def test_r3n_report_preserves_verified_feature_publication_range(monkeypatch, tmp_path):
+    from scripts.current_source_authority import AuthorityResult, PublicationContext
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    state = {
+        "head": "a" * 40,
+        "tree": "b" * 40,
+        "branch": runner.ARCH152_PM2D_B1_BRANCH,
+        "porcelain": "",
+    }
+    route = PublicationRange(
+        base="c" * 40,
+        head=state["head"],
+        tree=state["tree"],
+        branch=runner.ARCH152_PM2D_B1_BRANCH,
+        source="LOCAL_LIVE_FEATURE",
+        changed_paths=(runner.ARCH152_PM2D_B1_SOURCE_PATHS[0],),
+    )
+    monkeypatch.setattr(runner, "_git_state", lambda _root: state.copy())
+    monkeypatch.setattr(runner, "_source_gate_phase", lambda: "static")
+    monkeypatch.setattr(runner, "_source_gate_shard", lambda: None)
+    monkeypatch.setattr(runner, "_source_pytest_basetemp", lambda: tmp_path / "pytest")
+    monkeypatch.setattr(runner, "range_from_record", lambda _root, _value: route)
+    monkeypatch.setattr(
+        runner,
+        "local_feature_range",
+        lambda *_args, **_kwargs: route,
+    )
+    steps = (
+        runner.Step("git_diff_check", ("git", "diff", "--check")),
+        runner.Step("ruff_check", ("ruff", "check")),
+        runner.Step("ruff_format", ("ruff", "format", "--check")),
+    )
+    monkeypatch.setattr(runner, "build_verification_steps", lambda *_, **__: steps)
+    monkeypatch.setattr(
+        runner,
+        "run_verification_steps",
+        lambda selected, execute: tuple(execute(step, False) for step in selected),
+    )
+    monkeypatch.setattr(
+        runner, "_execute_step", lambda step, **_: _outcome(step.name, 0)
+    )
+    monkeypatch.setattr(
+        runner,
+        "evaluate_source_authority",
+        lambda *_args, **_kwargs: AuthorityResult(
+            PublicationContext.FEATURE, state["head"], state["tree"], (), ()
+        ),
+    )
+    spec = runner.CheckpointSpec(
+        name=runner.ARCH132_R3N_ADMISSION_NAME,
+        description="test admission",
+        tests=("tests/runtime/checkpoint_runner/test_ci.py",),
+        ruff_paths=(".",),
+        authority_check=lambda _: (),
+    )
+
+    passed, report_path = runner.verify_checkpoint(
+        spec,
+        repo_root=root,
+        evidence_root=tmp_path / "evidence",
+        ruff_version={"expected": "ruff 0.17.3", "actual": "ruff 0.17.3"},
+        feature_publication_range=route,
+    )
+
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert passed
+    assert report["feature_publication_range"] == route.to_record()
+
+
 def test_full_admission_executes_combined_checks_both_authorities_and_test_bundle(
     monkeypatch, tmp_path
 ):
@@ -3092,12 +3340,17 @@ def test_full_admission_executes_combined_checks_both_authorities_and_test_bundl
     contexts = []
     commands = []
 
-    def evaluate(repo, *, publication_context, checkpoints=None):
+    sessions = []
+
+    def evaluate(repo, *, publication_context, checkpoints=None, session=None):
         if checkpoints is not None:
             assert len(checkpoints) == 1
+            assert session is None
             failures = checkpoints[0].authority_check(repo)
         else:
+            assert session is not None
             contexts.append(publication_context)
+            sessions.append(session)
             failures = ()
         return AuthorityResult(
             publication_context, "a" * 40, "c" * 40, ("current",), failures
@@ -3121,6 +3374,7 @@ def test_full_admission_executes_combined_checks_both_authorities_and_test_bundl
         "pytest",
     ]
     assert contexts == list(runner.PublicationContext)
+    assert len(sessions) == 2 and sessions[0] is sessions[1]
     report = json.loads(path.read_text())
     assert report["mode"] == "FULL"
     assert report["executed_tests"] == list(
@@ -3169,8 +3423,12 @@ def test_docs_only_admission_real_git_range_never_launches_python(
     )
     contexts = []
 
-    def evaluate(repo, *, publication_context):
+    sessions = []
+
+    def evaluate(repo, *, publication_context, session):
+        assert session is not None
         contexts.append(publication_context)
+        sessions.append(session)
         return AuthorityResult(publication_context, head, tree, ("current",), ())
 
     monkeypatch.setattr(runner, "evaluate_source_authority", evaluate)
@@ -3218,6 +3476,7 @@ def test_docs_only_admission_real_git_range_never_launches_python(
     assert report["executed_tests"] == [] and contexts == list(
         runner.PublicationContext
     )
+    assert len(sessions) == 2 and sessions[0] is sessions[1]
     assert ("git", "diff", "--check", base, head, "--") in calls
 
 
@@ -3286,6 +3545,79 @@ def test_current_full_reuse_retains_all_seven_original_jobs():
     assert result["reuse"] is True
     assert result["jobs"] == jobs
     assert result["full_lane_jobs"] == list(FULL_JOB_NAMES)
+
+
+@pytest.mark.parametrize(
+    "selected_checkpoint",
+    [runner.ARCH152_PM1_NAME, runner.ARCH152_PM2D_B1_NAME],
+)
+@pytest.mark.parametrize("attempt", [1, 2])
+def test_current_b1_full_retry_projection_uses_exact_route_proof(
+    monkeypatch, selected_checkpoint, attempt
+):
+    args, responses, run, jobs, _runs_path, _jobs_path = _distributed_reuse_fixture()
+    branch = runner.ARCH152_PM2D_B1_BRANCH
+    run["head_branch"] = branch
+    detail = responses[f"repos/{runner.SOURCE_REPOSITORY}/actions/runs/{run['id']}"]
+    detail["head_branch"] = branch
+    run["run_attempt"] = attempt
+    detail["run_attempt"] = attempt
+    jobs[2]["name"] = runner.REVIEWED_SKIPPED_CERTIFICATION_JOB
+    if attempt == 2:
+        initial_jobs_path = (
+            f"repos/{runner.SOURCE_REPOSITORY}/actions/runs/{run['id']}/"
+            "attempts/1/jobs?per_page=100"
+        )
+        current_jobs_path = initial_jobs_path.replace("/attempts/1/", "/attempts/2/")
+        responses[current_jobs_path] = responses.pop(initial_jobs_path)
+        for job in jobs:
+            job["run_attempt"] = 2
+    invocations = []
+    route = {
+        "artifact_id": 7001,
+        "range": {
+            "head": args["head"],
+            "tree": args["tree"],
+            "branch": branch,
+            "base": "c" * 40,
+            "source": "GITHUB_PUSH",
+            "changed_paths": ["src/route-owned.py"],
+        },
+        "checkpoint": selected_checkpoint,
+        "profile": "full",
+    }
+
+    def verify_route(lookup, **kwargs):
+        invocations.append((lookup, kwargs))
+        return route
+
+    monkeypatch.setattr(runner, "verify_source_static_publication_route", verify_route)
+    result = runner.find_reusable_ci_certification(runner._checkpoint_specs(), **args)
+
+    assert result["reuse"] is True
+    assert result["profile"] == "full"
+    assert len(invocations) == 1
+    assert invocations[0][1]["run"]["run_attempt"] == attempt
+
+
+def test_current_b1_retry_projection_rejects_missing_route_artifact(monkeypatch):
+    args, responses, run, _jobs, _runs_path, _jobs_path = _distributed_reuse_fixture()
+    branch = runner.ARCH152_PM2D_B1_BRANCH
+    run["head_branch"] = branch
+    responses[f"repos/{runner.SOURCE_REPOSITORY}/actions/runs/{run['id']}"][
+        "head_branch"
+    ] = branch
+    monkeypatch.setattr(
+        runner,
+        "verify_source_static_publication_route",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            ValueError("source-static artifact is missing")
+        ),
+    )
+
+    result = runner.find_reusable_ci_certification(runner._checkpoint_specs(), **args)
+
+    assert result["reuse"] is False
 
 
 @pytest.mark.parametrize(

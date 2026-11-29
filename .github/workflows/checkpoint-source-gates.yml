@@ -154,6 +154,8 @@ jobs:
 
       - name: Resolve source gate route
         id: route
+        env:
+          SOURCE_GATE_REPORT: ${{ steps.changes.outputs.evidence }}
         shell: powershell
         run: |
           $Code = @'
@@ -161,19 +163,13 @@ jobs:
           from pathlib import Path
           from scripts import checkpoint_runner as runner
 
-          changed_paths = runner._current_commit_changed_paths(Path.cwd())
-          checkpoint = runner.resolve_ci_checkpoint(
-              runner._checkpoint_specs(),
-              os.environ.get("GITHUB_REF_NAME", ""),
-              os.environ.get("GITHUB_EVENT_NAME", ""),
-              changed_paths=changed_paths,
+          decision = runner.resolve_hosted_source_gate_route(
+              Path.cwd(), Path(os.environ["SOURCE_GATE_REPORT"])
           )
-          route = "ACTIVE" if checkpoint is not None else "FULL"
-          certification_profile = runner.resolve_ci_certification_profile(checkpoint)
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
-              handle.write(f"route={route}\n")
-              handle.write(f"checkpoint={checkpoint or ''}\n")
-              handle.write(f"certification_profile={certification_profile or ''}\n")
+              handle.write(f"route={decision['route']}\n")
+              handle.write(f"checkpoint={decision['checkpoint'] or ''}\n")
+              handle.write(f"certification_profile={decision['profile'] or ''}\n")
           '@
           $Code | python -B -
           exit $LASTEXITCODE

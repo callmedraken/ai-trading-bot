@@ -404,16 +404,70 @@ sealed Arch149 access.
 |---|---|---|
 | `tests/runtime/checkpoint_runner/test_source_authority.py` | UPDATE | Adds paired-session result equivalence, shared callback reuse, source and registry drift rejection, exact AST cache invalidation, and batched historical blob identity coverage. Existing required-set, deterministic failure and routing checks remain. |
 | `tests/portfolio_manager/test_sec_document_acquisition.py` | UPDATE | Its source-gate fake now accepts and verifies the same session passed across FEATURE and PROSPECTIVE_DEVELOP. Existing C1 worktree portability/selection and C2 HTTP/index regressions remain selected. |
-| Other `evaluate_source_authority` callers (`qualification_attempt.py`, Arch147 P5B/P6) | RETAIN | The optional session preserves the existing no-session API. These are separate PM2A/runtime boundaries and were not modified or invoked; no SEC source-gate mock outside the updated acquisition test had stale invocation assumptions. |
+| Other `evaluate_source_authority` callers (`qualification_attempt.py`, Arch147 P5B/P6) | RETAIN | The optional session preserves their existing no-session call contract. These are separate PM2A/runtime boundaries and were not modified or invoked. Admission exposed stale evaluator mocks in three current test modules; C3-C1 updates those fixtures below. |
 | `tests/portfolio_manager/test_sec_document_evidence.py` and `test_sec_financial_evidence.py` | RETAIN | Continue to cover current fact/evidence binding, exact bytes, context/grain, membership, receipt and fail-closed evidence behavior; no relevant contract was superseded. |
 | SEC accession-index legacy label/value rejection fixtures | RETAIN | They ensure deprecated metadata shapes do not become authority; the accepted C2 filing-header/filer-identity fixture remains the positive current contract. |
 | HTTP response completion, timeout, partial-byte, chunked/EOF and no-retry cases | RETAIN | They protect C2's completion and custody semantics; no response-loop contract changed in C3. |
-| C1 hosted-worktree, unexpected-worktree, integrated-develop and B1 prepublication test-selection cases | RETAIN | They guard portability, fail-closed source identity, unchanged route selection, and actual B1 test inclusion. |
-| `docs/PROJECT_STATUS.md` | UPDATE | Replaces C2 as the current milestone with C3's measured result, explicit timing failure, no-readiness state, and next design-review step; preserves C1/C2 identities as historical chronology. |
-| `docs/AI_TRADING_BOT_HANDOFF.md` | UPDATE | Replaces the stale C2 next-step instruction with the C3 candidate status, cold/warm timings and current separate-review requirement. |
+| C1 hosted-worktree, unexpected-worktree, integrated-develop and B1 prepublication test-selection cases | RETAIN | They guard portability, fail-closed source identity, correct route/test selection, and actual B1 test inclusion. |
+| `docs/PROJECT_STATUS.md` | UPDATE | Replaces C2 as the current milestone with C3's measured result, explicit timing failure, no-readiness state, and next design-review step; records C3-C1 correction and pending gates while preserving C1/C2 identities as historical chronology. |
+| `docs/AI_TRADING_BOT_HANDOFF.md` | UPDATE | Replaces the stale C2 next-step instruction with the C3 candidate status, cold/warm timings and current separate-review requirement; records C3-C1 focused results and pending publication gates. |
 | `docs/architecture/152-pm2d-b1-a-practical-operational-financial-acquisition.md` | UPDATE | Marks the C2 performance-review instruction historical and records C3's optimization boundary, failed target and unaccepted alternative design proposal. |
 | `docs/validation/arch152-pm2d-b1-a-practical-operational-financial-acquisition.md` | UPDATE | Adds C3 profiling evidence and this explicit test/document disposition table while preserving failed-run, C1/C2, source-pin and certification chronology. |
+| `docs/architecture/152-pm2d-b1-a-practical-operational-financial-acquisition.md` current route note | UPDATE | Records the exact local remote-feature-base..candidate range, hosted event before..after range, existing source-static artifact proof for post-publication reuse, and unchanged timing/authorization boundary. |
+| `docs/AI_DEVELOPMENT_WORKFLOW.md` current first-push and certification guidance | RETAIN | It covers zero-before bootstrap and general source-gate ownership; it does not prescribe latest-commit routing for this existing shared feature branch. |
+| Historical B1/C1/C2 source pins and accepted predecessor workflow/source assertions | HISTORICAL | Preserve exact predecessor semantics and chronology; current route behavior is projected through current-owned helpers without repinning those objects. |
 | C1/C2 accepted source identities, failed runs, mapped FULL evidence, and frozen predecessor contracts | HISTORICAL | Preserved as immutable chronology; C3 does not repin or rewrite them. |
+
+### Expanded C3-C1 publication-routing audit
+
+| Surface | Disposition | Replacement coverage or rationale |
+|---|---|---|
+| Previous B1 hosted selector based on `HEAD^..HEAD` and branch-only PM1 selection | UPDATE | Current route uses the verified full push `before..after` range; local FEATURE uses live origin-feature base..candidate. A real temporary Git repository regression proves a two-commit B1-plus-later-fixture range selects B1 while the last commit alone selects PM1. |
+| `tests/runtime/checkpoint_runner/test_core.py` publication-range/artifact cases | UPDATE | Covers actual temporary Git ranges for one-commit B1, one-commit PM1, and multi-commit B1; NUL-safe no-renames paths, source drift, immutable object reconstruction after checkout advances, report/artifact provenance, run-attempt binding, tampering, corrupt archives, and fail-closed mismatch. |
+| `tests/runtime/checkpoint_runner/test_ci.py` hosted route and workflow cases | UPDATE | Covers local/hosted parity, classifier/report agreement, full-route fallback on missing or altered evidence, current workflow projection, and public distributed reuse for B1/PM1. |
+| `tests/runtime/checkpoint_runner/test_source_authority.py` | UPDATE | Covers FEATURE range derivation, identical supplied-path versus verified-record requirements, context-preserving PROSPECTIVE_DEVELOP behavior, and fail-closed source/range drift without changing required authority sets. |
+| `tests/runtime/checkpoint_runner/helpers.py` predecessor workflow projection | UPDATE | Removes only the exact current range-backed selector before testing unchanged historical workflow topology. The frozen predecessor predicate and its source pins remain intact. |
+| `tests/runtime/checkpoint_runner/test_develop_reuse_successor.py` | UPDATE | Verifies post-publication B1 route reconstruction from the exact source-static artifact and rejects missing proof. |
+| `tests/portfolio_manager/test_sec_native_observation.py` and `test_sec_document_acquisition.py` | UPDATE | Preserve session/source-drift regressions and require the admission-bound range during runtime FEATURE revalidation; no effect grant, plan, expiry, intent, transport, or timer semantics changed. |
+| `tests/review_paper/test_arch134_readonly_deployment_admission_diagnostic.py` | UPDATE | Keeps current-authority and historical-entrypoint checks while projecting the new selector through a current-owned adapter. |
+| `.github/workflows/checkpoint-source-gates.yml` | UPDATE | B1 push routing consumes the exact source-static classification report and selects the existing FULL route from its verified full range; other event/branch behavior and the seven FULL lanes remain. |
+| `docs/PROJECT_STATUS.md` and `docs/AI_TRADING_BOT_HANDOFF.md` | UPDATE | Replace the fixture-only C3-C1 description with the bounded route correction, while retaining 25.830s as a measured target miss and real-acquisition NO-GO. |
+| `docs/AI_DEVELOPMENT_WORKFLOW.md` | RETAIN | Its current text does not claim the previous latest-commit B1 route and remains consistent with this narrow publication-range adapter. |
+
+### C3-C1 admission compatibility correction
+
+The first clean C3 admission report remains immutable at
+`F:\AI\worktrees\arch152-pm2d-b1-a-c3-admission-retry-03e6270a9ae64645a0d15cd3adf0ab59\arch132-r3n-prepublication-admission\source-gate-20261129T032701.074561Z\report.json`.
+It recorded FEATURE PASS, PROSPECTIVE_DEVELOP PASS, `IDENTITY_STABLE=True`,
+3,014 passed, 14 failed, and one skipped. It remains a failure; this correction
+does not reinterpret or overwrite the original result.
+
+| Original failing case(s) | Classification | Corrective coverage |
+|---|---|---|
+| `test_docs_only_public_admission_requires_both_authorities_without_python_work` `[None]`, `[FEATURE]`, `[PROSPECTIVE_DEVELOP]` in `test_ci.py` | UPDATE — stale evaluator fake rejected `session` | Fake now requires a `SourceAuthorityEvaluationSession` and proves the same object spans FEATURE and PROSPECTIVE_DEVELOP. Context-specific pass/failure and no-Python assertions remain. |
+| `test_docs_only_admission_rejects_range_and_identity_drift` `[branch]`, `[tree]`, `[dirty]`, `[live_base]`, `[authority_source]` in `test_ci.py` | UPDATE — stale evaluator fake rejected `session` | The explicit session is recorded when evaluation occurs; both contexts must share it. Range rejection still proves authority is not invoked; identity and authority-source cases retain their original failures. |
+| `test_full_admission_executes_combined_checks_both_authorities_and_test_bundle` in `test_ci.py` | UPDATE — stale evaluator fake rejected `session` | The outer selected-checkpoint call remains no-session; the nested publication-context pair requires and shares one session. Combined static, authority, and test-bundle assertions remain. |
+| `test_docs_only_admission_real_git_range_never_launches_python` in `test_ci.py` | UPDATE — stale evaluator fake rejected `session` | The real Git-range test requires the session and verifies pair identity while retaining its prohibition on Python work and protected dispatch. |
+| `test_general_admission_preserves_identity_and_both_context_failures[False]` in `test_arch134_readonly_deployment_admission_diagnostic.py` | UPDATE — stale evaluator fake rejected `session` | It requires the session and proves pair sharing; the identity-rejected parameter still short-circuits before either context is evaluated. |
+| `test_batch_source_drift_fails` `[drift0]`, `[drift1]`, `[drift2]` in `test_core.py` | UPDATE — Git-state fixture exhausted before final batch classification | Five snapshots model batch entry, evaluator entry, post-common check, evaluator-exit drift, and final batch state. Each case asserts `authority evaluation changed candidate Git state` and unstable final identity. Drift remains at the intended evaluator-exit check. |
+
+C3-C1 adds `test_prepublication_authority_session_is_shared_per_pair_and_not_persisted`
+to `test_ci.py`. It verifies each context pair shares one session and a later
+invocation receives a distinct session. The first post-expansion module run
+found 15 outdated current-route assertions and an accidental change to the
+pinned historical metadata reader; all were classified and corrected without
+changing historical pins. The corrected three original coverage modules pass
+648 tests. The targeted hosted route/projection set passes 6 tests, and the
+artifact/run-attempt/range matrix passes 36 tests plus four corrupt-archive
+rejection cases. The additional source-authority, develop-reuse and SEC module
+run passed 214 tests; after the final lazy-import adjustment, SEC/native route
+and pin confirmation passed 107 tests and SEC document acquisition passed 52
+tests. These counts overlap. Ruff check, Ruff format check and diff check pass.
+The original 14 admission failures are included in the passing three-module
+run. No existing regression test or historical document was removed. The C3
+performance measurement remains 25.830s after intent and real acquisition
+remains NO-GO. Fresh C3-C1 FEATURE/PROSPECTIVE_DEVELOP admission and mapped FULL
+remain pending; do not claim real acquisition readiness.
 
 No test or document was removed. The old C2 timing values are retained only as
 the measured historical baseline; their former instruction to begin another

@@ -131,17 +131,12 @@ def _prove_feature_full(
     repository_id: int,
     specs: Mapping[str, Any],
     head: str,
+    tree: str,
     branch: str,
     run: Mapping[str, Any],
     current_run_id: int,
     runner: Any,
 ) -> dict[str, Any] | None:
-    checkpoint = runner.resolve_ci_checkpoint(specs, branch, "push")
-    if (
-        checkpoint is None
-        or runner.resolve_ci_certification_profile(checkpoint) != "full"
-    ):
-        return None
     run_id = run.get("id")
     if type(run_id) is not int or not 0 < run_id < current_run_id:
         return None
@@ -165,6 +160,31 @@ def _prove_feature_full(
         branch=branch,
         run_id=run_id,
     )
+    publication_route = None
+    if branch == runner.ARCH152_PM2D_B1_BRANCH:
+        try:
+            publication_route = runner.verify_source_static_publication_route(
+                lookup,
+                repo_root=Path(runner.__file__).resolve().parents[1],
+                repository=repository,
+                repository_id=repository_id,
+                run=detail,
+            )
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            return None
+        if (
+            publication_route["range"]["head"] != head
+            or publication_route["range"]["tree"] != tree
+            or publication_route["range"]["branch"] != branch
+        ):
+            return None
+        checkpoint = publication_route["checkpoint"]
+        profile = publication_route["profile"]
+    else:
+        checkpoint = runner.resolve_ci_checkpoint(specs, branch, "push")
+        profile = runner.resolve_ci_certification_profile(checkpoint)
+    if checkpoint is None or profile != "full":
+        return None
     jobs = _jobs_for_run(lookup, prefix=prefix, run_id=run_id, head=head)
     expected = {
         "source-static",
@@ -222,7 +242,7 @@ def _prove_feature_full(
         head=head,
         steps=("Require source gate success",),
     )
-    return {
+    proof = {
         "head": head,
         "tree": None,
         "branch": branch,
@@ -231,6 +251,9 @@ def _prove_feature_full(
         "checkpoint": checkpoint,
         "profile": "full",
     }
+    if publication_route is not None:
+        proof["publication_route"] = publication_route
+    return proof
 
 
 def _prove_docs_gate(
@@ -415,7 +438,7 @@ def resolve_develop_ci_reuse(
         if context is None:
             return exact
         prefix = f"repos/{context['repository']}"
-        lookup = runner._github_ci_metadata
+        lookup = runner._github_ci_source_static_lookup
         repository = context["repository"]
         repository_id = context["repository_id"]
         workflow = lookup(f"{prefix}/actions/workflows/checkpoint-source-gates.yml")
@@ -466,6 +489,7 @@ def resolve_develop_ci_reuse(
                     repository_id=repository_id,
                     specs=specs,
                     head=candidate,
+                    tree=tree,
                     branch=branch,
                     run=run,
                     current_run_id=context["current_run_id"],
@@ -502,7 +526,7 @@ def resolve_develop_ci_reuse(
             return fallback
         if runner._git_state(repo_root) != context["before"]:
             return {"reuse": False, "reason": "integration_source_changed"}
-        return {
+        result = {
             "reuse": True,
             "reason": REASON,
             "reuse_kind": REASON,
@@ -526,5 +550,8 @@ def resolve_develop_ci_reuse(
             "current_docs_gate_run_attempt": docs_gate["run_attempt"],
             "current_docs_gate_branch": docs_gate["branch"],
         }
+        if certified.get("publication_route") is not None:
+            result["certified_publication_route"] = certified["publication_route"]
+        return result
     except Exception:
         return fallback

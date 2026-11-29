@@ -260,6 +260,7 @@ def test_r3n_prepublication_admission_dispatches_current_successor_authority(
     assert captured["kwargs"] == {
         "repo_root": tmp_path,
         "evidence_root": tmp_path / "evidence",
+        "feature_publication_range": None,
     }
 
 
@@ -267,7 +268,11 @@ def test_r3n_prepublication_admission_dispatches_current_successor_authority(
 def test_general_admission_preserves_identity_and_both_context_failures(
     monkeypatch, tmp_path, identity_bad
 ):
-    from scripts.current_source_authority import AuthorityResult, PublicationContext
+    from scripts.current_source_authority import (
+        AuthorityResult,
+        PublicationContext,
+        SourceAuthorityEvaluationSession,
+    )
 
     monkeypatch.setattr(
         runner,
@@ -275,9 +280,12 @@ def test_general_admission_preserves_identity_and_both_context_failures(
         lambda _: ("identity rejected",) if identity_bad else (),
     )
     calls = []
+    sessions = []
 
-    def evaluate(root, *, publication_context):
+    def evaluate(root, *, publication_context, session):
+        assert type(session) is SourceAuthorityEvaluationSession
         calls.append(publication_context)
+        sessions.append(session)
         return AuthorityResult(
             publication_context,
             "a" * 40,
@@ -291,12 +299,14 @@ def test_general_admission_preserves_identity_and_both_context_failures(
     if identity_bad:
         assert failures == ("identity rejected",)
         assert calls == []
+        assert sessions == []
     else:
         assert failures == (
             "FEATURE: semantic rejected",
             "PROSPECTIVE_DEVELOP: semantic rejected",
         )
         assert calls == list(PublicationContext)
+        assert len(sessions) == 2 and sessions[0] is sessions[1]
 
 
 def test_diagnostic_overlay_preserves_frozen_r3m_and_reconstructs_exact_successor():

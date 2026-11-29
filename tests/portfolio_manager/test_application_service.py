@@ -338,3 +338,215 @@ def test_supplied_benchmark_facts_are_cached_without_becoming_policy(tmp_path):
     finally:
         service.stop()
         assert _wait_for(service.shutdown_complete)
+
+
+def test_manual_refresh_researches_unchanged_observation_with_new_inputs(tmp_path):
+    now = datetime(2026, 11, 26, 20, 0, tzinfo=UTC)
+    observation = SyntheticDemoObservationSource(clock=lambda: now).observe()
+
+    class Source:
+        def observe(self):
+            return observation
+
+    class ChangingResearch:
+        calls = 0
+
+        def __call__(self, value, *, decision_at):
+            self.calls += 1
+            evaluation = SyntheticPortfolioPipeline()(value, decision_at=decision_at)
+            return replace(
+                evaluation,
+                semantic_inputs={
+                    **evaluation.semantic_inputs,
+                    "synthetic_research_revision": self.calls,
+                },
+            )
+
+    pipeline = ChangingResearch()
+    service = _service(
+        tmp_path,
+        clock=lambda: now,
+        source=Source(),
+        pipeline=pipeline,
+        interval=10.0,
+    )
+    try:
+        assert service.start()
+        assert _wait_for(lambda: pipeline.calls == 1)
+        assert _wait_for(lambda: len(service.snapshot().history) == 1)
+        assert service.refresh()
+        assert _wait_for(lambda: pipeline.calls >= 2)
+        assert _wait_for(lambda: len(service.snapshot().history) == 2)
+    finally:
+        service.stop()
+        assert _wait_for(service.shutdown_complete)
+
+
+def test_periodic_research_runs_for_unchanged_holdings(tmp_path):
+    now = datetime(2026, 11, 26, 20, 0, tzinfo=UTC)
+    observation = SyntheticDemoObservationSource(clock=lambda: now).observe()
+
+    class Source:
+        def observe(self):
+            return observation
+
+    class ChangingResearch:
+        calls = 0
+
+        def __call__(self, value, *, decision_at):
+            self.calls += 1
+            evaluation = SyntheticPortfolioPipeline()(value, decision_at=decision_at)
+            return replace(
+                evaluation,
+                semantic_inputs={
+                    **evaluation.semantic_inputs,
+                    "periodic_synthetic_research_revision": self.calls,
+                },
+            )
+
+    pipeline = ChangingResearch()
+    service = PortfolioManagerApplicationService(
+        account_binding=synthetic_account_binding(),
+        state_root=tmp_path,
+        observation_source=Source(),
+        pipeline=pipeline,
+        monitoring_interval=10.0,
+        research_interval=0.05,
+        clock=lambda: now,
+    )
+    try:
+        assert service.start()
+        assert _wait_for(lambda: pipeline.calls >= 2)
+        assert _wait_for(lambda: len(service.snapshot().history) >= 2)
+    finally:
+        service.stop()
+        assert _wait_for(service.shutdown_complete)
+
+
+def test_stop_cancels_periodic_research_for_unchanged_holdings(tmp_path):
+    now = datetime(2026, 11, 26, 20, 0, tzinfo=UTC)
+    observation = SyntheticDemoObservationSource(clock=lambda: now).observe()
+
+    class Source:
+        def observe(self):
+            return observation
+
+    class CountingResearch:
+        calls = 0
+
+        def __call__(self, value, *, decision_at):
+            self.calls += 1
+            return SyntheticPortfolioPipeline()(value, decision_at=decision_at)
+
+    pipeline = CountingResearch()
+    service = PortfolioManagerApplicationService(
+        account_binding=synthetic_account_binding(),
+        state_root=tmp_path,
+        observation_source=Source(),
+        pipeline=pipeline,
+        monitoring_interval=10.0,
+        research_interval=0.05,
+        clock=lambda: now,
+    )
+    assert service.start()
+    assert _wait_for(lambda: pipeline.calls == 1)
+    service.stop()
+    assert _wait_for(service.shutdown_complete)
+    calls_after_stop = pipeline.calls
+    sleep(0.15)
+    assert pipeline.calls == calls_after_stop
+
+
+def test_stop_restart_resets_periodic_deadline_without_duplicate_history(tmp_path):
+    now = datetime(2026, 11, 26, 20, 0, tzinfo=UTC)
+    observation = SyntheticDemoObservationSource(clock=lambda: now).observe()
+
+    class Source:
+        def observe(self):
+            return observation
+
+    class CountingResearch:
+        calls = 0
+
+        def __call__(self, value, *, decision_at):
+            self.calls += 1
+            return SyntheticPortfolioPipeline()(value, decision_at=decision_at)
+
+    pipeline = CountingResearch()
+    service = PortfolioManagerApplicationService(
+        account_binding=synthetic_account_binding(),
+        state_root=tmp_path,
+        observation_source=Source(),
+        pipeline=pipeline,
+        monitoring_interval=10.0,
+        research_interval=0.05,
+        clock=lambda: now,
+    )
+    try:
+        assert service.start()
+        assert _wait_for(lambda: pipeline.calls == 1)
+        service.stop()
+        assert _wait_for(service.shutdown_complete)
+        assert service.start()
+        assert _wait_for(lambda: pipeline.calls == 2)
+        assert _wait_for(lambda: len(service.snapshot().history) == 1)
+    finally:
+        service.stop()
+        assert _wait_for(service.shutdown_complete)
+
+
+def test_same_holdings_refresh_revision_retries_stale_research(tmp_path):
+    now = datetime(2026, 11, 26, 20, 0, tzinfo=UTC)
+    initial = SyntheticDemoObservationSource(clock=lambda: now).observe()
+    refreshed = replace(initial, observed_at=now.replace(second=1))
+    first_started = Event()
+    release_first = Event()
+    second_observed = Event()
+
+    class Source:
+        calls = 0
+
+        def observe(self):
+            self.calls += 1
+            if self.calls == 1:
+                return initial
+            second_observed.set()
+            return refreshed
+
+    class Pipeline:
+        calls = 0
+
+        def __call__(self, observation, *, decision_at):
+            self.calls += 1
+            if self.calls == 1:
+                first_started.set()
+                release_first.wait(timeout=3)
+            return SyntheticPortfolioPipeline()(observation, decision_at=decision_at)
+
+    source = Source()
+    pipeline = Pipeline()
+    service = _service(
+        tmp_path,
+        clock=lambda: now,
+        source=source,
+        pipeline=pipeline,
+        interval=0.02,
+    )
+    try:
+        assert service.start()
+        assert first_started.wait(timeout=2)
+        assert second_observed.wait(timeout=2)
+        release_first.set()
+        assert _wait_for(
+            lambda: (
+                pipeline.calls >= 2
+                and service.snapshot().latest is not None
+                and service.snapshot().latest.portfolio_snapshot_id
+                == refreshed.snapshot_id
+            )
+        )
+        assert len(service.snapshot().history) == 1
+    finally:
+        release_first.set()
+        service.stop()
+        assert _wait_for(service.shutdown_complete)

@@ -536,9 +536,13 @@ class PortfolioManagerApplicationService:
         self._preview_admission = Lock()
         self._desktop_workers = DesktopWorkers()
         self._stop = self._desktop_workers.stop_event
-        self._refresh_request = Event()
         self._last_research_monotonic: float | None = None
         self._generation = 0
+        self._observation_revision = 0
+        self._manual_request_seq = 0
+        self._manual_observed_seq = 0
+        self._manual_research_ready_seq = 0
+        self._manual_research_consumed_seq = 0
         self._snapshot = PortfolioManagerSnapshot(
             lifecycle=ServiceLifecycle.STOPPED,
             account_fingerprint=account_binding.fingerprint,
@@ -588,7 +592,7 @@ class PortfolioManagerApplicationService:
                 ServiceLifecycle.RUNNING,
             }:
                 return False
-            self._refresh_request.set()
+            self._manual_request_seq += 1
             if self._snapshot.progress.status not in {
                 ResearchRunStatus.RUNNING,
             }:
@@ -632,8 +636,12 @@ class PortfolioManagerApplicationService:
             ):
                 return False
             self._generation = 0
+            self._observation_revision = 0
+            self._manual_request_seq = 0
+            self._manual_observed_seq = 0
+            self._manual_research_ready_seq = 0
+            self._manual_research_consumed_seq = 0
             self._last_research_monotonic = None
-            self._refresh_request.clear()
             self._snapshot = replace(
                 self._snapshot,
                 lifecycle=ServiceLifecycle.STARTING,
@@ -687,10 +695,9 @@ class PortfolioManagerApplicationService:
     def stop(self) -> None:
         """Prevent new preview admissions; worker reconciliation remains async."""
         with self._condition:
-            # Start clears this event under the same short state lock; setting
-            # it here prevents Stop racing with that reset during Start.
+            # The shared stop event is set under the same short state lock as
+            # Start's worker handoff, preventing Stop from racing with reset.
             self._stop.set()
-            self._refresh_request.set()
             if self._snapshot.lifecycle not in {
                 ServiceLifecycle.BLOCKED,
                 ServiceLifecycle.STOPPED,
@@ -721,7 +728,26 @@ class PortfolioManagerApplicationService:
     def _monitor_loop(self, stop: Event) -> None:
         self._set_worker_health("monitor_health", WorkerHealth.RUNNING)
         try:
+            first_observation = True
             while not stop.is_set():
+                with self._condition:
+                    request_seq_at_start = self._manual_request_seq
+                    if (
+                        not first_observation
+                        and request_seq_at_start == self._manual_observed_seq
+                    ):
+                        deadline = monotonic() + self._interval
+                        while (
+                            not stop.is_set()
+                            and request_seq_at_start == self._manual_request_seq
+                        ):
+                            remaining = deadline - monotonic()
+                            if remaining <= 0:
+                                break
+                            self._condition.wait(timeout=min(remaining, 0.5))
+                        if stop.is_set():
+                            break
+                first_observation = False
                 observation = self._source.observe()
                 if not isinstance(observation, PortfolioObservation):
                     raise TypeError("observation source returned an invalid value")
@@ -739,8 +765,14 @@ class PortfolioManagerApplicationService:
                             and _stable_observation_record(current)
                             == _stable_observation_record(observation)
                         )
-                        manual_refresh_requested = self._refresh_request.is_set()
+                        manual_refresh_requested = (
+                            request_seq_at_start > self._manual_observed_seq
+                        )
+                        if manual_refresh_requested:
+                            self._manual_observed_seq = request_seq_at_start
+                            self._manual_research_ready_seq = request_seq_at_start
                         if not same_snapshot:
+                            self._observation_revision += 1
                             if not same_financial_facts:
                                 self._generation += 1
                             diagnostic = _account_diagnostic(
@@ -780,24 +812,16 @@ class PortfolioManagerApplicationService:
                                     )
                                 ),
                             )
-                        if manual_refresh_requested and same_financial_facts:
+                        if manual_refresh_requested:
                             self._snapshot = replace(
                                 self._snapshot,
                                 progress=ResearchProgress(
-                                    ResearchRunStatus.COMPLETE,
+                                    ResearchRunStatus.WAITING,
                                     generation=self._generation,
-                                    completed=1,
-                                    message="Refresh complete; cached result reused",
-                                    completed_at=normalize_utc(
-                                        self._clock(), "research_completed_at"
-                                    ),
+                                    message="Manual refresh queued for research",
                                 ),
                             )
                         self._condition.notify_all()
-                if self._refresh_request.wait(self._interval):
-                    self._refresh_request.clear()
-                if stop.is_set():
-                    break
         except Exception:
             self._fail("PORTFOLIO_OBSERVATION_FAILED", "monitor_health")
             return
@@ -818,17 +842,54 @@ class PortfolioManagerApplicationService:
                 self._snapshot = replace(self._snapshot, history=history)
                 self._condition.notify_all()
             consumed_generation = 0
+            retry_after_stale_completion = False
             while not stop.is_set():
                 with self._condition:
-                    while not stop.is_set() and self._generation <= consumed_generation:
-                        self._condition.wait(timeout=0.5)
+                    manual_seq: int | None = None
+                    while not stop.is_set():
+                        periodic_due = (
+                            self._research_interval > 0
+                            and self._last_research_monotonic is not None
+                            and monotonic() - self._last_research_monotonic
+                            >= self._research_interval
+                        )
+                        if (
+                            self._manual_research_ready_seq
+                            > self._manual_research_consumed_seq
+                        ):
+                            manual_seq = self._manual_research_ready_seq
+                        if retry_after_stale_completion:
+                            break
+                        if self._generation > consumed_generation:
+                            break
+                        if manual_seq is not None:
+                            break
+                        if periodic_due:
+                            break
+                        timeout = 0.5
+                        if (
+                            self._research_interval > 0
+                            and self._last_research_monotonic is not None
+                        ):
+                            timeout = min(
+                                timeout,
+                                max(
+                                    0.0,
+                                    self._research_interval
+                                    - (monotonic() - self._last_research_monotonic),
+                                ),
+                            )
+                        self._condition.wait(timeout=timeout)
                     if stop.is_set():
                         break
+                    retry_after_stale_completion = False
                     generation = self._generation
+                    observation_revision = self._observation_revision
                     observation = self._snapshot.observation
                 if observation is None:
                     continue
-                consumed_generation = generation
+                if generation > consumed_generation:
+                    consumed_generation = generation
                 diagnostic = _account_diagnostic(observation, self._binding.fingerprint)
                 if diagnostic is not None:
                     with self._condition:
@@ -849,6 +910,10 @@ class PortfolioManagerApplicationService:
                                 ),
                             ),
                         )
+                        if manual_seq is not None:
+                            self._manual_research_consumed_seq = max(
+                                self._manual_research_consumed_seq, manual_seq
+                            )
                     continue
 
                 if (
@@ -926,10 +991,13 @@ class PortfolioManagerApplicationService:
                         if (
                             stop.is_set()
                             or generation != self._generation
+                            or observation_revision != self._observation_revision
                             or current is None
+                            or current.snapshot_id != observation.snapshot_id
                             or _stable_observation_record(current)
                             != _stable_observation_record(observation)
                         ):
+                            retry_after_stale_completion = True
                             continue
                     try:
                         stored, inserted = self._store.record_outcome(
@@ -970,6 +1038,10 @@ class PortfolioManagerApplicationService:
                         history = self._snapshot.history
                         if existing is None:
                             history = history + (entry,)
+                        if manual_seq is not None:
+                            self._manual_research_consumed_seq = max(
+                                self._manual_research_consumed_seq, manual_seq
+                            )
                         self._snapshot = replace(
                             self._snapshot,
                             latest=presentation,
@@ -997,8 +1069,8 @@ class PortfolioManagerApplicationService:
                                 evaluation.presentation,
                             ),
                         )
+                        self._last_research_monotonic = monotonic()
                         self._condition.notify_all()
-                    self._last_research_monotonic = monotonic()
         except Exception:
             self._fail("PORTFOLIO_RESEARCH_FAILED", "research_health")
             return

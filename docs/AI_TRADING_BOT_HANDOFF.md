@@ -10,7 +10,8 @@ this handoff grants no SEC, provider, credential, account, broker, scheduler,
 AI-effect, or live-trading authority.
 
 The authorized PAR1 manifest is exact and ordered as follows; the coordinator
-verified its 17-artifact union:
+verified its exact 16-path union and 17 canonical artifact fingerprints
+separately:
 
 | Workstream | Original tip |
 | --- | --- |
@@ -32,21 +33,24 @@ and fake reconciliation/replay are test seams, not provider or broker access.
 Evidence status:
 
 - Prior six-workstream/PM focused verification: 122 passed.
-- Campaign plus existing Qt window checks after the desktop smoke: 13 passed.
-- Happy-path facts: revenue `100`, net income `12`, SPY `500 -> 520`, benchmark
-  `100 -> 103`, portfolio `4e-2`, benchmark `3e-2`, excess `1e-2`, deterministic
-  SPY target `2.5` units from observed `3.25`, and fake reconciliation
+- Current corrected focused set: 124 passed; campaign plus existing Qt window
+  checks: 14 passed.
+- Happy-path facts: revenue `100`, net income `12`, SPY `500 -> 520`, account-
+  bound NAV `10000 -> 10500` over the matched XNYS sessions, benchmark `100 ->
+  103`, portfolio `5e-2`, benchmark `3e-2`, excess `2e-2`, deterministic SPY
+  target `2.5` units from observed `3.25`, and fake reconciliation
   `CONFIRMED` with replay `REPLAY`.
-- External JUnit: `C:\Users\John\AppData\Local\Temp\pm-par2-focused-f747747c4f7443fc8598adcc952b0d30\portfolio-manager-focused.xml`.
+- External JUnit: retained in the fresh PM-PAR2 review bundle; the local
+  temporary path is intentionally omitted from tracked documentation.
 
 Remaining qualifiers are real provider/SEC and market access, independently
 qualified strategy/AI behavior, real broker reconciliation/effects, and the
 separate C4/hosted admission and certification boundary. Do not self-pin the
 final candidate SHA or admission report in this document; the review bundle
-must supply those external identities. No merge of B is performed in this
-handoff.
+must supply those external identities. Any B merge/admission action remains
+pending B's final identity and external review.
 
-## Current milestone — PM2D-B1-A-C3-C1-C3 SEC response timeout classification
+## Historical B1-A evidence — PM2D-B1-A-C3-C1-C3 SEC response timeout classification
 
 The active feature worktree is
 `F:\AI\worktrees\ai-trading-bot-portfolio-manager-current` on

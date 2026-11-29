@@ -52,6 +52,11 @@ def test_happy_path_consumes_exact_bytes_to_witnessed_preview_and_replay():
     assert run.snapshot.version_witness_ids
     assert run.snapshot.slots[0].status.value == "AVAILABLE"
     assert run.snapshot.slots[1].status.value == "AVAILABLE"
+    assert run.snapshot.slots[3].status.value == "AVAILABLE"
+    assert (
+        run.snapshot.slots[3].subject.portfolio_account_id
+        == _observation().account_fingerprint
+    )
     assert run.proposal.status is ProposalStatus.READY
     assert run.allocation_target is not None
     assert run.allocation_proposal is not None
@@ -65,14 +70,19 @@ def test_happy_path_consumes_exact_bytes_to_witnessed_preview_and_replay():
         run.evaluation.audit_payload["performance"]["benchmark"]
         == "S&P 500 TOTAL_RETURN"
     )
-    assert run.evaluation.audit_payload["performance"]["excess_return"] == "1e-2"
+    assert run.evaluation.audit_payload["performance"]["portfolio_return"] == "5e-2"
+    assert run.evaluation.audit_payload["performance"]["excess_return"] == "2e-2"
+    assert (
+        run.evaluation.audit_payload["performance"]["period"]
+        == "XNYS 2026-11-24 -> 2026-11-25"
+    )
 
 
 def test_changed_valid_fixture_bytes_change_derived_outputs():
     observation = _observation()
     baseline = CampaignPipeline()
     changed_financial = baseline.financial_bytes.replace(b">100<", b">200<")
-    changed_market = b"SPY|500|530"
+    changed_market = b"SPY|500|530|SP500|100|103"
     first = compose_campaign(
         observation,
         decision_at=NOW,
@@ -89,6 +99,16 @@ def test_changed_valid_fixture_bytes_change_derived_outputs():
     assert first.market_digest != second.market_digest
     assert first.snapshot.slots[0].value != second.snapshot.slots[0].value
     assert first.snapshot.slots[1].value != second.snapshot.slots[1].value
+    assert (
+        first.evaluation.audit_payload["performance"]["portfolio_return"]
+        == second.evaluation.audit_payload["performance"]["portfolio_return"]
+        == "5e-2"
+    )
+    assert (
+        first.evaluation.audit_payload["performance"]["excess_return"]
+        == second.evaluation.audit_payload["performance"]["excess_return"]
+        == "2e-2"
+    )
 
 
 @pytest.mark.parametrize(
@@ -165,11 +185,22 @@ def test_malformed_bytes_never_become_fixture_values():
         decision_at=NOW,
         financial_bytes=b"not-xbrl",
         market_bytes=b"not-bars",
+        portfolio_bytes=b"not-nav",
     )
     assert run.snapshot.slots[0].status.value == "INVALID"
     assert run.snapshot.slots[1].status.value == "INVALID"
     assert run.snapshot.slots[0].value is None
     assert run.snapshot.slots[1].value is None
+    assert run.snapshot.slots[3].status.value == "INVALID"
+    assert run.snapshot.slots[3].value is None
+    assert run.evaluation.audit_payload["performance"] is None
+
+
+def test_missing_portfolio_nav_leaves_performance_unavailable():
+    run = compose_campaign(_observation(), decision_at=NOW, portfolio_bytes=None)
+    assert run.snapshot.slots[3].status.value == "MISSING"
+    assert run.snapshot.slots[3].value is None
+    assert run.evaluation.audit_payload["performance"] is None
 
 
 def test_application_refresh_cadence_and_restart_keep_unchanged_holdings_deduplicated(
@@ -244,6 +275,7 @@ def test_build_synthetic_service_desktop_smoke_renders_campaign_values(tmp_path)
                 service.snapshot().latest is not None
                 and "evidence AVAILABLE" in research.text()
                 and "S&P 500 TOTAL_RETURN" in performance.text()
+                and "portfolio 5e-2" in performance.text()
             )
         )
         assert service.snapshot().latest is not None

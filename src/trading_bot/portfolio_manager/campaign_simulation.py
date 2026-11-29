@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, localcontext
 from enum import StrEnum
 from uuid import UUID, uuid5
@@ -166,6 +166,14 @@ def _default_financial_bytes() -> bytes:
 </xbrli:xbrl>"""
 
 
+def _default_portfolio_bytes() -> bytes:
+    """Return the account-bound, matched-window NAV fixture."""
+
+    return (f"PMNAV|{_DEFAULT_ACCOUNT}|2026-11-24|2026-11-25|10000|10500").encode(
+        "ascii"
+    )
+
+
 class CampaignStatus(StrEnum):
     """Typed scenario statuses accepted by the offline fixture adapter."""
 
@@ -224,6 +232,7 @@ class CampaignArtifacts:
     technical_feature_id: UUID
     financial_digest: str
     market_digest: str
+    portfolio_digest: str | None
     adoption: PortfolioAdoption
     proposal: BrokerageProposal
     allocation_target: TargetPortfolio | None
@@ -244,6 +253,7 @@ class CampaignPipeline:
         account_binding: AccountBinding | None = None,
         financial_bytes: bytes = _default_financial_bytes(),
         market_bytes: bytes = b"SPY|500|520|SP500|100|103",
+        portfolio_bytes: bytes | None = _default_portfolio_bytes(),
     ) -> None:
         self.scenario = scenario or CampaignScenario()
         self.account_binding = account_binding or AccountBinding(_DEFAULT_ACCOUNT)
@@ -251,8 +261,13 @@ class CampaignPipeline:
             raise TypeError("financial_bytes must be nonempty bytes")
         if type(market_bytes) is not bytes or not market_bytes:
             raise TypeError("market_bytes must be nonempty bytes")
+        if portfolio_bytes is not None and (
+            type(portfolio_bytes) is not bytes or not portfolio_bytes
+        ):
+            raise TypeError("portfolio_bytes must be nonempty bytes or None")
         self.financial_bytes = financial_bytes
         self.market_bytes = market_bytes
+        self.portfolio_bytes = portfolio_bytes
         self._last_run: CampaignArtifacts | None = None
 
     @property
@@ -269,6 +284,7 @@ class CampaignPipeline:
             account_binding=self.account_binding,
             financial_bytes=self.financial_bytes,
             market_bytes=self.market_bytes,
+            portfolio_bytes=self.portfolio_bytes,
         )
         self._last_run = run
         return run.evaluation
@@ -332,6 +348,7 @@ def compose_campaign(
     account_binding: AccountBinding | None = None,
     financial_bytes: bytes = _default_financial_bytes(),
     market_bytes: bytes = b"SPY|500|520|SP500|100|103",
+    portfolio_bytes: bytes | None = _default_portfolio_bytes(),
 ) -> CampaignArtifacts:
     """Compose one effect-free, snapshot-bound campaign evaluation."""
 
@@ -344,10 +361,17 @@ def compose_campaign(
         raise TypeError("financial_bytes must be nonempty bytes")
     if type(market_bytes) is not bytes or not market_bytes:
         raise TypeError("market_bytes must be nonempty bytes")
+    if portfolio_bytes is not None and (
+        type(portfolio_bytes) is not bytes or not portfolio_bytes
+    ):
+        raise TypeError("portfolio_bytes must be nonempty bytes or None")
 
     cutoff = observation.observed_at
     financial_digest = hashlib.sha256(financial_bytes).hexdigest()
     market_digest = hashlib.sha256(market_bytes).hexdigest()
+    portfolio_digest = (
+        None if portfolio_bytes is None else hashlib.sha256(portfolio_bytes).hexdigest()
+    )
     catalog, entries = _catalog()
     financial_subject = EvidenceSubject(
         symbol=_SPY,
@@ -395,6 +419,21 @@ def compose_campaign(
         published_at=published_at,
         received_at=received_at,
     )
+    portfolio_subject = EvidenceSubject(
+        portfolio_account_id=observation.account_fingerprint,
+        scope="portfolio_nav",
+    )
+    portfolio_nav = _parse_portfolio_bytes(
+        portfolio_bytes,
+        entries["portfolio_nav"],
+        portfolio_subject,
+        expected_account=binding.fingerprint,
+        prior_session=prior_session,
+        current_session=session,
+        digest=portfolio_digest,
+        published_at=published_at,
+        received_at=received_at,
+    )
 
     membership = make_benchmark_membership_source_fact(
         entry=entries["membership"],
@@ -425,19 +464,27 @@ def compose_campaign(
         calculated_at=published_at,
     )
     benchmark_subject = EvidenceSubject(symbol=_SPY, scope="benchmark")
-    benchmark_value = (
-        benchmark_return if benchmark_return is not None else technical_feature.value
+    benchmark_status = (
+        technical_feature.status
+        if technical_feature.status is not AvailabilityStatus.AVAILABLE
+        else AvailabilityStatus.AVAILABLE
+        if benchmark_return is not None
+        else AvailabilityStatus.MISSING
     )
     benchmark_fact = _benchmark_fact(
         entries["benchmark"],
         benchmark_subject,
-        benchmark_value,
-        status=technical_feature.status,
+        benchmark_return,
+        status=benchmark_status,
         digest=market_digest,
         cutoff=cutoff,
         published_at=published_at,
         received_at=received_at,
-        unavailable_outcome=technical_feature.outcome,
+        unavailable_outcome=(
+            technical_feature.outcome
+            if technical_feature.status is not AvailabilityStatus.AVAILABLE
+            else None
+        ),
     )
     benchmark_witness = None
     if benchmark_fact.status is AvailabilityStatus.AVAILABLE:
@@ -452,6 +499,7 @@ def compose_campaign(
             financial_income,
             prior_market.source_fact,
             current_market.source_fact,
+            portfolio_nav,
             financial_feature,
             technical_feature,
             benchmark_fact,
@@ -478,6 +526,7 @@ def compose_campaign(
             technical_feature,
         ),
         _slot(entries["benchmark"], benchmark_subject, benchmark_fact),
+        _slot(entries["portfolio_nav"], portfolio_subject, portfolio_nav),
     )
     witnesses = tuple(
         witness
@@ -487,6 +536,7 @@ def compose_campaign(
             financial_income.as_of_witness,
             prior_market.source_fact.as_of_witness,
             current_market.source_fact.as_of_witness,
+            portfolio_nav.as_of_witness,
             benchmark_witness,
         )
         if witness is not None
@@ -630,6 +680,7 @@ def compose_campaign(
         replay_reconciliation,
         financial_digest,
         market_digest,
+        portfolio_digest,
         allocation_target,
         allocation_proposal,
     )
@@ -641,6 +692,7 @@ def compose_campaign(
             "snapshot_id": str(snapshot.snapshot_id),
             "financial_digest": financial_digest,
             "market_digest": market_digest,
+            "portfolio_digest": portfolio_digest,
             "financial_feature_id": str(financial_feature.evidence_id),
             "technical_feature_id": str(technical_feature.evidence_id),
             "financial_status": financial_feature.status.value,
@@ -671,6 +723,7 @@ def compose_campaign(
         technical_feature_id=technical_feature.evidence_id,
         financial_digest=financial_digest,
         market_digest=market_digest,
+        portfolio_digest=portfolio_digest,
         adoption=adoption,
         proposal=proposal,
         plan=plan,
@@ -809,6 +862,123 @@ def _parse_market_bytes(
             _market_invalid(entry, current_session, digest, "current"),
             None,
         )
+
+
+def _parse_portfolio_bytes(
+    raw: bytes | None,
+    entry: CatalogEntry,
+    subject: EvidenceSubject,
+    *,
+    expected_account: str,
+    prior_session: TradingSession,
+    current_session: TradingSession,
+    digest: str | None,
+    published_at: datetime,
+    received_at: datetime,
+) -> SourceFact:
+    """Parse an account-bound NAV total-return fixture for the exact sessions."""
+
+    if raw is None:
+        return _portfolio_fact(
+            entry,
+            subject,
+            None,
+            status=AvailabilityStatus.MISSING,
+            digest=None,
+            prior_session=prior_session,
+            current_session=current_session,
+            published_at=published_at,
+            received_at=received_at,
+        )
+    try:
+        fields = raw.decode("ascii").split("|")
+        if len(fields) != 6 or fields[0] != "PMNAV":
+            raise ValueError("portfolio NAV fixture shape")
+        account, start_text, end_text = fields[1:4]
+        start_date = date.fromisoformat(start_text)
+        end_date = date.fromisoformat(end_text)
+        if (
+            account != expected_account
+            or subject.portfolio_account_id != expected_account
+            or start_date != prior_session.session_date
+            or end_date != current_session.session_date
+        ):
+            raise ValueError("portfolio NAV account or window mismatch")
+        start_value = Decimal(fields[4])
+        end_value = Decimal(fields[5])
+        if start_value <= _ZERO or end_value <= _ZERO:
+            raise ValueError("portfolio NAV values must be positive")
+        value = simple_return(start_value, end_value)
+        if value is None:
+            raise ValueError("portfolio NAV return unavailable")
+        fact = _portfolio_fact(
+            entry,
+            subject,
+            value,
+            status=AvailabilityStatus.AVAILABLE,
+            digest=digest,
+            prior_session=prior_session,
+            current_session=current_session,
+            published_at=published_at,
+            received_at=received_at,
+        )
+        return _attach_witness(fact, published_at)[0]
+    except (TypeError, ValueError):
+        return _portfolio_fact(
+            entry,
+            subject,
+            None,
+            status=AvailabilityStatus.INVALID,
+            digest=digest,
+            prior_session=prior_session,
+            current_session=current_session,
+            published_at=published_at,
+            received_at=received_at,
+        )
+
+
+def _portfolio_fact(
+    entry: CatalogEntry,
+    subject: EvidenceSubject,
+    value: Decimal | None,
+    *,
+    status: AvailabilityStatus,
+    digest: str | None,
+    prior_session: TradingSession,
+    current_session: TradingSession,
+    published_at: datetime,
+    received_at: datetime,
+) -> SourceFact:
+    if status is AvailabilityStatus.AVAILABLE:
+        outcome = EvidenceOutcome(status, value)
+        available_at, observed_at = published_at, received_at
+    else:
+        reason = (
+            AvailabilityReason.MISSING_REQUIRED_INPUT
+            if status is AvailabilityStatus.MISSING
+            else AvailabilityReason.INVALID_MALFORMED
+        )
+        outcome = EvidenceOutcome(status, reasons=(reason,))
+        available_at = observed_at = None
+    return SourceFact(
+        entry=entry,
+        subject=subject,
+        source_identity=_SOURCE_IDENTITY,
+        source_version=_SOURCE_VERSION,
+        outcome=outcome,
+        timeframe=EvidenceTimeframe(
+            EvidenceTimeframeKind.SESSION,
+            datetime.combine(prior_session.session_date, time.min, UTC),
+            datetime.combine(current_session.session_date, time.min, UTC)
+            + timedelta(days=1),
+            anchor="PM-PAR2-NAV-WINDOW",
+        ),
+        available_at=available_at,
+        observed_at=observed_at,
+        effective_at=published_at if status is AvailabilityStatus.AVAILABLE else None,
+        source_record_id=f"portfolio-nav-{digest or 'missing'}",
+        source_content_digest=digest,
+    )
 
 
 def _market_response(
@@ -994,6 +1164,23 @@ def _catalog() -> tuple[ResearchCatalog, dict[str, CatalogEntry]]:
             "XNYS", adjustment=AdjustmentBasis.TOTAL_RETURN, data_basis="OFFLINE_BYTES"
         ),
     )
+    portfolio_nav = CatalogEntry(
+        _CATALOG_VERSION,
+        "raw.portfolio.nav.total_return",
+        "1",
+        "campaign_portfolio_nav",
+        EntryKind.RAW,
+        value_spec=fraction_spec,
+        scope=ScopeSpec("portfolio", anchor="account_binding"),
+        period_basis=PeriodSpec("session_window", anchor="matched_sessions"),
+        window=WindowSpec("two_ordered_sessions", length=2, calendar="XNYS"),
+        basis=EvidenceBasis(
+            "XNYS",
+            adjustment=AdjustmentBasis.TOTAL_RETURN,
+            data_basis="OFFLINE_BYTES",
+            reporting_basis="SYNTHETIC_ACCOUNT_NAV",
+        ),
+    )
     technical = CatalogEntry(
         _CATALOG_VERSION,
         "derived.technical.return",
@@ -1036,6 +1223,7 @@ def _catalog() -> tuple[ResearchCatalog, dict[str, CatalogEntry]]:
         "membership": market_entries[BENCHMARK_MEMBERSHIP_KEY],
         "technical_return": technical,
         "benchmark": benchmark,
+        "portfolio_nav": portfolio_nav,
     }
     catalog_entries = (
         *market_entries.values(),
@@ -1044,6 +1232,7 @@ def _catalog() -> tuple[ResearchCatalog, dict[str, CatalogEntry]]:
         margin,
         technical,
         benchmark,
+        portfolio_nav,
     )
     return ResearchCatalog(_CATALOG_VERSION, catalog_entries), entries
 
@@ -1423,14 +1612,15 @@ def _audit(
     replay,
     financial_digest,
     market_digest,
+    portfolio_digest,
     allocation_target,
     allocation_proposal,
 ):
-    technical_slot = next(
+    portfolio_slot = next(
         (
             item
             for item in snapshot.slots
-            if item.slot_key == "derived.technical.return"
+            if item.slot_key == "raw.portfolio.nav.total_return"
         ),
         None,
     )
@@ -1444,25 +1634,26 @@ def _audit(
     )
     performance = None
     if (
-        technical_slot is not None
+        portfolio_slot is not None
         and benchmark_slot is not None
-        and isinstance(technical_slot.value, Decimal)
+        and isinstance(portfolio_slot.value, Decimal)
         and isinstance(benchmark_slot.value, Decimal)
     ):
         performance = {
             "benchmark": "S&P 500 TOTAL_RETURN",
-            "portfolio_return": canonical_decimal(technical_slot.value),
+            "portfolio_return": canonical_decimal(portfolio_slot.value),
             "benchmark_return": canonical_decimal(benchmark_slot.value),
             "excess_return": canonical_decimal(
-                decimal_subtract(technical_slot.value, benchmark_slot.value)
+                decimal_subtract(portfolio_slot.value, benchmark_slot.value)
             ),
-            "period": "offline-session-pair",
+            "period": "XNYS 2026-11-24 -> 2026-11-25",
         }
     return {
         "campaign": {
             "id": "PM-PAR2-OFFLINE",
             "financial_digest": financial_digest,
             "market_digest": market_digest,
+            "portfolio_digest": portfolio_digest,
             "snapshot_id": str(snapshot.snapshot_id),
             "catalog_id": str(snapshot.catalog_id),
             "source_fact_ids": [str(item) for item in snapshot.source_fact_ids],

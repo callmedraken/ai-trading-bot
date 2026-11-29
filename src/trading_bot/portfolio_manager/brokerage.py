@@ -731,6 +731,7 @@ class FakeReconciliationBook:
         self._facts: dict[tuple[UUID, Symbol, PreviewSide], list[BrokerOrderFact]] = {}
         self._by_fact: dict[UUID, BrokerOrderFact] = {}
         self._by_provider_id: dict[str, tuple[UUID, Symbol, PreviewSide]] = {}
+        self._provider_by_leg: dict[tuple[UUID, Symbol, PreviewSide], str] = {}
 
     def recover(self) -> FakeReconciliationBook:
         """Replay immutable fixture facts into a fresh in-memory book.
@@ -804,24 +805,52 @@ class FakeReconciliationBook:
                 recovery_required=True,
             )
         existing = self._facts.setdefault(key, [])
-        if existing and fact.filled_quantity < max(
-            item.filled_quantity for item in existing
-        ):
+        provider_for_leg = self._provider_by_leg.get(key)
+        if provider_for_leg is not None and provider_for_leg != fact.provider_order_id:
+            return self._result(
+                proposal,
+                ReconciliationStatus.REPLAY_REJECTED,
+                reason="PROVIDER_ORDER_ID_REPLACED",
+                recovery_required=True,
+            )
+        latest = existing[-1] if existing else None
+        if latest is not None and fact.observed_at < latest.observed_at:
+            return self._result(
+                proposal,
+                ReconciliationStatus.REPLAY_REJECTED,
+                reason="OBSERVATION_TIME_REGRESSED",
+                recovery_required=True,
+            )
+        if latest is not None and latest.terminal:
+            if not fact.terminal:
+                return self._result(
+                    proposal,
+                    ReconciliationStatus.REPLAY_REJECTED,
+                    reason="TERMINAL_STATE_REGRESSED",
+                    recovery_required=True,
+                )
+            if (
+                fact.requested_quantity != latest.requested_quantity
+                or fact.filled_quantity != latest.filled_quantity
+                or fact.certainty is not latest.certainty
+            ):
+                return self._result(
+                    proposal,
+                    ReconciliationStatus.REPLAY_REJECTED,
+                    reason="TERMINAL_ECONOMICS_CONFLICT",
+                    recovery_required=True,
+                )
+            return self._result(proposal, ReconciliationStatus.REPLAY)
+        if latest is not None and fact.filled_quantity < latest.filled_quantity:
             return self._result(
                 proposal,
                 ReconciliationStatus.REPLAY_REJECTED,
                 reason="FILLED_QUANTITY_REGRESSED",
                 recovery_required=True,
             )
-        if any(item.terminal for item in existing) and not fact.terminal:
-            return self._result(
-                proposal,
-                ReconciliationStatus.REPLAY_REJECTED,
-                reason="TERMINAL_STATE_REGRESSED",
-                recovery_required=True,
-            )
         if (
-            any(item.certainty is FactCertainty.UNKNOWN for item in existing)
+            latest is not None
+            and latest.certainty is FactCertainty.UNKNOWN
             and not recovery
         ):
             return self._result(
@@ -855,6 +884,7 @@ class FakeReconciliationBook:
         self._facts.setdefault(key, []).append(fact)
         self._by_fact[fact.fact_id] = fact
         self._by_provider_id[fact.provider_order_id] = key
+        self._provider_by_leg[key] = fact.provider_order_id
 
     def _result(
         self,
@@ -928,21 +958,9 @@ class DisarmedBrokerageSimulator:
         raise BrokerageDisarmedError("PM brokerage dispatch is hard disarmed")
 
 
-# Small aliases make the intent of the public boundary easy to discover.
-adopt_portfolio = adopt_observation
-create_target_proposal = propose_target
-bind_preview = bind_order_plan
-FakeBrokerageReconciler = FakeReconciliationBook
-ApprovalReceipt = ManualApproval
-BrokerageOrderFact = BrokerOrderFact
-TargetProposal = BrokerageProposal
-
-
 __all__ = [
     "AdoptionStatus",
-    "ApprovalReceipt",
     "BrokerOrderFact",
-    "BrokerageOrderFact",
     "BrokerageBindingError",
     "BrokerageDisarmedError",
     "BrokerageError",
@@ -950,7 +968,6 @@ __all__ = [
     "BrokerageProposal",
     "DisarmedBrokerageSimulator",
     "FactCertainty",
-    "FakeBrokerageReconciler",
     "FakeReconciliationBook",
     "ManualApproval",
     "PortfolioAdoption",
@@ -958,12 +975,8 @@ __all__ = [
     "ProposalTrade",
     "ReconciliationResult",
     "ReconciliationStatus",
-    "TargetProposal",
     "adopt_observation",
-    "adopt_portfolio",
     "approve_preview",
     "bind_order_plan",
-    "bind_preview",
-    "create_target_proposal",
     "propose_target",
 ]

@@ -54,6 +54,32 @@ def _adoption(observation=None):  # type: ignore[no-untyped-def]
     )
 
 
+def _fact(  # type: ignore[no-untyped-def]
+    proposal,
+    trade,
+    fact_id,
+    *,
+    provider_order_id="fake-order-1",
+    observed_at=NOW,
+    filled_quantity="1",
+    certainty=FactCertainty.PARTIAL,
+    terminal=False,
+):
+    return BrokerOrderFact(
+        fact_id=fact_id,
+        provider_order_id=provider_order_id,
+        intent_id=proposal.intent_id,
+        account_fingerprint=ACCOUNT_FP,
+        symbol=trade.symbol,
+        side=trade.side,
+        requested_quantity=trade.quantity,
+        filled_quantity=Decimal(filled_quantity),
+        certainty=certainty,
+        observed_at=observed_at,
+        terminal=terminal,
+    )
+
+
 def test_target_adoption_is_exact_and_produces_a_disarmed_preview():
     adoption = _adoption()
     assert adoption.status is AdoptionStatus.ACCEPTED
@@ -277,3 +303,61 @@ def test_provider_order_id_cannot_bind_two_preview_legs():
     collision = book.apply(proposal, fact(second, 2), as_of=NOW)
     assert collision.status is ReconciliationStatus.REPLAY_REJECTED
     assert collision.recovery_required
+
+
+def test_exact_leg_provider_identity_and_latest_fact_progression_are_sticky():
+    adoption = _adoption()
+    proposal = propose_target(adoption, _target(adoption.observation))
+    trade = proposal.trades[0]
+    book = FakeReconciliationBook()
+    first = _fact(
+        proposal,
+        trade,
+        UUID("66666666-6666-4666-8666-666666666666"),
+    )
+    assert book.apply(proposal, first, as_of=NOW).status is ReconciliationStatus.PARTIAL
+
+    replacement = _fact(
+        proposal,
+        trade,
+        UUID("77777777-7777-4777-8777-777777777777"),
+        provider_order_id="replacement-order",
+        filled_quantity="2",
+    )
+    replaced = book.apply(proposal, replacement, as_of=NOW)
+    assert replaced.status is ReconciliationStatus.REPLAY_REJECTED
+    assert replaced.reason == "PROVIDER_ORDER_ID_REPLACED"
+
+    older = _fact(
+        proposal,
+        trade,
+        UUID("88888888-8888-4888-8888-888888888888"),
+        observed_at=NOW - timedelta(seconds=1),
+    )
+    regressed_time = book.apply(proposal, older, as_of=NOW)
+    assert regressed_time.status is ReconciliationStatus.REPLAY_REJECTED
+    assert regressed_time.reason == "OBSERVATION_TIME_REGRESSED"
+
+    terminal = _fact(
+        proposal,
+        trade,
+        UUID("99999999-9999-4999-8999-999999999999"),
+        filled_quantity=str(trade.quantity),
+        certainty=FactCertainty.CONFIRMED,
+        terminal=True,
+    )
+    assert (
+        book.apply(proposal, terminal, as_of=NOW).status
+        is ReconciliationStatus.CONFIRMED
+    )
+    conflict = _fact(
+        proposal,
+        trade,
+        UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+        filled_quantity=str(trade.quantity - Decimal("0.1")),
+        certainty=FactCertainty.CONFIRMED,
+        terminal=True,
+    )
+    conflicting_terminal = book.apply(proposal, conflict, as_of=NOW)
+    assert conflicting_terminal.status is ReconciliationStatus.REPLAY_REJECTED
+    assert conflicting_terminal.reason == "TERMINAL_ECONOMICS_CONFLICT"

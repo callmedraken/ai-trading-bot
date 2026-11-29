@@ -15,6 +15,7 @@ time; a later receipt never gets rewritten as a historical availability time.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
@@ -25,6 +26,17 @@ from zoneinfo import ZoneInfo
 from trading_bot.domain import Symbol
 from trading_bot.domain._validation import normalize_utc
 from trading_bot.market_calendar import NYSEMarketCalendar, TradingSession
+from trading_bot.market_data import (
+    ALPACA_DAILY_SNAPSHOT_DESCRIPTOR,
+    XNYS_CALENDAR_DESCRIPTOR,
+    accept_daily_provider_response,
+)
+from trading_bot.market_data.daily_snapshot_models import (
+    DailyProviderResponse,
+    DailySnapshotAcceptanceStatus,
+    DailySnapshotRejectionClassification,
+)
+from trading_bot.market_data.daily_snapshot_provider import BoundMarketCalendar
 from trading_bot.portfolio_manager.models import canonical_decimal
 from trading_bot.portfolio_manager.research_catalog import (
     AdjustmentBasis,
@@ -58,6 +70,7 @@ XNYS_CALENDAR_ID: Final[str] = "XNYS"
 ALPACA_SIP_DATA_BASIS: Final[str] = "ALPACA_SIP_DAILY_BAR"
 BENCHMARK_MEMBERSHIP_DATA_BASIS: Final[str] = "BENCHMARK_MEMBERSHIP"
 XNYS_REGULAR_CLOSE_LOCAL: Final[time] = time(16, 0)
+_SHA256_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
 
 _NEW_YORK: Final[ZoneInfo] = ZoneInfo("America/New_York")
 _MISSING_CLOSE: Final[object] = object()
@@ -79,6 +92,7 @@ class MarketDataFreshness(StrEnum):
     MISSING = "MISSING"
     INCOMPLETE = "INCOMPLETE"
     NOT_YET_AVAILABLE = "NOT_YET_AVAILABLE"
+    UNSUPPORTED = "UNSUPPORTED"
     INVALID = "INVALID"
 
 
@@ -97,6 +111,53 @@ TOTAL_RETURN_PRICE_KEY: Final[str] = "raw.price.close.total_return"
 SPLIT_ACTION_KEY: Final[str] = "raw.price.action.split"
 TOTAL_RETURN_ACTION_KEY: Final[str] = "raw.price.action.total_return"
 BENCHMARK_MEMBERSHIP_KEY: Final[str] = "raw.classification.membership"
+
+
+@dataclass(frozen=True, slots=True)
+class AlpacaSIPSessionMappingProof:
+    """Reviewed mapping claim for one exact Alpaca SIP response.
+
+    Alpaca's existing daily response carries custody and parsed candidates but
+    does not establish that a daily bar is PM2B's regular-session close or
+    provide an immutable publication/version witness.  This proof is therefore
+    caller-supplied and binds those unresolved claims to the exact response
+    digest, source version, symbol order, and XNYS session.  ``qualified=False``
+    is retained as an explicit proof of an unqualified source so the adapter
+    can return typed ``UNSUPPORTED`` facts rather than silently admitting bars.
+    """
+
+    proof_id: str
+    proof_version: str
+    source_identity: str
+    source_version: str
+    payload_sha256: str
+    session: TradingSession
+    symbols: tuple[Symbol, ...]
+    qualified: bool
+
+    def __post_init__(self) -> None:
+        for name in (
+            "proof_id",
+            "proof_version",
+            "source_identity",
+            "source_version",
+        ):
+            _opaque(getattr(self, name), name)
+        if (
+            type(self.payload_sha256) is not str
+            or _SHA256_PATTERN.fullmatch(self.payload_sha256) is None
+        ):
+            raise ValueError("payload_sha256 must be lowercase SHA-256 text")
+        if type(self.session) is not TradingSession:
+            raise TypeError("session must be TradingSession")
+        symbols = tuple(self.symbols)
+        if not symbols or any(type(symbol) is not Symbol for symbol in symbols):
+            raise TypeError("symbols must contain Symbol values")
+        if len(set(symbols)) != len(symbols):
+            raise ValueError("symbols must be unique and ordered")
+        if type(self.qualified) is not bool:
+            raise TypeError("qualified must be bool")
+        object.__setattr__(self, "symbols", symbols)
 
 
 @dataclass(frozen=True, slots=True)
@@ -395,6 +456,259 @@ def make_market_price_source(
         session_complete=session_complete,
         benchmark=benchmark,
     )
+
+
+def make_market_price_sources_from_alpaca_response(
+    response: DailyProviderResponse,
+    *,
+    entry: CatalogEntry,
+    expected_symbols: tuple[Symbol, ...],
+    expected_session: TradingSession,
+    source_identity: str,
+    source_version: str,
+    publication_at: datetime | None,
+    mapping_proof: AlpacaSIPSessionMappingProof | None,
+    source_record_prefix: str = "alpaca-sip-bar",
+) -> tuple[MarketPriceSource, ...]:
+    """Adapt one custodied Alpaca SIP response into ordered PM2 raw facts.
+
+    The existing response parser/custody envelope supplies strict candidates,
+    response digest, pagination state, provider request identity, and receipt
+    time.  It does *not* qualify a PM2B regular-session-close mapping or a
+    source publication/version witness.  The caller must therefore provide an
+    exact :class:`AlpacaSIPSessionMappingProof` for ``AVAILABLE`` output;
+    absent or unqualified proof produces typed ``UNSUPPORTED`` facts.  Missing
+    bars, incomplete pagination, and absent publication time remain typed
+    unavailable facts.  This function performs no provider call or adjustment
+    calculation.
+    """
+
+    if type(response) is not DailyProviderResponse:
+        raise TypeError("response must be DailyProviderResponse")
+    symbols = _ordered_symbols(expected_symbols)
+    if type(expected_session) is not TradingSession:
+        raise TypeError("expected_session must be TradingSession")
+    _require_nyse_session(expected_session)
+    _opaque(source_identity, "source_identity")
+    _opaque(source_version, "source_version")
+    _opaque(source_record_prefix, "source_record_prefix")
+    _require_exact_entry(entry, RAW_PRICE_CLOSE_KEY)
+    request = response.request
+    if request.provider != ALPACA_DAILY_SNAPSHOT_DESCRIPTOR:
+        raise ValueError("response provider must be the exact Alpaca SIP descriptor")
+    if request.target_session != expected_session:
+        raise ValueError("response target session does not match expected session")
+    if tuple(request.capture_request.symbols) != symbols:
+        raise ValueError("response request symbols do not match expected symbols")
+    if publication_at is not None:
+        publication_at = normalize_utc(publication_at, "publication_at")
+        if publication_at > response.captured_at:
+            raise ValueError("publication_at cannot follow the response receipt")
+
+    digest = response.source_payload.sha256
+    _validate_mapping_proof(
+        mapping_proof,
+        symbols=symbols,
+        session=expected_session,
+        source_identity=source_identity,
+        source_version=source_version,
+        payload_sha256=digest,
+    )
+    acceptance = accept_daily_provider_response(
+        request,
+        response,
+        BoundMarketCalendar(XNYS_CALENDAR_DESCRIPTOR, NYSEMarketCalendar()),
+    )
+    bars_by_symbol = {}
+    if acceptance.status is DailySnapshotAcceptanceStatus.ACCEPTED:
+        assert acceptance.snapshot is not None
+        bars_by_symbol = {
+            item.bar.symbol: item.bar.close for item in acceptance.snapshot.bars
+        }
+    rejection_reason = _alpaca_rejection_reason(acceptance.classification)
+    rejection_session_complete = (
+        acceptance.status is DailySnapshotAcceptanceStatus.ACCEPTED
+    )
+    qualified = mapping_proof is not None and mapping_proof.qualified
+    output: list[MarketPriceSource] = []
+    for symbol in symbols:
+        proof_reference = "unqualified"
+        if mapping_proof is not None:
+            proof_reference = f"{mapping_proof.proof_id}:{mapping_proof.proof_version}"
+        record_id = _alpaca_record_id(
+            source_record_prefix,
+            proof_reference,
+            symbol,
+            expected_session,
+        )
+        close = bars_by_symbol.get(symbol)
+        if acceptance.status is not DailySnapshotAcceptanceStatus.ACCEPTED:
+            outcome = EvidenceOutcome(
+                rejection_reason[0],
+                reasons=(rejection_reason[1],),
+            )
+            freshness = rejection_reason[2]
+            session_complete = rejection_session_complete
+            available = publication_at
+        elif not qualified:
+            outcome = EvidenceOutcome(
+                AvailabilityStatus.UNSUPPORTED,
+                reasons=(AvailabilityReason.UNSUPPORTED_NONAPPLICABLE,),
+            )
+            freshness = MarketDataFreshness.UNSUPPORTED
+            session_complete = True
+            available = publication_at
+        elif publication_at is None:
+            outcome = EvidenceOutcome(
+                AvailabilityStatus.NOT_YET_AVAILABLE,
+                reasons=(AvailabilityReason.NOT_YET_AVAILABLE_PUBLICATION,),
+            )
+            freshness = MarketDataFreshness.NOT_YET_AVAILABLE
+            session_complete = True
+            available = None
+        else:
+            output.append(
+                make_market_price_source(
+                    entry=entry,
+                    symbol=symbol,
+                    session=expected_session,
+                    basis=MarketPriceBasis.RAW,
+                    close=close,
+                    source_identity=source_identity,
+                    source_version=source_version,
+                    available_at=publication_at,
+                    observed_at=response.captured_at,
+                    source_record_id=record_id,
+                    source_content_digest=digest,
+                    freshness=MarketDataFreshness.CURRENT,
+                    session_complete=True,
+                )
+            )
+            continue
+        output.append(
+            _market_price_source_from_outcome(
+                entry=entry,
+                symbol=symbol,
+                session=expected_session,
+                outcome=outcome,
+                freshness=freshness,
+                session_complete=session_complete,
+                source_identity=source_identity,
+                source_version=source_version,
+                available_at=available,
+                observed_at=response.captured_at,
+                source_record_id=record_id,
+                source_content_digest=digest,
+            )
+        )
+    return tuple(output)
+
+
+adapt_alpaca_sip_response_to_market_sources = (
+    make_market_price_sources_from_alpaca_response
+)
+
+
+def _market_price_source_from_outcome(
+    *,
+    entry: CatalogEntry,
+    symbol: Symbol,
+    session: TradingSession,
+    outcome: EvidenceOutcome,
+    freshness: MarketDataFreshness,
+    session_complete: bool,
+    source_identity: str,
+    source_version: str,
+    available_at: datetime | None,
+    observed_at: datetime,
+    source_record_id: str,
+    source_content_digest: str,
+) -> MarketPriceSource:
+    _require_exact_entry(entry, RAW_PRICE_CLOSE_KEY)
+    fact = _make_fact(
+        entry=entry,
+        subject=EvidenceSubject(symbol=symbol),
+        outcome=outcome,
+        source_identity=source_identity,
+        source_version=source_version,
+        timeframe=_session_timeframe(session),
+        available_at=available_at,
+        observed_at=observed_at,
+        source_record_id=source_record_id,
+        source_content_digest=source_content_digest,
+    )
+    return MarketPriceSource(
+        source_fact=fact,
+        symbol=symbol,
+        session=session,
+        basis=MarketPriceBasis.RAW,
+        freshness=freshness,
+        session_complete=session_complete,
+    )
+
+
+def _validate_mapping_proof(
+    proof: AlpacaSIPSessionMappingProof | None,
+    *,
+    symbols: tuple[Symbol, ...],
+    session: TradingSession,
+    source_identity: str,
+    source_version: str,
+    payload_sha256: str,
+) -> None:
+    if proof is None:
+        return
+    if proof.session != session:
+        raise ValueError("mapping proof session does not match expected session")
+    if proof.symbols != symbols:
+        raise ValueError("mapping proof symbols do not match expected symbols")
+    if proof.source_identity != source_identity:
+        raise ValueError("mapping proof source identity does not match")
+    if proof.source_version != source_version:
+        raise ValueError("mapping proof source version does not match")
+    if proof.payload_sha256 != payload_sha256:
+        raise ValueError("mapping proof payload digest does not match response")
+
+
+def _alpaca_rejection_reason(
+    classification: DailySnapshotRejectionClassification | None,
+) -> tuple[AvailabilityStatus, AvailabilityReason, MarketDataFreshness]:
+    if classification is DailySnapshotRejectionClassification.INCOMPLETE_RESPONSE:
+        return (
+            AvailabilityStatus.MISSING,
+            AvailabilityReason.MISSING_COVERAGE,
+            MarketDataFreshness.INCOMPLETE,
+        )
+    if classification is DailySnapshotRejectionClassification.MISSING_SYMBOL:
+        return (
+            AvailabilityStatus.MISSING,
+            AvailabilityReason.MISSING_EXPECTED_SESSION,
+            MarketDataFreshness.MISSING,
+        )
+    if classification in (
+        DailySnapshotRejectionClassification.NON_SESSION,
+        DailySnapshotRejectionClassification.FUTURE,
+        DailySnapshotRejectionClassification.STALE,
+    ):
+        return (
+            AvailabilityStatus.INVALID,
+            AvailabilityReason.INVALID_TIMING,
+            MarketDataFreshness.INVALID,
+        )
+    return (
+        AvailabilityStatus.INVALID,
+        AvailabilityReason.INVALID_MALFORMED,
+        MarketDataFreshness.INVALID,
+    )
+
+
+def _alpaca_record_id(
+    prefix: str,
+    proof_id: str,
+    symbol: Symbol,
+    session: TradingSession,
+) -> str:
+    return f"{prefix}:{proof_id}:{symbol.value}:{session.session_date.isoformat()}"
 
 
 def validate_market_price_at_cutoff(
@@ -722,6 +1036,11 @@ def _price_outcome(
             AvailabilityStatus.NOT_YET_AVAILABLE,
             reasons=(AvailabilityReason.NOT_YET_AVAILABLE_PUBLICATION,),
         )
+    if freshness is MarketDataFreshness.UNSUPPORTED:
+        return EvidenceOutcome(
+            AvailabilityStatus.UNSUPPORTED,
+            reasons=(AvailabilityReason.UNSUPPORTED_NONAPPLICABLE,),
+        )
     if freshness is MarketDataFreshness.INCOMPLETE:
         return EvidenceOutcome(
             AvailabilityStatus.MISSING,
@@ -850,6 +1169,15 @@ def _members(members: tuple[str, ...]) -> tuple[str, ...]:
     return values
 
 
+def _ordered_symbols(symbols: tuple[Symbol, ...]) -> tuple[Symbol, ...]:
+    values = tuple(symbols)
+    if not values or any(type(symbol) is not Symbol for symbol in values):
+        raise TypeError("expected_symbols must contain Symbol values")
+    if len(set(values)) != len(values):
+        raise ValueError("expected_symbols must be unique and ordered")
+    return values
+
+
 def _opaque(value: str, name: str) -> None:
     if (
         type(value) is not str
@@ -871,6 +1199,7 @@ __all__ = [
     "BENCHMARK_MEMBERSHIP_KEY",
     "MARKET_DATA_CATALOG_FAMILY",
     "MARKET_DATA_ENTRY_VERSION",
+    "AlpacaSIPSessionMappingProof",
     "CorporateActionKind",
     "CorporateActionRecord",
     "MarketDataFreshness",
@@ -886,8 +1215,10 @@ __all__ = [
     "make_benchmark_membership_source_fact",
     "make_corporate_action_source_fact",
     "make_market_price_source",
+    "make_market_price_sources_from_alpaca_response",
     "market_raw_catalog_entries",
     "market_research_catalog",
     "membership_binding_from_source_fact",
+    "adapt_alpaca_sip_response_to_market_sources",
     "validate_market_price_at_cutoff",
 ]

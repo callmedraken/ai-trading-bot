@@ -2,13 +2,25 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
+from hashlib import sha256
+from uuid import UUID
 
 import pytest
 
 from trading_bot.domain import Symbol
 from trading_bot.market_calendar import TradingSession
+from trading_bot.market_data import (
+    ALPACA_DAILY_SNAPSHOT_DESCRIPTOR,
+    XNYS_CALENDAR_DESCRIPTOR,
+    DailyBarCandidate,
+    DailyProviderRequest,
+    DailyProviderResponse,
+    DailySnapshotCaptureRequest,
+    SourcePayloadEvidence,
+)
 from trading_bot.portfolio_manager.market_data import (
     BENCHMARK_MEMBERSHIP_KEY,
     RAW_PRICE_CLOSE_KEY,
@@ -16,6 +28,7 @@ from trading_bot.portfolio_manager.market_data import (
     SPLIT_ADJUSTED_PRICE_KEY,
     TOTAL_RETURN_ACTION_KEY,
     TOTAL_RETURN_PRICE_KEY,
+    AlpacaSIPSessionMappingProof,
     CorporateActionKind,
     CorporateActionRecord,
     MarketDataFreshness,
@@ -23,6 +36,7 @@ from trading_bot.portfolio_manager.market_data import (
     make_benchmark_membership_source_fact,
     make_corporate_action_source_fact,
     make_market_price_source,
+    make_market_price_sources_from_alpaca_response,
     market_raw_catalog_entries,
     market_research_catalog,
     membership_binding_from_source_fact,
@@ -40,6 +54,12 @@ CATALOG_VERSION = "pm2-market-test-v1"
 SESSION = TradingSession(datetime(2026, 11, 25, tzinfo=UTC).date())
 PUBLISHED = datetime(2026, 11, 25, 22, 0, tzinfo=UTC)
 RECEIVED = datetime(2026, 11, 25, 22, 3, tzinfo=UTC)
+ALPACA_SYMBOLS = (Symbol("AAPL"), Symbol("MSFT"))
+ALPACA_SOURCE_IDENTITY = "alpaca-market-data-sip"
+ALPACA_SOURCE_VERSION = "alpaca-bars-v1"
+ALPACA_PAYLOAD = b"synthetic alpaca sip custody payload"
+ALPACA_DIGEST = sha256(ALPACA_PAYLOAD).hexdigest()
+ALPACA_RECEIVED = datetime(2026, 11, 26, 18, 3, tzinfo=UTC)
 
 
 def _entry(key: str):
@@ -70,6 +90,74 @@ def _price(*, basis: MarketPriceBasis, **kwargs):
     }
     values.update(kwargs)
     return make_market_price_source(**values)
+
+
+def _alpaca_response(
+    *,
+    candidates: tuple[DailyBarCandidate, ...] | None = None,
+    pagination_complete: bool = True,
+) -> DailyProviderResponse:
+    capture_request = DailySnapshotCaptureRequest(
+        request_id=UUID("da72dc7e-3dcb-42f4-9c27-fb195b56cc65"),
+        symbols=ALPACA_SYMBOLS,
+        requested_at=datetime(2026, 11, 26, 18, tzinfo=UTC),
+        calendar=XNYS_CALENDAR_DESCRIPTOR,
+    )
+    request = DailyProviderRequest(
+        capture_request=capture_request,
+        target_session=SESSION,
+        provider=ALPACA_DAILY_SNAPSHOT_DESCRIPTOR,
+    )
+    bars = candidates or (
+        DailyBarCandidate(
+            response_ordinal=0,
+            symbol=ALPACA_SYMBOLS[0],
+            session=SESSION,
+            timestamp=datetime(2026, 11, 25, 21, tzinfo=UTC),
+            open=Decimal("270"),
+            high=Decimal("276"),
+            low=Decimal("269"),
+            close=Decimal("275.25"),
+            volume=100,
+        ),
+        DailyBarCandidate(
+            response_ordinal=1,
+            symbol=ALPACA_SYMBOLS[1],
+            session=SESSION,
+            timestamp=datetime(2026, 11, 25, 21, tzinfo=UTC),
+            open=Decimal("500"),
+            high=Decimal("505"),
+            low=Decimal("499"),
+            close=Decimal("503.50"),
+            volume=200,
+        ),
+    )
+    return DailyProviderResponse(
+        request=request,
+        candidates=bars,
+        captured_at=ALPACA_RECEIVED,
+        provider_as_of=None,
+        provider_request_id="synthetic-request-17",
+        source_payload=SourcePayloadEvidence(
+            sha256=ALPACA_DIGEST,
+            byte_length=len(ALPACA_PAYLOAD),
+            media_type="application/json",
+        ),
+        pagination_complete=pagination_complete,
+    )
+
+
+def _mapping_proof(response: DailyProviderResponse, *, qualified: bool = True):
+    return AlpacaSIPSessionMappingProof(
+        proof_id="reviewed-close-map-1",
+        proof_version="proof-v1",
+        source_identity=ALPACA_SOURCE_IDENTITY,
+        source_version=ALPACA_SOURCE_VERSION,
+        payload_sha256=response.source_payload.sha256,
+        session=SESSION,
+        symbols=ALPACA_SYMBOLS,
+        qualified=qualified,
+    )
 
 
 def test_market_catalog_keeps_price_action_and_membership_roles_distinct():
@@ -177,6 +265,122 @@ def test_cutoff_validation_checks_receipt_without_rewriting_publication():
     validate_market_price_at_cutoff(source, RECEIVED, SnapshotMode.OPERATIONAL)
     assert source.source_fact.available_at == PUBLISHED
     assert source.source_fact.observed_at == RECEIVED
+
+
+def test_alpaca_response_adapter_requires_exact_mapping_proof_for_available_facts():
+    response = _alpaca_response()
+    sources = make_market_price_sources_from_alpaca_response(
+        response,
+        entry=_entry(RAW_PRICE_CLOSE_KEY),
+        expected_symbols=ALPACA_SYMBOLS,
+        expected_session=SESSION,
+        source_identity=ALPACA_SOURCE_IDENTITY,
+        source_version=ALPACA_SOURCE_VERSION,
+        publication_at=PUBLISHED,
+        mapping_proof=_mapping_proof(response),
+    )
+
+    assert tuple(source.value for source in sources) == (
+        Decimal("275.25"),
+        Decimal("503.50"),
+    )
+    assert all(source.status is AvailabilityStatus.AVAILABLE for source in sources)
+    assert all(
+        source.source_fact.source_content_digest == ALPACA_DIGEST for source in sources
+    )
+    assert all(source.source_fact.available_at == PUBLISHED for source in sources)
+    assert all(source.source_fact.observed_at == ALPACA_RECEIVED for source in sources)
+    assert all(source.source_fact.available_at == PUBLISHED for source in sources)
+
+
+def test_alpaca_response_without_mapping_proof_is_typed_unsupported():
+    response = _alpaca_response()
+    sources = make_market_price_sources_from_alpaca_response(
+        response,
+        entry=_entry(RAW_PRICE_CLOSE_KEY),
+        expected_symbols=ALPACA_SYMBOLS,
+        expected_session=SESSION,
+        source_identity=ALPACA_SOURCE_IDENTITY,
+        source_version=ALPACA_SOURCE_VERSION,
+        publication_at=PUBLISHED,
+        mapping_proof=None,
+    )
+
+    assert all(source.value is None for source in sources)
+    assert all(source.status is AvailabilityStatus.UNSUPPORTED for source in sources)
+    assert all(
+        source.source_fact.source_content_digest == ALPACA_DIGEST for source in sources
+    )
+    assert all(source.source_fact.observed_at == ALPACA_RECEIVED for source in sources)
+
+
+def test_qualified_alpaca_mapping_without_publication_witness_stays_not_yet_available():
+    response = _alpaca_response()
+    sources = make_market_price_sources_from_alpaca_response(
+        response,
+        entry=_entry(RAW_PRICE_CLOSE_KEY),
+        expected_symbols=ALPACA_SYMBOLS,
+        expected_session=SESSION,
+        source_identity=ALPACA_SOURCE_IDENTITY,
+        source_version=ALPACA_SOURCE_VERSION,
+        publication_at=None,
+        mapping_proof=_mapping_proof(response),
+    )
+
+    assert all(source.value is None for source in sources)
+    assert all(
+        source.status is AvailabilityStatus.NOT_YET_AVAILABLE for source in sources
+    )
+    assert all(source.source_fact.available_at is None for source in sources)
+    assert all(source.source_fact.observed_at == ALPACA_RECEIVED for source in sources)
+
+
+def test_alpaca_response_preserves_typed_incomplete_and_missing_outcomes():
+    incomplete = make_market_price_sources_from_alpaca_response(
+        _alpaca_response(pagination_complete=False),
+        entry=_entry(RAW_PRICE_CLOSE_KEY),
+        expected_symbols=ALPACA_SYMBOLS,
+        expected_session=SESSION,
+        source_identity=ALPACA_SOURCE_IDENTITY,
+        source_version=ALPACA_SOURCE_VERSION,
+        publication_at=PUBLISHED,
+        mapping_proof=_mapping_proof(_alpaca_response()),
+    )
+    missing = make_market_price_sources_from_alpaca_response(
+        _alpaca_response(candidates=_alpaca_response().candidates[:1]),
+        entry=_entry(RAW_PRICE_CLOSE_KEY),
+        expected_symbols=ALPACA_SYMBOLS,
+        expected_session=SESSION,
+        source_identity=ALPACA_SOURCE_IDENTITY,
+        source_version=ALPACA_SOURCE_VERSION,
+        publication_at=PUBLISHED,
+        mapping_proof=_mapping_proof(_alpaca_response()),
+    )
+
+    assert all(source.status is AvailabilityStatus.MISSING for source in incomplete)
+    assert all(source.session_complete is False for source in incomplete)
+    assert all(source.status is AvailabilityStatus.MISSING for source in missing)
+    assert all(source.session_complete is False for source in missing)
+
+
+def test_alpaca_response_requires_digest_bound_mapping_proof():
+    response = _alpaca_response()
+    proof = replace(
+        _mapping_proof(response),
+        payload_sha256="0" * 64,
+    )
+
+    with pytest.raises(ValueError, match="payload digest"):
+        make_market_price_sources_from_alpaca_response(
+            response,
+            entry=_entry(RAW_PRICE_CLOSE_KEY),
+            expected_symbols=ALPACA_SYMBOLS,
+            expected_session=SESSION,
+            source_identity=ALPACA_SOURCE_IDENTITY,
+            source_version=ALPACA_SOURCE_VERSION,
+            publication_at=PUBLISHED,
+            mapping_proof=proof,
+        )
 
 
 def test_price_basis_cannot_be_satisfied_by_another_entry():

@@ -152,6 +152,7 @@ _SPY = Symbol("SPY")
 _DEFAULT_TARGET_QUANTITY = Decimal("2.5")
 _FIXTURE_SOURCE_STATUS = "SYNTHETIC_HISTORICAL_FIXTURE"
 _FIXTURE_PUBLICATION_AT = datetime(2026, 11, 26, 18, tzinfo=UTC)
+_FIXTURE_MEMBERSHIP_PUBLICATION_AT = datetime(2025, 11, 26, tzinfo=UTC)
 _FIXTURE_PRIOR_SESSION = date(2026, 11, 24)
 _FIXTURE_CURRENT_SESSION = date(2026, 11, 25)
 _FIXTURE_FISCAL_START = date(2024, 1, 1)
@@ -199,6 +200,7 @@ class CampaignStatus(StrEnum):
     UNSUPPORTED = "UNSUPPORTED"
     CONFLICTED = "CONFLICTED"
     INVALID = "INVALID"
+    NOT_YET_AVAILABLE = "NOT_YET_AVAILABLE"
 
 
 @dataclass(frozen=True, slots=True)
@@ -395,34 +397,47 @@ def compose_campaign(
         security_id="offline-security-spy",
         share_class="common",
     )
-    parsed_financial = _parse_financial_bytes(financial_bytes, cutoff)
+    fixture_published = cutoff >= _FIXTURE_PUBLICATION_AT
+    parsed_financial = _parse_financial_bytes(
+        financial_bytes,
+        cutoff if fixture_published else _FIXTURE_PUBLICATION_AT,
+    )
+    financial_status = (
+        CampaignStatus.NOT_YET_AVAILABLE
+        if not fixture_published
+        and scenario.financial_status is CampaignStatus.AVAILABLE
+        and parsed_financial is not None
+        else scenario.financial_status
+        if parsed_financial is not None
+        else CampaignStatus.INVALID
+    )
     financial_revenue = _financial_fact(
         entries["revenue"],
         financial_subject,
         None if parsed_financial is None else parsed_financial.revenue,
-        status=scenario.financial_status
-        if parsed_financial is not None
-        else CampaignStatus.INVALID,
+        status=financial_status,
         digest=financial_digest,
-        cutoff=cutoff,
+        observed_at=decision_at,
         record_suffix="revenue",
     )
     financial_income = _financial_fact(
         entries["income"],
         financial_subject,
         None if parsed_financial is None else parsed_financial.income,
-        status=scenario.financial_status
-        if parsed_financial is not None
-        else CampaignStatus.INVALID,
+        status=financial_status,
         digest=financial_digest,
-        cutoff=cutoff,
+        observed_at=decision_at,
         record_suffix="income",
     )
 
     session = TradingSession(_FIXTURE_CURRENT_SESSION)
     prior_session = TradingSession(_FIXTURE_PRIOR_SESSION)
     published_at = _FIXTURE_PUBLICATION_AT
-    received_at = cutoff + timedelta(minutes=1)
+    # The account observation remains bound to ``cutoff``. Source receipt is
+    # the supplied current read/calculation timestamp, which may legitimately
+    # materialize after the historical cutoff.
+    received_at = decision_at
+    source_publication_at = published_at if fixture_published else None
     prior_market, current_market, benchmark_return = _parse_market_bytes(
         market_bytes,
         entries["market"],
@@ -430,7 +445,7 @@ def compose_campaign(
         session,
         status=scenario.technical_status,
         digest=market_digest,
-        published_at=published_at,
+        published_at=source_publication_at,
         received_at=received_at,
     )
     portfolio_subject = EvidenceSubject(
@@ -445,7 +460,7 @@ def compose_campaign(
         prior_session=prior_session,
         current_session=session,
         digest=portfolio_digest,
-        published_at=published_at,
+        published_at=source_publication_at,
         received_at=received_at,
     )
 
@@ -454,16 +469,18 @@ def compose_campaign(
         benchmark="PM-PAR2",
         members=("SPY",),
         effective_at=datetime.combine(_FIXTURE_PRIOR_SESSION, time.min, UTC),
-        available_at=published_at,
+        available_at=_FIXTURE_MEMBERSHIP_PUBLICATION_AT,
         observed_at=received_at,
         source_identity=_SOURCE_IDENTITY,
         source_version=_SOURCE_VERSION,
         source_record_id=f"membership-{market_digest[:16]}",
         source_content_digest=market_digest,
     )
-    membership, membership_witness = _attach_witness(membership, published_at)
-    prior_market = _attach_market_witness(prior_market, published_at)
-    current_market = _attach_market_witness(current_market, published_at)
+    membership, membership_witness = _attach_witness(
+        membership, _FIXTURE_MEMBERSHIP_PUBLICATION_AT
+    )
+    prior_market = _attach_market_witness(prior_market, source_publication_at)
+    current_market = _attach_market_witness(current_market, source_publication_at)
 
     financial_feature = calculate_ratio(
         entries["financial_margin"],
@@ -546,16 +563,18 @@ def compose_campaign(
     )
     witnesses = tuple(
         witness
-        for witness in (
-            membership_witness,
-            financial_revenue.as_of_witness,
-            financial_income.as_of_witness,
-            prior_market.source_fact.as_of_witness,
-            current_market.source_fact.as_of_witness,
-            portfolio_nav.as_of_witness,
-            benchmark_witness,
+        for fact, witness in (
+            (membership, membership_witness),
+            (financial_revenue, financial_revenue.as_of_witness),
+            (financial_income, financial_income.as_of_witness),
+            (prior_market.source_fact, prior_market.source_fact.as_of_witness),
+            (current_market.source_fact, current_market.source_fact.as_of_witness),
+            (portfolio_nav, portfolio_nav.as_of_witness),
+            (benchmark_fact, benchmark_witness),
         )
         if witness is not None
+        and fact.observed_at is not None
+        and fact.observed_at > cutoff
     )
     snapshot = ResearchSnapshot.admit(
         graph=graph,
@@ -855,7 +874,7 @@ def _parse_market_bytes(
     *,
     status: CampaignStatus,
     digest: str,
-    published_at: datetime,
+    published_at: datetime | None,
     received_at: datetime,
 ):
     """Parse ``SYMBOL|prior_close|current_close`` via the typed market adapter."""
@@ -874,10 +893,24 @@ def _parse_market_bytes(
             benchmark_return = simple_return(Decimal(fields[4]), Decimal(fields[5]))
             if benchmark_return is None:
                 raise ValueError("benchmark fixture prices")
-        prior = _market_response(raw, prior_value, prior_session, received_at)
-        current = _market_response(raw, current_value, current_session, received_at)
+        responses = []
+        for close, session in (
+            (prior_value, prior_session),
+            (current_value, current_session),
+        ):
+            request_at = datetime.combine(
+                session.session_date + timedelta(days=1), time.min, UTC
+            ).replace(hour=18)
+            # A pre-publication fixture is typed NOT_YET_AVAILABLE below. Keep
+            # the discarded adapter envelope internally valid without claiming
+            # that a source read happened at this synthetic future instant.
+            responses.append(
+                _market_response(raw, close, session, max(received_at, request_at))
+            )
         sources = []
-        for response, session in ((prior, prior_session), (current, current_session)):
+        for response, session in zip(
+            responses, (prior_session, current_session), strict=True
+        ):
             proof = AlpacaSIPSessionMappingProof(
                 proof_id="pm-par2-close-map",
                 proof_version="v1",
@@ -901,9 +934,14 @@ def _parse_market_bytes(
                 )
             )
         prior_source, current_source = sources
-        if status is not CampaignStatus.AVAILABLE:
-            prior_source = _market_unavailable(prior_source, status)
-            current_source = _market_unavailable(current_source, status)
+        if status is not CampaignStatus.AVAILABLE or published_at is None:
+            unavailable_status = (
+                status
+                if status is not CampaignStatus.AVAILABLE
+                else CampaignStatus.NOT_YET_AVAILABLE
+            )
+            prior_source = _market_unavailable(prior_source, unavailable_status)
+            current_source = _market_unavailable(current_source, unavailable_status)
         return prior_source, current_source, benchmark_return
     except (TypeError, ValueError):
         return (
@@ -922,7 +960,7 @@ def _parse_portfolio_bytes(
     prior_session: TradingSession,
     current_session: TradingSession,
     digest: str | None,
-    published_at: datetime,
+    published_at: datetime | None,
     received_at: datetime,
 ) -> SourceFact:
     """Parse an account-bound NAV total-return fixture for the exact sessions."""
@@ -964,14 +1002,20 @@ def _parse_portfolio_bytes(
             entry,
             subject,
             value,
-            status=AvailabilityStatus.AVAILABLE,
+            status=(
+                AvailabilityStatus.AVAILABLE
+                if published_at is not None
+                else AvailabilityStatus.NOT_YET_AVAILABLE
+            ),
             digest=digest,
             prior_session=prior_session,
             current_session=current_session,
             published_at=published_at,
             received_at=received_at,
         )
-        return _attach_witness(fact, published_at)[0]
+        return (
+            _attach_witness(fact, published_at)[0] if published_at is not None else fact
+        )
     except (TypeError, ValueError):
         return _portfolio_fact(
             entry,
@@ -995,7 +1039,7 @@ def _portfolio_fact(
     digest: str | None,
     prior_session: TradingSession,
     current_session: TradingSession,
-    published_at: datetime,
+    published_at: datetime | None,
     received_at: datetime,
 ) -> SourceFact:
     if status is AvailabilityStatus.AVAILABLE:
@@ -1005,6 +1049,8 @@ def _portfolio_fact(
         reason = (
             AvailabilityReason.MISSING_REQUIRED_INPUT
             if status is AvailabilityStatus.MISSING
+            else AvailabilityReason.NOT_YET_AVAILABLE_PUBLICATION
+            if status is AvailabilityStatus.NOT_YET_AVAILABLE
             else AvailabilityReason.INVALID_MALFORMED
         )
         outcome = EvidenceOutcome(status, reasons=(reason,))
@@ -1105,6 +1151,11 @@ def _market_unavailable(source, status: CampaignStatus):
         CampaignStatus.INVALID: (
             AvailabilityStatus.INVALID,
             (AvailabilityReason.INVALID_MALFORMED,),
+            None,
+        ),
+        CampaignStatus.NOT_YET_AVAILABLE: (
+            AvailabilityStatus.NOT_YET_AVAILABLE,
+            (AvailabilityReason.NOT_YET_AVAILABLE_PUBLICATION,),
             None,
         ),
     }[status]
@@ -1293,7 +1344,7 @@ def _financial_fact(
     *,
     status: CampaignStatus,
     digest: str,
-    cutoff: datetime,
+    observed_at: datetime,
     record_suffix: str,
 ) -> SourceFact:
     published_at = _FIXTURE_PUBLICATION_AT
@@ -1304,7 +1355,7 @@ def _financial_fact(
         ):
             raise ValueError("available financial facts require parsed SEC metadata")
         outcome = EvidenceOutcome(AvailabilityStatus.AVAILABLE, value)
-        available_at, observed_at = published_at, cutoff + timedelta(minutes=1)
+        available_at = published_at
     else:
         outcome, available_at, observed_at = _unavailable(status, digest, record_suffix)
     period_start = (
@@ -1474,9 +1525,11 @@ def _market_source(
     return source
 
 
-def _attach_market_witness(source, publication_at: datetime):
+def _attach_market_witness(source, publication_at: datetime | None):
     if source.source_fact.status is not AvailabilityStatus.AVAILABLE:
         return source
+    if publication_at is None:
+        raise ValueError("available market source requires publication_at")
     fact, witness = _attach_witness(source.source_fact, publication_at)
     return replace(source, source_fact=fact)
 
@@ -1531,6 +1584,15 @@ def _unavailable(status: CampaignStatus, digest: str, suffix: str):
             EvidenceOutcome(
                 AvailabilityStatus.INVALID,
                 reasons=(AvailabilityReason.INVALID_MALFORMED,),
+            ),
+            None,
+            None,
+        )
+    if status is CampaignStatus.NOT_YET_AVAILABLE:
+        return (
+            EvidenceOutcome(
+                AvailabilityStatus.NOT_YET_AVAILABLE,
+                reasons=(AvailabilityReason.NOT_YET_AVAILABLE_PUBLICATION,),
             ),
             None,
             None,

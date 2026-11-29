@@ -1,6 +1,6 @@
 # AI Trading Bot - Project Status
 
-## Current transition — PM-PAR2 local application composition
+## Current transition — PM-PAR2-C1 combined application correction
 
 The accepted B1-A integration remains the current source foundation. The
 coordinator independently verified the live feature/develop references and
@@ -9,6 +9,25 @@ documented exact-feature certification reuse. The B1-A failure history,
 source pins, NO-GO acquisition boundary, and protected-effect limits below
 remain immutable historical evidence; this local transition does not reopen
 SEC, provider, account, broker, scheduler, or live-trading access.
+
+The combined PAR2-C1 correction starts from the original local PAR2 candidate
+`f91cc96ee33b0e7661fd9663126d4ee5ea5a346a` / tree
+`07f6542ba39d0ec4653c852512f56c330064354c` on the persistent feature
+worktree. The prior PAR2 review evidence remains unchanged: 688 focused tests
+passed, the admission run passed 3,276 tests with one skipped and zero
+failures/errors, and the original source topology and artifact fingerprints
+remain preserved. Those prior counts are evidence for the predecessor, not a
+replacement for C1 verification.
+
+The review found three localized correction groups. A corrects campaign
+fixture provenance and allocation gating; B corrects fake reconciliation
+replay/uncertainty and distinct per-leg provider identities; C restores the
+expected composite checkpoint source-coverage and routing verification. B and
+C are bounded parts of this same unpublished C1 candidate, not separate
+PAR2 merge/admission actions. The candidate remains local-only until the
+combined source, focused regressions, FEATURE/PROSPECTIVE_DEVELOP admission,
+and required external review are complete. Do not self-pin a final C1
+candidate SHA, admission report, or certification identity here.
 
 PAR1's exact six-workstream manifest was preserved in the authorized local
 octopus merge, with the ordered original tips:
@@ -25,14 +44,15 @@ octopus merge, with the ordered original tips:
 The coordinator verified the exact 16-path union and 17 canonical artifact
 fingerprints separately, plus the local octopus merge
 `e83855d402eb23f84cf5f278a58838150eb5de16` (base first, then those six
-parents). PM-PAR2 is local-only application composition pending external
+parents). PM-PAR2-C1 is local-only application composition pending external
 review, admission, and merge certification. Its offline campaign consumes
 preserved financial and market bytes through typed ingestion, admits witnessed
 research, uses deterministic allocation/risk and the existing disarmed desktop
 presentation, and uses fake AI/reconciliation/replay seams only. The prior
-focused PM set passed 122 tests; the current corrected campaign/desktop slice
-passes 14 tests, including the normal `build_synthetic_service` Qt/offscreen
-smoke.
+focused PM and current C1 predecessor evidence remain preserved; the
+localized A correction has separate focused campaign and dependent
+application/offscreen verification. The combined B/C corrections and expected
+coverage are still required before final admission.
 
 The happy path is numerically bound to revenue `100`, net income `12`, SPY
 close `500 -> 520`, S&P 500 total-return benchmark `100 -> 103`, account-bound
@@ -44,13 +64,12 @@ prove malformed/unavailable/fabricated/conflicted/stale inputs, risk reject,
 wrong account, partial/uncertain facts, restart, refresh and unchanged
 holdings remain contained.
 
-The focused JUnit artifact is retained in the fresh external PM-PAR2 review
-bundle; its local temporary path is intentionally not tracked in this
-document.
-No final candidate SHA or admission report is self-pinned here; those remain
-external review-bundle evidence. Remaining qualifiers are real provider and
+Focused JUnit artifacts are retained in fresh external review bundles; their
+temporary paths are intentionally not tracked in this document. Remaining
+qualifiers are the combined B/C corrections and coverage, real provider and
 SEC/market access, independently qualified strategy/AI behavior, real broker
-reconciliation/effects, and the separate C4/hosted certification boundary.
+reconciliation/effects, and external certification. C4 remains a separate
+fake-only design/reference and is not part of PAR2-C1.
 
 ## Historical B1-A evidence — PM2D-B1-A-C3-C1-C3 SEC response timeout classification
 

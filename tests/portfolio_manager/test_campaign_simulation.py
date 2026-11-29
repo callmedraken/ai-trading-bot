@@ -45,7 +45,7 @@ def _wait_for(condition, timeout: float = 4.0) -> bool:  # type: ignore[no-untyp
 
 def test_happy_path_consumes_exact_bytes_to_witnessed_preview_and_replay():
     pipeline = CampaignPipeline()
-    evaluation = pipeline(_observation(), decision_at=NOW)
+    evaluation = pipeline(_observation(), decision_at=NOW + timedelta(minutes=1))
     run = pipeline.last_run
     assert run is not None
     assert evaluation.presentation.preview_legs
@@ -170,6 +170,68 @@ def test_historical_fixture_provenance_is_stable_across_evaluation_times():
     assert first.evaluation.audit_payload["campaign"]["calculation_at"] == (
         first_at.isoformat()
     )
+
+
+def test_staggered_current_read_receipt_is_explicit_and_does_not_rewrite_history():
+    first_observed_at = NOW
+    first_decision_at = NOW + timedelta(minutes=2)
+    second_observed_at = NOW + timedelta(days=30)
+    second_decision_at = second_observed_at + timedelta(minutes=2)
+    first = compose_campaign(
+        CampaignObservationSource(clock=lambda: first_observed_at).observe(),
+        decision_at=first_decision_at,
+    )
+    second = compose_campaign(
+        CampaignObservationSource(clock=lambda: second_observed_at).observe(),
+        decision_at=second_decision_at,
+    )
+
+    first_revenue = first.graph.node_for(first.financial_fact_ids[0])
+    second_revenue = second.graph.node_for(second.financial_fact_ids[0])
+    assert first.snapshot.decision_cutoff == first_observed_at
+    assert first_revenue.observed_at == first_decision_at
+    assert second_revenue.observed_at == second_decision_at
+    assert first.graph.node_for(first.financial_feature_id).calculated_at == (
+        first_decision_at
+    )
+    assert second.graph.node_for(second.financial_feature_id).calculated_at == (
+        second_decision_at
+    )
+    assert first.financial_fact_ids == second.financial_fact_ids
+    assert first.technical_fact_ids == second.technical_fact_ids
+    assert first.graph.node_for(first.technical_fact_ids[1]).observed_at == (
+        first_decision_at
+    )
+    assert first.graph.node_for(first.snapshot.slots[3].evidence_id).observed_at == (
+        first_decision_at
+    )
+    assert first.snapshot.version_witness_ids == second.snapshot.version_witness_ids
+    assert first_revenue.as_of_witness == second_revenue.as_of_witness
+    assert first.evaluation.audit_payload["campaign"]["observation_at"] == (
+        first_observed_at.isoformat()
+    )
+    assert first.evaluation.audit_payload["campaign"]["calculation_at"] == (
+        first_decision_at.isoformat()
+    )
+
+
+def test_fixture_before_publication_is_typed_unavailable_without_values():
+    before_publication = datetime(2026, 11, 26, 17, tzinfo=UTC)
+    run = compose_campaign(
+        CampaignObservationSource(clock=lambda: before_publication).observe(),
+        decision_at=before_publication,
+    )
+
+    assert [slot.status.value for slot in run.snapshot.slots] == [
+        "NOT_YET_AVAILABLE",
+        "NOT_YET_AVAILABLE",
+        "NOT_YET_AVAILABLE",
+        "NOT_YET_AVAILABLE",
+    ]
+    assert all(slot.value is None for slot in run.snapshot.slots)
+    assert run.evaluation.audit_payload["performance"] is None
+    assert run.plan.legs == ()
+    assert run.reconciliation is None
 
 
 def test_rejected_allocation_cannot_emit_order_recommendation_or_reconcile():

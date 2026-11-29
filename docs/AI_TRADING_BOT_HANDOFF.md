@@ -1,6 +1,6 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-PAR2 local-only handoff
+## Current transition — PM-PAR2-C1 combined correction handoff
 
 The current foundation is the accepted B1-A integration. Coordinator evidence
 independently verified the live feature/develop references and terminal-green
@@ -8,6 +8,22 @@ runs `46243267801` and `46245501577`, including exact-feature certification
 reuse. Preserve all B1-A failures, pins, and the real-acquisition NO-GO below;
 this handoff grants no SEC, provider, credential, account, broker, scheduler,
 AI-effect, or live-trading authority.
+
+The combined PAR2-C1 correction starts from the original local PAR2 candidate
+`f91cc96ee33b0e7661fd9663126d4ee5ea5a346a` / tree
+`07f6542ba39d0ec4653c852512f56c330064354c` on the persistent feature
+worktree. The prior PAR2 review evidence is unchanged: 688 focused tests
+passed, admission passed 3,276 tests with one skipped and zero failures/errors,
+and the original source topology and artifact fingerprints remain preserved.
+Those predecessor counts do not certify the C1 candidate.
+
+The review's three bounded correction groups are: A, fixed campaign fixture
+provenance and accepted-allocation gating; B, fake reconciliation replay and
+distinct per-leg provider identities; and C, composite checkpoint source-
+coverage and routing verification. B and C are expected parts of this same
+unpublished C1 candidate, not separate PAR2 merge/admission actions. Final
+candidate SHA, admission report and certification identities must not be
+self-pinned in this handoff.
 
 The authorized PAR1 manifest is exact and ordered as follows; the coordinator
 verified its exact 16-path union and 17 canonical artifact fingerprints
@@ -23,7 +39,7 @@ separately:
 | desktop | `b3f27f18af7a4082b8f649bab1d249c0a2678db7` |
 
 The local octopus merge was `e83855d402eb23f84cf5f278a58838150eb5de16`,
-with base first and the six parents above. PM-PAR2 remains local-only pending
+with base first and the six parents above. PM-PAR2-C1 remains local-only pending
 external review/admission/merge certification. The new campaign is offline
 and byte-preserving: typed SEC/market facts carry source digests and witnesses,
 research is snapshot-bound, allocation/risk/preview use deterministic existing
@@ -32,9 +48,12 @@ and fake reconciliation/replay are test seams, not provider or broker access.
 
 Evidence status:
 
-- Prior six-workstream/PM focused verification: 122 passed.
-- Current corrected focused set: 124 passed; campaign plus existing Qt window
-  checks: 14 passed.
+- Original PAR2 owner-bundle evidence remains unchanged: 688 focused tests
+  passed; admission passed 3,276 tests with one skipped and zero
+  failures/errors.
+- Luna A's localized source/test verification currently passes 17 campaign
+  tests and 73 focused campaign, PM2C, SEC-ingestion, snapshot, application,
+  and offscreen-window tests. This is not the combined B/C admission result.
 - Happy-path facts: revenue `100`, net income `12`, SPY `500 -> 520`, account-
   bound NAV `10000 -> 10500` over the matched XNYS sessions, benchmark `100 ->
   103`, portfolio `5e-2`, benchmark `3e-2`, excess `2e-2`, deterministic SPY
@@ -43,12 +62,11 @@ Evidence status:
 - External JUnit: retained in the fresh PM-PAR2 review bundle; the local
   temporary path is intentionally omitted from tracked documentation.
 
-Remaining qualifiers are real provider/SEC and market access, independently
-qualified strategy/AI behavior, real broker reconciliation/effects, and the
-separate C4/hosted admission and certification boundary. Do not self-pin the
-final candidate SHA or admission report in this document; the review bundle
-must supply those external identities. Any B merge/admission action remains
-pending B's final identity and external review.
+Remaining qualifiers are the combined B/C corrections and expected coverage,
+real provider/SEC and market access, independently qualified strategy/AI
+behavior, real broker reconciliation/effects, and external admission and
+certification. C4 remains a separate fake-only design/reference and is not
+part of PAR2-C1. The review bundle must supply final external identities.
 
 ## Historical B1-A evidence — PM2D-B1-A-C3-C1-C3 SEC response timeout classification
 

@@ -841,7 +841,18 @@ class FakeReconciliationBook:
                     recovery_required=True,
                 )
             return self._result(proposal, ReconciliationStatus.REPLAY)
-        if latest is not None and fact.filled_quantity < latest.filled_quantity:
+        known_floor = max(
+            (
+                item.filled_quantity
+                for item in existing
+                if item.certainty is not FactCertainty.UNKNOWN
+            ),
+            default=_ZERO,
+        )
+        if (
+            fact.certainty is not FactCertainty.UNKNOWN
+            and fact.filled_quantity < known_floor
+        ):
             return self._result(
                 proposal,
                 ReconciliationStatus.REPLAY_REJECTED,
@@ -909,6 +920,7 @@ class FakeReconciliationBook:
                         for item in self._facts.get(
                             (proposal.intent_id, trade.symbol, trade.side), ()
                         )
+                        if item.certainty is not FactCertainty.UNKNOWN
                     ),
                     default=_ZERO,
                 )
@@ -928,12 +940,18 @@ class FakeReconciliationBook:
                 if latest is not None and latest.terminal
                 else "PARTIAL"
             )
-        if status in {ReconciliationStatus.CONFIRMED, ReconciliationStatus.PARTIAL}:
-            if "UNKNOWN" in leg_statuses:
+        if "UNKNOWN" in leg_statuses:
+            recovery_required = True
+            if status in {
+                ReconciliationStatus.CONFIRMED,
+                ReconciliationStatus.PARTIAL,
+            }:
                 status = ReconciliationStatus.UNKNOWN
-                recovery_required = True
                 reason = reason or "UNCERTAIN_LEG_REMAINS"
-            elif not all(item == "CONFIRMED" for item in leg_statuses):
+            elif status is ReconciliationStatus.REPLAY:
+                reason = reason or "UNCERTAIN_LEG_REMAINS"
+        elif status in {ReconciliationStatus.CONFIRMED, ReconciliationStatus.PARTIAL}:
+            if not all(item == "CONFIRMED" for item in leg_statuses):
                 status = ReconciliationStatus.PARTIAL
                 recovery_required = False
                 reason = reason or "PARTIAL_LEG_SET"

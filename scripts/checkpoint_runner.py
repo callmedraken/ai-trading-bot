@@ -727,6 +727,17 @@ ARCH152_PM_PAR2_UNIQUE_PATHS: Final = (
     "src/trading_bot/portfolio_manager/campaign_simulation.py",
     "tests/portfolio_manager/test_campaign_simulation.py",
 )
+ARCH152_PM_SHARED_CAMPAIGN_PATHS: Final = (
+    "src/trading_bot/portfolio_manager/application.py",
+    "src/trading_bot/portfolio_manager/application_service.py",
+    "src/trading_bot/portfolio_manager/window.py",
+)
+ARCH152_PM_CAMPAIGN_SOURCE_PATH: Final = (
+    "src/trading_bot/portfolio_manager/campaign_simulation.py"
+)
+ARCH152_PM_CAMPAIGN_TEST_PATH: Final = (
+    "tests/portfolio_manager/test_campaign_simulation.py"
+)
 ARCH152_PM_PAR2_SOURCE_PATHS: Final = tuple(
     dict.fromkeys(
         (*ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS, *ARCH152_PM_PAR2_CAMPAIGN_PATHS)
@@ -1366,7 +1377,50 @@ def _prepublication_requires_arch147_prototype(
     )
 
 
-def _prepublication_admission_tests(changed_paths: Sequence[str]) -> tuple[str, ...]:
+def _normalized_changed_paths_for_campaign(
+    changed_paths: Sequence[str],
+) -> frozenset[str] | None:
+    """Normalize a verified Git path set for shared PM campaign applicability."""
+    if isinstance(changed_paths, (str, bytes, bytearray)):
+        return None
+    try:
+        paths = tuple(changed_paths)
+    except (TypeError, ValueError):
+        return None
+    if not paths:
+        return None
+    normalized: set[str] = set()
+    for path in paths:
+        if type(path) is not str or not path or "\x00" in path:
+            return None
+        value = path.replace("\\", "/").removeprefix("./")
+        parts = value.split("/")
+        if (
+            not value
+            or value.startswith("/")
+            or any(part in {"", ".", ".."} for part in parts)
+        ):
+            return None
+        normalized.add(value)
+    return frozenset(normalized)
+
+
+def _pm_campaign_test_applies(
+    changed_paths: Sequence[str], *, repo_root: Path | None
+) -> bool:
+    normalized = _normalized_changed_paths_for_campaign(changed_paths)
+    if (
+        normalized is None
+        or not normalized.intersection(ARCH152_PM_SHARED_CAMPAIGN_PATHS)
+        or repo_root is None
+    ):
+        return False
+    return (repo_root / ARCH152_PM_CAMPAIGN_SOURCE_PATH).is_file()
+
+
+def _prepublication_admission_tests(
+    changed_paths: Sequence[str], *, repo_root: Path | None = None
+) -> tuple[str, ...]:
     tests = (
         (
             *ARCH132_R3N_ADMISSION_TESTS,
@@ -1384,6 +1438,8 @@ def _prepublication_admission_tests(changed_paths: Sequence[str]) -> tuple[str, 
             "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py",
             *ARCH152_PM_PAR2_TEST_PATHS,
         )
+    if _pm_campaign_test_applies(changed_paths, repo_root=repo_root):
+        tests = (*tests, ARCH152_PM_CAMPAIGN_TEST_PATH)
     if _prepublication_requires_arch147_prototype(changed_paths):
         tests = (*tests, *ARCH147_PROTOTYPE_TESTS)
     return tuple(dict.fromkeys(tests))
@@ -25911,6 +25967,29 @@ def _source_gate_steps(
     return static, tests
 
 
+def _active_checkpoint_tests(
+    spec: CheckpointSpec, *, repo_root: Path, phase: str
+) -> tuple[str, ...]:
+    """Add current shared-PM campaign coverage without pinning history."""
+    tests = spec.tests
+    if phase != "tests" or spec.name != ARCH152_PM1_NAME:
+        return tests
+    try:
+        changes = _ci_changes(repo_root, str(_git_state(repo_root)["head"]))
+    except (OSError, RuntimeError, ValueError):
+        changes = {}
+    changed_paths = changes.get("changed_paths")
+    if changes.get("base") is not None and type(changed_paths) is list:
+        verified_paths = tuple(changed_paths)
+        if not _pm_campaign_test_applies(verified_paths, repo_root=repo_root):
+            return tests
+    elif not (repo_root / ARCH152_PM_CAMPAIGN_SOURCE_PATH).is_file():
+        # Historical PM1 sources predate the campaign and retain their exact
+        # test inventory when hosted range proof is unavailable.
+        return tests
+    return tuple(dict.fromkeys((*tests, ARCH152_PM_CAMPAIGN_TEST_PATH)))
+
+
 def verify_checkpoint(
     spec: CheckpointSpec,
     *,
@@ -25961,9 +26040,11 @@ def verify_checkpoint(
     shard = _source_gate_shard()
     if phase != "tests" and shard is not None:
         raise RuntimeError("test shard is valid only for tests phase")
-    selected_tests = spec.tests
+    selected_tests = _active_checkpoint_tests(spec, repo_root=repo_root, phase=phase)
     if phase == "tests" and shard is not None:
-        selected_tests = duration_balanced_test_shards(spec.tests, shard[1])[shard[0]]
+        selected_tests = duration_balanced_test_shards(selected_tests, shard[1])[
+            shard[0]
+        ]
 
     steps = build_verification_steps(
         spec,
@@ -26144,7 +26225,9 @@ def prepublication_admission(
     spec = CheckpointSpec(
         name=ARCH132_R3N_ADMISSION_NAME,
         description=("Architecture 132-R3N source-only pre-publication admission"),
-        tests=_prepublication_admission_tests(source.changed_paths),
+        tests=_prepublication_admission_tests(
+            source.changed_paths, repo_root=repo_root
+        ),
         ruff_paths=ARCH132_R3N_ADMISSION_RUFF_PATHS,
         authority_check=authority_check,
     )

@@ -1,5 +1,51 @@
 # AI Trading Bot - Current Handoff
 
+## Current transition — PM-PAR2 local-only handoff
+
+The current foundation is the accepted B1-A integration. Coordinator evidence
+independently verified the live feature/develop references and terminal-green
+runs `46243267801` and `46245501577`, including exact-feature certification
+reuse. Preserve all B1-A failures, pins, and the real-acquisition NO-GO below;
+this handoff grants no SEC, provider, credential, account, broker, scheduler,
+AI-effect, or live-trading authority.
+
+The authorized PAR1 manifest is exact and ordered as follows; the coordinator
+verified its 17-artifact union:
+
+| Workstream | Original tip |
+| --- | --- |
+| SEC | `1b17471cf3add2087da09124477545efa423ceed` |
+| market | `a393d882760fa95ba0382d6fb69a85ac6eccb64d` |
+| research | `67fbef3e8a136695102459872bc3cd0d376a454e` |
+| AI | `5fb0b41e96a1358a7f9f1f650d873aa3ac29c756` |
+| brokerage | `391d72e123b07dcb3f2735e52e7de51e3a27daa3` |
+| desktop | `b3f27f18af7a4082b8f649bab1d249c0a2678db7` |
+
+The local octopus merge was `e83855d402eb23f84cf5f278a58838150eb5de16`,
+with base first and the six parents above. PM-PAR2 remains local-only pending
+external review/admission/merge certification. The new campaign is offline
+and byte-preserving: typed SEC/market facts carry source digests and witnesses,
+research is snapshot-bound, allocation/risk/preview use deterministic existing
+interfaces, and desktop output remains synthetic/disarmed. Fake structured AI
+and fake reconciliation/replay are test seams, not provider or broker access.
+
+Evidence status:
+
+- Prior six-workstream/PM focused verification: 122 passed.
+- Campaign plus existing Qt window checks after the desktop smoke: 13 passed.
+- Happy-path facts: revenue `100`, net income `12`, SPY `500 -> 520`, benchmark
+  `100 -> 103`, portfolio `4e-2`, benchmark `3e-2`, excess `1e-2`, deterministic
+  SPY target `2.5` units from observed `3.25`, and fake reconciliation
+  `CONFIRMED` with replay `REPLAY`.
+- External JUnit: `C:\Users\John\AppData\Local\Temp\pm-par2-focused-f747747c4f7443fc8598adcc952b0d30\portfolio-manager-focused.xml`.
+
+Remaining qualifiers are real provider/SEC and market access, independently
+qualified strategy/AI behavior, real broker reconciliation/effects, and the
+separate C4/hosted admission and certification boundary. Do not self-pin the
+final candidate SHA or admission report in this document; the review bundle
+must supply those external identities. No merge of B is performed in this
+handoff.
+
 ## Current milestone — PM2D-B1-A-C3-C1-C3 SEC response timeout classification
 
 The active feature worktree is

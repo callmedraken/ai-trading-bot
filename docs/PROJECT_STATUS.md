@@ -1,5 +1,53 @@
 # AI Trading Bot - Project Status
 
+## Current transition — PM-PAR2 local application composition
+
+The accepted B1-A integration remains the current source foundation. The
+coordinator independently verified the live feature/develop references and
+the prior B1-A terminal-green runs `46243267801` and `46245501577`, with the
+documented exact-feature certification reuse. The B1-A failure history,
+source pins, NO-GO acquisition boundary, and protected-effect limits below
+remain immutable historical evidence; this local transition does not reopen
+SEC, provider, account, broker, scheduler, or live-trading access.
+
+PAR1's exact six-workstream manifest was preserved in the authorized local
+octopus merge, with the ordered original tips:
+
+| Workstream | Exact original tip |
+| --- | --- |
+| SEC | `1b17471cf3add2087da09124477545efa423ceed` |
+| market | `a393d882760fa95ba0382d6fb69a85ac6eccb64d` |
+| research | `67fbef3e8a136695102459872bc3cd0d376a454e` |
+| AI | `5fb0b41e96a1358a7f9f1f650d873aa3ac29c756` |
+| brokerage | `391d72e123b07dcb3f2735e52e7de51e3a27daa3` |
+| desktop | `b3f27f18af7a4082b8f649bab1d249c0a2678db7` |
+
+The coordinator verified the exact 17-artifact union and the local octopus
+merge `e83855d402eb23f84cf5f278a58838150eb5de16` (base first, then those six
+parents). PM-PAR2 is local-only application composition pending external
+review, admission, and merge certification. Its offline campaign consumes
+preserved financial and market bytes through typed ingestion, admits witnessed
+research, uses deterministic allocation/risk and the existing disarmed desktop
+presentation, and uses fake AI/reconciliation/replay seams only. The prior
+focused PM set passed 122 tests; the added campaign/desktop slice passes 13
+tests, including the normal `build_synthetic_service` Qt/offscreen smoke.
+
+The happy path is numerically bound to revenue `100`, net income `12`, SPY
+close `500 -> 520`, S&P 500 total-return benchmark `100 -> 103`, portfolio
+return `4e-2`, benchmark return `3e-2`, and excess `1e-2`; the deterministic
+target requests `2.5` SPY units against the observed `3.25` units, and the
+fake reconciliation results are `CONFIRMED` followed by `REPLAY`. Tests also
+prove malformed/unavailable/fabricated/conflicted/stale inputs, risk reject,
+wrong account, partial/uncertain facts, restart, refresh and unchanged
+holdings remain contained.
+
+The focused JUnit artifact is retained outside the repository at
+`C:\Users\John\AppData\Local\Temp\pm-par2-focused-f747747c4f7443fc8598adcc952b0d30\portfolio-manager-focused.xml`.
+No final candidate SHA or admission report is self-pinned here; those remain
+external review-bundle evidence. Remaining qualifiers are real provider and
+SEC/market access, independently qualified strategy/AI behavior, real broker
+reconciliation/effects, and the separate C4/hosted certification boundary.
+
 ## Current milestone — PM2D-B1-A-C3-C1-C3 SEC response timeout classification
 
 C3-C1-C2 selected B1/FULL on the hosted publication range. Run

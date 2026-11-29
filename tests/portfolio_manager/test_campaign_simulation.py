@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import time
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -203,3 +204,63 @@ def test_application_refresh_cadence_and_restart_keep_unchanged_holdings_dedupli
     service.stop()
     assert _wait_for(service.shutdown_complete)
     assert len(service.snapshot().history) == 1
+
+
+def test_build_synthetic_service_desktop_smoke_renders_campaign_values(tmp_path):  # type: ignore[no-untyped-def]
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QTableWidget
+
+    from trading_bot.portfolio_manager.application import build_synthetic_service
+    from trading_bot.portfolio_manager.window import PortfolioManagerWindow
+
+    application = QApplication.instance() or QApplication([])
+    service = build_synthetic_service(state_root=tmp_path, research_interval=0.0)
+    window = PortfolioManagerWindow(service, refresh_ms=50)
+    window.show()
+
+    def pump_until(condition, timeout: float = 5.0) -> bool:  # type: ignore[no-untyped-def]
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            application.processEvents()
+            if condition():
+                return True
+            time.sleep(0.005)
+        application.processEvents()
+        return bool(condition())
+
+    try:
+        safety = window.findChild(QLabel, "portfolioManagerSafetyBanner")
+        start = window.findChild(QPushButton, "portfolioManagerStart")
+        research = window.findChild(QLabel, "portfolioManagerResearchView")
+        performance = window.findChild(QLabel, "portfolioManagerPerformance")
+        assert safety is not None and "SYNTHETIC / DISARMED" in safety.text()
+        assert start is not None and research is not None and performance is not None
+
+        start.click()
+        assert pump_until(
+            lambda: (
+                service.snapshot().latest is not None
+                and "evidence AVAILABLE" in research.text()
+                and "S&P 500 TOTAL_RETURN" in performance.text()
+            )
+        )
+        assert service.snapshot().latest is not None
+        previews = window.findChildren(QTableWidget)[2]
+        assert previews.rowCount() > 0
+        assert any(
+            item.text() == "PREVIEW_ONLY"
+            for item in previews.findItems("PREVIEW_ONLY", Qt.MatchFlag.MatchExactly)
+        )
+        assert any(
+            item.text() == "SPY"
+            for item in window._recommendations.findItems(
+                "SPY", Qt.MatchFlag.MatchExactly
+            )
+        )
+    finally:
+        window.close()
+        application.processEvents()
+        service.stop()
+        assert pump_until(service.shutdown_complete)

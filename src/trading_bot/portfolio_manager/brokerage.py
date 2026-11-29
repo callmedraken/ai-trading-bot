@@ -841,7 +841,18 @@ class FakeReconciliationBook:
                     recovery_required=True,
                 )
             return self._result(proposal, ReconciliationStatus.REPLAY)
-        if latest is not None and fact.filled_quantity < latest.filled_quantity:
+        known_floor = max(
+            (
+                item.filled_quantity
+                for item in existing
+                if item.certainty is not FactCertainty.UNKNOWN
+            ),
+            default=_ZERO,
+        )
+        if (
+            fact.certainty is not FactCertainty.UNKNOWN
+            and fact.filled_quantity < known_floor
+        ):
             return self._result(
                 proposal,
                 ReconciliationStatus.REPLAY_REJECTED,

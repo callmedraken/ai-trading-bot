@@ -288,6 +288,108 @@ def test_unknown_fill_never_promotes_past_confirmed_predecessor_lower_bound():
     assert result.cumulative_filled_quantity == Decimal("1")
 
 
+def test_unknown_zero_after_partial_preserves_recovery_across_replay_and_restore():
+    adoption = _adoption()
+    proposal = propose_target(adoption, _target(adoption.observation))
+    trade = proposal.trades[0]
+    book = FakeReconciliationBook()
+    partial = _fact(
+        proposal,
+        trade,
+        UUID("12121212-1212-4212-8212-121212121212"),
+        filled_quantity="1",
+    )
+    assert (
+        book.apply(proposal, partial, as_of=NOW).status is ReconciliationStatus.PARTIAL
+    )
+    unknown = _fact(
+        proposal,
+        trade,
+        UUID("13131313-1313-4313-8313-131313131313"),
+        filled_quantity="0",
+        certainty=FactCertainty.UNKNOWN,
+    )
+    result = book.apply(proposal, unknown, as_of=NOW)
+    assert result.status is ReconciliationStatus.UNKNOWN
+    assert result.recovery_required
+    assert result.cumulative_filled_quantity == Decimal("1")
+
+    replay = book.apply(proposal, unknown, as_of=NOW)
+    assert replay.status is ReconciliationStatus.REPLAY
+    assert replay.recovery_required
+    assert replay.cumulative_filled_quantity == Decimal("1")
+    restored_replay = book.recover().apply(proposal, unknown, as_of=NOW)
+    assert restored_replay.status is ReconciliationStatus.REPLAY
+    assert restored_replay.recovery_required
+    assert restored_replay.cumulative_filled_quantity == Decimal("1")
+
+
+def test_valid_recovery_uses_known_floor_not_higher_unknown_hint():
+    adoption = _adoption()
+    proposal = propose_target(adoption, _target(adoption.observation))
+    trade = proposal.trades[0]
+    book = FakeReconciliationBook()
+    partial = _fact(
+        proposal,
+        trade,
+        UUID("14141414-1414-4414-8414-141414141414"),
+        filled_quantity="1",
+    )
+    assert (
+        book.apply(proposal, partial, as_of=NOW).status is ReconciliationStatus.PARTIAL
+    )
+    uncertain = _fact(
+        proposal,
+        trade,
+        UUID("15151515-1515-4515-8515-151515151515"),
+        filled_quantity="2",
+        certainty=FactCertainty.UNKNOWN,
+    )
+    assert (
+        book.apply(proposal, uncertain, as_of=NOW).status
+        is ReconciliationStatus.UNKNOWN
+    )
+    confirmed = _fact(
+        proposal,
+        trade,
+        UUID("16161616-1616-4616-8616-161616161616"),
+        filled_quantity="1.5",
+        certainty=FactCertainty.CONFIRMED,
+        terminal=True,
+    )
+    recovered = book.apply(proposal, confirmed, as_of=NOW, recovery=True)
+    assert recovered.status is ReconciliationStatus.CONFIRMED
+    assert not recovered.recovery_required
+    assert recovered.cumulative_filled_quantity == Decimal("1.5")
+
+
+def test_known_fill_regression_remains_rejected_against_known_floor():
+    adoption = _adoption()
+    proposal = propose_target(adoption, _target(adoption.observation))
+    trade = proposal.trades[0]
+    book = FakeReconciliationBook()
+    established = _fact(
+        proposal,
+        trade,
+        UUID("17171717-1717-4717-8717-171717171717"),
+        filled_quantity="2",
+    )
+    assert (
+        book.apply(proposal, established, as_of=NOW).status
+        is ReconciliationStatus.PARTIAL
+    )
+    regressed = _fact(
+        proposal,
+        trade,
+        UUID("18181818-1818-4818-8818-181818181818"),
+        filled_quantity="1",
+    )
+    result = book.apply(proposal, regressed, as_of=NOW)
+    assert result.status is ReconciliationStatus.REPLAY_REJECTED
+    assert result.reason == "FILLED_QUANTITY_REGRESSED"
+    assert result.recovery_required
+
+
 def test_replay_of_confirmed_other_leg_keeps_mixed_unknown_recovery_required():
     observation = make_observation(
         (

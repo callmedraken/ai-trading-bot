@@ -56,6 +56,7 @@ from trading_bot.portfolio_manager.brokerage import (
     FactCertainty,
     FakeReconciliationBook,
     PortfolioAdoption,
+    ProposalStatus,
     ReconciliationResult,
     adopt_observation,
     bind_order_plan,
@@ -128,6 +129,7 @@ from trading_bot.portfolio_manager.risk import (
 )
 from trading_bot.portfolio_manager.sec_financial_statements import (
     SEC_FINANCIAL_FIELD_NAMESPACE,
+    SECFinancialFact,
     SECFinancialField,
     extract_sec_financial_statement_bytes,
 )
@@ -148,6 +150,20 @@ _DEFAULT_ACCOUNT = hashlib.sha256(
 _ZERO = Decimal("0")
 _SPY = Symbol("SPY")
 _DEFAULT_TARGET_QUANTITY = Decimal("2.5")
+_FIXTURE_SOURCE_STATUS = "SYNTHETIC_HISTORICAL_FIXTURE"
+_FIXTURE_PUBLICATION_AT = datetime(2026, 11, 26, 18, tzinfo=UTC)
+_FIXTURE_PRIOR_SESSION = date(2026, 11, 24)
+_FIXTURE_CURRENT_SESSION = date(2026, 11, 25)
+_FIXTURE_FISCAL_START = date(2024, 1, 1)
+_FIXTURE_FISCAL_END = date(2024, 12, 31)
+
+
+@dataclass(frozen=True, slots=True)
+class _ParsedFinancialFixture:
+    """Parsed SEC facts retained with their exact filing/fact lineage."""
+
+    revenue: SECFinancialFact
+    income: SECFinancialFact
 
 
 def _default_financial_bytes() -> bytes:
@@ -383,31 +399,29 @@ def compose_campaign(
     financial_revenue = _financial_fact(
         entries["revenue"],
         financial_subject,
-        None if parsed_financial is None else parsed_financial[0],
+        None if parsed_financial is None else parsed_financial.revenue,
         status=scenario.financial_status
         if parsed_financial is not None
         else CampaignStatus.INVALID,
         digest=financial_digest,
         cutoff=cutoff,
         record_suffix="revenue",
-        source_version=("SEC_EDGAR_OFFLINE:" + financial_digest),
     )
     financial_income = _financial_fact(
         entries["income"],
         financial_subject,
-        None if parsed_financial is None else parsed_financial[1],
+        None if parsed_financial is None else parsed_financial.income,
         status=scenario.financial_status
         if parsed_financial is not None
         else CampaignStatus.INVALID,
         digest=financial_digest,
         cutoff=cutoff,
         record_suffix="income",
-        source_version=("SEC_EDGAR_OFFLINE:" + financial_digest),
     )
 
-    session = TradingSession(datetime(2026, 11, 25, tzinfo=UTC).date())
-    prior_session = TradingSession(datetime(2026, 11, 24, tzinfo=UTC).date())
-    published_at = cutoff - timedelta(hours=2)
+    session = TradingSession(_FIXTURE_CURRENT_SESSION)
+    prior_session = TradingSession(_FIXTURE_PRIOR_SESSION)
+    published_at = _FIXTURE_PUBLICATION_AT
     received_at = cutoff + timedelta(minutes=1)
     prior_market, current_market, benchmark_return = _parse_market_bytes(
         market_bytes,
@@ -439,7 +453,7 @@ def compose_campaign(
         entry=entries["membership"],
         benchmark="PM-PAR2",
         members=("SPY",),
-        effective_at=cutoff - timedelta(days=30),
+        effective_at=datetime.combine(_FIXTURE_PRIOR_SESSION, time.min, UTC),
         available_at=published_at,
         observed_at=received_at,
         source_identity=_SOURCE_IDENTITY,
@@ -455,13 +469,13 @@ def compose_campaign(
         entries["financial_margin"],
         financial_income,
         financial_revenue,
-        calculated_at=published_at,
+        calculated_at=decision_at,
     )
     technical_feature = calculate_simple_return(
         entries["technical_return"],
         prior_market.source_fact,
         current_market.source_fact,
-        calculated_at=published_at,
+        calculated_at=decision_at,
     )
     benchmark_subject = EvidenceSubject(symbol=_SPY, scope="benchmark")
     benchmark_status = (
@@ -477,9 +491,11 @@ def compose_campaign(
         benchmark_return,
         status=benchmark_status,
         digest=market_digest,
-        cutoff=cutoff,
         published_at=published_at,
         received_at=received_at,
+        window_start=datetime.combine(_FIXTURE_PRIOR_SESSION, time.min, UTC),
+        window_end=datetime.combine(_FIXTURE_CURRENT_SESSION, time.min, UTC)
+        + timedelta(days=1),
         unavailable_outcome=(
             technical_feature.outcome
             if technical_feature.status is not AvailabilityStatus.AVAILABLE
@@ -576,7 +592,7 @@ def compose_campaign(
             as_of=decision_at,
         )
         state = adoption.state
-        if state is not None:
+        if state is not None and allocation_proposal.status is ProposalStatus.READY:
             allocated_quantity = next(
                 item.weight * state.equity / position.current_price
                 for item, position in zip(
@@ -596,7 +612,14 @@ def compose_campaign(
     target_quantity = allocated_quantity
     if target_quantity is None:
         target_quantity = current_quantity
-    if target_quantity == current_quantity:
+    allocation_accepted = (
+        allocation_proposal is not None
+        and allocation_proposal.status is ProposalStatus.READY
+    )
+    if not allocation_accepted:
+        action = Action.HOLD
+        proposal_target = None
+    elif target_quantity == current_quantity:
         action = Action.HOLD
         proposal_target = None
     elif target_quantity < current_quantity:
@@ -606,16 +629,25 @@ def compose_campaign(
         action = Action.BUY
         proposal_target = target_quantity
     evidence_available = (
-        financial_feature.status is AvailabilityStatus.AVAILABLE
+        allocation_accepted
+        and financial_feature.status is AvailabilityStatus.AVAILABLE
         and technical_feature.status is AvailabilityStatus.AVAILABLE
     )
+    allocation_diagnostics = _allocation_diagnostics(allocation_proposal)
+    if not allocation_accepted:
+        rationale = "Allocation was not accepted; no order recommendation was emitted."
+    else:
+        rationale = (
+            "Deterministic fake strategy bound to admitted financial and technical "
+            "evidence."
+        )
     provider = FakeStructuredProposalProvider(
         (
             StructuredStrategyProposal(
                 _SPY,
                 action,
                 proposal_target,
-                "Deterministic fake strategy bound to admitted financial and technical evidence.",
+                rationale,
                 refs,
                 expected_return=(
                     technical_feature.value
@@ -635,8 +667,9 @@ def compose_campaign(
             "S&P 500",
             BenchmarkAdjustmentBasis.TOTAL_RETURN,
             (benchmark_fact.evidence_id,),
-            cutoff - timedelta(days=1),
-            cutoff - timedelta(hours=1),
+            datetime.combine(_FIXTURE_PRIOR_SESSION, time.min, UTC),
+            datetime.combine(_FIXTURE_CURRENT_SESSION, time.min, UTC)
+            + timedelta(days=1),
             cutoff,
             return_value=benchmark_fact.value,
             source_version=_SOURCE_VERSION,
@@ -659,16 +692,26 @@ def compose_campaign(
         book = FakeReconciliationBook()
         facts = tuple(
             _broker_fact(
-                proposal, trade, scenario.reconciliation_certainty, decision_at
+                proposal,
+                trade,
+                scenario.reconciliation_certainty,
+                decision_at,
+                ordinal=ordinal,
             )
-            for trade in proposal.trades
+            for ordinal, trade in enumerate(proposal.trades)
         )
         for fact in facts:
             reconciliation = book.apply(proposal, fact, as_of=decision_at)
         restored = book.recover()
         for fact in facts:
             replay_reconciliation = restored.apply(proposal, fact, as_of=decision_at)
-    presentation = _presentation(observation, ai, risk, plan)
+    presentation = _presentation(
+        observation,
+        ai,
+        risk,
+        plan,
+        allocation_diagnostics=allocation_diagnostics,
+    )
     audit = _audit(
         snapshot,
         graph,
@@ -683,6 +726,9 @@ def compose_campaign(
         portfolio_digest,
         allocation_target,
         allocation_proposal,
+        allocation_diagnostics,
+        observation_at=cutoff,
+        calculation_at=decision_at,
     )
     evaluation = PipelineEvaluation(
         presentation=presentation,
@@ -737,7 +783,7 @@ def compose_campaign(
 
 def _parse_financial_bytes(
     raw: bytes, cutoff: datetime
-) -> tuple[Decimal, Decimal] | None:
+) -> _ParsedFinancialFixture | None:
     """Parse exact supplied XBRL bytes through the offline runtime seam."""
 
     digest = hashlib.sha256(raw).hexdigest()
@@ -752,14 +798,14 @@ def _parse_financial_bytes(
             document_name=document_name,
             expected_cik="0000000001",
         )
-        publication = cutoff - timedelta(hours=2)
+        publication = _FIXTURE_PUBLICATION_AT
         filing = SECVerifiedFiling(
             SECVerifiedFilingMetadata(
                 issuer_cik="0000000001",
                 accession=accession,
                 form="10-K",
-                filing_date=datetime(2025, 1, 1, tzinfo=UTC).date(),
-                period_end=datetime(2024, 12, 31, tzinfo=UTC).date(),
+                filing_date=date(2025, 1, 1),
+                period_end=_FIXTURE_FISCAL_END,
                 document_name=document_name,
                 document_sha256=digest,
                 document_length=len(raw),
@@ -771,19 +817,19 @@ def _parse_financial_bytes(
             (filing,),
             issuer_cik="0000000001",
             form="10-K",
-            period_end=datetime(2024, 12, 31, tzinfo=UTC).date(),
+            period_end=_FIXTURE_FISCAL_END,
             cutoff=cutoff,
             targets=(
                 SECFinancialTarget(
                     SECFinancialField.REVENUE_EXCLUDING_ASSESSED_TAX,
-                    datetime(2024, 1, 1, tzinfo=UTC).date(),
-                    datetime(2024, 12, 31, tzinfo=UTC).date(),
+                    _FIXTURE_FISCAL_START,
+                    _FIXTURE_FISCAL_END,
                     expected_namespace=SEC_FINANCIAL_FIELD_NAMESPACE,
                 ),
                 SECFinancialTarget(
                     SECFinancialField.NET_INCOME,
-                    datetime(2024, 1, 1, tzinfo=UTC).date(),
-                    datetime(2024, 12, 31, tzinfo=UTC).date(),
+                    _FIXTURE_FISCAL_START,
+                    _FIXTURE_FISCAL_END,
                     expected_namespace=SEC_FINANCIAL_FIELD_NAMESPACE,
                 ),
             ),
@@ -791,7 +837,10 @@ def _parse_financial_bytes(
         values = tuple(item.fact.signed_decimal_value for item in ingestion.targets)
         if any(not isinstance(value, Decimal) for value in values):
             return None
-        return values[0], values[1]
+        return _ParsedFinancialFixture(
+            revenue=ingestion.targets[0].fact,
+            income=ingestion.targets[1].fact,
+        )
     except (TypeError, ValueError):
         # Malformed or unsupported bytes remain unavailable; no fixture values
         # are substituted after the parser rejects the exact input.
@@ -1240,20 +1289,41 @@ def _catalog() -> tuple[ResearchCatalog, dict[str, CatalogEntry]]:
 def _financial_fact(
     entry: CatalogEntry,
     subject: EvidenceSubject,
-    value: Decimal | None,
+    parsed_fact: SECFinancialFact | None,
     *,
     status: CampaignStatus,
     digest: str,
     cutoff: datetime,
     record_suffix: str,
-    source_version: str = _SOURCE_VERSION,
 ) -> SourceFact:
-    published_at = cutoff - timedelta(hours=2)
+    published_at = _FIXTURE_PUBLICATION_AT
+    value = None if parsed_fact is None else parsed_fact.signed_decimal_value
     if status is CampaignStatus.AVAILABLE:
+        if not isinstance(parsed_fact, SECFinancialFact) or not isinstance(
+            value, Decimal
+        ):
+            raise ValueError("available financial facts require parsed SEC metadata")
         outcome = EvidenceOutcome(AvailabilityStatus.AVAILABLE, value)
         available_at, observed_at = published_at, cutoff + timedelta(minutes=1)
     else:
         outcome, available_at, observed_at = _unavailable(status, digest, record_suffix)
+    period_start = (
+        _FIXTURE_FISCAL_START
+        if parsed_fact is None or parsed_fact.period_start is None
+        else parsed_fact.period_start
+    )
+    period_end = _FIXTURE_FISCAL_END if parsed_fact is None else parsed_fact.period_end
+    source_version = (
+        _SOURCE_VERSION
+        if parsed_fact is None
+        else f"SEC_EDGAR_OFFLINE:{parsed_fact.source.accession}:{parsed_fact.source.sha256}"
+    )
+    source_record_id = (
+        f"financial-{digest[:16]}-{record_suffix}"
+        if parsed_fact is None
+        else "financial-"
+        f"{parsed_fact.source.accession}-{parsed_fact.source_fact_id or record_suffix}"
+    )
     base = SourceFact(
         entry,
         subject,
@@ -1262,14 +1332,14 @@ def _financial_fact(
         outcome,
         EvidenceTimeframe(
             EvidenceTimeframeKind.PERIOD,
-            cutoff - timedelta(days=365),
-            cutoff - timedelta(days=1),
-            anchor="FY-OFFLINE",
+            datetime.combine(period_start, time.min, UTC),
+            datetime.combine(period_end, time.min, UTC),
+            anchor=f"SEC:{parsed_fact.context_id if parsed_fact is not None else 'offline'}",
         ),
         available_at,
         observed_at,
-        effective_at=cutoff - timedelta(days=1),
-        source_record_id=f"financial-{digest[:16]}-{record_suffix}",
+        effective_at=datetime.combine(period_end, time.min, UTC),
+        source_record_id=source_record_id,
         source_content_digest=digest,
     )
     return (
@@ -1286,9 +1356,10 @@ def _benchmark_fact(
     *,
     status: AvailabilityStatus,
     digest: str,
-    cutoff: datetime,
     published_at: datetime,
     received_at: datetime,
+    window_start: datetime,
+    window_end: datetime,
     unavailable_outcome: EvidenceOutcome | None = None,
 ) -> SourceFact:
     if status is AvailabilityStatus.AVAILABLE and isinstance(value, Decimal):
@@ -1319,8 +1390,8 @@ def _benchmark_fact(
         outcome=outcome,
         timeframe=EvidenceTimeframe(
             EvidenceTimeframeKind.SESSION,
-            cutoff - timedelta(days=1),
-            cutoff,
+            window_start,
+            window_end,
             anchor="PM-PAR2-BENCHMARK",
         ),
         available_at=available_at,
@@ -1490,20 +1561,37 @@ def _slot(
 
 
 def _broker_fact(
-    proposal: BrokerageProposal, trade, certainty: FactCertainty, observed_at: datetime
+    proposal: BrokerageProposal,
+    trade,
+    certainty: FactCertainty,
+    observed_at: datetime,
+    *,
+    ordinal: int = 0,
 ) -> BrokerOrderFact:
+    if certainty is FactCertainty.UNKNOWN:
+        filled_quantity = _ZERO
+    elif certainty is FactCertainty.PARTIAL:
+        with localcontext() as context:
+            context.prec = 100
+            filled_quantity = trade.quantity / Decimal("2")
+    else:
+        filled_quantity = trade.quantity
     return BrokerOrderFact(
         fact_id=uuid5(
             _NAMESPACE,
             f"broker-fact:{proposal.intent_id}:{trade.leg_id if hasattr(trade, 'leg_id') else trade.source_id}",
         ),
-        provider_order_id=f"offline-order-{proposal.intent_id.hex[:16]}",
+        provider_order_id=(
+            f"offline-order-{proposal.proposal_id}-"
+            f"{trade.symbol}-{trade.side.value}-{ordinal}-"
+            f"{trade.source_id}"
+        ),
         intent_id=proposal.intent_id,
         account_fingerprint=proposal.account_fingerprint,
         symbol=trade.symbol,
         side=trade.side,
         requested_quantity=trade.quantity,
-        filled_quantity=trade.quantity,
+        filled_quantity=filled_quantity,
         certainty=certainty,
         observed_at=observed_at,
         terminal=certainty is FactCertainty.CONFIRMED,
@@ -1515,6 +1603,8 @@ def _presentation(
     ai,
     risk: tuple[RiskEvaluation, ...],
     plan: OrderPlan,
+    *,
+    allocation_diagnostics: tuple[str, ...] = (),
 ) -> OutcomePresentation:
     risk_by_id = {item.recommendation_id: item for item in risk}
     decisions = []
@@ -1597,8 +1687,19 @@ def _presentation(
         diagnostics=tuple(
             f"{item.symbol}:{item.code}" for item in ai.decision_batch.unavailable
         )
-        + tuple(item.code for item in ai.diagnostics),
+        + tuple(item.code for item in ai.diagnostics)
+        + allocation_diagnostics,
     )
+
+
+def _allocation_diagnostics(
+    allocation_proposal: BrokerageProposal | None,
+) -> tuple[str, ...]:
+    if allocation_proposal is None:
+        return ("ALLOCATION_UNAVAILABLE",)
+    if allocation_proposal.status is ProposalStatus.READY:
+        return ()
+    return ("ALLOCATION_REJECTED", *allocation_proposal.reasons)
 
 
 def _audit(
@@ -1615,6 +1716,10 @@ def _audit(
     portfolio_digest,
     allocation_target,
     allocation_proposal,
+    allocation_diagnostics,
+    *,
+    observation_at: datetime,
+    calculation_at: datetime,
 ):
     portfolio_slot = next(
         (
@@ -1651,6 +1756,12 @@ def _audit(
     return {
         "campaign": {
             "id": "PM-PAR2-OFFLINE",
+            "source_status": _FIXTURE_SOURCE_STATUS,
+            "source_identity": _SOURCE_IDENTITY,
+            "source_version": _SOURCE_VERSION,
+            "fixture_publication_at": _FIXTURE_PUBLICATION_AT.isoformat(),
+            "observation_at": observation_at.isoformat(),
+            "calculation_at": calculation_at.isoformat(),
             "financial_digest": financial_digest,
             "market_digest": market_digest,
             "portfolio_digest": portfolio_digest,
@@ -1705,6 +1816,7 @@ def _audit(
             "status": None
             if allocation_proposal is None
             else allocation_proposal.status.value,
+            "diagnostics": list(allocation_diagnostics),
         },
         "order_plan": {
             "plan_id": str(plan.plan_id),

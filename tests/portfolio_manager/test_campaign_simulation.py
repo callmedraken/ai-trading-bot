@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -111,6 +111,119 @@ def test_changed_valid_fixture_bytes_change_derived_outputs():
     )
 
 
+def test_historical_fixture_provenance_is_stable_across_evaluation_times():
+    first_at = NOW
+    second_at = NOW + timedelta(days=30)
+    first = compose_campaign(
+        CampaignObservationSource(clock=lambda: first_at).observe(),
+        decision_at=first_at,
+    )
+    second = compose_campaign(
+        CampaignObservationSource(clock=lambda: second_at).observe(),
+        decision_at=second_at,
+    )
+
+    first_revenue = first.graph.node_for(first.financial_fact_ids[0])
+    second_revenue = second.graph.node_for(second.financial_fact_ids[0])
+    assert first_revenue.timeframe == second_revenue.timeframe
+    assert first_revenue.timeframe.start == datetime(2024, 1, 1, tzinfo=UTC)
+    assert first_revenue.timeframe.end == datetime(2024, 12, 31, tzinfo=UTC)
+    assert first_revenue.source_version == second_revenue.source_version
+    assert first_revenue.source_record_id == second_revenue.source_record_id
+    assert first_revenue.source_content_digest == second_revenue.source_content_digest
+    assert first_revenue.available_at == second_revenue.available_at
+    assert first_revenue.effective_at == second_revenue.effective_at
+    assert first_revenue.observed_at != second_revenue.observed_at
+
+    first_benchmark = first.graph.node_for(first.snapshot.slots[2].evidence_id)
+    second_benchmark = second.graph.node_for(second.snapshot.slots[2].evidence_id)
+    assert first_benchmark.timeframe == second_benchmark.timeframe
+    assert first_benchmark.timeframe.start == datetime(2026, 11, 24, tzinfo=UTC)
+    assert first_benchmark.timeframe.end == datetime(2026, 11, 26, tzinfo=UTC)
+    assert first_benchmark.source_version == second_benchmark.source_version
+    assert first_benchmark.available_at == second_benchmark.available_at
+    assert first_benchmark.observed_at != second_benchmark.observed_at
+    first_membership = first.graph.node_for(first.snapshot.membership.evidence_id)
+    second_membership = second.graph.node_for(second.snapshot.membership.evidence_id)
+    assert first_membership.effective_at == second_membership.effective_at
+    assert first_membership.effective_at == datetime(2026, 11, 24, tzinfo=UTC)
+    assert first_membership.available_at == second_membership.available_at
+    assert first_membership.observed_at != second_membership.observed_at
+    assert first.evaluation.audit_payload["performance"]["period"] == (
+        "XNYS 2026-11-24 -> 2026-11-25"
+    )
+    assert second.evaluation.audit_payload["performance"]["period"] == (
+        "XNYS 2026-11-24 -> 2026-11-25"
+    )
+
+    first_feature = first.graph.node_for(first.financial_feature_id)
+    second_feature = second.graph.node_for(second.financial_feature_id)
+    assert first_feature.calculated_at == first_at
+    assert second_feature.calculated_at == second_at
+    assert first_feature.calculated_at != second_feature.calculated_at
+    assert first.evaluation.audit_payload["campaign"]["source_status"] == (
+        "SYNTHETIC_HISTORICAL_FIXTURE"
+    )
+    assert first.evaluation.audit_payload["campaign"]["observation_at"] == (
+        first_at.isoformat()
+    )
+    assert first.evaluation.audit_payload["campaign"]["calculation_at"] == (
+        first_at.isoformat()
+    )
+
+
+def test_rejected_allocation_cannot_emit_order_recommendation_or_reconcile():
+    run = compose_campaign(
+        _observation(),
+        decision_at=NOW,
+        scenario=CampaignScenario(target_quantity=Decimal("4.5")),
+    )
+
+    assert run.allocation_proposal is not None
+    assert run.allocation_proposal.status is ProposalStatus.BLOCKED
+    assert "TARGET_CONSTRAINTS_REJECTED" in run.allocation_proposal.reasons
+    assert run.evaluation.presentation.preview_legs == ()
+    assert run.plan.legs == ()
+    assert not run.proposal.ready_for_manual_approval
+    assert run.reconciliation is None
+    assert all(
+        item.action == "UNAVAILABLE" for item in run.evaluation.presentation.decisions
+    )
+    assert "ALLOCATION_REJECTED" in run.evaluation.presentation.diagnostics
+    assert run.evaluation.audit_payload["allocation"]["diagnostics"] == [
+        "ALLOCATION_REJECTED",
+        "TARGET_CONSTRAINTS_REJECTED",
+    ]
+
+
+def test_fake_reconciliation_facts_are_leg_bound_and_truthful_about_fills():
+    confirmed = compose_campaign(_observation(), decision_at=NOW)
+    assert confirmed.reconciliation is not None
+    assert confirmed.reconciliation.status is ReconciliationStatus.CONFIRMED
+
+    partial = compose_campaign(
+        _observation(),
+        decision_at=NOW,
+        scenario=CampaignScenario(reconciliation_certainty=FactCertainty.PARTIAL),
+    )
+    assert partial.reconciliation is not None
+    assert partial.reconciliation.status is ReconciliationStatus.PARTIAL
+    assert partial.reconciliation.cumulative_filled_quantity > Decimal("0")
+    assert partial.reconciliation.cumulative_filled_quantity < Decimal(
+        "2499999538461538461538461538e-27"
+    )
+
+    unknown = compose_campaign(
+        _observation(),
+        decision_at=NOW,
+        scenario=CampaignScenario(reconciliation_certainty=FactCertainty.UNKNOWN),
+    )
+    assert unknown.reconciliation is not None
+    assert unknown.reconciliation.status is ReconciliationStatus.UNKNOWN
+    assert unknown.reconciliation.cumulative_filled_quantity == Decimal("0")
+    assert unknown.reconciliation.recovery_required
+
+
 @pytest.mark.parametrize(
     ("field", "status"),
     [
@@ -151,9 +264,10 @@ def test_risk_rejection_wrong_account_and_fake_fact_certainty_are_contained():
         decision_at=NOW,
         scenario=CampaignScenario(target_quantity=Decimal("4.5")),
     )
-    assert rejected.plan.blocked
-    assert rejected.proposal.status is ProposalStatus.BLOCKED
-    assert "PLAN_HAS_BLOCKED_RECOMMENDATIONS" in rejected.proposal.reasons
+    assert rejected.plan.legs == ()
+    assert not rejected.proposal.ready_for_manual_approval
+    assert rejected.reconciliation is None
+    assert "ALLOCATION_REJECTED" in rejected.evaluation.presentation.diagnostics
 
     wrong_account = compose_campaign(
         _observation(), decision_at=NOW, account_binding=AccountBinding("a" * 64)

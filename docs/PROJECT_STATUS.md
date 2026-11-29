@@ -1,6 +1,52 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM2D-B1-A-C2 accepted correction; acquisition remains held
+## Current milestone — PM2D-B1-A-C3 authority performance candidate; acquisition remains held
+
+C3 starts from the accepted C2 feature source HEAD
+82a6bb64973c2b48475365eabbf069bad3bed98c / tree
+2b1cffc7fc2c225354229943b4a8ac586cdbae60. It shares the context-independent
+authority result across one FEATURE/PROSPECTIVE_DEVELOP pair, reuses exact-source
+AST and immutable Git-object work only within bounded/content-keyed caches, and
+does not alter the production integrated-develop guard, authority sets, routing,
+certification topology, or the SEC request/time limits.
+
+The no-effect local candidate workload returned zero authority failures and
+unchanged Git HEAD/tree/branch/porcelain before and after (the worktree held
+the candidate changes). It evaluated the shared current check once and 95
+distinct checkpoint callbacks total, reusing the FEATURE-selected B1 result
+when PROSPECTIVE_DEVELOP reached the same checkpoint (95 callback-cache
+entries and 140 exact AST-match entries per paired evaluation). Cold timings
+were 4.808 seconds for the shared current check,
+0.773 for FEATURE, 16.357 for PROSPECTIVE_DEVELOP, and 21.946 combined. Warm
+timings in the same process were 4.446, 0.766, 7.744, and 12.957 seconds.
+These are direct local evaluator timings on the C2 Git identity with the C3
+working-tree changes present. The acquisition timer starts after attempt
+reservation. The route performs one source check before that timer and two
+source checks after separate durable request intents. A three-pair local
+measurement modeled that sequence without reserving an attempt: the cold
+pre-timer pair took 22.025s, then the two warmed post-intent pairs took
+12.962s and 12.868s, 25.830s combined. That leaves only 4.170s in the frozen
+30-second budget before remote-reference checks, transport, parsing, and
+custody; the direct pair did not include remote-reference checks. The combined
+post-intent workload misses the 10-second target by 15.830s. Do not claim real
+acquisition readiness or begin a real observation on this result.
+
+No SEC, Apple index/XML, Sharadar, account, broker, scheduler, AI, attempt-
+reservation, or sealed Arch149 access occurred. PM1 remains disarmed and PM2A
+real account reads remain unauthorized. The exact-source admission, publication,
+and mapped FULL evidence for C3 belong to the implementation handoff and will
+be reviewed separately; develop integration is not authorized.
+
+**Next review after the publication gates:** ChatGPT independently reviews the
+exact candidate, FEATURE and PROSPECTIVE_DEVELOP admission report, selected
+test evidence, and terminal mapped B1 FULL. The implementation handoff reports
+those exact identities; this source document does not pin its own commit or
+CI result. No develop integration is authorized. Because ordinary optimizations
+miss the target, any independently verified source qualification plus runtime
+revalidation design requires separate acceptance before implementation. Keep
+the 30-second budget and all provider and protected-effect boundaries closed.
+
+### Historical baseline — PM2D-B1-A-C2 accepted correction
 
 The accepted integrated B1-N base is HEAD
 89ea13bd32bca897cb0553d2457f66d17be543a0 / tree
@@ -91,12 +137,13 @@ The prior offline ODFL discovery remains in the
 [B1-N architecture](architecture/152-pm2d-b1-n-reusable-sec-financial-statement-ingestion.md)
 and its [validation record](validation/arch152-pm2d-b1-n-reusable-sec-financial-statement-ingestion.md).
 
-**Next step:** run a separate no-effect design/performance review of the
-current source-authority evaluator so both required post-intent checks can fit
-the frozen 30-second budget together with provider operations. Keep the
-authority checks and budget unchanged until that review is accepted. Do not
-reserve an attempt, invoke the manual transport, integrate `develop`, or
-contact SEC or Sharadar.
+**Superseded C2 next-step instruction:** run a separate no-effect
+source-authority performance review. C3 performed that review and recorded its
+timing result above; its miss of the 10-second target keeps real acquisition
+closed and requires separate design acceptance before any independently
+qualified-source plus runtime-revalidation implementation. Do not reserve an
+attempt, invoke the manual transport, integrate `develop`, or contact SEC or
+Sharadar.
 
 ### Historical predecessor — PM2D-B1-N reusable SEC financial statement ingestion
 

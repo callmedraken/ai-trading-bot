@@ -2111,13 +2111,16 @@ def _current_source_is_admitted(
 
         if Path(current_source_authority.__file__).resolve().parents[1] != root:
             return False
+        session = current_source_authority.SourceAuthorityEvaluationSession()
         feature = current_source_authority.evaluate_source_authority(
             root,
             publication_context=current_source_authority.PublicationContext.FEATURE,
+            session=session,
         )
         prospective = current_source_authority.evaluate_source_authority(
             root,
             publication_context=current_source_authority.PublicationContext.PROSPECTIVE_DEVELOP,
+            session=session,
         )
         return all(
             result.passed and result.head == head and result.tree == tree

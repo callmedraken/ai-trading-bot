@@ -954,9 +954,11 @@ def test_real_source_gate_can_require_exact_integrated_develop(
     )
 
     evaluated_contexts: list[object] = []
+    evaluated_sessions: list[object] = []
 
     def fake_evaluate(*_args: object, **kwargs: object) -> SimpleNamespace:
         evaluated_contexts.append(kwargs["publication_context"])
+        evaluated_sessions.append(kwargs["session"])
         return SimpleNamespace(passed=True, head=HEAD, tree=TREE)
 
     monkeypatch.setattr(
@@ -988,6 +990,8 @@ def test_real_source_gate_can_require_exact_integrated_develop(
         else []
     )
     assert evaluated_contexts == expected_contexts
+    if develop_head_matches:
+        assert evaluated_sessions[0] is evaluated_sessions[1]
 
 
 def test_real_source_gate_rejects_unexpected_worktree_before_git_or_authority(

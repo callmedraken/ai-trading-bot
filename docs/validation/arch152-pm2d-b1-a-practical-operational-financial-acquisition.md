@@ -288,6 +288,134 @@ practically compatible with the fixed 30-second shared dispatch/body budget;
 the two checks alone exceed it by **260.482 seconds**, before provider work.
 The actual `require_integrated_develop=True` production guard was not opened,
 and remains closed because the feature is not integrated. No authorization
-check was bypassed and the 30-second budget was not changed. B1-A real
-acquisition readiness remains withheld pending a separate reviewed solution
-to source-authority evaluation time.
+check was bypassed and the 30-second budget was not changed. At the C2
+handoff, B1-A real acquisition readiness remained withheld pending a separate
+reviewed solution to source-authority evaluation time; the C3 result follows.
+
+## PM2D-B1-A-C3 — source-authority performance and contract audit
+
+### Exact base and profiling method
+
+C3 uses the C2 feature parent HEAD
+`82a6bb64973c2b48475365eabbf069bad3bed98c` / tree
+`2b1cffc7fc2c225354229943b4a8ac586cdbae60`. The current integrated `develop`
+identity remains HEAD `89ea13bd32bca897cb0553d2457f66d17be543a0` / tree
+`892879f85b15956b5630eba145f0f7c26b2583e1`, with acceptance run
+`46139221971`. C3 does not integrate the feature.
+
+The pre-optimization C2 timing baseline is the exact-source no-effect pair
+above: FEATURE `155.128s`, PROSPECTIVE_DEVELOP `135.354s`, combined `290.482s`.
+The earlier 95-callback cProfile recorded 364,327,577 function calls and
+228.727 profiled seconds. It attributed 97.233s cumulative to 3,576
+`ast.parse` calls, 86.211s to 24,921,975 `ast.walk` calls, and 14.166s to
+5,105 `ast.dump` calls; the callback path also spawned 95 individual
+historical-blob Git reads. The profile identified repeated Arch133/134
+historical AST verification and repeated walks of the same test-ownership
+scope as the main costs. These cProfile totals include profiler overhead and
+are not wall-clock acceptance figures.
+
+A follow-up cProfile covered the full direct common + FEATURE + prospective
+callback workload with the AST-match session and historical-blob batch
+contexts active. It recorded 95,476,394 calls in 42.732 profiled seconds, with
+zero callback failures, 95 distinct callback-cache entries, and 140 AST-match
+cache entries. Its inclusive totals (which overlap and must not be added) were:
+current common authority 12.886s; `ownership_failures` 11.743s;
+historical test ownership 9.484s; `ast_matches` 635 calls / 9.788s;
+historical symbol digests 23 calls / 9.360s; `ast.parse` 1,183 calls / 8.986s;
+`ast.walk` 3,359,495 yielded nodes / 10.535s; `ast.dump` 5,779 calls / 4.340s;
+and the R3 successor callback 6.970s. Registry/certification work was small:
+`discover_inventory` 5 calls / 0.279s, `select_inventory` 6 / 0.159s,
+`build_lanes` 4 / 0.080s, `validate_classification` 9 / 0.001s, and
+`validate_partitions` 20 / 0.001s. The B1 callback took 0.962s profiled.
+Historical blob verification made 105 `historical_blob` calls / 0.206s;
+`subprocess.run` had 7 calls / 0.249s, including Git source-binding lookups.
+Remote `ls-remote` was not part of this direct evaluator profile. The D1S4
+graph validator remains exact and unchanged because its historical AST pin
+rejects edits to that function. Profiler totals are diagnostic, include
+profiler overhead, and are not wall-clock acceptance figures. The direct
+cold/warm timings below remain the local timing evidence.
+
+The final direct paired candidate workload, with no provider or protected
+effects, returned zero authority failures and unchanged Git HEAD/tree/
+branch/porcelain before and after. The worktree contained the C3 changes, so
+this direct instrumentation does not claim clean-source admission. It called
+current common authority once per pair; evaluated 95 distinct checkpoint
+authority callbacks, reusing the FEATURE-selected B1 callback in the
+prospective set; retained 95 callback results and 140 exact AST-match entries
+in the bounded session. No remote-ref lookup was included in this direct
+measurement.
+
+| Component | Cold pair | Warm pair | Notes |
+|---|---:|---:|---|
+| Shared current authority | 4.808s | 4.446s | One call per paired session |
+| FEATURE checkpoint | 0.773s | 0.766s | B1 callback result is reused in the prospective set |
+| PROSPECTIVE_DEVELOP callbacks | 16.357s | 7.744s | 95 required checkpoint results; one is already in the session |
+| Combined static workload | 21.946s | 12.957s | Cold and warm pairs ran in the same process |
+| Failures | 0 | 0 | All required callback checks returned no failures |
+
+The per-pair values above are not the two-post-intent total. In the real
+acquisition flow, the timer starts after attempt reservation; one current
+source check runs before it, followed by one FEATURE/PROSPECTIVE_DEVELOP pair
+after each durable request intent. A third no-effect evaluator run measured
+that shape without creating intents or dispatching requests:
+
+| Evaluator run | Shared current authority | FEATURE | PROSPECTIVE_DEVELOP | Pair total |
+|---|---:|---:|---:|---:|
+| Pre-timer cold warmup | 4.943s | 0.770s | 16.305s | 22.025s |
+| Post-intent check 1 | 4.588s | 0.751s | 7.623s | 12.962s |
+| Post-intent check 2 | 4.496s | 0.759s | 7.613s | 12.868s |
+| Two post-intent checks | — | — | — | 25.830s |
+
+Every pair had zero authority failures, 95 callback results, and 140 exact
+AST-match entries. The direct measurement omitted the outer local Git/remote
+reference checks, so the timed pair sum leaves at most `4.170s` of the frozen
+30-second budget before those checks, transport, parsing, and custody. It
+misses the 10-second combined post-intent target by `15.830s`; real acquisition
+readiness is NO-GO. The direct timing harness is not a substitute for the
+canonical clean-candidate FEATURE and PROSPECTIVE_DEVELOP admission or its
+selected-test evidence; those exact results are reported in the implementation
+handoff because they post-date the source commit.
+
+### Optimization and authority semantics
+
+The implementation shares context-independent current failures and equivalent
+checkpoint callbacks over one invocation-scoped session. The session is bound
+to exact Git identity and runtime authority/registry bindings, invalidates on
+source or authority-input drift, and has no cross-invocation PASS cache. Exact
+AST match results are keyed by node and expected immutable identity. Current
+source parses, node traversals and canonical dumps are bounded and content or
+node keyed. Immutable historical blobs are read through a lazy batched Git
+object stream, SHA-1 verified against their object IDs, and retained only in a
+bounded object cache. The historical test-ownership analyzer walks each scope
+once per fixed-point analysis. FEATURE and PROSPECTIVE_DEVELOP checkpoint sets,
+immutable history, D1S4 protected graph ownership, production integrated-
+develop checks, and CI routing remain in force.
+
+The focused authority/selection/SEC acquisition and evidence bundle passed
+**151 tests** after restoring the exact D1S4 AST body. Targeted Ruff lint,
+Ruff format, and `git diff --check` are the publication checks; no local FULL
+was run. This profiling record does not authorize an attempt reservation,
+source effect, provider call, account read, AI request, brokerage effect, or
+sealed Arch149 access.
+
+### Superseded-contract audit
+
+| Surface | Disposition | Replacement coverage or rationale |
+|---|---|---|
+| `tests/runtime/checkpoint_runner/test_source_authority.py` | UPDATE | Adds paired-session result equivalence, shared callback reuse, source and registry drift rejection, exact AST cache invalidation, and batched historical blob identity coverage. Existing required-set, deterministic failure and routing checks remain. |
+| `tests/portfolio_manager/test_sec_document_acquisition.py` | UPDATE | Its source-gate fake now accepts and verifies the same session passed across FEATURE and PROSPECTIVE_DEVELOP. Existing C1 worktree portability/selection and C2 HTTP/index regressions remain selected. |
+| Other `evaluate_source_authority` callers (`qualification_attempt.py`, Arch147 P5B/P6) | RETAIN | The optional session preserves the existing no-session API. These are separate PM2A/runtime boundaries and were not modified or invoked; no SEC source-gate mock outside the updated acquisition test had stale invocation assumptions. |
+| `tests/portfolio_manager/test_sec_document_evidence.py` and `test_sec_financial_evidence.py` | RETAIN | Continue to cover current fact/evidence binding, exact bytes, context/grain, membership, receipt and fail-closed evidence behavior; no relevant contract was superseded. |
+| SEC accession-index legacy label/value rejection fixtures | RETAIN | They ensure deprecated metadata shapes do not become authority; the accepted C2 filing-header/filer-identity fixture remains the positive current contract. |
+| HTTP response completion, timeout, partial-byte, chunked/EOF and no-retry cases | RETAIN | They protect C2's completion and custody semantics; no response-loop contract changed in C3. |
+| C1 hosted-worktree, unexpected-worktree, integrated-develop and B1 prepublication test-selection cases | RETAIN | They guard portability, fail-closed source identity, unchanged route selection, and actual B1 test inclusion. |
+| `docs/PROJECT_STATUS.md` | UPDATE | Replaces C2 as the current milestone with C3's measured result, explicit timing failure, no-readiness state, and next design-review step; preserves C1/C2 identities as historical chronology. |
+| `docs/AI_TRADING_BOT_HANDOFF.md` | UPDATE | Replaces the stale C2 next-step instruction with the C3 candidate status, cold/warm timings and current separate-review requirement. |
+| `docs/architecture/152-pm2d-b1-a-practical-operational-financial-acquisition.md` | UPDATE | Marks the C2 performance-review instruction historical and records C3's optimization boundary, failed target and unaccepted alternative design proposal. |
+| `docs/validation/arch152-pm2d-b1-a-practical-operational-financial-acquisition.md` | UPDATE | Adds C3 profiling evidence and this explicit test/document disposition table while preserving failed-run, C1/C2, source-pin and certification chronology. |
+| C1/C2 accepted source identities, failed runs, mapped FULL evidence, and frozen predecessor contracts | HISTORICAL | Preserved as immutable chronology; C3 does not repin or rewrite them. |
+
+No test or document was removed. The old C2 timing values are retained only as
+the measured historical baseline; their former instruction to begin another
+performance review is superseded by this C3 result. The duplicate operational
+limits remain owned by the B1-A architecture; C3 changes none of them.

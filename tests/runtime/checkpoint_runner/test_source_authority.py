@@ -355,6 +355,71 @@ def test_historical_harness_reconstructs_immutable_object_independent_of_current
     assert not ownership.blob_matches(tmp_path, path, other)
 
 
+def test_historical_blob_batch_reads_and_verifies_exact_immutable_object(monkeypatch):
+    original_popen = ownership.subprocess.Popen
+    commands = []
+
+    def count_popen(*args, **kwargs):
+        commands.append(args[0])
+        return original_popen(*args, **kwargs)
+
+    ownership.historical_blob.cache_clear()
+    monkeypatch.setattr(ownership.subprocess, "Popen", count_popen)
+    with ownership.historical_blob_batch():
+        first = ownership.historical_blob(ROOT, ownership.HISTORICAL_RUNNER_BLOB)
+        second = ownership.historical_blob(ROOT, ownership.HISTORICAL_RUNNER_BLOB)
+
+    assert first == second
+    assert commands == [("git", "cat-file", "--batch")]
+    assert (
+        hashlib.sha1(b"blob " + str(len(first)).encode() + b"\0" + first).hexdigest()
+        == ownership.HISTORICAL_RUNNER_BLOB
+    )
+
+
+def test_exact_source_ast_caches_key_by_content_and_invalidate_on_change(
+    monkeypatch, tmp_path
+):
+    original_parse = ownership.ast.parse
+    parsed_sources = []
+
+    def count_parse(source, *args, **kwargs):
+        parsed_sources.append(source)
+        return original_parse(source, *args, **kwargs)
+
+    ownership.source_ast_sha256.cache_clear()
+    monkeypatch.setattr(ownership.ast, "parse", count_parse)
+    source = "value = 1\n"
+    original_digest = ownership.source_ast_sha256(source)
+    assert ownership.source_ast_sha256(source) == original_digest
+    changed_digest = ownership.source_ast_sha256("value = 2\n")
+    assert changed_digest != original_digest
+    assert parsed_sources == [source, "value = 2\n"]
+
+    first_tree = ownership.parse_authority_source(source, "fixture.py")
+    assert ownership.parse_authority_source(source, "fixture.py") is first_tree
+    assert (
+        ownership.parse_authority_source("value = 2\n", "fixture.py") is not first_tree
+    )
+    first_nodes = ownership.authority_ast_nodes(first_tree)
+    assert ownership.authority_ast_nodes(first_tree) is first_nodes
+    assert ownership.authority_ast_dump(first_tree) == ownership.ast.dump(
+        first_tree, include_attributes=False
+    )
+
+    runner_path = tmp_path / "scripts" / "checkpoint_runner.py"
+    runner_path.parent.mkdir()
+    runner_path.write_text("first = 1\n", encoding="utf-8")
+    first_nodes = ownership.runner_nodes(tmp_path)
+    assert ownership.runner_nodes(tmp_path) is first_nodes
+    runner_path.write_text("second = 2\n", encoding="utf-8")
+    changed_nodes = ownership.runner_nodes(tmp_path)
+    assert changed_nodes is not first_nodes
+    assert any(
+        isinstance(node, ast.Name) and node.id == "second" for node in changed_nodes
+    )
+
+
 def test_security_source_still_requires_exact_current_bytes(tmp_path):
     path = tmp_path / "src/operator.py"
     path.parent.mkdir()
@@ -641,6 +706,7 @@ def test_prepublication_authority_results_preserves_generic_evaluator_boundary(
     monkeypatch,
 ):
     seen = []
+    sessions = []
 
     def forbidden(*_args, **_kwargs):
         pytest.fail("shared-branch route selection belongs in the source evaluator")
@@ -648,8 +714,9 @@ def test_prepublication_authority_results_preserves_generic_evaluator_boundary(
     monkeypatch.setattr(runner, "_git_state", forbidden)
     monkeypatch.setattr(runner, "_current_commit_changed_paths", forbidden)
 
-    def evaluate(_root, *, publication_context):
+    def evaluate(_root, *, publication_context, session):
         seen.append(publication_context)
+        sessions.append(session)
         return current.AuthorityResult(publication_context, "a" * 40, "b" * 40, (), ())
 
     monkeypatch.setattr(runner, "evaluate_source_authority", evaluate)
@@ -659,6 +726,7 @@ def test_prepublication_authority_results_preserves_generic_evaluator_boundary(
         current.PublicationContext.FEATURE,
         current.PublicationContext.PROSPECTIVE_DEVELOP,
     ]
+    assert sessions[0] is sessions[1]
 
 
 def test_prepublication_authority_results_preserves_other_branch_fallbacks(
@@ -678,8 +746,11 @@ def test_prepublication_authority_results_preserves_other_branch_fallbacks(
 
     monkeypatch.setattr(runner, "_current_commit_changed_paths", forbidden)
 
-    def evaluate(_root, *, publication_context):
+    sessions = []
+
+    def evaluate(_root, *, publication_context, session):
         seen.append(publication_context)
+        sessions.append(session)
         return current.AuthorityResult(publication_context, "a" * 40, "b" * 40, (), ())
 
     monkeypatch.setattr(runner, "evaluate_source_authority", evaluate)
@@ -688,6 +759,7 @@ def test_prepublication_authority_results_preserves_other_branch_fallbacks(
         current.PublicationContext.FEATURE,
         current.PublicationContext.PROSPECTIVE_DEVELOP,
     ]
+    assert sessions[0] is sessions[1]
 
 
 def test_feature_green_prospective_develop_red_is_rejected_by_general_admission(
@@ -721,8 +793,11 @@ def test_coherent_same_source_passes_both_contexts_without_effects(monkeypatch):
     from scripts import run_test_certification as certification
 
     monkeypatch.setattr(certification, "main", forbidden)
+    session = current.SourceAuthorityEvaluationSession()
     results = [
-        current.evaluate_source_authority(ROOT, publication_context=context)
+        current.evaluate_source_authority(
+            ROOT, publication_context=context, session=session
+        )
         for context in current.PublicationContext
     ]
     assert all(
@@ -731,6 +806,97 @@ def test_coherent_same_source_passes_both_contexts_without_effects(monkeypatch):
     )
     assert results[0].checkpoints == ("feature",)
     assert results[1].checkpoints == ("feature", "historical")
+
+
+def test_authority_session_reuses_common_and_identical_callback_results(monkeypatch):
+    _contexts(monkeypatch)
+    specs = runner._checkpoint_specs()
+    calls = {"common": 0, "feature": 0, "historical": 0}
+
+    def common(_repo):
+        calls["common"] += 1
+        return ()
+
+    def feature(_repo):
+        calls["feature"] += 1
+        return ()
+
+    def historical(_repo):
+        calls["historical"] += 1
+        return ()
+
+    monkeypatch.setattr(current, "current_authority_check", common)
+    specs["feature"] = replace(specs["feature"], authority_check=feature)
+    specs["historical"] = replace(specs["historical"], authority_check=historical)
+
+    session = current.SourceAuthorityEvaluationSession()
+    shared = tuple(
+        current.evaluate_source_authority(
+            ROOT, publication_context=context, session=session
+        )
+        for context in current.PublicationContext
+    )
+    assert calls == {"common": 1, "feature": 1, "historical": 1}
+
+    independent = tuple(
+        current.evaluate_source_authority(ROOT, publication_context=context)
+        for context in current.PublicationContext
+    )
+    assert shared == independent
+    assert calls == {"common": 3, "feature": 3, "historical": 2}
+
+
+def test_authority_session_rejects_source_change_between_contexts(monkeypatch):
+    state = _contexts(monkeypatch)
+    common_calls = []
+    monkeypatch.setattr(
+        current, "current_authority_check", lambda _: common_calls.append(1) or ()
+    )
+    session = current.SourceAuthorityEvaluationSession()
+
+    feature = current.evaluate_source_authority(
+        ROOT,
+        publication_context=current.PublicationContext.FEATURE,
+        session=session,
+    )
+    state["tree"] = "c" * 40
+    prospective = current.evaluate_source_authority(
+        ROOT,
+        publication_context=current.PublicationContext.PROSPECTIVE_DEVELOP,
+        session=session,
+    )
+
+    assert feature.passed
+    assert prospective.failures == (
+        "candidate source or authority inputs changed between evaluations",
+    )
+    assert prospective.checkpoints == ()
+    assert common_calls == [1]
+
+
+def test_authority_session_rejects_registry_change_between_contexts(monkeypatch):
+    _contexts(monkeypatch)
+    specs = runner._checkpoint_specs()
+    monkeypatch.setattr(current, "current_authority_check", lambda _: ())
+    session = current.SourceAuthorityEvaluationSession()
+
+    feature = current.evaluate_source_authority(
+        ROOT,
+        publication_context=current.PublicationContext.FEATURE,
+        session=session,
+    )
+    specs["feature"] = replace(specs["feature"], authority_check=lambda _: ("changed",))
+    prospective = current.evaluate_source_authority(
+        ROOT,
+        publication_context=current.PublicationContext.PROSPECTIVE_DEVELOP,
+        session=session,
+    )
+
+    assert feature.passed
+    assert prospective.failures == (
+        "candidate source or authority inputs changed between evaluations",
+    )
+    assert prospective.checkpoints == ()
 
 
 def test_prospective_source_evaluator_rejects_changed_git_identity(monkeypatch):

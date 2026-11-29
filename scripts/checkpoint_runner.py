@@ -28,6 +28,7 @@ from uuid import uuid4
 from scripts.current_source_authority import (
     AuthorityResult,
     PublicationContext,
+    SourceAuthorityEvaluationSession,
     evaluate_source_authority,
 )
 from scripts.run_test_certification import (
@@ -36,11 +37,16 @@ from scripts.run_test_certification import (
     check_ruff_version,
 )
 from scripts.source_authority import ast_matches as _authority_ast_matches
+from scripts.source_authority import authority_ast_dump as _authority_ast_dump
+from scripts.source_authority import authority_ast_nodes as _authority_ast_nodes
 from scripts.source_authority import blob_matches as _authority_blob_matches
 from scripts.source_authority import (
     historical_constant as _historical_authority_constant,
 )
+from scripts.source_authority import parse_authority_source as _authority_parse_source
+from scripts.source_authority import runner_nodes as _authority_runner_nodes
 from scripts.source_authority import runner_tree as _authority_runner_tree
+from scripts.source_authority import source_ast_sha256 as _authority_source_ast_sha256
 
 _REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 _SRC_ROOT = _REPOSITORY_ROOT / "src"
@@ -1998,7 +2004,7 @@ def _git_blob_sha1(path: Path) -> str:
 
 def _qualified_names(node: ast.AST) -> set[str]:
     result: set[str] = set()
-    for item in ast.walk(node):
+    for item in _authority_ast_nodes(node):
         if isinstance(item, ast.Name):
             result.add(item.id)
         elif isinstance(item, ast.Attribute):
@@ -2498,12 +2504,9 @@ def _arch131_windows_oauth_authority_check(repo_root: Path) -> tuple[str, ...]:
                     value = fields.get(field)
                     if not isinstance(value, ast.Name) or value.id != constant:
                         failures.append("131-F generic write record drift")
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -2560,13 +2563,10 @@ def _arch131_forward_paper_cycle_authority_check(
             != "2528528ce13770c5aefe3481f3527d856c9d3ea19ffb3ab994de9b2b5fcb736a"
         ):
             failures.append("131-L sole-account/context/pipeline/effect boundary drift")
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
         name = "arch131-robinhood-forward-paper-cycle"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -2622,7 +2622,7 @@ def _arch133_host_scheduler_authority_check(repo_root: Path) -> tuple[str, ...]:
         name = "arch133-robinhood-unattended-host-scheduler-surface"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -3262,7 +3262,7 @@ def _arch133_parent_security_diagnostic_authority_check(
             failures.append("133-S diagnostic active inventory drift")
         registrations = [
             node
-            for node in ast.walk(tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -3276,7 +3276,7 @@ def _arch133_parent_security_diagnostic_authority_check(
         if (
             len(registrations) != 1
             or hashlib.sha256(
-                ast.dump(registrations[0], include_attributes=False).encode()
+                _authority_ast_dump(registrations[0], include_attributes=False).encode()
             ).hexdigest()
             != ARCH133_PARENT_SECURITY_DIAGNOSTIC_REGISTRATION_PIN
         ):
@@ -3395,7 +3395,7 @@ def _arch133_parent_policy_diagnostic_authority_check(
             failures.append("133-T diagnostic active inventory drift")
         registrations = [
             node
-            for node in ast.walk(tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -3409,7 +3409,7 @@ def _arch133_parent_policy_diagnostic_authority_check(
         if (
             len(registrations) != 1
             or hashlib.sha256(
-                ast.dump(registrations[0], include_attributes=False).encode()
+                _authority_ast_dump(registrations[0], include_attributes=False).encode()
             ).hexdigest()
             != ARCH133_PARENT_POLICY_DIAGNOSTIC_REGISTRATION_PIN
         ):
@@ -3483,17 +3483,10 @@ def _arch133_reprovision_corrected_authority_check(
     try:
         for relative, expected in ARCH133U_REPROVISION_PINS.items():
             source = (repo_root / relative).read_text(encoding="utf-8-sig")
-            if (
-                hashlib.sha256(
-                    ast.dump(ast.parse(source), include_attributes=False).encode()
-                ).hexdigest()
-                != expected
-            ):
+            if _authority_source_ast_sha256(source) != expected:
                 failures.append(f"133-U reprovision source drift: {relative}")
         name = "arch133-robinhood-fresh-activation-reprovision-corrected"
-        tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
+        tree = _authority_runner_tree(repo_root)
         inventories = [
             node.value
             for node in tree.body
@@ -3504,7 +3497,7 @@ def _arch133_reprovision_corrected_authority_check(
         if (
             len(inventories) != 1
             or hashlib.sha256(
-                ast.dump(inventories[0], include_attributes=False).encode()
+                _authority_ast_dump(inventories[0], include_attributes=False).encode()
             ).hexdigest()
             != "4759c440268cdb3a7d96b7449b1219a1dc4e6e8afa070d9ad098268257dad319"
             or tuple(ARCH133U_REPROVISION_PINS) != ARCH133U_REPROVISION_SOURCES
@@ -3512,7 +3505,7 @@ def _arch133_reprovision_corrected_authority_check(
             failures.append("133-U source inventory drift")
         registrations = [
             node
-            for node in ast.walk(tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -3526,7 +3519,7 @@ def _arch133_reprovision_corrected_authority_check(
         if (
             len(registrations) != 1
             or hashlib.sha256(
-                ast.dump(registrations[0], include_attributes=False).encode()
+                _authority_ast_dump(registrations[0], include_attributes=False).encode()
             ).hexdigest()
             != ARCH133U_REPROVISION_REGISTRATION_PIN
         ):
@@ -3612,17 +3605,10 @@ def _arch133_reprovision_reconciliation_authority_check(
     try:
         for relative, expected in ARCH133V_RECONCILIATION_PINS.items():
             source = (repo_root / relative).read_text(encoding="utf-8-sig")
-            if (
-                hashlib.sha256(
-                    ast.dump(ast.parse(source), include_attributes=False).encode()
-                ).hexdigest()
-                != expected
-            ):
+            if _authority_source_ast_sha256(source) != expected:
                 failures.append(f"133-V reprovision source drift: {relative}")
         name = "arch133-robinhood-reprovision-indeterminate-reconciliation"
-        tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
+        tree = _authority_runner_tree(repo_root)
         inventories = [
             node.value
             for node in tree.body
@@ -3633,7 +3619,7 @@ def _arch133_reprovision_reconciliation_authority_check(
         if (
             len(inventories) != 1
             or hashlib.sha256(
-                ast.dump(inventories[0], include_attributes=False).encode()
+                _authority_ast_dump(inventories[0], include_attributes=False).encode()
             ).hexdigest()
             != "f9ef00b1314c337868a49894c201e936df01cf1ce549695b8812a7b2f9923394"
             or tuple(ARCH133V_RECONCILIATION_PINS) != ARCH133V_RECONCILIATION_SOURCES
@@ -3650,7 +3636,7 @@ def _arch133_reprovision_reconciliation_authority_check(
             failures.append("133-V active inventory drift")
         registrations = [
             node
-            for node in ast.walk(tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -3664,7 +3650,7 @@ def _arch133_reprovision_reconciliation_authority_check(
         if (
             len(registrations) != 1
             or hashlib.sha256(
-                ast.dump(registrations[0], include_attributes=False).encode()
+                _authority_ast_dump(registrations[0], include_attributes=False).encode()
             ).hexdigest()
             != ARCH133V_RECONCILIATION_REGISTRATION_PIN
         ):
@@ -3758,17 +3744,10 @@ def _arch133_reprovision_recovery_authority_check(
     try:
         for relative, expected in ARCH133W_RECOVERY_PINS.items():
             source = (repo_root / relative).read_text(encoding="utf-8-sig")
-            if (
-                hashlib.sha256(
-                    ast.dump(ast.parse(source), include_attributes=False).encode()
-                ).hexdigest()
-                != expected
-            ):
+            if _authority_source_ast_sha256(source) != expected:
                 failures.append(f"133-W reprovision source drift: {relative}")
         name = "arch133-robinhood-reprovision-sealed-predecessor-recovery"
-        tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
+        tree = _authority_runner_tree(repo_root)
         inventories = [
             node.value
             for node in tree.body
@@ -3779,7 +3758,7 @@ def _arch133_reprovision_recovery_authority_check(
         if (
             len(inventories) != 1
             or hashlib.sha256(
-                ast.dump(inventories[0], include_attributes=False).encode()
+                _authority_ast_dump(inventories[0], include_attributes=False).encode()
             ).hexdigest()
             != "3d78d2447e55f43ada40c18aad6700d965158f34f33b87efdd8358c118f823af"
             or tuple(ARCH133W_RECOVERY_PINS) != ARCH133W_RECOVERY_SOURCES
@@ -3796,7 +3775,7 @@ def _arch133_reprovision_recovery_authority_check(
             failures.append("133-W active inventory drift")
         registrations = [
             node
-            for node in ast.walk(tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -3810,7 +3789,7 @@ def _arch133_reprovision_recovery_authority_check(
         if (
             len(registrations) != 1
             or hashlib.sha256(
-                ast.dump(registrations[0], include_attributes=False).encode()
+                _authority_ast_dump(registrations[0], include_attributes=False).encode()
             ).hexdigest()
             != ARCH133W_RECOVERY_REGISTRATION_PIN
         ):
@@ -3895,17 +3874,10 @@ def _arch133_reprovision_recovery_reconciliation_authority_check(
     try:
         for relative, expected in ARCH133X_RECONCILIATION_PINS.items():
             source = (repo_root / relative).read_text(encoding="utf-8-sig")
-            if (
-                hashlib.sha256(
-                    ast.dump(ast.parse(source), include_attributes=False).encode()
-                ).hexdigest()
-                != expected
-            ):
+            if _authority_source_ast_sha256(source) != expected:
                 failures.append(f"133-X reprovision source drift: {relative}")
         name = "arch133-robinhood-reprovision-recovery-reconciliation"
-        tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
+        tree = _authority_runner_tree(repo_root)
         inventories = [
             node.value
             for node in tree.body
@@ -3916,7 +3888,7 @@ def _arch133_reprovision_recovery_reconciliation_authority_check(
         if (
             len(inventories) != 1
             or hashlib.sha256(
-                ast.dump(inventories[0], include_attributes=False).encode()
+                _authority_ast_dump(inventories[0], include_attributes=False).encode()
             ).hexdigest()
             != "a8510efa09c2293c965f6ce998f6be79850864859ad3bf67a76f26e5a6c78160"
             or tuple(ARCH133X_RECONCILIATION_PINS) != ARCH133X_RECONCILIATION_SOURCES
@@ -3933,7 +3905,7 @@ def _arch133_reprovision_recovery_reconciliation_authority_check(
             failures.append("133-X active inventory drift")
         registrations = [
             node
-            for node in ast.walk(tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -3947,7 +3919,7 @@ def _arch133_reprovision_recovery_reconciliation_authority_check(
         if (
             len(registrations) != 1
             or hashlib.sha256(
-                ast.dump(registrations[0], include_attributes=False).encode()
+                _authority_ast_dump(registrations[0], include_attributes=False).encode()
             ).hexdigest()
             != ARCH133X_RECONCILIATION_REGISTRATION_PIN
         ):
@@ -4039,17 +4011,10 @@ def _arch133_windows_rename_qualification_authority_check(
     try:
         for relative, expected in ARCH133Y_QUALIFICATION_PINS.items():
             source = (repo_root / relative).read_text(encoding="utf-8-sig")
-            if (
-                hashlib.sha256(
-                    ast.dump(ast.parse(source), include_attributes=False).encode()
-                ).hexdigest()
-                != expected
-            ):
+            if _authority_source_ast_sha256(source) != expected:
                 failures.append(f"133-Y reprovision source drift: {relative}")
         name = "arch133-robinhood-windows-rename-qualification"
-        tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
+        tree = _authority_runner_tree(repo_root)
         inventories = [
             node.value
             for node in tree.body
@@ -4060,7 +4025,7 @@ def _arch133_windows_rename_qualification_authority_check(
         if (
             len(inventories) != 1
             or hashlib.sha256(
-                ast.dump(inventories[0], include_attributes=False).encode()
+                _authority_ast_dump(inventories[0], include_attributes=False).encode()
             ).hexdigest()
             != "ff3b2b1ad278beaad14d996c5d523982edb419025e73728a29050ebaede9001a"
             or tuple(ARCH133Y_QUALIFICATION_PINS) != ARCH133Y_QUALIFICATION_SOURCES
@@ -4077,7 +4042,7 @@ def _arch133_windows_rename_qualification_authority_check(
             failures.append("133-Y active inventory drift")
         registrations = [
             node
-            for node in ast.walk(tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -4091,7 +4056,7 @@ def _arch133_windows_rename_qualification_authority_check(
         if (
             len(registrations) != 1
             or hashlib.sha256(
-                ast.dump(registrations[0], include_attributes=False).encode()
+                _authority_ast_dump(registrations[0], include_attributes=False).encode()
             ).hexdigest()
             != ARCH133Y_QUALIFICATION_REGISTRATION_PIN
         ):
@@ -4181,17 +4146,10 @@ def _arch133_closed_descendant_rename_qualification_authority_check(
     try:
         for relative, expected in ARCH133Z_QUALIFICATION_PINS.items():
             source = (repo_root / relative).read_text(encoding="utf-8-sig")
-            if (
-                hashlib.sha256(
-                    ast.dump(ast.parse(source), include_attributes=False).encode()
-                ).hexdigest()
-                != expected
-            ):
+            if _authority_source_ast_sha256(source) != expected:
                 failures.append(f"133-Z reprovision source drift: {relative}")
         name = "arch133-robinhood-closed-descendant-rename-qualification"
-        tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
+        tree = _authority_runner_tree(repo_root)
         inventories = [
             node.value
             for node in tree.body
@@ -4202,7 +4160,7 @@ def _arch133_closed_descendant_rename_qualification_authority_check(
         if (
             len(inventories) != 1
             or hashlib.sha256(
-                ast.dump(inventories[0], include_attributes=False).encode()
+                _authority_ast_dump(inventories[0], include_attributes=False).encode()
             ).hexdigest()
             != "f6d0914d71238b1d7a3c06a36240eb988918882246dc88cd473b78e568e5c967"
             or tuple(ARCH133Z_QUALIFICATION_PINS) != ARCH133Z_QUALIFICATION_SOURCES
@@ -4219,7 +4177,7 @@ def _arch133_closed_descendant_rename_qualification_authority_check(
             failures.append("133-Z active inventory drift")
         registrations = [
             node
-            for node in ast.walk(tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -4233,7 +4191,7 @@ def _arch133_closed_descendant_rename_qualification_authority_check(
         if (
             len(registrations) != 1
             or hashlib.sha256(
-                ast.dump(registrations[0], include_attributes=False).encode()
+                _authority_ast_dump(registrations[0], include_attributes=False).encode()
             ).hexdigest()
             != ARCH133Z_QUALIFICATION_REGISTRATION_PIN
         ):
@@ -4366,17 +4324,10 @@ def _arch133_reprovision_authority_check(repo_root: Path) -> tuple[str, ...]:
     try:
         for relative, expected in ARCH133_REPROVISION_PINS.items():
             source = (repo_root / relative).read_text(encoding="utf-8-sig")
-            if (
-                hashlib.sha256(
-                    ast.dump(ast.parse(source), include_attributes=False).encode()
-                ).hexdigest()
-                != expected
-            ):
+            if _authority_source_ast_sha256(source) != expected:
                 failures.append(f"133-Q reprovision source drift: {relative}")
         name = "arch133-robinhood-fresh-activation-reprovision"
-        tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
+        tree = _authority_runner_tree(repo_root)
         inventories = [
             n.value
             for n in tree.body
@@ -4387,7 +4338,7 @@ def _arch133_reprovision_authority_check(repo_root: Path) -> tuple[str, ...]:
         if (
             len(inventories) != 1
             or hashlib.sha256(
-                ast.dump(inventories[0], include_attributes=False).encode()
+                _authority_ast_dump(inventories[0], include_attributes=False).encode()
             ).hexdigest()
             != "e8b866d14b9914dad4920ec6fb049c68f8aa5f4a0b0cb39f26dc65444a2edf21"
             or tuple(ARCH133_REPROVISION_PINS) != ARCH133_REPROVISION_SOURCES
@@ -4395,7 +4346,7 @@ def _arch133_reprovision_authority_check(repo_root: Path) -> tuple[str, ...]:
             failures.append("133-Q source inventory drift")
         registrations = [
             n
-            for n in ast.walk(tree)
+            for n in _authority_runner_nodes(repo_root)
             if isinstance(n, ast.Call)
             and isinstance(n.func, ast.Name)
             and n.func.id == "CheckpointSpec"
@@ -4409,7 +4360,7 @@ def _arch133_reprovision_authority_check(repo_root: Path) -> tuple[str, ...]:
         if (
             len(registrations) != 1
             or hashlib.sha256(
-                ast.dump(registrations[0], include_attributes=False).encode()
+                _authority_ast_dump(registrations[0], include_attributes=False).encode()
             ).hexdigest()
             != ARCH133_REPROVISION_REGISTRATION_PIN
         ):
@@ -4456,19 +4407,18 @@ def _arch133_scheduler_installation_authority_check(repo_root: Path) -> tuple[st
         for relative, expected in ARCH133_SCHEDULER_PINS.items():
             source = (repo_root / relative).read_text(encoding="utf-8")
             material = (
-                ast.dump(ast.parse(source), include_attributes=False)
+                _authority_ast_dump(
+                    _authority_parse_source(source), include_attributes=False
+                )
                 if relative.endswith(".py")
                 else source
             )
             if hashlib.sha256(material.encode()).hexdigest() != expected:
                 failures.append(f"133-P installation boundary drift: {relative}")
         name = "arch133-robinhood-single-session-scheduler-installation"
-        tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
         registrations = [
             n
-            for n in ast.walk(tree)
+            for n in _authority_runner_nodes(repo_root)
             if isinstance(n, ast.Call)
             and isinstance(n.func, ast.Name)
             and n.func.id == "CheckpointSpec"
@@ -4482,7 +4432,7 @@ def _arch133_scheduler_installation_authority_check(repo_root: Path) -> tuple[st
         if (
             len(registrations) != 1
             or hashlib.sha256(
-                ast.dump(registrations[0], include_attributes=False).encode()
+                _authority_ast_dump(registrations[0], include_attributes=False).encode()
             ).hexdigest()
             != ARCH133_SCHEDULER_REGISTRATION_PIN
         ):
@@ -4541,21 +4491,20 @@ def _arch133_publication_corrected_authority_check(repo_root: Path) -> tuple[str
     failures = list(_arch133_publication_diagnostic_authority_check(repo_root))
     try:
         for relative, expected in ARCH133_PUBLICATION_CORRECTED_PINS.items():
-            tree = ast.parse((repo_root / relative).read_text(encoding="utf-8"))
+            tree = _authority_parse_source(
+                (repo_root / relative).read_text(encoding="utf-8")
+            )
             if (
                 hashlib.sha256(
-                    ast.dump(tree, include_attributes=False).encode()
+                    _authority_ast_dump(tree, include_attributes=False).encode()
                 ).hexdigest()
                 != expected
             ):
                 failures.append(f"133-O verifier boundary drift: {relative}")
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
         name = "arch133-robinhood-publication-state-paper-corrected"
         registrations = [
             n
-            for n in ast.walk(runner_tree)
+            for n in _authority_runner_nodes(repo_root)
             if isinstance(n, ast.Call)
             and isinstance(n.func, ast.Name)
             and n.func.id == "CheckpointSpec"
@@ -4569,7 +4518,7 @@ def _arch133_publication_corrected_authority_check(repo_root: Path) -> tuple[str
         if (
             len(registrations) != 1
             or hashlib.sha256(
-                ast.dump(registrations[0], include_attributes=False).encode()
+                _authority_ast_dump(registrations[0], include_attributes=False).encode()
             ).hexdigest()
             != ARCH133_PUBLICATION_CORRECTED_REGISTRATION_PIN
         ):
@@ -4631,21 +4580,20 @@ def _arch133_publication_diagnostic_authority_check(repo_root: Path) -> tuple[st
     failures = list(_arch133_diagnostic_authority_check(repo_root))
     try:
         for relative, expected in ARCH133_PUBLICATION_DIAGNOSTIC_PINS.items():
-            tree = ast.parse((repo_root / relative).read_text(encoding="utf-8"))
+            tree = _authority_parse_source(
+                (repo_root / relative).read_text(encoding="utf-8")
+            )
             if (
                 hashlib.sha256(
-                    ast.dump(tree, include_attributes=False).encode()
+                    _authority_ast_dump(tree, include_attributes=False).encode()
                 ).hexdigest()
                 != expected
             ):
                 failures.append(f"133-N verifier boundary drift: {relative}")
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
         name = "arch133-robinhood-publication-state-paper-diagnostic"
         registrations = [
             n
-            for n in ast.walk(runner_tree)
+            for n in _authority_runner_nodes(repo_root)
             if isinstance(n, ast.Call)
             and isinstance(n.func, ast.Name)
             and n.func.id == "CheckpointSpec"
@@ -4659,7 +4607,7 @@ def _arch133_publication_diagnostic_authority_check(repo_root: Path) -> tuple[st
         if (
             len(registrations) != 1
             or hashlib.sha256(
-                ast.dump(registrations[0], include_attributes=False).encode()
+                _authority_ast_dump(registrations[0], include_attributes=False).encode()
             ).hexdigest()
             != ARCH133_PUBLICATION_DIAGNOSTIC_REGISTRATION_PIN
         ):
@@ -4720,21 +4668,20 @@ def _arch133_diagnostic_authority_check(repo_root: Path) -> tuple[str, ...]:
     failures = list(_arch133_verifier_authority_check(repo_root))
     try:
         for relative, expected in ARCH133_DIAGNOSTIC_PINS.items():
-            tree = ast.parse((repo_root / relative).read_text(encoding="utf-8"))
+            tree = _authority_parse_source(
+                (repo_root / relative).read_text(encoding="utf-8")
+            )
             if (
                 hashlib.sha256(
-                    ast.dump(tree, include_attributes=False).encode()
+                    _authority_ast_dump(tree, include_attributes=False).encode()
                 ).hexdigest()
                 != expected
             ):
                 failures.append(f"133-M verifier boundary drift: {relative}")
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
         name = "arch133-robinhood-post-publication-stage-diagnostic"
         registrations = [
             n
-            for n in ast.walk(runner_tree)
+            for n in _authority_runner_nodes(repo_root)
             if isinstance(n, ast.Call)
             and isinstance(n.func, ast.Name)
             and n.func.id == "CheckpointSpec"
@@ -4748,7 +4695,7 @@ def _arch133_diagnostic_authority_check(repo_root: Path) -> tuple[str, ...]:
         if (
             len(registrations) != 1
             or hashlib.sha256(
-                ast.dump(registrations[0], include_attributes=False).encode()
+                _authority_ast_dump(registrations[0], include_attributes=False).encode()
             ).hexdigest()
             != ARCH133_DIAGNOSTIC_REGISTRATION_PIN
         ):
@@ -4811,21 +4758,20 @@ def _arch133_verifier_authority_check(repo_root: Path) -> tuple[str, ...]:
     failures = list(_arch133_recovery_authority_check(repo_root))
     try:
         for relative, expected in ARCH133_VERIFIER_PINS.items():
-            tree = ast.parse((repo_root / relative).read_text(encoding="utf-8"))
+            tree = _authority_parse_source(
+                (repo_root / relative).read_text(encoding="utf-8")
+            )
             if (
                 hashlib.sha256(
-                    ast.dump(tree, include_attributes=False).encode()
+                    _authority_ast_dump(tree, include_attributes=False).encode()
                 ).hexdigest()
                 != expected
             ):
                 failures.append(f"133-L verifier boundary drift: {relative}")
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
         name = "arch133-robinhood-post-publication-verifier"
         registrations = [
             n
-            for n in ast.walk(runner_tree)
+            for n in _authority_runner_nodes(repo_root)
             if isinstance(n, ast.Call)
             and isinstance(n.func, ast.Name)
             and n.func.id == "CheckpointSpec"
@@ -4839,7 +4785,7 @@ def _arch133_verifier_authority_check(repo_root: Path) -> tuple[str, ...]:
         if (
             len(registrations) != 1
             or hashlib.sha256(
-                ast.dump(registrations[0], include_attributes=False).encode()
+                _authority_ast_dump(registrations[0], include_attributes=False).encode()
             ).hexdigest()
             != ARCH133_VERIFIER_REGISTRATION_PIN
         ):
@@ -4902,21 +4848,20 @@ def _arch133_recovery_authority_check(repo_root: Path) -> tuple[str, ...]:
     failures = list(_arch133_retained_root_authority_check(repo_root))
     try:
         for relative, expected in ARCH133_RECOVERY_PINS.items():
-            tree = ast.parse((repo_root / relative).read_text(encoding="utf-8"))
+            tree = _authority_parse_source(
+                (repo_root / relative).read_text(encoding="utf-8")
+            )
             if (
                 hashlib.sha256(
-                    ast.dump(tree, include_attributes=False).encode()
+                    _authority_ast_dump(tree, include_attributes=False).encode()
                 ).hexdigest()
                 != expected
             ):
                 failures.append(f"133-K recovery boundary drift: {relative}")
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
         name = "arch133-robinhood-retained-root-acl-recovery"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -4930,7 +4875,7 @@ def _arch133_recovery_authority_check(repo_root: Path) -> tuple[str, ...]:
         if (
             len(registrations) != 1
             or hashlib.sha256(
-                ast.dump(registrations[0], include_attributes=False).encode()
+                _authority_ast_dump(registrations[0], include_attributes=False).encode()
             ).hexdigest()
             != ARCH133_RECOVERY_REGISTRATION_PIN
         ):
@@ -4976,21 +4921,20 @@ def _arch133_retained_root_authority_check(repo_root: Path) -> tuple[str, ...]:
     failures = list(_arch133_scratch_root_acl_authority_check(repo_root))
     try:
         for relative, expected in ARCH133_RETAINED_PINS.items():
-            tree = ast.parse((repo_root / relative).read_text(encoding="utf-8"))
+            tree = _authority_parse_source(
+                (repo_root / relative).read_text(encoding="utf-8")
+            )
             if (
                 hashlib.sha256(
-                    ast.dump(tree, include_attributes=False).encode()
+                    _authority_ast_dump(tree, include_attributes=False).encode()
                 ).hexdigest()
                 != expected
             ):
                 failures.append(f"133-J read-only boundary drift: {relative}")
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
         name = "arch133-robinhood-retained-root-diagnostic"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -5004,7 +4948,7 @@ def _arch133_retained_root_authority_check(repo_root: Path) -> tuple[str, ...]:
         if (
             len(registrations) != 1
             or hashlib.sha256(
-                ast.dump(registrations[0], include_attributes=False).encode()
+                _authority_ast_dump(registrations[0], include_attributes=False).encode()
             ).hexdigest()
             != ARCH133_RETAINED_REGISTRATION_PIN
         ):
@@ -5091,19 +5035,18 @@ def _arch133_scratch_root_acl_authority_check(repo_root: Path) -> tuple[str, ...
     failures = list(_arch133_host_publication_authority_check(repo_root))
     try:
         for relative, expected in ARCH133_SCRATCH_PINS.items():
-            tree = ast.parse((repo_root / relative).read_text(encoding="utf-8"))
+            tree = _authority_parse_source(
+                (repo_root / relative).read_text(encoding="utf-8")
+            )
             actual = hashlib.sha256(
-                ast.dump(tree, include_attributes=False).encode()
+                _authority_ast_dump(tree, include_attributes=False).encode()
             ).hexdigest()
             if actual != expected:
                 failures.append(f"133-I scratch boundary drift: {relative}")
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
         name = "arch133-robinhood-scratch-root-acl-qualification"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -5117,7 +5060,7 @@ def _arch133_scratch_root_acl_authority_check(repo_root: Path) -> tuple[str, ...
         if (
             len(registrations) != 1
             or hashlib.sha256(
-                ast.dump(registrations[0], include_attributes=False).encode()
+                _authority_ast_dump(registrations[0], include_attributes=False).encode()
             ).hexdigest()
             != ARCH133_SCRATCH_REGISTRATION_PIN
         ):
@@ -5161,19 +5104,19 @@ def _arch133_host_publication_authority_check(repo_root: Path) -> tuple[str, ...
     failures: list[str] = []
     try:
         for relative, expected in ARCH133_PUBLICATION_PINS.items():
-            tree = ast.parse((repo_root / relative).read_text(encoding="utf-8"))
+            tree = _authority_parse_source(
+                (repo_root / relative).read_text(encoding="utf-8")
+            )
             actual = hashlib.sha256(
-                ast.dump(tree, include_attributes=False).encode("utf-8")
+                _authority_ast_dump(tree, include_attributes=False).encode("utf-8")
             ).hexdigest()
             if actual != expected:
                 failures.append(f"133-H closed publication boundary drift: {relative}")
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
+        runner_tree = _authority_runner_tree(repo_root)
         name = "arch133-robinhood-unattended-host-publication"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -5187,7 +5130,9 @@ def _arch133_host_publication_authority_check(repo_root: Path) -> tuple[str, ...
         if (
             len(registrations) != 1
             or hashlib.sha256(
-                ast.dump(registrations[0], include_attributes=False).encode("utf-8")
+                _authority_ast_dump(registrations[0], include_attributes=False).encode(
+                    "utf-8"
+                )
             ).hexdigest()
             != ARCH133_PUBLICATION_REGISTRATION_PIN
         ):
@@ -5343,7 +5288,7 @@ def _arch133_host_bootstrap_authority_check(repo_root: Path) -> tuple[str, ...]:
         name = "arch133-robinhood-unattended-host-bootstrap"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -5364,7 +5309,9 @@ def _arch133_host_bootstrap_authority_check(repo_root: Path) -> tuple[str, ...]:
         if (
             len(assignments) != 1
             or hashlib.sha256(
-                ast.dump(assignments[0].value, include_attributes=False).encode("utf-8")
+                _authority_ast_dump(
+                    assignments[0].value, include_attributes=False
+                ).encode("utf-8")
             ).hexdigest()
             != REVIEWED_ACTIVE_CI_CHECKPOINTS_SHA256
             or tuple(ast.literal_eval(assignments[0].value)) != ACTIVE_CI_CHECKPOINTS
@@ -5431,7 +5378,7 @@ def _arch133_execution_authority_check(repo_root: Path) -> tuple[str, ...]:
         name = "arch133-robinhood-unattended-review-paper-execution"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -5445,7 +5392,9 @@ def _arch133_execution_authority_check(repo_root: Path) -> tuple[str, ...]:
         if (
             len(registrations) != 1
             or hashlib.sha256(
-                ast.dump(registrations[0], include_attributes=False).encode("utf-8")
+                _authority_ast_dump(registrations[0], include_attributes=False).encode(
+                    "utf-8"
+                )
             ).hexdigest()
             != "2ceac689f87333f29d7389a315199bd580fc250a45d00856efd3829e554475e9"
         ):
@@ -5460,7 +5409,9 @@ def _arch133_execution_authority_check(repo_root: Path) -> tuple[str, ...]:
         if (
             len(assignments) != 1
             or hashlib.sha256(
-                ast.dump(assignments[0].value, include_attributes=False).encode("utf-8")
+                _authority_ast_dump(
+                    assignments[0].value, include_attributes=False
+                ).encode("utf-8")
             ).hexdigest()
             != REVIEWED_ACTIVE_CI_CHECKPOINTS_SHA256
             or tuple(ast.literal_eval(assignments[0].value)) != ACTIVE_CI_CHECKPOINTS
@@ -5527,7 +5478,7 @@ def _arch133_one_wake_authority_check(repo_root: Path) -> tuple[str, ...]:
         name = "arch133-robinhood-unattended-one-wake-composition"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -5625,13 +5576,11 @@ def _arch133_unattended_state_authority_check(repo_root: Path) -> tuple[str, ...
                 != expected
             ):
                 failures.append(f"133-B closed state boundary drift: {relative}")
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
+        runner_tree = _authority_runner_tree(repo_root)
         name = "arch133-robinhood-unattended-state-store"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -5722,13 +5671,11 @@ def _arch133_unattended_activation_authority_check(
         ):
             failures.append("133-A pure activation/wake boundary drift")
 
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
+        runner_tree = _authority_runner_tree(repo_root)
         name = "arch133-robinhood-unattended-activation-core"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -5823,13 +5770,11 @@ def _arch131_nyse_published_regular_session_authority_check(
         ):
             failures.append("131-S published regular-session boundary drift")
 
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
+        runner_tree = _authority_runner_tree(repo_root)
         name = "arch131-nyse-published-regular-session-authority"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -5933,13 +5878,11 @@ def _arch131_published_session_prepare_authority_check(
         ):
             failures.append("131-T canonical schedule verifier boundary drift")
 
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
+        runner_tree = _authority_runner_tree(repo_root)
         name = "arch131-robinhood-published-session-prepare"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -6037,9 +5980,7 @@ def _arch131_supervised_qualification_authority_check(
         }
         for relative, expected in digests.items():
             source = (repo_root / relative).read_text(encoding="utf-8")
-            actual = hashlib.sha256(
-                ast.dump(ast.parse(source), include_attributes=False).encode()
-            ).hexdigest()
+            actual = _authority_source_ast_sha256(source)
             if actual != expected:
                 failures.append(
                     "131-V qualification boundary drift: "
@@ -6047,13 +5988,11 @@ def _arch131_supervised_qualification_authority_check(
                     + " actual="
                     + actual
                 )
-        tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
+        tree = _authority_runner_tree(repo_root)
         name = "arch131-robinhood-supervised-qualification"
         registrations = [
             node
-            for node in ast.walk(tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -6133,13 +6072,11 @@ def _arch131_published_prepare_operator_authority_check(
         ):
             failures.append("131-U PREPARE composition/browser/effect boundary drift")
 
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
+        runner_tree = _authority_runner_tree(repo_root)
         name = "arch131-robinhood-published-prepare-operator"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -6232,13 +6169,11 @@ def _arch131_session_admission_authority_check(
         ):
             failures.append("131-M deterministic temporal boundary drift")
 
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
+        runner_tree = _authority_runner_tree(repo_root)
         name = "arch131-robinhood-session-admission"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -6331,13 +6266,11 @@ def _arch131_risk_price_snapshot_authority_check(
         ):
             failures.append("131-N canonical risk-price boundary drift")
 
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
+        runner_tree = _authority_runner_tree(repo_root)
         name = "arch131-robinhood-risk-price-snapshot"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -6427,13 +6360,11 @@ def _arch131_forward_paper_preview_authority_check(
         ):
             failures.append("131-O forward-preview boundary drift")
 
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
+        runner_tree = _authority_runner_tree(repo_root)
         name = "arch131-robinhood-forward-paper-preview"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -6523,13 +6454,11 @@ def _arch131_risk_price_acquisition_authority_check(
         ):
             failures.append("131-P risk-price acquisition boundary drift")
 
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
+        runner_tree = _authority_runner_tree(repo_root)
         name = "arch131-robinhood-risk-price-acquisition"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -6621,13 +6550,11 @@ def _arch131_supervised_forward_paper_authority_check(
         ):
             failures.append("131-Q supervised forward-paper boundary drift")
 
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
+        runner_tree = _authority_runner_tree(repo_root)
         name = "arch131-robinhood-supervised-forward-paper"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -6719,13 +6646,11 @@ def _arch131_prepare_qualification_authority_check(
         ):
             failures.append("131-R PREPARE qualification boundary drift")
 
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
+        runner_tree = _authority_runner_tree(repo_root)
         name = "arch131-robinhood-supervised-prepare-qualification"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -6827,13 +6752,11 @@ def _arch131_prepare_verifier_authority_check(
         if actual_blob != "8636e91df74ce8153930817c471043fdb21737f9":
             failures.append("131-R PREPARE verifier boundary drift")
 
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
+        runner_tree = _authority_runner_tree(repo_root)
         name = "arch131-robinhood-supervised-prepare-verifier"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -6933,13 +6856,11 @@ def _arch131_live_qualification_verifier_authority_check(
             failures.append("131-LQ read-only reconciliation boundary drift")
         ast.parse(text_value)
 
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
+        runner_tree = _authority_runner_tree(repo_root)
         name = "arch131-robinhood-live-qualification-verifier"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -7024,13 +6945,10 @@ def _arch131_virtual_risk_context_authority_check(
             != "92f04d726f30bca61cb245456b782185fc183c10c71752664b0ba171e6a2d241"
         ):
             failures.append("131-K durable ledger/snapshot/context boundary drift")
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
         name = "arch131-robinhood-virtual-risk-context"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -7086,13 +7004,10 @@ def _arch131_deterministic_paper_pipeline_authority_check(
             failures.append(
                 "131-J deterministic composition/result/effect boundary drift"
             )
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
         name = "arch131-robinhood-deterministic-paper-pipeline"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -7173,13 +7088,10 @@ def _arch131_paper_intent_bridge_authority_check(repo_root: Path) -> tuple[str, 
                     "ReviewPaperIntent",
                 }:
                     failures.append("131-I unreviewed call/effect surface")
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
         name = "arch131-robinhood-paper-intent-bridge"
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -7278,12 +7190,9 @@ def _arch131_paper_operator_authority_check(repo_root: Path) -> tuple[str, ...]:
         ):
             if token in source:
                 failures.append("131-H forbidden mutation surface")
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -7431,12 +7340,9 @@ def _arch131_agentic_account_authority_check(repo_root: Path) -> tuple[str, ...]
                     failures.append(
                         "131-G resolver contains alternate account identity"
                     )
-        runner_tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -7764,9 +7670,7 @@ def _r8_halt_authority_check(repo_root: Path) -> tuple[str, ...]:
         except (OSError, SyntaxError, UnicodeError):
             failures.append(f"R8 halt frozen source unavailable: {name}")
     try:
-        tree = ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
+        tree = _authority_runner_tree(repo_root)
         functions = _top_level_functions(tree)
         for name, expected in R8_HALT_RUNNER_PINS.items():
             material = ast.dump(functions[name], include_attributes=False)
@@ -7774,7 +7678,7 @@ def _r8_halt_authority_check(repo_root: Path) -> tuple[str, ...]:
                 failures.append(f"R8 halt runner composition drift: {name}")
         registrations = [
             node
-            for node in ast.walk(tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -10214,7 +10118,7 @@ def _supervised_installation_operator_authority_check(
             failures.append("installation attempt namespace source drift")
         registrations = [
             node
-            for node in ast.walk(runner_tree)
+            for node in _authority_runner_nodes(repo_root)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "CheckpointSpec"
@@ -11138,14 +11042,14 @@ def _arch134_current_decision_authority_check(repo_root: Path) -> tuple[str, ...
             # Historical adapters retain separately validated compatibility.
             if relative.startswith("src/trading_bot/runtime/"):
                 continue
-            tree = ast.parse(path.read_text(encoding="utf-8"))
+            tree = _authority_parse_source(path.read_text(encoding="utf-8"))
             imported = {
                 node.module
-                for node in ast.walk(tree)
+                for node in _authority_ast_nodes(tree)
                 if isinstance(node, ast.ImportFrom) and node.module is not None
             } | {
                 alias.name
-                for node in ast.walk(tree)
+                for node in _authority_ast_nodes(tree)
                 if isinstance(node, ast.Import)
                 for alias in node.names
             }
@@ -11153,7 +11057,7 @@ def _arch134_current_decision_authority_check(repo_root: Path) -> tuple[str, ...
                 failures.append("134-B2 import surface expanded: " + relative)
             calls = {
                 getattr(node.func, "attr", getattr(node.func, "id", ""))
-                for node in ast.walk(tree)
+                for node in _authority_ast_nodes(tree)
                 if isinstance(node, ast.Call)
             }
             if calls & forbidden or "_VERIFIED_PRIOR_AUTHORITY" in _qualified_names(
@@ -11869,14 +11773,14 @@ def _arch134_armed_paper_authority_check(repo_root: Path) -> tuple[str, ...]:
                 failures.append("134-D1 source drift: " + relative)
             if relative not in imports:
                 continue  # unchanged reviewed concrete provider/HTTPS pins
-            tree = ast.parse(path.read_text(encoding="utf-8"))
+            tree = _authority_parse_source(path.read_text(encoding="utf-8"))
             imported = {
                 node.module
-                for node in ast.walk(tree)
+                for node in _authority_ast_nodes(tree)
                 if isinstance(node, ast.ImportFrom) and node.module is not None
             } | {
                 alias.name
-                for node in ast.walk(tree)
+                for node in _authority_ast_nodes(tree)
                 if isinstance(node, ast.Import)
                 for alias in node.names
             }
@@ -11884,7 +11788,7 @@ def _arch134_armed_paper_authority_check(repo_root: Path) -> tuple[str, ...]:
                 failures.append("134-D1 import closure drift: " + relative)
             calls = [
                 getattr(node.func, "attr", getattr(node.func, "id", ""))
-                for node in ast.walk(tree)
+                for node in _authority_ast_nodes(tree)
                 if isinstance(node, ast.Call)
             ]
             if set(calls) & forbidden_calls:
@@ -12304,14 +12208,14 @@ def _arch134_production_paper_runtime_authority_check(
                 failures.append("134-D1Q source drift: " + relative)
             if relative not in ARCH134_PRODUCTION_PAPER_RUNTIME_RECOVERY_IMPORTS:
                 continue
-            tree = ast.parse(path.read_text(encoding="utf-8"))
+            tree = _authority_parse_source(path.read_text(encoding="utf-8"))
             imports = {
                 node.module
-                for node in ast.walk(tree)
+                for node in _authority_ast_nodes(tree)
                 if isinstance(node, ast.ImportFrom) and node.module
             } | {
                 alias.name
-                for node in ast.walk(tree)
+                for node in _authority_ast_nodes(tree)
                 if isinstance(node, ast.Import)
                 for alias in node.names
             }
@@ -12320,8 +12224,14 @@ def _arch134_production_paper_runtime_authority_check(
             ):
                 failures.append("134-D1Q import closure drift: " + relative)
             names = {
-                node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)
-            } | {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+                node.attr
+                for node in _authority_ast_nodes(tree)
+                if isinstance(node, ast.Attribute)
+            } | {
+                node.id
+                for node in _authority_ast_nodes(tree)
+                if isinstance(node, ast.Name)
+            }
             if names & (forbidden | {"environ", "environb"}):
                 failures.append("134-D1Q forbidden authority: " + relative)
         spec = _checkpoint_specs()[ARCH134_PRODUCTION_PAPER_RUNTIME_NAME]
@@ -14035,21 +13945,27 @@ def _arch134_authentication_authority_check(repo_root: Path) -> tuple[str, ...]:
             **ARCH134_D1R4_IMPORTS,
             **ARCH134_D1R4R_IMPORTS,
         }.items():
-            tree = ast.parse((repo_root / relative).read_text(encoding="utf-8"))
+            tree = _authority_parse_source(
+                (repo_root / relative).read_text(encoding="utf-8")
+            )
             imports = {
                 n.module
-                for n in ast.walk(tree)
+                for n in _authority_ast_nodes(tree)
                 if isinstance(n, ast.ImportFrom) and n.module
             } | {
                 a.name
-                for n in ast.walk(tree)
+                for n in _authority_ast_nodes(tree)
                 if isinstance(n, ast.Import)
                 for a in n.names
             }
             if imports != set(allowed):
                 failures.append("134-D1R3 import closure drift: " + relative)
-            names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} | {
-                n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)
+            names = {
+                n.id for n in _authority_ast_nodes(tree) if isinstance(n, ast.Name)
+            } | {
+                n.attr
+                for n in _authority_ast_nodes(tree)
+                if isinstance(n, ast.Attribute)
             }
             # The host alone needs the fixed argument-array Git admission helper.
             disallowed = forbidden - (
@@ -14062,7 +13978,7 @@ def _arch134_authentication_authority_check(repo_root: Path) -> tuple[str, ...]:
             if relative.endswith("alpaca_authentication_qualification.py"):
                 calls = [
                     n
-                    for n in ast.walk(tree)
+                    for n in _authority_ast_nodes(tree)
                     if isinstance(n, ast.Call)
                     and isinstance(n.func, ast.Attribute)
                     and n.func.attr == "execute"
@@ -28241,8 +28157,11 @@ def _arch134_r3n_prepublication_authority_check(repo_root: Path) -> tuple[str, .
 
 
 def _prepublication_authority_results(repo_root: Path) -> tuple[AuthorityResult, ...]:
+    session = SourceAuthorityEvaluationSession()
     results = tuple(
-        evaluate_source_authority(repo_root, publication_context=context)
+        evaluate_source_authority(
+            repo_root, publication_context=context, session=session
+        )
         for context in PublicationContext
     )
     for result in results:
@@ -28326,11 +28245,7 @@ def _arch134_readonly_diagnostic_r1_authority_check(repo_root: Path) -> tuple[st
         for relative, pin in ARCH134_READONLY_DIAGNOSTIC_R1_SOURCE_PINS.items():
             if not _authority_blob_matches(repo_root, repo_root / relative, pin):
                 failures.append("Diagnostic R1 security source drift: " + relative)
-        functions = _top_level_functions(
-            ast.parse(
-                (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-            )
-        )
+        functions = _top_level_functions(_authority_runner_tree(repo_root))
         for name, expected in (
             (
                 "_readonly_preflight_checkpoint",
@@ -28412,11 +28327,7 @@ def _arch134_readonly_diagnostic_r2_authority_check(repo_root: Path) -> tuple[st
     for relative, pin in ARCH134_READONLY_DIAGNOSTIC_R2_SOURCE_PINS.items():
         if not _authority_blob_matches(repo_root, repo_root / relative, pin):
             failures.append("Diagnostic R2 security source drift: " + relative)
-    functions = _top_level_functions(
-        ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
-    )
+    functions = _top_level_functions(_authority_runner_tree(repo_root))
     for name, pin in ARCH134_READONLY_DIAGNOSTIC_R2_DISPATCH_PINS.items():
         if not _authority_ast_matches(repo_root, name, functions[name], pin):
             failures.append("Diagnostic R2 dispatch drift: " + name)
@@ -28529,11 +28440,7 @@ def _arch134_readonly_diagnostic_r3_authority_check(repo_root: Path) -> tuple[st
     for relative, pin in ARCH134_READONLY_DIAGNOSTIC_R3_SOURCE_PINS.items():
         if not _authority_blob_matches(repo_root, repo_root / relative, pin):
             failures.append("Diagnostic R3 security source drift: " + relative)
-    functions = _top_level_functions(
-        ast.parse(
-            (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-        )
-    )
+    functions = _top_level_functions(_authority_runner_tree(repo_root))
     for name, pin in ARCH134_READONLY_DIAGNOSTIC_R3_DISPATCH_PINS.items():
         if not _authority_ast_matches(repo_root, name, functions[name], pin):
             failures.append("Diagnostic R3 dispatch drift: " + name)

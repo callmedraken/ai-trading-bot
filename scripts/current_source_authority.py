@@ -9,7 +9,7 @@ from __future__ import annotations
 import ast
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 
@@ -32,6 +32,67 @@ class AuthorityResult:
     @property
     def passed(self) -> bool:
         return not self.failures
+
+
+@dataclass
+class SourceAuthorityEvaluationSession:
+    """Share exact-source authority work across one adjacent context pair.
+
+    This cache is deliberately caller-owned and short-lived. It is bound to one
+    clean repository identity and discarded on any source or registry drift.
+    """
+
+    _candidate_root: Path | None = field(default=None, init=False, repr=False)
+    _git_identity: tuple[str, str, str, str] | None = field(
+        default=None, init=False, repr=False
+    )
+    _runtime_identity: tuple[object, ...] | None = field(
+        default=None, init=False, repr=False
+    )
+    _current_failures: tuple[str, ...] | None = field(
+        default=None, init=False, repr=False
+    )
+    _checkpoint_failures: dict[tuple[str, int], tuple[str, ...]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _ast_match_cache: dict[tuple[object, ...], bool] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _invalid_reason: str | None = field(default=None, init=False, repr=False)
+
+    def bind(
+        self,
+        candidate_source: Path,
+        git_state: dict[str, object],
+        runtime_identity: tuple[object, ...],
+    ) -> str | None:
+        root = candidate_source.resolve()
+        identity = tuple(
+            str(git_state[key]) for key in ("head", "tree", "branch", "porcelain")
+        )
+        if self._invalid_reason is not None:
+            return self._invalid_reason
+        if self._candidate_root is None:
+            self._candidate_root = root
+            self._git_identity = identity
+            self._runtime_identity = runtime_identity
+            return None
+        if (
+            root != self._candidate_root
+            or identity != self._git_identity
+            or runtime_identity != self._runtime_identity
+        ):
+            self.invalidate(
+                "candidate source or authority inputs changed between evaluations"
+            )
+            return self._invalid_reason
+        return None
+
+    def invalidate(self, reason: str) -> None:
+        self._current_failures = None
+        self._checkpoint_failures.clear()
+        self._ast_match_cache.clear()
+        self._invalid_reason = reason
 
 
 def develop_static_checkpoints(repo_root: Path) -> tuple[str, ...]:
@@ -302,12 +363,56 @@ def current_authority_check(repo_root: Path) -> tuple[str, ...]:
     return tuple(failures)
 
 
-def evaluate_source_authority(
+def _runtime_authority_identity(repo_root: Path) -> tuple[object, ...]:
+    """Describe mutable in-process authority bindings used by the shared pass."""
+    from scripts import checkpoint_runner as runner
+    from scripts import run_test_certification as certification
+
+    specs = runner._checkpoint_specs()
+    registry = tuple(
+        (
+            name,
+            spec.tests,
+            spec.ruff_paths,
+            id(spec.authority_check),
+            id(spec.preflight),
+            id(spec.execute),
+        )
+        for name, spec in specs.items()
+    )
+    return (
+        id(current_authority_check),
+        id(ownership.ownership_failures),
+        id(ownership.ast.parse),
+        id(ownership.ast_matches),
+        id(ownership.authority_ast_dump),
+        id(ownership.authority_ast_nodes),
+        id(ownership.parse_authority_source),
+        id(ownership.historical_blob),
+        id(runner._checkpoint_specs),
+        id(runner.preflight_checkpoint),
+        id(runner._arch147_p6_authority_check),
+        id(runner._arch147_p5b_authority_check),
+        id(runner._arch147_filtered_trend_authority_check),
+        id(runner._arch147_p4_authority_check),
+        id(runner._arch147_p5a_authority_check),
+        id(runner._arch134_readonly_diagnostic_graph_check),
+        id(certification.static_toolchain_contract_failures),
+        tuple(runner.CURRENT_ACTIVE_CI_CHECKPOINTS),
+        tuple(sorted(runner.CI_CERTIFICATION_PROFILES.items())),
+        tuple(certification.PROFILES),
+        registry,
+        str(repo_root.resolve()),
+    )
+
+
+def _evaluate_source_authority(
     candidate_source: Path,
     *,
     publication_context: PublicationContext,
     checkpoints: Sequence | None = None,
     changed_paths: Sequence[str] | None = None,
+    session: SourceAuthorityEvaluationSession | None = None,
 ) -> AuthorityResult:
     """Apply FEATURE or PROSPECTIVE_DEVELOP to the same static implementation.
 
@@ -327,10 +432,59 @@ def evaluate_source_authority(
             (),
             ("candidate source requires a clean committed tree",),
         )
-    try:
-        failures = list(current_authority_check(candidate_source))
-    except (OSError, ValueError, KeyError, TypeError, SyntaxError, RuntimeError) as exc:
-        failures = ["current authority unavailable: " + type(exc).__name__]
+    runtime_identity = (
+        _runtime_authority_identity(candidate_source) if session is not None else ()
+    )
+    if session is not None:
+        invalid_reason = session.bind(candidate_source, before, runtime_identity)
+        if invalid_reason is not None:
+            return AuthorityResult(
+                context,
+                str(before["head"]),
+                str(before["tree"]),
+                (),
+                (invalid_reason,),
+            )
+    if session is not None and session._current_failures is not None:
+        failures = list(session._current_failures)
+    else:
+        try:
+            shared_failures = current_authority_check(candidate_source)
+            failures = list(shared_failures)
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            SyntaxError,
+            RuntimeError,
+        ) as exc:
+            shared_failures = ("current authority unavailable: " + type(exc).__name__,)
+            failures = list(shared_failures)
+        git_state_changed = runner._git_state(candidate_source) != before
+        authority_inputs_changed = (
+            session is not None
+            and _runtime_authority_identity(candidate_source) != runtime_identity
+        )
+        if git_state_changed or authority_inputs_changed:
+            if session is not None:
+                session.invalidate(
+                    "authority evaluation inputs changed during shared check"
+                )
+            diagnostic = (
+                "authority evaluation changed candidate Git state"
+                if git_state_changed
+                else "authority evaluation changed candidate authority inputs"
+            )
+            return AuthorityResult(
+                context,
+                str(before["head"]),
+                str(before["tree"]),
+                (),
+                (diagnostic,),
+            )
+        if session is not None:
+            session._current_failures = tuple(shared_failures)
     specs = runner._checkpoint_specs()
     if checkpoints is None:
         if context is PublicationContext.FEATURE:
@@ -376,11 +530,15 @@ def evaluate_source_authority(
     if not names or len(names) != len(set(names)):
         failures.append("authority set must be nonempty and unique")
     for spec in checks:
-        try:
+        cache_key = (spec.name, id(spec.authority_check))
+        if session is not None and cache_key in session._checkpoint_failures:
             failures.extend(
                 spec.name + ": " + failure
-                for failure in spec.authority_check(candidate_source)
+                for failure in session._checkpoint_failures[cache_key]
             )
+            continue
+        try:
+            checkpoint_failures = tuple(spec.authority_check(candidate_source))
         except (
             OSError,
             ValueError,
@@ -389,11 +547,41 @@ def evaluate_source_authority(
             SyntaxError,
             RuntimeError,
         ) as exc:
-            failures.append(
-                spec.name + ": authority unavailable: " + type(exc).__name__
-            )
+            checkpoint_failures = ("authority unavailable: " + type(exc).__name__,)
+        if session is not None:
+            session._checkpoint_failures[cache_key] = checkpoint_failures
+        failures.extend(spec.name + ": " + failure for failure in checkpoint_failures)
     if runner._git_state(candidate_source) != before:
         failures.append("authority evaluation changed candidate Git state")
+        if session is not None:
+            session.invalidate("authority evaluation changed candidate Git state")
+    elif (
+        session is not None
+        and _runtime_authority_identity(candidate_source) != runtime_identity
+    ):
+        failures.append("authority evaluation changed candidate authority inputs")
+        session.invalidate("authority evaluation changed candidate authority inputs")
     return AuthorityResult(
         context, str(before["head"]), str(before["tree"]), names, tuple(failures)
     )
+
+
+def evaluate_source_authority(
+    candidate_source: Path,
+    *,
+    publication_context: PublicationContext,
+    checkpoints: Sequence | None = None,
+    changed_paths: Sequence[str] | None = None,
+    session: SourceAuthorityEvaluationSession | None = None,
+) -> AuthorityResult:
+    """Run one source check with invocation-scoped exact-input reuse."""
+    ast_match_cache = session._ast_match_cache if session is not None else {}
+    with ownership.authority_ast_match_cache(ast_match_cache):
+        with ownership.historical_blob_batch():
+            return _evaluate_source_authority(
+                candidate_source,
+                publication_context=publication_context,
+                checkpoints=checkpoints,
+                changed_paths=changed_paths,
+                session=session,
+            )

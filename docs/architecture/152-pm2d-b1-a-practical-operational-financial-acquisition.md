@@ -253,10 +253,71 @@ PROSPECTIVE_DEVELOP twice against the exact published source in non-integrated
 feature-source mode: 155.128 seconds and 135.354 seconds. This exceeds the
 existing shared 30-second budget before provider operations. The actual
 integrated-develop gate remains closed until integration, which this checkpoint
-does not perform. A separate review must resolve authority-check performance
-without bypassing checks or increasing the frozen budget before any real
-acquisition is considered.
+did not perform. At the C2 handoff, a separate review was the next step; the
+C3 performance result below supersedes that instruction. The C2 timings remain
+historical evidence for the exact C2 source.
 
 PM1 remains disarmed and preview-only. PM2A real account reads remain
 unauthorized. Sharadar remains unqualified for exact historical version and
 entitlement/retention. Arch149 remains sealed.
+
+## 6. C3 source-authority performance result and current boundary
+
+PM2D-B1-A-C3 profiles and optimizes the existing evaluator only. It shares
+context-independent authority failures across one FEATURE/
+PROSPECTIVE_DEVELOP pair, reuses exact-content AST parses/nodes/dumps and
+immutable Git blobs through bounded caches, batches read-only historical Git
+object reads, and avoids repeated traversal of the same AST scope in the
+historical test-ownership fixed-point analysis. Every cache is scoped to an
+evaluation or keyed by exact immutable content; no cached PASS survives source
+or authority-input changes. The FEATURE and PROSPECTIVE_DEVELOP checkpoint
+lists and all source, historical, security, and certification requirements
+remain in force.
+
+The direct local candidate profile returned zero callback failures with stable
+HEAD/tree/branch/porcelain before and after. In a cold process it took 4.808s
+for current common authority, 0.773s for the FEATURE checkpoint, and 16.357s
+for the prospective callback set, totaling 21.946s. The warm pair in the same
+process took 4.446s, 0.766s, and 7.744s, totaling 12.957s. Each pair ran the
+current common check once and executed 95 distinct checkpoint authority
+callbacks; the FEATURE-selected B1 callback result was reused when the same
+checkpoint appeared in PROSPECTIVE_DEVELOP. The bounded session held 95
+callback results and 140 exact AST-match results. C2's no-effect 155.128s and
+135.354s measurements remain the before baseline. The C3 local profile used
+the C2 HEAD/tree with its candidate worktree changes present; the exact clean
+candidate admission is a separate required gate.
+
+The shared acquisition timer starts after attempt reservation. The route runs
+one current source check before that timer, then rechecks FEATURE and
+PROSPECTIVE_DEVELOP after each of the two durable request intents. A three-pair
+no-effect local measurement modeled one cold pre-timer pair followed by both
+post-intent checks in the warmed process: 22.025s for pre-timer warmup, then
+12.962s and 12.868s (25.830s combined) for the two timed checks. Only 4.170s
+remains before remote-reference validation, transport, parsing, and custody;
+the direct pair omitted remote-reference validation, so actual margin is
+smaller. The combined post-intent workload exceeds the 10-second target by
+15.830s and does not qualify real acquisition. No provider request was used
+for timing, and the production
+`require_integrated_develop=True` path remains closed on the unintegrated
+feature branch. The C3 candidate does not change the two-request limit,
+10-second socket timeout cap, 30-second start point/budget, retry policy,
+attempt custody, plan authorization, expiry, or pre-dispatch revalidation.
+
+### Separate design proposal required before any implementation
+
+Ordinary invocation-scoped and exact-content reuse did not meet the budget.
+The next safe design review may consider independent source qualification
+paired with runtime revalidation, but that design is not accepted here and must
+be reviewed before implementation. A concrete proposal is to have an
+independent verifier evaluate both exact contexts outside the acquisition
+window and produce an expiring, tamper-evident qualification record bound to
+the exact clean HEAD/tree, branch/origin, integrated `develop` and feature
+remote tips, verifier and authority-input digests, registry/routing/workflow,
+required checkpoint lists, and selected prepublication evidence. After durable
+intent and before dispatch, runtime would verify the record's trusted issuer,
+schema, expiry, exact source/remote identities, mutable authority-input
+fingerprints, plan-bound admission digest, and authorization; it would repeat
+the identity/input check immediately before dispatch and fail closed on any
+mismatch. The design must define trust, expiry/revocation, mutable-input
+coverage, and independent verifier ownership without treating a stale cached
+PASS as authority. This proposal grants no dispatch or provider authority.

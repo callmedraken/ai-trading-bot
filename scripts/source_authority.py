@@ -13,6 +13,9 @@ import json
 import re
 import subprocess
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from enum import StrEnum
 from functools import cache, lru_cache
@@ -27,6 +30,12 @@ class PinClass(StrEnum):
 
 
 _ARCHIVE_ROOT = Path(__file__).resolve().parents[1]
+_ACTIVE_AST_MATCH_CACHE: ContextVar[dict[tuple[object, ...], bool] | None] = ContextVar(
+    "source_authority_ast_match_cache", default=None
+)
+_ACTIVE_HISTORICAL_BLOB_READER: ContextVar[_HistoricalBlobBatch | None] = ContextVar(
+    "source_authority_historical_blob_reader", default=None
+)
 
 HISTORICAL_COMMIT = "29e9487b7a4e831dc6f306de66184cb6f8bb2723"
 HISTORICAL_RUNNER_BLOB = "e31fd6bd860fdc752a65915735bb230f96afa475"
@@ -178,20 +187,107 @@ def classify_path(relative: str) -> PinClass:
     return PinClass.SECURITY_SEMANTIC
 
 
-@cache
+class _HistoricalBlobBatch:
+    """One read-only Git object stream for one source-authority evaluation."""
+
+    def __init__(self) -> None:
+        self._process: subprocess.Popen[bytes] | None = None
+
+    def start(self) -> None:
+        self._process = subprocess.Popen(
+            ("git", "cat-file", "--batch"),
+            cwd=_ARCHIVE_ROOT,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+    def read(self, oid: str) -> bytes:
+        if self._process is None:
+            self.start()
+        process = self._process
+        if process is None or process.stdin is None or process.stdout is None:
+            raise RuntimeError("historical Git object stream is unavailable")
+        process.stdin.write(oid.encode("ascii") + b"\n")
+        process.stdin.flush()
+        header = process.stdout.readline().split()
+        if (
+            len(header) != 3
+            or header[0].decode("ascii", errors="replace") != oid
+            or header[1] != b"blob"
+            or not header[2].isdigit()
+        ):
+            raise ValueError("historical blob unavailable: " + oid)
+        data = process.stdout.read(int(header[2]))
+        if len(data) != int(header[2]) or process.stdout.read(1) != b"\n":
+            raise ValueError("historical blob response truncated: " + oid)
+        return data
+
+    def close(self) -> None:
+        process, self._process = self._process, None
+        if process is None:
+            return
+        if process.stdin is not None:
+            process.stdin.close()
+        try:
+            returncode = process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            raise RuntimeError("historical Git object stream did not exit") from None
+        stderr = process.stderr.read() if process.stderr is not None else b""
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
+        if returncode != 0 or stderr:
+            raise RuntimeError("historical Git object stream failed")
+
+
+@contextmanager
+def historical_blob_batch() -> Iterator[None]:
+    """Batch immutable blob reads without changing or moving Git references."""
+    if _ACTIVE_HISTORICAL_BLOB_READER.get() is not None:
+        yield
+        return
+    reader = _HistoricalBlobBatch()
+    token = _ACTIVE_HISTORICAL_BLOB_READER.set(reader)
+    try:
+        yield
+    finally:
+        _ACTIVE_HISTORICAL_BLOB_READER.reset(token)
+        reader.close()
+
+
+@contextmanager
+def authority_ast_match_cache(
+    cache_values: dict[tuple[object, ...], bool],
+) -> Iterator[None]:
+    """Share exact AST comparison results only within the caller's evaluation."""
+    token = _ACTIVE_AST_MATCH_CACHE.set(cache_values)
+    try:
+        yield
+    finally:
+        _ACTIVE_AST_MATCH_CACHE.reset(token)
+
+
+@lru_cache(maxsize=256)
 def historical_blob(repo_root: Path, oid: str) -> bytes:
     """Read and validate one immutable object; no checkout or Git mutation."""
     if re.fullmatch(r"[0-9a-f]{40}", oid) is None:
         raise ValueError("invalid historical blob identity")
-    result = subprocess.run(
-        ("git", "cat-file", "blob", oid),
-        cwd=_ARCHIVE_ROOT,
-        capture_output=True,
-        check=False,
-    )
-    if result.returncode:
-        raise ValueError("historical blob unavailable: " + oid)
-    data = result.stdout
+    reader = _ACTIVE_HISTORICAL_BLOB_READER.get()
+    if reader is not None:
+        data = reader.read(oid)
+    else:
+        result = subprocess.run(
+            ("git", "cat-file", "blob", oid),
+            cwd=_ARCHIVE_ROOT,
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode:
+            raise ValueError("historical blob unavailable: " + oid)
+        data = result.stdout
     if (
         hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
         != oid
@@ -351,11 +447,28 @@ def _historical_ast_match(repo_root: Path, blob: str, name: str, expected: str) 
 
 def ast_matches(repo_root: Path, name: str, node: ast.AST, expected: str) -> bool:
     catalog = historical_catalog(_ARCHIVE_ROOT)
+    historical_blob_oid = None
     if name in catalog["mutable_symbols"]:
-        blob = catalog["ast_objects"][name].get(expected)
-        if blob is None:
+        historical_blob_oid = catalog["ast_objects"][name].get(expected)
+        if historical_blob_oid is None:
             return False
-        return _historical_ast_match(_ARCHIVE_ROOT, blob, name, expected)
+    cache_values = _ACTIVE_AST_MATCH_CACHE.get()
+    cache_key = (
+        repo_root.resolve(),
+        name,
+        node,
+        expected,
+        historical_blob_oid,
+    )
+    if cache_values is not None and cache_key in cache_values:
+        return cache_values[cache_key]
+    if historical_blob_oid is not None:
+        result = _historical_ast_match(
+            _ARCHIVE_ROOT, historical_blob_oid, name, expected
+        )
+        if cache_values is not None:
+            cache_values[cache_key] = result
+        return result
     # Exact implementation remains authoritative for protected dispatch and
     # other security-sensitive symbols. No mutable-symbol fallback is allowed.
     if name == "_readonly_preflight_checkpoint":
@@ -371,17 +484,15 @@ def ast_matches(repo_root: Path, name: str, node: ast.AST, expected: str) -> boo
                 if isinstance(item, ast.FunctionDef) and item.name == name
             )
             if (
-                hashlib.sha256(
-                    ast.dump(predecessor, include_attributes=False).encode()
-                ).hexdigest()
+                hashlib.sha256(authority_ast_dump(predecessor).encode()).hexdigest()
                 != expected
             ):
                 return False
             expected = checkpoint_runner.ARCH134_READONLY_DIAGNOSTIC_R1_PREFLIGHT_AST
-    return (
-        hashlib.sha256(ast.dump(node, include_attributes=False).encode()).hexdigest()
-        == expected
-    )
+    result = hashlib.sha256(authority_ast_dump(node).encode()).hexdigest() == expected
+    if cache_values is not None:
+        cache_values[cache_key] = result
+    return result
 
 
 def _mutable_pin_literals(tree: ast.AST) -> list[str]:
@@ -664,6 +775,7 @@ def _historical_test_ownership_failures(repo_root: Path) -> tuple[str, ...]:
         aliases = _module_aliases(tree)
 
         def analyze(scope: ast.AST, *, aliases=aliases, relative=relative) -> None:
+            scope_nodes = tuple(ast.walk(scope))
             inventory_scope = relative.startswith(
                 ("tests/strategies/", "tests/experiments/")
             )
@@ -673,7 +785,7 @@ def _historical_test_ownership_failures(repo_root: Path) -> tuple[str, ...]:
             changed = True
             while changed:
                 changed = False
-                for item in ast.walk(scope):
+                for item in scope_nodes:
                     if inventory_scope and isinstance(
                         item, (ast.For, ast.comprehension)
                     ):
@@ -805,7 +917,7 @@ def _historical_test_ownership_failures(repo_root: Path) -> tuple[str, ...]:
                     )
                 return False
 
-            for node in ast.walk(scope):
+            for node in scope_nodes:
                 if isinstance(node, ast.Call) and authority_api(node):
                     continue
                 if isinstance(node, (ast.Call, ast.Compare)) and exact_current_use(
@@ -913,9 +1025,59 @@ def _parse_runner_source(source: str) -> ast.Module:
     return ast.parse(source)
 
 
+@lru_cache(maxsize=2)
+def _walk_runner_source(source: str) -> tuple[ast.AST, ...]:
+    return tuple(ast.walk(_parse_runner_source(source)))
+
+
+@lru_cache(maxsize=64)
+def _parse_authority_source(source: str, filename: str) -> ast.Module:
+    return ast.parse(source, filename=filename)
+
+
+def parse_authority_source(source: str, filename: str = "<unknown>") -> ast.Module:
+    """Parse exact authority source with a bounded content-keyed cache."""
+    return _parse_authority_source(source, filename)
+
+
+@lru_cache(maxsize=128)
+def _authority_ast_nodes(tree: ast.AST) -> tuple[ast.AST, ...]:
+    return tuple(ast.walk(tree))
+
+
+def authority_ast_nodes(tree: ast.AST) -> tuple[ast.AST, ...]:
+    """Reuse a bounded read-only traversal for the same exact AST object."""
+    return _authority_ast_nodes(tree)
+
+
+@lru_cache(maxsize=2048)
+def _authority_ast_dump(tree: ast.AST, include_attributes: bool) -> str:
+    return ast.dump(tree, include_attributes=include_attributes)
+
+
+def authority_ast_dump(tree: ast.AST, *, include_attributes: bool = False) -> str:
+    """Reuse canonical AST serialization for the same unchanged node."""
+    return _authority_ast_dump(tree, include_attributes)
+
+
+@lru_cache(maxsize=64)
+def source_ast_sha256(source: str) -> str:
+    """Hash an exact source string's canonical AST, reusing content only."""
+    return hashlib.sha256(
+        authority_ast_dump(parse_authority_source(source)).encode()
+    ).hexdigest()
+
+
 def runner_tree(repo_root: Path) -> ast.Module:
     """Parse today's exact source, invalidating naturally when its text changes."""
     return _parse_runner_source(
+        (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
+    )
+
+
+def runner_nodes(repo_root: Path) -> tuple[ast.AST, ...]:
+    """Reuse a bounded traversal for the exact current runner source text."""
+    return _walk_runner_source(
         (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
     )
 

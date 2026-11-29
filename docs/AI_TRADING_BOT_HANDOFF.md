@@ -1,6 +1,42 @@
 # AI Trading Bot - Current Handoff
 
-## Current milestone — PM2D-B1-A-C2 accepted correction; acquisition remains held
+## Current milestone — PM2D-B1-A-C3 authority performance candidate; acquisition remains held
+
+The candidate parent is accepted C2 HEAD
+82a6bb64973c2b48475365eabbf069bad3bed98c / tree
+2b1cffc7fc2c225354229943b4a8ac586cdbae60. C3 reuses exact-source authority
+work across one FEATURE/PROSPECTIVE_DEVELOP session and bounded AST/Git-object
+data. It leaves the production integrated-develop guard, authority sets,
+checkpoint routing, mapped FULL ownership, and acquisition limits unchanged.
+
+Direct no-effect local timings on the C2 Git identity with C3 working-tree
+changes were 21.946s cold and 12.957s warm, with zero authority failures and
+unchanged Git HEAD/tree/branch/porcelain (the worktree remained dirty). The
+warm components were 4.446s shared current authority,
+0.766s FEATURE, and 7.744s PROSPECTIVE_DEVELOP; the cold components were
+4.808s, 0.773s, and 16.357s. Each pair evaluated the shared current authority
+once and used 95 distinct checkpoint callback results, including reuse of the
+FEATURE-selected B1 callback in PROSPECTIVE_DEVELOP. The 140 cached AST matches
+are invocation-local. The pair timings miss the 10-second target. The actual
+acquisition timer starts after attempt reservation and contains two post-intent
+source checks. A three-pair no-effect run modeled one cold pre-timer warmup
+followed by both warmed checks: 22.025s, then 12.962s and 12.868s (25.830s
+combined). Only 4.170s remains before remote-reference checks, SEC transport,
+parsing, and custody; the direct measurement omitted remote-reference checks.
+The combined post-intent workload misses the 10-second target by 15.830s. Real
+acquisition readiness remains NO-GO.
+
+Publication requires clean-candidate FEATURE and PROSPECTIVE_DEVELOP admission
+and the existing mapped B1 FULL gate; their exact identities are reported in
+the implementation handoff because a source commit cannot contain its own
+terminal results. ChatGPT retains exact-source acceptance. Do not integrate
+develop. The next design proposal is independent source qualification plus
+runtime revalidation. It is not implemented or accepted and requires separate
+design acceptance. No SEC/Apple/Sharadar request, attempt
+reservation, account read, AI call, brokerage effect, scheduler mutation, or
+sealed Arch149 access occurred.
+
+### Historical baseline — PM2D-B1-A-C2 accepted correction; acquisition remains held
 
 Integrated B1-N remains HEAD 89ea13bd32bca897cb0553d2457f66d17be543a0 / tree
 892879f85b15956b5630eba145f0f7c26b2583e1. Develop acceptance run 46139221971,
@@ -51,9 +87,10 @@ contexts in 155.128 seconds and 135.354 seconds. It used feature-source mode
 because this branch is not integrated into `develop`; the actual integrated-
 develop authority condition remains closed. Those two checks alone exceed the
 fixed 30-second shared budget by 260.482 seconds, before provider-operation
-time. B1-A real acquisition readiness remains withheld pending a separate
-review to bring source-authority evaluation within the frozen budget; that
-review must not bypass the authority checks or increase the budget.
+time. At the C2 handoff, B1-A real acquisition readiness remained withheld
+pending a separate review to bring source-authority evaluation within the
+frozen budget. The C3 timing result above supersedes that review as the current
+next step; readiness remains withheld.
 
 The two-request route, 1,000,000/5,000,000-byte response limits, 6,000,000-byte
 aggregate limit, 10-second socket timeout cap, shared 30-second elapsed budget,
@@ -67,10 +104,11 @@ and [validation record](validation/arch152-pm2d-b1-a-practical-operational-finan
 with B1-N detail in the [predecessor architecture](architecture/152-pm2d-b1-n-reusable-sec-financial-statement-ingestion.md)
 and [validation record](validation/arch152-pm2d-b1-n-reusable-sec-financial-statement-ingestion.md).
 
-**Next step:** perform a separate no-effect design/performance review of the
-current source-authority evaluator against the unchanged 30-second shared
-budget. Keep real acquisition, the Apple plan, integration, and all provider
-access closed pending that review and separate authorization.
+**Superseded C2 next-step instruction:** perform a no-effect source-authority
+design/performance review. C3 has now measured ordinary optimizations and
+missed the target. Real acquisition, the Apple plan, integration, and provider
+access remain closed; any qualification/runtime-revalidation design needs
+separate acceptance before implementation.
 
 ### Historical predecessor — PM2D-B1-R-C1-C2 SEC response accounting
 

@@ -1,6 +1,54 @@
 # AI Trading Bot - Project Status
 
-## Current transition — PM-PAR2-C1 combined application correction
+## Current transition — PM-PAR2-C2 deterministic refresh concurrency correction
+
+The exact C2 parent is `86e098e490c9ef42c57ec4c0baed6e0c3be0dfce` / tree
+`0a5cd1b198eb6c6bbd07bf04129e1e092ef68b48`, published on the persistent
+Portfolio Manager feature branch. Its mapped campaign run `46320263699`,
+attempt 1, is preserved as terminal FAILURE: source-static succeeded, active
+tests had 1,617 passes and one failure, all seven FULL lanes succeeded, and the
+aggregate source-gates failed. The failing test was
+`tests/portfolio_manager/test_application_service.py::test_same_holdings_refresh_revision_retries_stale_research`.
+The test was actually executed and passed in both prior focused and admission
+evidence, so this is a bounded mechanical failure rather than an admission
+selection omission. Preserve source-static artifact `15333148387` and
+active-tests artifact `15333583199`; do not retry the unchanged run.
+
+The failure came from a race in the test fixture: its observation signal fired
+before the source returned, and it released the blocked old evaluation before
+the refreshed application snapshot was published. An old result committed
+before publication is legitimate; the test had not established that publication
+preceded completion. The fixture also used a future observation relative to its
+fixed decision clock. C2 coordinates source return, snapshot publication and
+old-evaluation completion with events/condition waits, uses chronological
+clocks, and checks generation separately from observation revision. It covers
+both affected application-service regressions and adds a substantive campaign
+service regression proving stale-result rejection, refreshed evidence binding,
+disarmed preview and exactly one durable outcome. No production concurrency or
+decision contract was changed.
+
+Focused verification for the C2 candidate passed: the three deterministic concurrency
+regressions passed in five separate fresh-process repetitions; the affected
+application-service, campaign-simulation and desktop-window modules passed 33
+tests; focused Ruff and diff checks passed. JUnit/results remain in fresh
+external `F:\AI\temp` custody directories. At candidate preparation, canonical
+FEATURE and PROSPECTIVE_DEVELOP admission were the next gate. The publication
+range for this correction is from the exact parent above to its one C2
+candidate. The existing composite checkpoint remains
+`arch152-pm-parallel-portfolio-manager-completion`, ACTIVE route, `full`
+profile, PM1+B1+PAR2 authority coverage and campaign active-test inventory.
+
+The planned execution sequence is exact-candidate `ops.ps1 admit`, one ordinary
+feature push only if admission passes, then the mapped hosted run through
+terminal. Do not run local FULL or integrate develop. Do not create or request
+a routine owner review ZIP/upload; ChatGPT reviews the exact GitHub source and
+terminal evidence. The accepted develop foundation remains
+`dc208174043723ca2d3f0bef2b3566a92b18c28b` / tree
+`ca02a5a33a70e91b2b41b2c57fdc48e607b96620`. C4 remains outside campaign
+ancestry. PM1 remains disarmed, PM2A real reads unauthorized, SEC acquisition
+NO-GO, Sharadar unqualified and Arch149 sealed.
+
+## Historical transition — PM-PAR2-C1 combined application correction
 
 The accepted B1-A integration remains the current source foundation. The
 coordinator independently verified the live feature/develop references and
@@ -19,15 +67,13 @@ failures/errors, and the original source topology and artifact fingerprints
 remain preserved. Those prior counts are evidence for the predecessor, not a
 replacement for C1 verification.
 
-The review found three localized correction groups. A corrects campaign
-fixture provenance and allocation gating; B corrects fake reconciliation
-replay/uncertainty and distinct per-leg provider identities; C restores the
-expected composite checkpoint source-coverage and routing verification. B and
-C are bounded parts of this same unpublished C1 candidate, not separate
-PAR2 merge/admission actions. The candidate remains local-only until the
-combined source, focused regressions, FEATURE/PROSPECTIVE_DEVELOP admission,
-and required external review are complete. Do not self-pin a final C1
-candidate SHA, admission report, or certification identity here.
+The review found three localized correction groups. A corrected campaign
+fixture provenance and allocation gating; B corrected fake reconciliation
+replay/uncertainty and distinct per-leg provider identities; C restored
+composite checkpoint source-coverage and routing verification. These changes
+were composed with the original PAR2 candidate and published as C1. Its
+terminal mapped run and the current C2 correction are recorded above; this
+historical section does not define the present workflow or route.
 
 PAR1's exact six-workstream manifest was preserved in the authorized local
 octopus merge, with the ordered original tips:
@@ -44,15 +90,15 @@ octopus merge, with the ordered original tips:
 The coordinator verified the exact 16-path union and 17 canonical artifact
 fingerprints separately, plus the local octopus merge
 `e83855d402eb23f84cf5f278a58838150eb5de16` (base first, then those six
-parents). PM-PAR2-C1 is local-only application composition pending external
-review, admission, and merge certification. Its offline campaign consumes
+parents). PM-PAR2-C1 implemented local-only application composition. Its
+offline campaign consumes
 preserved financial and market bytes through typed ingestion, admits witnessed
 research, uses deterministic allocation/risk and the existing disarmed desktop
 presentation, and uses fake AI/reconciliation/replay seams only. The prior
-focused PM and current C1 predecessor evidence remain preserved; the
-localized A correction has separate focused campaign and dependent
-application/offscreen verification. The combined B/C corrections and expected
-coverage are still required before final admission.
+focused PM and C1 predecessor evidence remain preserved; the localized A
+correction had separate focused campaign and dependent application/offscreen
+verification. C1's terminal mapped result and the C2 correction are recorded
+in the current transition above.
 
 The happy path is numerically bound to revenue `100`, net income `12`, SPY
 close `500 -> 520`, S&P 500 total-return benchmark `100 -> 103`, account-bound
@@ -64,11 +110,11 @@ prove malformed/unavailable/fabricated/conflicted/stale inputs, risk reject,
 wrong account, partial/uncertain facts, restart, refresh and unchanged
 holdings remain contained.
 
-Focused JUnit artifacts are retained in fresh external review bundles; their
-temporary paths are intentionally not tracked in this document. Remaining
-qualifiers are the combined B/C corrections and coverage, real provider and
-SEC/market access, independently qualified strategy/AI behavior, real broker
-reconciliation/effects, and external certification. C4 remains a separate
+Focused JUnit artifacts remain in external local custody; routine manual review
+bundles or owner uploads are not required. Remaining
+qualifiers are real provider and SEC/market access, independently qualified
+strategy/AI behavior, real broker reconciliation/effects, and terminal C2
+certification. C4 remains a separate
 fake-only design/reference and is not part of PAR2-C1.
 
 ## Historical B1-A evidence — PM2D-B1-A-C3-C1-C3 SEC response timeout classification

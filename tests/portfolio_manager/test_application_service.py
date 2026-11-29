@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from threading import Event, get_ident
+from threading import Event, Lock, get_ident
 from time import monotonic, sleep
 
 from trading_bot.portfolio_manager.application_service import (
@@ -27,6 +27,29 @@ def _wait_for(condition, timeout: float = 4.0) -> bool:
             return True
         sleep(0.005)
     return condition()
+
+
+class _ControlledClock:
+    def __init__(self, value: datetime) -> None:
+        self._value = value
+        self._lock = Lock()
+
+    def advance_to(self, value: datetime) -> None:
+        with self._lock:
+            self._value = value
+
+    def __call__(self) -> datetime:
+        with self._lock:
+            return self._value
+
+
+def _wait_for_service_snapshot(service, predicate, timeout: float = 2.0) -> bool:
+    # The service notifies this condition after publishing snapshots and
+    # committing outcomes, so tests synchronize on the actual linearized state.
+    with service._condition:
+        return service._condition.wait_for(
+            lambda: predicate(service._snapshot), timeout=timeout
+        )
 
 
 def _service(state_root, *, clock=None, source=None, pipeline=None, interval=0.05):
@@ -100,9 +123,14 @@ def test_stop_drops_analysis_that_has_not_reached_preview_admission(tmp_path):
 def test_newer_monitor_snapshot_discards_stale_pipeline_completion(tmp_path):
     now = datetime(2026, 11, 26, 20, 0, tzinfo=UTC)
     initial = SyntheticDemoObservationSource(clock=lambda: now).observe()
+    first_decision_at = now + timedelta(seconds=1)
+    newer_observed_at = now + timedelta(seconds=2)
+    newer_decision_at = now + timedelta(seconds=3)
+    clock = _ControlledClock(first_decision_at)
     first_started = Event()
     release_first = Event()
-    second_observed = Event()
+    refresh_ready = Event()
+    allow_refresh = Event()
 
     changed_position = replace(
         initial.positions[0],
@@ -111,6 +139,7 @@ def test_newer_monitor_snapshot_discards_stale_pipeline_completion(tmp_path):
     )
     newer = replace(
         initial,
+        observed_at=newer_observed_at,
         positions=(changed_position, initial.positions[1]),
     )
 
@@ -121,7 +150,8 @@ def test_newer_monitor_snapshot_discards_stale_pipeline_completion(tmp_path):
             self.calls += 1
             if self.calls == 1:
                 return initial
-            second_observed.set()
+            refresh_ready.set()
+            allow_refresh.wait()
             return newer
 
     class BlockFirstPipeline:
@@ -129,16 +159,21 @@ def test_newer_monitor_snapshot_discards_stale_pipeline_completion(tmp_path):
 
         def __call__(self, observation, *, decision_at) -> PipelineEvaluation:
             self.calls += 1
+            evaluation = SyntheticPortfolioPipeline()(
+                observation, decision_at=decision_at
+            )
+            evaluations.append((observation.snapshot_id, decision_at))
             if self.calls == 1:
                 first_started.set()
-                release_first.wait(timeout=3)
-            return SyntheticPortfolioPipeline()(observation, decision_at=decision_at)
+                release_first.wait()
+            return evaluation
 
     source = SequenceSource()
     pipeline = BlockFirstPipeline()
+    evaluations = []
     service = _service(
         tmp_path,
-        clock=lambda: now,
+        clock=clock,
         source=source,
         pipeline=pipeline,
         interval=0.02,
@@ -146,19 +181,51 @@ def test_newer_monitor_snapshot_discards_stale_pipeline_completion(tmp_path):
     try:
         assert service.start()
         assert first_started.wait(timeout=2)
-        assert second_observed.wait(timeout=2)
+        assert _wait_for_service_snapshot(
+            service,
+            lambda snapshot: (
+                snapshot.observation is not None
+                and snapshot.observation.snapshot_id == initial.snapshot_id
+            ),
+        )
+        with service._condition:
+            initial_generation = service._generation
+            initial_revision = service._observation_revision
+        assert refresh_ready.wait(timeout=2)
+        clock.advance_to(newer_decision_at)
+        allow_refresh.set()
+        assert _wait_for_service_snapshot(
+            service,
+            lambda snapshot: (
+                snapshot.observation is not None
+                and snapshot.observation.snapshot_id == newer.snapshot_id
+            ),
+        )
+        with service._condition:
+            assert service._generation == initial_generation + 1
+            assert service._observation_revision == initial_revision + 1
         release_first.set()
-        assert _wait_for(
-            lambda: (
-                service.snapshot().latest is not None
-                and service.snapshot().latest.portfolio_snapshot_id == newer.snapshot_id
-            )
+        assert _wait_for_service_snapshot(
+            service,
+            lambda snapshot: (
+                snapshot.latest is not None
+                and snapshot.latest.portfolio_snapshot_id == newer.snapshot_id
+                and len(snapshot.history) == 1
+            ),
         )
         snapshot = service.snapshot()
         assert len(snapshot.history) == 1
         assert snapshot.history[0].stored.snapshot_id == newer.snapshot_id
         assert snapshot.history[0].stored.snapshot_id != initial.snapshot_id
+        assert evaluations == [
+            (initial.snapshot_id, first_decision_at),
+            (newer.snapshot_id, newer_decision_at),
+        ]
+        durable = service._store.load_recent(limit=10)
+        assert len(durable) == 1
+        assert durable[0].snapshot_id == newer.snapshot_id
     finally:
+        allow_refresh.set()
         release_first.set()
         service.stop()
         assert _wait_for(service.shutdown_complete)
@@ -498,10 +565,16 @@ def test_stop_restart_resets_periodic_deadline_without_duplicate_history(tmp_pat
 def test_same_holdings_refresh_revision_retries_stale_research(tmp_path):
     now = datetime(2026, 11, 26, 20, 0, tzinfo=UTC)
     initial = SyntheticDemoObservationSource(clock=lambda: now).observe()
-    refreshed = replace(initial, observed_at=now.replace(second=1))
+    first_decision_at = now + timedelta(seconds=1)
+    refreshed_observed_at = now + timedelta(seconds=2)
+    refreshed_decision_at = now + timedelta(seconds=3)
+    refreshed = replace(initial, observed_at=refreshed_observed_at)
+    clock = _ControlledClock(first_decision_at)
     first_started = Event()
     release_first = Event()
-    second_observed = Event()
+    refresh_ready = Event()
+    allow_refresh = Event()
+    evaluations = []
 
     class Source:
         calls = 0
@@ -510,7 +583,8 @@ def test_same_holdings_refresh_revision_retries_stale_research(tmp_path):
             self.calls += 1
             if self.calls == 1:
                 return initial
-            second_observed.set()
+            refresh_ready.set()
+            allow_refresh.wait()
             return refreshed
 
     class Pipeline:
@@ -518,16 +592,20 @@ def test_same_holdings_refresh_revision_retries_stale_research(tmp_path):
 
         def __call__(self, observation, *, decision_at):
             self.calls += 1
+            evaluation = SyntheticPortfolioPipeline()(
+                observation, decision_at=decision_at
+            )
+            evaluations.append((observation.snapshot_id, decision_at))
             if self.calls == 1:
                 first_started.set()
-                release_first.wait(timeout=3)
-            return SyntheticPortfolioPipeline()(observation, decision_at=decision_at)
+                release_first.wait()
+            return evaluation
 
     source = Source()
     pipeline = Pipeline()
     service = _service(
         tmp_path,
-        clock=lambda: now,
+        clock=clock,
         source=source,
         pipeline=pipeline,
         interval=0.02,
@@ -535,18 +613,51 @@ def test_same_holdings_refresh_revision_retries_stale_research(tmp_path):
     try:
         assert service.start()
         assert first_started.wait(timeout=2)
-        assert second_observed.wait(timeout=2)
-        release_first.set()
-        assert _wait_for(
-            lambda: (
-                pipeline.calls >= 2
-                and service.snapshot().latest is not None
-                and service.snapshot().latest.portfolio_snapshot_id
-                == refreshed.snapshot_id
-            )
+        assert _wait_for_service_snapshot(
+            service,
+            lambda snapshot: (
+                snapshot.observation is not None
+                and snapshot.observation.snapshot_id == initial.snapshot_id
+            ),
         )
-        assert len(service.snapshot().history) == 1
+        with service._condition:
+            initial_generation = service._generation
+            initial_revision = service._observation_revision
+        assert refresh_ready.wait(timeout=2)
+        clock.advance_to(refreshed_decision_at)
+        allow_refresh.set()
+        assert _wait_for_service_snapshot(
+            service,
+            lambda snapshot: (
+                snapshot.observation is not None
+                and snapshot.observation.snapshot_id == refreshed.snapshot_id
+            ),
+        )
+        with service._condition:
+            assert service._generation == initial_generation
+            assert service._observation_revision == initial_revision + 1
+        release_first.set()
+        assert _wait_for_service_snapshot(
+            service,
+            lambda snapshot: (
+                snapshot.latest is not None
+                and snapshot.latest.portfolio_snapshot_id == refreshed.snapshot_id
+                and len(snapshot.history) == 1
+            ),
+        )
+        snapshot = service.snapshot()
+        assert pipeline.calls == 2
+        assert len(snapshot.history) == 1
+        assert snapshot.history[0].stored.snapshot_id == refreshed.snapshot_id
+        assert evaluations == [
+            (initial.snapshot_id, first_decision_at),
+            (refreshed.snapshot_id, refreshed_decision_at),
+        ]
+        durable = service._store.load_recent(limit=10)
+        assert len(durable) == 1
+        assert durable[0].snapshot_id == refreshed.snapshot_id
     finally:
+        allow_refresh.set()
         release_first.set()
         service.stop()
         assert _wait_for(service.shutdown_complete)

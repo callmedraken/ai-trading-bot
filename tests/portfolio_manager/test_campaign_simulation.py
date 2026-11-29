@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import os
 import time
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from threading import Event, Lock
 
 import pytest
 
@@ -41,6 +43,28 @@ def _wait_for(condition, timeout: float = 4.0) -> bool:  # type: ignore[no-untyp
             return True
         time.sleep(0.01)
     return bool(condition())
+
+
+class _ControlledClock:
+    def __init__(self, value: datetime) -> None:
+        self._value = value
+        self._lock = Lock()
+
+    def advance_to(self, value: datetime) -> None:
+        with self._lock:
+            self._value = value
+
+    def __call__(self) -> datetime:
+        with self._lock:
+            return self._value
+
+
+def _wait_for_service_snapshot(service, predicate, timeout: float = 2.0) -> bool:
+    # Observe the service's condition-protected publication/commit state.
+    with service._condition:
+        return service._condition.wait_for(
+            lambda: predicate(service._snapshot), timeout=timeout
+        )
 
 
 def test_happy_path_consumes_exact_bytes_to_witnessed_preview_and_replay():
@@ -411,6 +435,135 @@ def test_application_refresh_cadence_and_restart_keep_unchanged_holdings_dedupli
     service.stop()
     assert _wait_for(service.shutdown_complete)
     assert len(service.snapshot().history) == 1
+
+
+def test_campaign_service_rejects_stale_refresh_before_disarmed_durable_preview(
+    tmp_path,
+):  # type: ignore[no-untyped-def]
+    initial_observed_at = NOW
+    first_decision_at = NOW + timedelta(seconds=1)
+    refreshed_observed_at = NOW + timedelta(seconds=2)
+    refreshed_decision_at = NOW + timedelta(seconds=3)
+    initial = CampaignObservationSource(clock=lambda: initial_observed_at).observe()
+    refreshed = replace(initial, observed_at=refreshed_observed_at)
+    clock = _ControlledClock(first_decision_at)
+    refresh_ready = Event()
+    allow_refresh = Event()
+    first_started = Event()
+    release_first = Event()
+    evaluations = []
+    completed_runs = []
+
+    class SequenceSource:
+        calls = 0
+
+        def observe(self):  # type: ignore[no-untyped-def]
+            self.calls += 1
+            if self.calls == 1:
+                return initial
+            refresh_ready.set()
+            allow_refresh.wait()
+            return refreshed
+
+    binding = AccountBinding(initial.account_fingerprint)
+    campaign_pipeline = CampaignPipeline(account_binding=binding)
+
+    class BlockFirstCampaignPipeline:
+        calls = 0
+
+        def __call__(self, observation, *, decision_at):  # type: ignore[no-untyped-def]
+            self.calls += 1
+            evaluation = campaign_pipeline(observation, decision_at=decision_at)
+            evaluations.append((observation.snapshot_id, decision_at))
+            run = campaign_pipeline.last_run
+            assert run is not None
+            completed_runs.append(run)
+            if self.calls == 1:
+                first_started.set()
+                release_first.wait()
+            return evaluation
+
+    pipeline = BlockFirstCampaignPipeline()
+    service = PortfolioManagerApplicationService(
+        account_binding=binding,
+        state_root=tmp_path / "state",
+        observation_source=SequenceSource(),
+        pipeline=pipeline,
+        monitoring_interval=0.02,
+        research_interval=0.0,
+        clock=clock,
+    )
+    try:
+        assert service.start()
+        assert first_started.wait(timeout=2)
+        assert _wait_for_service_snapshot(
+            service,
+            lambda snapshot: (
+                snapshot.observation is not None
+                and snapshot.observation.snapshot_id == initial.snapshot_id
+            ),
+        )
+        with service._condition:
+            initial_generation = service._generation
+            initial_revision = service._observation_revision
+        assert refresh_ready.wait(timeout=2)
+        clock.advance_to(refreshed_decision_at)
+        allow_refresh.set()
+        assert _wait_for_service_snapshot(
+            service,
+            lambda snapshot: (
+                snapshot.observation is not None
+                and snapshot.observation.snapshot_id == refreshed.snapshot_id
+            ),
+        )
+        with service._condition:
+            assert service._generation == initial_generation
+            assert service._observation_revision == initial_revision + 1
+
+        release_first.set()
+        assert _wait_for_service_snapshot(
+            service,
+            lambda snapshot: (
+                snapshot.latest is not None
+                and snapshot.latest.portfolio_snapshot_id == refreshed.snapshot_id
+                and snapshot.progress.status is ResearchRunStatus.COMPLETE
+                and len(snapshot.history) == 1
+            ),
+        )
+
+        snapshot = service.snapshot()
+        assert pipeline.calls == 2
+        assert len(snapshot.history) == 1
+        assert snapshot.history[0].stored.snapshot_id == refreshed.snapshot_id
+        assert evaluations == [
+            (initial.snapshot_id, first_decision_at),
+            (refreshed.snapshot_id, refreshed_decision_at),
+        ]
+        durable = service._store.load_recent(limit=10)
+        assert len(durable) == 1
+        assert durable[0].snapshot_id == refreshed.snapshot_id
+        assert service.state_path.exists()
+
+        assert len(completed_runs) == 2
+        assert (
+            completed_runs[0].evaluation.presentation.portfolio_snapshot_id
+            == initial.snapshot_id
+        )
+        refreshed_run = completed_runs[1]
+        assert (
+            refreshed_run.evaluation.presentation.portfolio_snapshot_id
+            == refreshed.snapshot_id
+        )
+        assert refreshed_run.evaluation.presentation.preview_legs
+        assert refreshed_run.proposal.preview_only
+        assert not refreshed_run.proposal.dispatch_authorized
+        assert refreshed_run.reconciliation is not None
+        assert refreshed_run.reconciliation.status is ReconciliationStatus.CONFIRMED
+    finally:
+        allow_refresh.set()
+        release_first.set()
+        service.stop()
+        assert _wait_for(service.shutdown_complete)
 
 
 def test_build_synthetic_service_desktop_smoke_renders_campaign_values(tmp_path):  # type: ignore[no-untyped-def]

@@ -105,11 +105,17 @@ on the same source after prospective PASS is a workflow infrastructure defect.
 A logical publication attempt is one fully prepared atomic unpublished candidate,
 complete admission, one push and one terminal CI result. Preserve every published
 red attempt. Never rerun unchanged CI, amend/overwrite/rebase published failed
-evidence or force-push it away. A fully reproduced/classified bounded mechanical
+evidence or force-push it away. If the required prepublication gate actually
+executed the failing behavior, a fully reproduced/classified bounded mechanical
 failure within scope, with no authority/security ambiguity or protected effect,
 permits a separately named corrective checkpoint after the full prepublication
-gate. Codex retains corrective ownership until terminal green or a documented
-uncertainty/protected/unexpected-state/scope STOP. There is no C1/C2/C3 ceiling.
+gate; the same implementing Codex session retains ownership until terminal green
+or a documented uncertainty/protected/unexpected-state/scope STOP. A previously
+passing execution of the exact test in focused or admission evidence counts as
+exercised; selection without execution, a skip, or absent coverage does not.
+There is no C1/C2/C3 ceiling for exercised failures. A failure not exercised by
+the required gate is `PREPUBLICATION_COVERAGE_DEFECT`: preserve terminal evidence
+and stop for ChatGPT review before corrective publication.
 An explicitly authorized unpublished replacement workflow ends at first push.
 Canonical mapped ROBINHOOD/FULL stays GitHub-owned and is not a local debug loop.
 
@@ -454,24 +460,30 @@ authorization; the standing prohibition on rewriting published history remains.
 If mapped canonical CI finds a deterministic, locally reproducible
 stale-current, pin, fixture, portability or ownership failure that the required
 prepublication gate did not exercise, classify it as
-`PREPUBLICATION_COVERAGE_DEFECT` and preserve the terminal evidence. When the
-failure is fully reproduced and bounded/mechanical, the same implementing Codex
-session retains ownership: add or retain a deterministic regression where
-practical, run the affected focused/local prepublication gate, declare a
-separately named corrective checkpoint, create one new atomic commit/push, and
-follow that new mapped CI run to terminal. Stop for ChatGPT review when the
-failure is non-reproducible or unclassified, or involves semantic, security,
-authority, protected-effect, unexpected-state or material-scope changes. Never
-rerun unchanged CI or silently rewrite failed evidence. The no-arbitrary-
-correction-count rule remains in force.
+`PREPUBLICATION_COVERAGE_DEFECT` and preserve the terminal evidence. Stop for
+ChatGPT review before corrective publication. When the required prepublication
+gate did execute the failing behavior (including a prior successful execution
+of that exact test in focused or admission evidence) and the failure is fully
+reproduced and bounded/mechanical, the same implementing Codex session retains
+ownership: add or retain a deterministic regression where practical, run the
+affected focused/local prepublication gate, declare a separately named
+corrective checkpoint, create one new atomic commit/push, and follow that new
+mapped CI run to terminal. Selection without execution, a skip, or absent
+coverage does not count as exercised. Stop for ChatGPT review when the failure
+is non-reproducible or unclassified, or involves semantic, security, authority,
+protected-effect, unexpected-state or material-scope changes. Never rerun
+unchanged CI or silently rewrite failed evidence. The no-arbitrary-correction-
+count rule applies to failures the gate did exercise.
 
 One logical checkpoint still receives one prepared atomic commit/push and one
-CI admission. A red attempt is preserved; a bounded mechanical correction is a
+CI admission. A red attempt is preserved. A bounded mechanical correction is a
 separately named checkpoint with fresh focused verification and a fresh
-pre-publication admission. Codex remains owner across such corrections until
-terminal green, without an arbitrary C1/C2/C3 cap. Non-reproducible,
-semantic/security/authority, protected-effect, unexpected-state, or
-material-scope failures stop for ChatGPT review. Current certification counts,
+pre-publication admission only when the required prior gate exercised the
+failing behavior. Codex remains owner across those exercised failures until
+terminal green, without an arbitrary C1/C2/C3 cap. A failure the gate did not
+exercise stops for ChatGPT review as `PREPUBLICATION_COVERAGE_DEFECT`.
+Non-reproducible, semantic/security/authority, protected-effect,
+unexpected-state, or material-scope failures stop for ChatGPT review. Current certification counts,
 lane topology, and workflow-contract assertions are owned by the current
 certification/profile/lane/CI test surfaces; historical review-paper tests
 retain predecessor and incident evidence only.
@@ -743,16 +755,20 @@ follow the relevant push-triggered workflow/source gate to a **terminal** state
 before reporting the checkpoint complete, accepting the closeout, or advancing
 to the next checkpoint. `queued` and `in_progress` are progress states, not
 handoff/completion states. On a bounded mechanical failure, preserve the
-terminal-red attempt and either correct it directly when it remains a small
-known-surface ChatGPT task or delegate the separately named correction when
-implementation/discovery isolation is useful. Never rerun unchanged CI,
-rewrite failed evidence, amend, rebase or force-push.
+terminal-red attempt. Continue with a separately named bounded correction only
+when the required prepublication gate exercised the failing behavior and the
+failure is fully reproduced/mechanical; otherwise classify
+`PREPUBLICATION_COVERAGE_DEFECT` and stop for ChatGPT review before correction.
+Never rerun unchanged CI, rewrite failed evidence, amend, rebase or force-push.
 
 For a delegated implementation checkpoint, the same implementing Codex session
 owns its focused test results and mapped GitHub CI through terminal. It inspects
-failed job/log evidence, corrects fully reproduced bounded/mechanical failures
-as separately named descendant checkpoints with fresh affected verification and
-prepublication admission, and continues until terminal green. Do not hand a
+failed job/log evidence. It corrects fully reproduced bounded/mechanical
+failures as separately named descendant checkpoints with fresh affected
+verification and prepublication admission only when the required prior gate
+exercised the failing behavior; otherwise it preserves evidence and stops for
+ChatGPT review as `PREPUBLICATION_COVERAGE_DEFECT`. It continues through
+exercised failures until terminal green. Do not hand a
 nonterminal run to ChatGPT merely because it is still queued/in progress, and
 do not create a separate waiting/polling agent. Hand back on terminal green or
 on a non-reproducible/unclassified failure, semantic/security/authority or
@@ -796,9 +812,11 @@ The checkpoint owner follows its mapped CI to terminal: ChatGPT for a
 ChatGPT-direct publication, or the same implementing Codex session for a
 delegated publication. A nonterminal run is not itself a reason to hand the
 checkpoint back. Do not create a separate waiting/polling agent. Preserve every
-terminal-red attempt, never rerun unchanged source merely to obtain a different
-result, and use a separately named corrective descendant for bounded mechanical
-fixes.
+terminal-red attempt and never rerun unchanged source merely to obtain a
+different result. A separately named corrective descendant for a bounded
+mechanical failure is allowed only when the required prior gate exercised the
+failing behavior; otherwise stop for ChatGPT review as a
+`PREPUBLICATION_COVERAGE_DEFECT`.
 
 For a reviewed bounded local command, the user's decision
    to execute it supplies approval for that exact boundary under the standing
@@ -840,13 +858,17 @@ Codex is the bounded implementation agent. It should:
 - treat that push as the logical checkpoint's one planned GitHub CI admission
   attempt; preserve a terminal-red attempt and never rerun unchanged CI;
 - if the source gate fails, inspect and classify the preserved evidence. When
-  the failure is reproducible and bounded/mechanical, Codex remains owner,
+  the required prepublication gate exercised the failing behavior and the
+  failure is reproducible and bounded/mechanical, Codex remains owner,
   adds or retains a deterministic regression where practical, reruns the
   complete focused/local pre-publication gate, and declares the next correction
   as a separate corrective checkpoint before another ordinary push. Continue
   automatically through such corrections until terminal green; there is no
-  arbitrary C1/C2/C3 cap. Stop for non-reproducible, semantic, security,
-  authority, protected-effect, unexpected-state or material-scope failures;
+  arbitrary C1/C2/C3 cap. If the gate did not exercise the failing behavior,
+  preserve the terminal evidence and stop for ChatGPT review as a
+  `PREPUBLICATION_COVERAGE_DEFECT`. Also stop for non-reproducible, semantic,
+  security, authority, protected-effect, unexpected-state or material-scope
+  failures;
 - stop before broad local certification unless the task explicitly says
   otherwise.
 
@@ -985,8 +1007,11 @@ ChatGPT scopes/finalizes the contract and explicitly authorizes the checkpoint
 When ChatGPT intentionally withholds commit/push authorization, Codex stops
 after focused verification and reports the local change set instead.
 
-Manual patch-file transfer or pasting a large diff into chat is a fallback only
-when GitHub/tool access fails. It is not the normal review path.
+Routine checkpoints do not require manual ZIP/review-bundle creation or owner
+upload of patches, JUnit, or repository documents. ChatGPT reviews the exact
+GitHub commit/diff after the mapped run reaches terminal. Manual patch-file
+transfer or pasting a large diff into chat is a fallback only when GitHub/tool
+access fails. It is not the normal review path.
 
 For a scoped checkpoint with known paths, do not use `git add .` or
 `git add -A`. Stage the exact intended files. Before committing, verify the

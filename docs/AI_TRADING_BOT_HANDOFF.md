@@ -1,6 +1,47 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-PAR2-C1 combined correction handoff
+## Current transition — PM-PAR2-C2 refresh concurrency correction
+
+The required corrective parent is the exact published feature HEAD
+`86e098e490c9ef42c57ec4c0baed6e0c3be0dfce` / tree
+`0a5cd1b198eb6c6bbd07bf04129e1e092ef68b48`. Its mapped campaign run
+`46320263699`, attempt 1, is terminal FAILURE and immutable: source-static
+passed; active tests had 1,617 passes and one failure; all seven FULL lanes
+passed; aggregate source-gates failed. The sole failure was
+`tests/portfolio_manager/test_application_service.py::test_same_holdings_refresh_revision_retries_stale_research`.
+It was executed successfully in prior focused and admission evidence, so the
+failure is not an admission-selection omission. Preserve source-static artifact
+`15333148387` and active-tests artifact `15333583199`; do not retry unchanged CI.
+
+The fixture released its old blocked evaluation without first proving that the
+monitor published the newer snapshot, and signaled source observation before
+returning it. Therefore a legitimate old-result commit could race ahead of
+publication. The fixture also placed its observation after the fixed decision
+clock. C2 uses controlled events and condition-based snapshot publication
+proof, chronologically valid clocks, and explicit generation/revision checks.
+Both application-service concurrency regressions are deterministic; the
+campaign-simulation test now exercises the actual integrated pipeline/service
+and proves stale completion rejection, refreshed evidence binding, disarmed
+preview and one durable result. This changes tests and current workflow/status
+guidance only; no protected execution or portfolio policy contract changed.
+
+Focused results for the C2 candidate: all three concurrency regressions passed across five separate
+fresh-process repetitions; the affected application-service,
+campaign-simulation and desktop-window modules passed 33 tests. Targeted Ruff
+and `git diff --check` passed. Fresh JUnit and pytest roots are retained under
+`F:\AI\temp`. The planned exact-candidate canonical admission must prove
+FEATURE and PROSPECTIVE_DEVELOP, stable source identity and the campaign
+ACTIVE/`full` route with PM1+B1+PAR2 authority and actual test execution. If it
+passes, make the one authorized ordinary feature push and follow mapped GitHub
+CI to terminal. No local FULL, develop integration, routine manual review ZIP
+or owner upload is required; exact GitHub source and terminal evidence are the
+review surface. Develop remains at
+`dc208174043723ca2d3f0bef2b3566a92b18c28b` / tree
+`ca02a5a33a70e91b2b41b2c57fdc48e607b96620`; C4 remains outside candidate
+ancestry. PM1 stays disarmed, PM2A real reads unauthorized, SEC acquisition
+NO-GO, Sharadar unqualified and Arch149 sealed.
+
+## Historical handoff — PM-PAR2-C1 combined correction
 
 The current foundation is the accepted B1-A integration. Coordinator evidence
 independently verified the live feature/develop references and terminal-green
@@ -17,13 +58,12 @@ passed, admission passed 3,276 tests with one skipped and zero failures/errors,
 and the original source topology and artifact fingerprints remain preserved.
 Those predecessor counts do not certify the C1 candidate.
 
-The review's three bounded correction groups are: A, fixed campaign fixture
+The review's three bounded correction groups were: A, campaign fixture
 provenance and accepted-allocation gating; B, fake reconciliation replay and
 distinct per-leg provider identities; and C, composite checkpoint source-
-coverage and routing verification. B and C are expected parts of this same
-unpublished C1 candidate, not separate PAR2 merge/admission actions. Final
-candidate SHA, admission report and certification identities must not be
-self-pinned in this handoff.
+coverage and routing verification. These formed the published C1 candidate;
+its terminal run and the current C2 correction are recorded at the top of this
+handoff.
 
 The authorized PAR1 manifest is exact and ordered as follows; the coordinator
 verified its exact 16-path union and 17 canonical artifact fingerprints
@@ -39,8 +79,9 @@ separately:
 | desktop | `b3f27f18af7a4082b8f649bab1d249c0a2678db7` |
 
 The local octopus merge was `e83855d402eb23f84cf5f278a58838150eb5de16`,
-with base first and the six parents above. PM-PAR2-C1 remains local-only pending
-external review/admission/merge certification. The new campaign is offline
+with base first and the six parents above. PM-PAR2-C1 was locally composed and
+then published; its mapped run result and the current C2 correction are
+recorded at the top of this handoff. The campaign remains offline
 and byte-preserving: typed SEC/market facts carry source digests and witnesses,
 research is snapshot-bound, allocation/risk/preview use deterministic existing
 interfaces, and desktop output remains synthetic/disarmed. Fake structured AI
@@ -48,25 +89,27 @@ and fake reconciliation/replay are test seams, not provider or broker access.
 
 Evidence status:
 
-- Original PAR2 owner-bundle evidence remains unchanged: 688 focused tests
+- Original PAR2 local evidence remains unchanged: 688 focused tests
   passed; admission passed 3,276 tests with one skipped and zero
   failures/errors.
-- Luna A's localized source/test verification currently passes 17 campaign
-  tests and 73 focused campaign, PM2C, SEC-ingestion, snapshot, application,
-  and offscreen-window tests. This is not the combined B/C admission result.
+- The published C1 campaign run `46320263699` had successful source-static and
+  seven FULL lanes but failed one active concurrency test; details and the
+  corrective focused results are recorded in the current handoff above.
 - Happy-path facts: revenue `100`, net income `12`, SPY `500 -> 520`, account-
   bound NAV `10000 -> 10500` over the matched XNYS sessions, benchmark `100 ->
   103`, portfolio `5e-2`, benchmark `3e-2`, excess `2e-2`, deterministic SPY
   target `2.5` units from observed `3.25`, and fake reconciliation
   `CONFIRMED` with replay `REPLAY`.
-- External JUnit: retained in the fresh PM-PAR2 review bundle; the local
-  temporary path is intentionally omitted from tracked documentation.
+- External JUnit: retained in local `F:\AI\temp` custody. Routine owner
+  transfer of a review bundle is not required.
 
-Remaining qualifiers are the combined B/C corrections and expected coverage,
-real provider/SEC and market access, independently qualified strategy/AI
-behavior, real broker reconciliation/effects, and external admission and
-certification. C4 remains a separate fake-only design/reference and is not
-part of PAR2-C1. The review bundle must supply final external identities.
+At the time of this historical C1 handoff, combined admission and certification
+were still expected. The terminal result and current C2 action are recorded at
+the top. Real provider/SEC and market access, independently qualified
+strategy/AI behavior, and real broker reconciliation/effects remain blocked.
+C4 remains a separate fake-only design/reference and is not part of PAR2-C1.
+Routine source review uses the exact GitHub commit and mapped terminal CI
+evidence, without manual archive transfer.
 
 ## Historical B1-A evidence — PM2D-B1-A-C3-C1-C3 SEC response timeout classification
 

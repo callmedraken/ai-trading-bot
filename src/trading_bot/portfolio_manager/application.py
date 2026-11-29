@@ -18,11 +18,11 @@ if str(_SOURCE_ROOT) not in sys.path:
 from trading_bot.portfolio_manager.application_service import (
     PortfolioManagerApplicationService,
 )
-from trading_bot.portfolio_manager.synthetic_demo import (
-    SyntheticDemoObservationSource,
-    SyntheticPortfolioPipeline,
-    synthetic_account_binding,
+from trading_bot.portfolio_manager.campaign_simulation import (
+    CampaignObservationSource,
+    CampaignPipeline,
 )
+from trading_bot.portfolio_manager.synthetic_demo import synthetic_account_binding
 
 PM1_STATE_ROOT = Path(r"F:\AI\portfolio-manager-state\pm1")
 
@@ -34,8 +34,8 @@ def build_synthetic_service(
     return PortfolioManagerApplicationService(
         account_binding=synthetic_account_binding(),
         state_root=state_root,
-        observation_source=SyntheticDemoObservationSource(),
-        pipeline=SyntheticPortfolioPipeline(),
+        observation_source=CampaignObservationSource(),
+        pipeline=CampaignPipeline(account_binding=synthetic_account_binding()),
         research_interval=research_interval,
     )
 

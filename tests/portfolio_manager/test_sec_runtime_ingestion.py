@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
 
 import pytest
+from tests.portfolio_manager.test_sec_financial_evidence import (
+    _prepare as _prepare_qualified_material,
+)
 
 from trading_bot.portfolio_manager.sec_financial_evidence import (
+    SECFinancialBridgeError,
     sec_financial_fact_fingerprint,
 )
 from trading_bot.portfolio_manager.sec_financial_statements import (
@@ -14,12 +19,17 @@ from trading_bot.portfolio_manager.sec_financial_statements import (
     SECFinancialField,
     extract_sec_financial_statement_bytes,
 )
+from trading_bot.portfolio_manager.sec_native_observation import (
+    extract_sec_submission_member,
+)
 from trading_bot.portfolio_manager.sec_runtime_ingestion import (
     SEC_RUNTIME_OPERATIONAL_BRIDGE_NAMESPACE_REASON,
+    SECFinancialIngestion,
     SECFinancialTarget,
     SECRuntimeIngestionError,
     SECVerifiedFiling,
     SECVerifiedFilingMetadata,
+    bridge_verified_sec_targets,
     ingest_verified_sec_filing,
     operational_bridge_limitations,
     select_verified_sec_filing,
@@ -32,6 +42,7 @@ _ACCESSION = "0000000001-24-000001"
 _PERIOD_END = date(2024, 12, 31)
 _PUBLICATION = datetime(2025, 1, 2, 12, tzinfo=UTC)
 _CUTOFF = datetime(2025, 1, 3, tzinfo=UTC)
+_BRIDGE_PUBLICATION = datetime(2024, 1, 15, 12, tzinfo=UTC)
 
 
 def _document(*, facts: str, namespace: str = _GAAP) -> bytes:
@@ -101,6 +112,72 @@ def _targets() -> tuple[SECFinancialTarget, ...]:
         ),
         SECFinancialTarget(SECFinancialField.TOTAL_ASSETS, None, _PERIOD_END),
     )
+
+
+def _qualified_ingestion(
+    *,
+    modern: bool = False,
+) -> tuple[bytes, object, object, object, SECFinancialIngestion]:
+    field = SECFinancialField.OPERATING_INCOME
+    response, qualification, mapping, catalog = _prepare_qualified_material(
+        field,
+        plan_namespace=US_GAAP_2025 if modern else SEC_FINANCIAL_FIELD_NAMESPACE,
+        b1r_shape="revenue_blocked",
+    )
+    qualification = replace(
+        qualification,
+        publication_at=_BRIDGE_PUBLICATION,
+        publication_verification_reference=sha256(
+            b"synthetic-publication-verification"
+        ).hexdigest(),
+    )
+    submission = qualification.observation.submission
+    assert submission is not None
+    embedded = extract_sec_submission_member(response, submission)
+    report = extract_sec_financial_statement_bytes(
+        embedded,
+        expected_sha256=submission.embedded_document_sha256,
+        expected_length=submission.embedded_document_length,
+        accession=submission.accession,
+        document_name=submission.document_name,
+        expected_cik=submission.issuer_cik,
+    )
+    metadata = SECVerifiedFilingMetadata(
+        issuer_cik=submission.issuer_cik,
+        accession=submission.accession,
+        form=submission.form,
+        filing_date=submission.filing_date,
+        period_end=submission.report_period,
+        document_name=submission.document_name,
+        document_sha256=submission.embedded_document_sha256,
+        document_length=submission.embedded_document_length,
+        publication_at=_BRIDGE_PUBLICATION,
+    )
+    filing = SECVerifiedFiling(metadata, report)
+    start = date(submission.report_period.year, 1, 1)
+    targets = (
+        SECFinancialTarget(
+            SECFinancialField.OPERATING_INCOME,
+            start,
+            submission.report_period,
+            expected_namespace=US_GAAP_2025 if modern else None,
+        ),
+        SECFinancialTarget(
+            SECFinancialField.REVENUE_EXCLUDING_ASSESSED_TAX,
+            start,
+            submission.report_period,
+            expected_namespace=US_GAAP_2025 if modern else None,
+        ),
+    )
+    ingestion = ingest_verified_sec_filing(
+        (filing,),
+        issuer_cik=submission.issuer_cik,
+        form=submission.form,
+        period_end=submission.report_period,
+        cutoff=_CUTOFF,
+        targets=targets,
+    )
+    return response, qualification, mapping, catalog, ingestion
 
 
 def test_select_requires_independent_publication_witness() -> None:
@@ -346,3 +423,72 @@ def test_default_namespace_remains_explicit_2018_contract() -> None:
     )
     assert target.expected_namespace is None
     assert SEC_FINANCIAL_FIELD_NAMESPACE == _GAAP
+
+
+def test_bridge_verified_sec_targets_preserves_multiple_upstream_facts() -> None:
+    response, qualification, mapping, catalog, ingestion = _qualified_ingestion()
+
+    batch = bridge_verified_sec_targets(
+        response,
+        ingestion=ingestion,
+        qualification=qualification,
+        security_mapping=mapping,
+        catalog=catalog,
+    )
+
+    assert len(batch.bridged) == 2
+    assert tuple(item.original_fact for item in batch.bridged) == ingestion.facts
+    assert tuple(item.source_fact for item in batch.bridged) == batch.source_facts
+    assert tuple(item.source_fact.subject for item in batch.bridged) == (
+        mapping.subject,
+        mapping.subject,
+    )
+
+
+def test_bridge_verified_sec_targets_rejects_qualification_filing_mismatch() -> None:
+    response, qualification, mapping, catalog, ingestion = _qualified_ingestion()
+    mismatched_qualification = replace(
+        qualification,
+        plan=replace(qualification.plan, accession="0000000001-23-000002"),
+    )
+    with pytest.raises(
+        SECRuntimeIngestionError, match="QUALIFICATION_FILING_IDENTITY_MISMATCH"
+    ):
+        bridge_verified_sec_targets(
+            response,
+            ingestion=ingestion,
+            qualification=mismatched_qualification,
+            security_mapping=mapping,
+            catalog=catalog,
+        )
+
+
+def test_bridge_verified_sec_targets_rejects_response_byte_mismatch() -> None:
+    response, qualification, mapping, catalog, ingestion = _qualified_ingestion()
+
+    with pytest.raises(SECFinancialBridgeError, match="B1R_RESPONSE_BODY_MISMATCH"):
+        bridge_verified_sec_targets(
+            response + b"unexpected",
+            ingestion=ingestion,
+            qualification=qualification,
+            security_mapping=mapping,
+            catalog=catalog,
+        )
+
+
+def test_bridge_verified_sec_targets_rejects_modern_namespace_before_bridge() -> None:
+    response, qualification, mapping, catalog, ingestion = _qualified_ingestion(
+        modern=True
+    )
+
+    with pytest.raises(
+        SECRuntimeIngestionError,
+        match=SEC_RUNTIME_OPERATIONAL_BRIDGE_NAMESPACE_REASON,
+    ):
+        bridge_verified_sec_targets(
+            response,
+            ingestion=ingestion,
+            qualification=qualification,
+            security_mapping=mapping,
+            catalog=catalog,
+        )

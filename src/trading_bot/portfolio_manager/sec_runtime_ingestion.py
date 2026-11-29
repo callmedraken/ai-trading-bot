@@ -269,19 +269,6 @@ class SECOperationalFinancialBatch:
         return tuple(item.source_fact for item in self.bridged)
 
 
-def _filing_sort_key(candidate: SECVerifiedFiling) -> tuple[object, ...]:
-    publication_at = candidate.metadata.publication_at
-    if publication_at is None:
-        raise SECRuntimeIngestionError("FILING_PUBLICATION_WITNESS_REQUIRED")
-    return (
-        publication_at,
-        candidate.metadata.filing_date,
-        candidate.metadata.accession,
-        candidate.metadata.document_name,
-        candidate.metadata.document_sha256,
-    )
-
-
 def select_verified_sec_filing(
     candidates: tuple[SECVerifiedFiling, ...],
     *,

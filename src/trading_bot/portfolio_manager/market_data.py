@@ -25,6 +25,7 @@ from zoneinfo import ZoneInfo
 from trading_bot.domain import Symbol
 from trading_bot.domain._validation import normalize_utc
 from trading_bot.market_calendar import NYSEMarketCalendar, TradingSession
+from trading_bot.portfolio_manager.models import canonical_decimal
 from trading_bot.portfolio_manager.research_catalog import (
     AdjustmentBasis,
     CatalogEntry,
@@ -165,11 +166,13 @@ class CorporateActionRecord:
             else f"announced-{_timestamp_token(self.announced_at)}",
             "ratio-numerator-none"
             if self.ratio_numerator is None
-            else f"ratio-numerator-{self.ratio_numerator}",
+            else f"ratio-numerator-{canonical_decimal(self.ratio_numerator)}",
             "ratio-denominator-none"
             if self.ratio_denominator is None
-            else f"ratio-denominator-{self.ratio_denominator}",
-            "cash-none" if self.cash_amount is None else f"cash-{self.cash_amount}",
+            else f"ratio-denominator-{canonical_decimal(self.ratio_denominator)}",
+            "cash-none"
+            if self.cash_amount is None
+            else f"cash-{canonical_decimal(self.cash_amount)}",
             "currency-none" if self.currency is None else f"currency-{self.currency}",
         )
 

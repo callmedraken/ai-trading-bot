@@ -677,6 +677,118 @@ ARCH152_PM2D_B1_RUFF: Final = (
     *ARCH152_PM2D_B1_SOURCE_PATHS,
     *ARCH152_PM2D_B1_TEST_PATHS,
 )
+ARCH152_PM_PAR2_NAME: Final = "arch152-pm-parallel-portfolio-manager-completion"
+ARCH152_PM_PAR2_BRANCH: Final = ARCH152_PM1_BRANCH
+ARCH152_PM_PAR2_BASE: Final = "dc208174043723ca2d3f0bef2b3566a92b18c28b"
+# The six independent PAR1 tips are immutable campaign inputs.  The first
+# parent of the reviewed octopus is the accepted PM1/B1 source tip; each
+# remaining parent owns one disjoint workstream (desktop deliberately overlaps
+# the shared application wiring path).
+ARCH152_PM_PAR2_WORKSTREAM_TIPS: Final = (
+    "1b17471cf3add2087da09124477545efa423ceed",  # SEC runtime
+    "a393d882760fa95ba0382d6fb69a85ac6eccb64d",  # market data
+    "67fbef3e8a136695102459872bc3cd0d376a454e",  # research features
+    "5fb0b41e96a1358a7f9f1f650d873aa3ac29c756",  # AI strategy
+    "391d72e123b07dcb3f2735e52e7de51e3a27daa3",  # brokerage
+    "b3f27f18af7a4082b8f649bab1d249c0a2678db7",  # desktop
+)
+ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS: Final = (
+    "src/trading_bot/portfolio_manager/sec_runtime_ingestion.py",
+    "src/trading_bot/portfolio_manager/market_data.py",
+    "src/trading_bot/portfolio_manager/research_features.py",
+    "src/trading_bot/portfolio_manager/ai_strategy.py",
+    "src/trading_bot/portfolio_manager/brokerage.py",
+    # Desktop owns these shared presentation/composition paths.  application.py
+    # also belongs to the completion campaign and is intentionally overlapping.
+    "src/trading_bot/portfolio_manager/__init__.py",
+    "src/trading_bot/portfolio_manager/application.py",
+    "src/trading_bot/portfolio_manager/application_service.py",
+    "src/trading_bot/portfolio_manager/window.py",
+)
+ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS: Final = (
+    "tests/portfolio_manager/test_sec_runtime_ingestion.py",
+    "tests/portfolio_manager/test_market_data.py",
+    "tests/portfolio_manager/test_research_features.py",
+    "tests/portfolio_manager/test_ai_strategy.py",
+    "tests/portfolio_manager/test_brokerage.py",
+    "tests/portfolio_manager/test_application_service.py",
+    "tests/portfolio_manager/test_window.py",
+)
+ARCH152_PM_PAR2_CAMPAIGN_PATHS: Final = (
+    "src/trading_bot/portfolio_manager/campaign_simulation.py",
+    # application.py is a real desktop-parent path and a completion wiring
+    # path; retain the overlap explicitly instead of inventing a shadow path.
+    "src/trading_bot/portfolio_manager/application.py",
+    "tests/portfolio_manager/test_campaign_simulation.py",
+)
+ARCH152_PM_PAR2_UNIQUE_PATHS: Final = (
+    *ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[:5],
+    *ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[:5],
+    "src/trading_bot/portfolio_manager/campaign_simulation.py",
+    "tests/portfolio_manager/test_campaign_simulation.py",
+)
+ARCH152_PM_PAR2_SOURCE_PATHS: Final = tuple(
+    dict.fromkeys(
+        (*ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS, *ARCH152_PM_PAR2_CAMPAIGN_PATHS)
+    )
+)
+ARCH152_PM_PAR2_TEST_PATHS: Final = tuple(
+    dict.fromkeys(
+        (
+            *ARCH152_PM1_TEST_PATHS,
+            *ARCH152_PM2D_B1_TEST_PATHS,
+            *ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS,
+            "tests/portfolio_manager/test_campaign_simulation.py",
+        )
+    )
+)
+ARCH152_PM_PAR2_PATHS: Final = tuple(
+    dict.fromkeys(
+        (
+            *ARCH152_PM_PAR2_SOURCE_PATHS,
+            *ARCH152_PM_PAR2_TEST_PATHS,
+            "tests/portfolio_manager/__init__.py",
+            "tests/portfolio_manager/conftest.py",
+            "tests/runtime/checkpoint_runner/test_core.py",
+            "tests/runtime/checkpoint_runner/test_ci.py",
+            "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py",
+            "tests/runtime/checkpoint_runner/test_source_authority.py",
+            "tests/scripts/certification_runner/test_profiles.py",
+            "tests/scripts/certification_runner/test_lanes.py",
+            "scripts/checkpoint_runner.py",
+            "scripts/current_source_authority.py",
+            "scripts/source_authority.py",
+            "scripts/run_test_certification.py",
+            ".github/workflows/checkpoint-source-gates.yml",
+        )
+    )
+)
+ARCH152_PM_PAR2_TESTS: Final = (
+    *COMMON_TESTS,
+    "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py",
+    "tests/runtime/checkpoint_runner/test_source_authority.py",
+    "tests/scripts/certification_runner/test_profiles.py",
+    "tests/scripts/certification_runner/test_lanes.py",
+    *ARCH152_PM_PAR2_TEST_PATHS,
+)
+ARCH152_PM_PAR2_RUFF: Final = tuple(
+    dict.fromkeys(
+        (
+            *COMMON_RUFF_PATHS,
+            "scripts/current_source_authority.py",
+            "scripts/source_authority.py",
+            "scripts/run_test_certification.py",
+            "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py",
+            "tests/runtime/checkpoint_runner/test_source_authority.py",
+            "tests/scripts/certification_runner/test_profiles.py",
+            "tests/scripts/certification_runner/test_lanes.py",
+            *ARCH152_PM_PAR2_SOURCE_PATHS,
+            *ARCH152_PM_PAR2_TEST_PATHS,
+            "tests/portfolio_manager/__init__.py",
+            "tests/portfolio_manager/conftest.py",
+        )
+    )
+)
 ARCH152_PM1_PATHS: Final = (
     *ARCH152_PM1_SOURCE_PATHS,
     *ARCH152_PM1_TEST_PATHS,
@@ -1042,6 +1154,7 @@ CURRENT_ACTIVE_CI_CHECKPOINTS: Final = (
     ARCH151_INTRADAY_WALKFORWARD_EVALUATOR_NAME,
     ARCH152_PM1_NAME,
     ARCH152_PM2D_B1_NAME,
+    ARCH152_PM_PAR2_NAME,
     AI_STRATEGY_DISCOVERY_FOUNDATION_NAME,
     AI_STRATEGY_DISCOVERY_G1_ENGINE_NAME,
     *ACTIVE_CI_CHECKPOINTS[1:],
@@ -1064,6 +1177,7 @@ CI_CERTIFICATION_PROFILES: Final = {
     ARCH151_INTRADAY_WALKFORWARD_EVALUATOR_NAME: "full",
     ARCH152_PM1_NAME: "full",
     ARCH152_PM2D_B1_NAME: "full",
+    ARCH152_PM_PAR2_NAME: "full",
     AI_STRATEGY_DISCOVERY_FOUNDATION_NAME: "full",
     AI_STRATEGY_DISCOVERY_G1_ENGINE_NAME: "full",
     ARCH147_P5A_NAME: "full",
@@ -1263,6 +1377,9 @@ def _prepublication_admission_tests(changed_paths: Sequence[str]) -> tuple[str, 
     b1_paths = (*ARCH152_PM2D_B1_SOURCE_PATHS, *ARCH152_PM2D_B1_TEST_PATHS)
     if any(path in b1_paths for path in changed_paths):
         tests = (*tests, *ARCH152_PM2D_B1_TEST_PATHS)
+    par2_paths = (*ARCH152_PM_PAR2_SOURCE_PATHS, *ARCH152_PM_PAR2_TEST_PATHS)
+    if any(path in par2_paths for path in changed_paths):
+        tests = (*tests, *ARCH152_PM_PAR2_TEST_PATHS)
     if _prepublication_requires_arch147_prototype(changed_paths):
         tests = (*tests, *ARCH147_PROTOTYPE_TESTS)
     return tuple(dict.fromkeys(tests))
@@ -1358,10 +1475,10 @@ def resolve_ci_checkpoint(
                 else None
             )
         return None
-    if branch == ARCH152_PM2D_B1_BRANCH and set(matches) == {
-        ARCH152_PM1_NAME,
-        ARCH152_PM2D_B1_NAME,
-    }:
+    if branch == ARCH152_PM2D_B1_BRANCH and set(matches) in (
+        {ARCH152_PM1_NAME, ARCH152_PM2D_B1_NAME},
+        {ARCH152_PM1_NAME, ARCH152_PM2D_B1_NAME, ARCH152_PM_PAR2_NAME},
+    ):
         if changed_paths is None:
             # The shared branch requires an exact publication range; callers
             # without one must take their conservative broader route.
@@ -1388,6 +1505,12 @@ def resolve_ci_checkpoint(
             ):
                 return None
             changed.add(normalized)
+        if set(ARCH152_PM_PAR2_UNIQUE_PATHS) & changed:
+            return (
+                ARCH152_PM_PAR2_NAME
+                if ARCH152_PM_PAR2_NAME in specs
+                else None
+            )
         pm2d_b1_changed = bool(
             changed
             & (set(ARCH152_PM2D_B1_SOURCE_PATHS) | set(ARCH152_PM2D_B1_TEST_PATHS))
@@ -27734,6 +27857,17 @@ def _readonly_checkpoint_specs() -> dict[str, CheckpointSpec]:
         remote_branch=ARCH152_PM2D_B1_BRANCH,
         remote_head_env=None,
     )
+    values[ARCH152_PM_PAR2_NAME] = CheckpointSpec(
+        ARCH152_PM_PAR2_NAME,
+        "Source-only Architecture 152 parallel Portfolio Manager completion",
+        ARCH152_PM_PAR2_TESTS,
+        ARCH152_PM_PAR2_RUFF,
+        _arch152_pm_par2_authority_check,
+        preflight=None,
+        execute=None,
+        remote_branch=ARCH152_PM_PAR2_BRANCH,
+        remote_head_env=None,
+    )
     values[AI_STRATEGY_DISCOVERY_G1_ENGINE_NAME] = CheckpointSpec(
         AI_STRATEGY_DISCOVERY_G1_ENGINE_NAME,
         "Source-only G1 daily evaluator and analysis; no campaign authority",
@@ -28455,6 +28589,7 @@ def _arch147_current_batch_workflow_is_reviewed(workflow: str) -> bool:
         ARCH151_INTRADAY_WALKFORWARD_EVALUATOR_NAME,
         ARCH152_PM1_NAME,
         ARCH152_PM2D_B1_NAME,
+        ARCH152_PM_PAR2_NAME,
         AI_STRATEGY_DISCOVERY_FOUNDATION_NAME,
         AI_STRATEGY_DISCOVERY_G1_ENGINE_NAME,
         ARCH147_PROTOTYPE_NAME,
@@ -28501,6 +28636,7 @@ def _arch147_batch_workflow_is_reviewed(workflow: str) -> bool:
         ARCH151_INTRADAY_WALKFORWARD_NAME,
         ARCH152_PM1_NAME,
         ARCH152_PM2D_B1_NAME,
+        ARCH152_PM_PAR2_NAME,
         AI_STRATEGY_DISCOVERY_FOUNDATION_NAME,
         AI_STRATEGY_DISCOVERY_G1_ENGINE_NAME,
         ARCH147_PROTOTYPE_NAME,
@@ -30215,6 +30351,138 @@ def _arch152_pm2d_b1_authority_check(repo_root: Path) -> tuple[str, ...]:
         or not _arch147_batch_workflow_is_reviewed(workflow)
     ):
         failures.append("Architecture 152-PM2D-B1 active CI projection drift")
+    return tuple(failures)
+
+
+def _arch152_pm_par2_graph_failures(
+    repo_root: Path,
+    *,
+    expected_base: str = ARCH152_PM_PAR2_BASE,
+    expected_tips: Sequence[str] = ARCH152_PM_PAR2_WORKSTREAM_TIPS,
+) -> tuple[str, ...]:
+    """Require the complete PAR2 range, including its real octopus parents."""
+
+    failures: list[str] = []
+    expected_parents = (expected_base, *expected_tips)
+    try:
+        merge_commits = tuple(
+            item
+            for item in _git_output(
+                repo_root,
+                "rev-list",
+                "--first-parent",
+                "--merges",
+                f"{expected_base}..HEAD",
+            ).split()
+            if item
+        )
+        matching = []
+        for commit in merge_commits:
+            parents = tuple(
+                _git_output(repo_root, "rev-list", "--parents", "-n", "1", commit)
+                .split()
+            )
+            if len(parents) > 1 and parents[1:] == expected_parents:
+                matching.append(commit)
+        if len(matching) != 1:
+            failures.append("PAR2 requires one exact seven-parent campaign merge")
+            return tuple(failures)
+        campaign_merge = matching[0]
+        _git_output(
+            repo_root, "merge-base", "--is-ancestor", campaign_merge, "HEAD"
+        )
+        for tip in expected_tips:
+            if _git_output(repo_root, "cat-file", "-t", tip) != "commit":
+                failures.append("PAR2 campaign parent is unavailable: " + tip)
+                continue
+            _git_output(repo_root, "merge-base", "--is-ancestor", tip, campaign_merge)
+        changed = set(
+            _git_output(
+                repo_root,
+                "diff",
+                "--name-only",
+                "--no-renames",
+                expected_base,
+                "HEAD",
+                "--",
+            ).splitlines()
+        )
+        required = set(
+            (
+                *ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS,
+                *ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS,
+                *ARCH152_PM_PAR2_CAMPAIGN_PATHS,
+            )
+        )
+        missing = sorted(required - changed)
+        if missing:
+            failures.append(
+                "PAR2 campaign range omits owned paths: " + ", ".join(missing)
+            )
+    except (OSError, RuntimeError, ValueError):
+        failures.append("PAR2 campaign Git range is unavailable")
+    return tuple(failures)
+
+
+def _arch152_pm_par2_authority_check(repo_root: Path) -> tuple[str, ...]:
+    """Register the complete six-workstream Portfolio Manager campaign."""
+
+    from scripts import run_test_certification as certification
+
+    specs = _checkpoint_specs()
+    spec = specs.get(ARCH152_PM_PAR2_NAME)
+    failures: list[str] = []
+    if (
+        spec is None
+        or spec.tests != ARCH152_PM_PAR2_TESTS
+        or spec.ruff_paths != ARCH152_PM_PAR2_RUFF
+        or spec.authority_check is not _arch152_pm_par2_authority_check
+        or spec.remote_branch != ARCH152_PM_PAR2_BRANCH
+        or spec.preflight is not None
+        or spec.execute is not None
+        or spec.remote_head_env is not None
+        or CI_CERTIFICATION_PROFILES.get(ARCH152_PM_PAR2_NAME) != "full"
+        or CURRENT_ACTIVE_CI_CHECKPOINTS.count(ARCH152_PM_PAR2_NAME) != 1
+        or ARCH152_PM_PAR2_NAME in ACTIVE_CI_CHECKPOINTS
+        or resolve_ci_checkpoint(
+            specs,
+            ARCH152_PM_PAR2_BRANCH,
+            "push",
+            changed_paths=ARCH152_PM_PAR2_PATHS,
+        )
+        != ARCH152_PM_PAR2_NAME
+        or resolve_ci_checkpoint(specs, ARCH152_PM_PAR2_BRANCH, "pull_request")
+        is not None
+    ):
+        failures.append("Architecture 152-PM-PAR2 source-only registration drift")
+    if "tests/portfolio_manager" not in certification.FULL_DIRECTORIES:
+        failures.append("Architecture 152-PM-PAR2 tests are not FULL-owned")
+    try:
+        inventory = certification.discover_inventory(repo_root)
+        profiles = certification.classify_inventory(inventory)
+        par2_modules = set(ARCH152_PM_PAR2_TEST_PATHS) & set(inventory)
+        if (
+            par2_modules != set(ARCH152_PM_PAR2_TEST_PATHS)
+            or not par2_modules <= set(profiles["full"])
+            or par2_modules & set(profiles["legacy"])
+        ):
+            failures.append("Architecture 152-PM-PAR2 test ownership drift")
+    except (OSError, ValueError, certification.CertificationError):
+        failures.append("Architecture 152-PM-PAR2 test ownership unavailable")
+    for relative in ARCH152_PM_PAR2_PATHS:
+        if not (repo_root / relative).exists():
+            failures.append("Architecture 152-PM-PAR2 route is missing " + relative)
+    failures.extend(_arch152_pm_par2_graph_failures(repo_root))
+    workflow = (repo_root / ".github/workflows/checkpoint-source-gates.yml").read_text(
+        encoding="utf-8"
+    )
+    row = f"              {ARCH152_PM_PAR2_NAME} {chr(96)}\n"
+    if (
+        workflow.count(row) != 1
+        or not _arch147_current_batch_workflow_is_reviewed(workflow)
+        or not _arch147_batch_workflow_is_reviewed(workflow)
+    ):
+        failures.append("Architecture 152-PM-PAR2 active CI projection drift")
     return tuple(failures)
 
 

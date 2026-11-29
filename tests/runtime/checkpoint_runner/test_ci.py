@@ -892,6 +892,7 @@ def test_ci_certification_profile_mapping_is_explicit_and_bounded():
         runner.ARCH151_INTRADAY_WALKFORWARD_EVALUATOR_NAME: "full",
         runner.ARCH152_PM1_NAME: "full",
         runner.ARCH152_PM2D_B1_NAME: "full",
+        runner.ARCH152_PM_PAR2_NAME: "full",
         runner.AI_STRATEGY_DISCOVERY_FOUNDATION_NAME: "full",
         runner.AI_STRATEGY_DISCOVERY_G1_ENGINE_NAME: "full",
         runner.ARCH147_P5A_NAME: "full",

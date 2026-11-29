@@ -675,6 +675,7 @@ FULL_EXACT_MODULES = (
     "tests/runtime/checkpoint_runner/test_arch133_l_m.py",
     "tests/runtime/checkpoint_runner/test_ci.py",
     "tests/runtime/checkpoint_runner/test_core.py",
+    "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py",
     "tests/runtime/checkpoint_runner/test_arch147.py",
     "tests/runtime/test_desktop_runtime.py",
     "tests/runtime/test_desktop_runtime_gui.py",

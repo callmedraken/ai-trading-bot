@@ -1,0 +1,210 @@
+from __future__ import annotations
+
+import subprocess
+from dataclasses import replace
+from pathlib import Path
+
+from scripts import checkpoint_runner as runner
+from scripts import current_source_authority as current
+
+
+def _git(root: Path, *arguments: str) -> str:
+    completed = subprocess.run(
+        ("git", *arguments),
+        cwd=root,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return completed.stdout.strip()
+
+
+def test_par2_route_requires_the_complete_mixed_campaign_path_set():
+    specs = runner._checkpoint_specs()
+    markers = tuple(
+        dict.fromkeys(
+            (
+                *runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS,
+                *runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS,
+                *runner.ARCH152_PM_PAR2_CAMPAIGN_PATHS,
+            )
+        )
+    )
+
+    assert (
+        runner.resolve_ci_checkpoint(
+            specs,
+            runner.ARCH152_PM_PAR2_BRANCH,
+            "push",
+            changed_paths=markers,
+        )
+        == runner.ARCH152_PM_PAR2_NAME
+    )
+    assert (
+        runner.resolve_ci_checkpoint(
+            specs,
+            runner.ARCH152_PM_PAR2_BRANCH,
+            "push",
+            changed_paths=markers[:-1],
+        )
+        == runner.ARCH152_PM_PAR2_NAME
+    )
+    assert (
+        runner.resolve_ci_checkpoint(
+            specs,
+            runner.ARCH152_PM_PAR2_BRANCH,
+            "push",
+            changed_paths=(*markers, "src/trading_bot/portfolio_manager/../bad.py"),
+        )
+        is None
+    )
+
+
+def test_par2_route_preserves_pm1_and_b1_precedence_for_partial_ranges():
+    specs = runner._checkpoint_specs()
+    assert (
+        runner.resolve_ci_checkpoint(
+            specs,
+            runner.ARCH152_PM_PAR2_BRANCH,
+            "push",
+            changed_paths=runner.ARCH152_PM1_SOURCE_PATHS,
+        )
+        == runner.ARCH152_PM1_NAME
+    )
+    assert (
+        runner.resolve_ci_checkpoint(
+            specs,
+            runner.ARCH152_PM_PAR2_BRANCH,
+            "push",
+            changed_paths=runner.ARCH152_PM2D_B1_SOURCE_PATHS,
+        )
+        == runner.ARCH152_PM2D_B1_NAME
+    )
+    assert (
+        runner.resolve_ci_checkpoint(
+            specs,
+            runner.ARCH152_PM_PAR2_BRANCH,
+            "push",
+            changed_paths=(
+                "src/trading_bot/portfolio_manager/application.py",
+                "src/trading_bot/portfolio_manager/application_service.py",
+                "src/trading_bot/portfolio_manager/window.py",
+            ),
+        )
+        == runner.ARCH152_PM1_NAME
+    )
+    assert (
+        runner.resolve_ci_checkpoint(
+            specs,
+            runner.ARCH152_PM_PAR2_BRANCH,
+            "push",
+            changed_paths=None,
+        )
+        is None
+    )
+
+
+def test_feature_par2_authority_expands_to_the_accepted_predecessor_union(monkeypatch):
+    state = {
+        "head": "a" * 40,
+        "tree": "b" * 40,
+        "branch": runner.ARCH152_PM_PAR2_BRANCH,
+        "porcelain": "",
+    }
+    route = current.PublicationRange(
+        base="c" * 40,
+        head=state["head"],
+        tree=state["tree"],
+        branch=state["branch"],
+        source="LOCAL_LIVE_FEATURE",
+        changed_paths=runner.ARCH152_PM_PAR2_UNIQUE_PATHS,
+    )
+    registered = runner._checkpoint_specs()
+    selected = {
+        name: replace(registered[name], authority_check=lambda _repo: ())
+        for name in (
+            runner.ARCH152_PM1_NAME,
+            runner.ARCH152_PM2D_B1_NAME,
+            runner.ARCH152_PM_PAR2_NAME,
+        )
+    }
+    monkeypatch.setattr(runner, "_git_state", lambda _: state.copy())
+    monkeypatch.setattr(current, "current_authority_check", lambda _: ())
+    monkeypatch.setattr(runner, "_checkpoint_specs", lambda: selected)
+    monkeypatch.setattr(current, "local_feature_range", lambda *_a, **_k: route)
+    monkeypatch.setattr(
+        runner,
+        "resolve_ci_checkpoint",
+        lambda *_a, **_k: runner.ARCH152_PM_PAR2_NAME,
+    )
+    result = current.evaluate_source_authority(
+        Path("candidate"), publication_context=current.PublicationContext.FEATURE
+    )
+    assert result.passed
+    assert result.checkpoints == (
+        runner.ARCH152_PM1_NAME,
+        runner.ARCH152_PM2D_B1_NAME,
+        runner.ARCH152_PM_PAR2_NAME,
+    )
+
+
+def test_par2_graph_requires_the_true_multi_parent_campaign_topology(tmp_path: Path):
+    _git(tmp_path, "init", "--quiet")
+    _git(tmp_path, "config", "user.email", "par2@example.invalid")
+    _git(tmp_path, "config", "user.name", "PAR2 tests")
+    (tmp_path / "README.md").write_text("base\n", encoding="utf-8")
+    _git(tmp_path, "add", "README.md")
+    _git(tmp_path, "commit", "--quiet", "-m", "base")
+    base = _git(tmp_path, "rev-parse", "HEAD")
+
+    stream_paths = (
+        (
+            runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[0],
+            runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[0],
+        ),
+        (
+            runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[1],
+            runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[1],
+        ),
+        (
+            runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[2],
+            runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[2],
+        ),
+        (
+            runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[3],
+            runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[3],
+        ),
+        (
+            runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[4],
+            runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[4],
+        ),
+        (
+            *runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[5:],
+            *runner.ARCH152_PM_PAR2_CAMPAIGN_PATHS,
+            *runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[5:],
+        ),
+    )
+    tips: list[str] = []
+    for index, paths in enumerate(stream_paths):
+        branch = f"par2-stream-{index}"
+        _git(tmp_path, "checkout", "-b", branch)
+        for relative in paths:
+            target = tmp_path / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(f"stream {index}\n", encoding="utf-8")
+        _git(tmp_path, "add", "--", *paths)
+        _git(tmp_path, "commit", "--quiet", "-m", branch)
+        tips.append(_git(tmp_path, "rev-parse", "HEAD"))
+        _git(tmp_path, "checkout", "--detach", base)
+
+    _git(tmp_path, "merge", "--no-ff", "--no-edit", *tips)
+    assert runner._arch152_pm_par2_graph_failures(
+        tmp_path,
+        expected_base=base,
+        expected_tips=tuple(tips),
+    ) == ()
+    assert runner._arch152_pm_par2_graph_failures(
+        tmp_path,
+        expected_base=base,
+        expected_tips=tuple(reversed(tips)),
+    )

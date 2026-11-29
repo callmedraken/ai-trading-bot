@@ -59,8 +59,13 @@ def test_window_renders_cached_synthetic_portfolio_and_preview(tmp_path):
     application.processEvents()
     try:
         safety = window.findChild(QLabel, "portfolioManagerSafetyBanner")
+        research_view = window.findChild(QLabel, "portfolioManagerResearchView")
+        allocation = window.findChild(QLabel, "portfolioManagerAllocation")
+        refresh = window.findChild(QPushButton, "portfolioManagerRefresh")
         start = window.findChild(QPushButton, "portfolioManagerStart")
         assert safety is not None and "SYNTHETIC / DISARMED" in safety.text()
+        assert research_view is not None and allocation is not None
+        assert refresh is not None and not refresh.isEnabled()
         assert start is not None and start.isEnabled()
         start.click()
         assert _pump_until(application, lambda: service.snapshot().latest is not None)
@@ -73,6 +78,9 @@ def test_window_renders_cached_synthetic_portfolio_and_preview(tmp_path):
                 )
             ),
         )
+        assert refresh.isEnabled()
+        assert "Research view:" in research_view.text()
+        assert "Allocation" in allocation.text()
         tables = window.findChildren(QTableWidget)
         assert len(tables) == 4
         assert any(

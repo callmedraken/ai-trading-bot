@@ -28,7 +28,7 @@ PM1_STATE_ROOT = Path(r"F:\AI\portfolio-manager-state\pm1")
 
 
 def build_synthetic_service(
-    *, state_root: str | Path = PM1_STATE_ROOT
+    *, state_root: str | Path = PM1_STATE_ROOT, research_interval: float = 0.0
 ) -> PortfolioManagerApplicationService:
     """Build the no-provider demo service; no files open until Start."""
     return PortfolioManagerApplicationService(
@@ -36,22 +36,30 @@ def build_synthetic_service(
         state_root=state_root,
         observation_source=SyntheticDemoObservationSource(),
         pipeline=SyntheticPortfolioPipeline(),
+        research_interval=research_interval,
     )
 
 
 def _parser() -> argparse.ArgumentParser:
-    return argparse.ArgumentParser(
+    parser = argparse.ArgumentParser(
         prog="portfolio-manager-pm1",
         description=(
             "Synthetic, disarmed Portfolio Manager demo. Start and Stop control "
             "local workers only; order dispatch and live provider access are absent."
         ),
     )
+    parser.add_argument(
+        "--research-interval",
+        type=float,
+        default=0.0,
+        help="process-local research cadence in seconds; zero means immediate",
+    )
+    return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
-    parser.parse_args(argv)
+    arguments = parser.parse_args(argv)
     if PM1_STATE_ROOT.drive.casefold() != "f:":
         print("Portfolio Manager state must remain on F:", file=sys.stderr)
         return 2
@@ -65,7 +73,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
 
-    service = build_synthetic_service()
+    try:
+        service = build_synthetic_service(research_interval=arguments.research_interval)
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        return 2
     application = QApplication.instance() or QApplication([])
     application.setApplicationName("AI Trading Bot Portfolio Manager")
     window = PortfolioManagerWindow(service)

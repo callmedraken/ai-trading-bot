@@ -7,6 +7,7 @@ from decimal import Decimal
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
+    QDoubleSpinBox,
     QGridLayout,
     QHBoxLayout,
     QLabel,
@@ -59,11 +60,25 @@ class PortfolioManagerWindow(QMainWindow):
         self._start.setObjectName("portfolioManagerStart")
         self._stop = QPushButton("Stop workers", central)
         self._stop.setObjectName("portfolioManagerStop")
+        self._refresh_button = QPushButton("Refresh now", central)
+        self._refresh_button.setObjectName("portfolioManagerRefresh")
+        self._research_interval = QDoubleSpinBox(central)
+        self._research_interval.setObjectName("portfolioManagerResearchInterval")
+        self._research_interval.setRange(0.0, 3600.0)
+        self._research_interval.setDecimals(2)
+        self._research_interval.setSingleStep(1.0)
+        self._research_interval.setSuffix(" s")
+        self._research_interval.setValue(service.research_interval)
         self._start.clicked.connect(self._start_workers)
         self._stop.clicked.connect(self._stop_workers)
+        self._refresh_button.clicked.connect(self._refresh_now)
+        self._research_interval.valueChanged.connect(self._set_research_interval)
         controls.addWidget(self._lifecycle, 1)
         controls.addWidget(self._start)
         controls.addWidget(self._stop)
+        controls.addWidget(self._refresh_button)
+        controls.addWidget(QLabel("Research cadence:", central))
+        controls.addWidget(self._research_interval)
         layout.addLayout(controls)
 
         self._account = QLabel(central)
@@ -72,9 +87,24 @@ class PortfolioManagerWindow(QMainWindow):
         self._portfolio_summary.setObjectName("portfolioManagerTotals")
         self._worker_health = QLabel(central)
         self._worker_health.setObjectName("portfolioManagerWorkerHealth")
+        self._progress = QLabel(central)
+        self._progress.setObjectName("portfolioManagerResearchProgress")
+        self._research_summary = QLabel(central)
+        self._research_summary.setObjectName("portfolioManagerResearchView")
+        self._allocation_summary = QLabel(central)
+        self._allocation_summary.setObjectName("portfolioManagerAllocation")
+        self._risk_summary = QLabel(central)
+        self._risk_summary.setObjectName("portfolioManagerRiskSummary")
+        self._performance_summary = QLabel(central)
+        self._performance_summary.setObjectName("portfolioManagerPerformance")
         layout.addWidget(self._account)
         layout.addWidget(self._portfolio_summary)
         layout.addWidget(self._worker_health)
+        layout.addWidget(self._progress)
+        layout.addWidget(self._research_summary)
+        layout.addWidget(self._allocation_summary)
+        layout.addWidget(self._risk_summary)
+        layout.addWidget(self._performance_summary)
 
         summary_layout = QGridLayout()
         self._holdings = _table(
@@ -139,6 +169,13 @@ class PortfolioManagerWindow(QMainWindow):
         self._service.stop()
         self._refresh()
 
+    def _refresh_now(self) -> None:
+        self._service.refresh()
+        self._refresh()
+
+    def _set_research_interval(self, value: float) -> None:
+        self._service.set_research_interval(value)
+
     def _refresh(self) -> None:
         snapshot = self._service.snapshot()
         self._lifecycle.setText(f"Lifecycle: {snapshot.lifecycle.value}")
@@ -154,9 +191,68 @@ class PortfolioManagerWindow(QMainWindow):
             f"Research: {snapshot.research_health.value} | "
             f"Diagnostic: {snapshot.diagnostic or 'NONE'}"
         )
+        progress = snapshot.progress
+        self._progress.setText(
+            f"Research: {progress.status.value} | {progress.message or 'Idle'} | "
+            f"generation {progress.generation} | "
+            f"{progress.completed}/{progress.total} | "
+            f"Observation freshness: {snapshot.freshness.status}"
+            + (
+                f" ({snapshot.freshness.age_seconds:.1f}s old)"
+                if snapshot.freshness.age_seconds is not None
+                else ""
+            )
+        )
+        if snapshot.research is None:
+            self._research_summary.setText("Research view: unavailable")
+        else:
+            unavailable = len(snapshot.research.unavailable)
+            evidence_status = (
+                "AVAILABLE" if snapshot.research.evidence_available else "UNAVAILABLE"
+            )
+            self._research_summary.setText(
+                "Research view: "
+                f"{snapshot.research.provider_id} "
+                f"{snapshot.research.provider_version} | "
+                f"symbols {', '.join(snapshot.research.symbols) or 'NONE'} | "
+                f"evidence {evidence_status} | "
+                f"unavailable slots {unavailable}"
+            )
+        allocation = (
+            "; ".join(
+                f"{item.symbol} {item.weight or 'Unknown'}"
+                for item in snapshot.allocation
+            )
+            or "NONE"
+        )
+        self._allocation_summary.setText(
+            "Allocation (descriptive current weights; no target inferred): "
+            + allocation
+        )
+        risk = snapshot.risk
+        self._risk_summary.setText(
+            "Risk summary: "
+            f"preview {risk.approved} | blocked {risk.blocked} | "
+            f"unavailable {risk.unavailable} | "
+            f"reasons {', '.join(risk.reasons) or 'NONE'}"
+        )
+        if snapshot.performance is None:
+            self._performance_summary.setText(
+                "Benchmark/performance: unavailable (no supplied performance data)"
+            )
+        else:
+            performance = snapshot.performance
+            self._performance_summary.setText(
+                "Benchmark/performance: "
+                f"{performance.benchmark} | portfolio {performance.portfolio_return} | "
+                f"benchmark {performance.benchmark_return} | "
+                f"excess {performance.excess_return or 'Unknown'}"
+            )
         running = snapshot.lifecycle.value in {"STARTING", "RUNNING", "STOPPING"}
         self._start.setEnabled(not running and not self._closing)
         self._stop.setEnabled(running and not self._closing)
+        self._refresh_button.setEnabled(running and not self._closing)
+        self._research_interval.setEnabled(not self._closing)
         self._render_portfolio(snapshot)
         self._render_presentation(snapshot.latest, snapshot.observation)
         self._render_history(snapshot.history)

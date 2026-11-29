@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from threading import Event, get_ident
 from time import monotonic, sleep
 
@@ -209,3 +210,131 @@ def test_cached_snapshot_reads_do_not_start_workers_or_create_state(tmp_path):
     assert calls == {"observe": 0, "pipeline": 0}
     assert not service.state_path.exists()
     assert get_ident() == before_thread
+
+
+def test_manual_refresh_updates_cached_progress_and_freshness(tmp_path):
+    now = datetime(2026, 11, 26, 20, 0, tzinfo=UTC)
+    initial = SyntheticDemoObservationSource(clock=lambda: now).observe()
+    changed = replace(
+        initial,
+        positions=(
+            replace(
+                initial.positions[0],
+                quantity=initial.positions[0].quantity + 1,
+                available_to_sell=initial.positions[0].available_to_sell + 1,
+            ),
+            initial.positions[1],
+        ),
+    )
+
+    class Source:
+        calls = 0
+
+        def observe(self):
+            self.calls += 1
+            return initial if self.calls == 1 else changed
+
+    source = Source()
+    service = _service(
+        tmp_path,
+        clock=lambda: now,
+        source=source,
+        interval=10.0,
+    )
+    try:
+        assert service.start()
+        assert _wait_for(lambda: service.snapshot().latest is not None)
+        assert source.calls == 1
+        assert service.refresh()
+        assert _wait_for(
+            lambda: (
+                source.calls >= 2
+                and service.snapshot().latest is not None
+                and service.snapshot().latest.portfolio_snapshot_id
+                == changed.snapshot_id
+            )
+        )
+        snapshot = service.snapshot()
+        assert snapshot.progress.status.value == "COMPLETE"
+        assert snapshot.freshness.status == "FRESH"
+        assert snapshot.research is not None
+        assert snapshot.allocation
+        assert snapshot.risk.reasons
+    finally:
+        service.stop()
+        assert _wait_for(service.shutdown_complete)
+
+
+def test_process_local_research_schedule_and_unavailability_are_cached(tmp_path):
+    now = datetime(2026, 11, 26, 20, 0, tzinfo=UTC)
+    initial = SyntheticDemoObservationSource(clock=lambda: now).observe()
+    mismatch = replace(
+        initial,
+        account_fingerprint=sha256(b"different account").hexdigest(),
+    )
+
+    class Source:
+        def observe(self):
+            return mismatch
+
+    service = PortfolioManagerApplicationService(
+        account_binding=synthetic_account_binding(),
+        state_root=tmp_path,
+        observation_source=Source(),
+        pipeline=SyntheticPortfolioPipeline(),
+        monitoring_interval=0.05,
+        research_interval=0.25,
+        clock=lambda: now,
+    )
+    try:
+        assert service.research_interval == 0.25
+        service.set_research_interval(0.5)
+        assert service.research_interval == 0.5
+        assert service.start()
+        assert _wait_for(
+            lambda: service.snapshot().progress.status.value == "UNAVAILABLE"
+        )
+        snapshot = service.snapshot()
+        assert snapshot.unavailable
+        assert snapshot.unavailable[0].code == "ACCOUNT_BINDING_MISMATCH"
+        assert snapshot.history == ()
+    finally:
+        service.stop()
+        assert _wait_for(service.shutdown_complete)
+
+
+def test_supplied_benchmark_facts_are_cached_without_becoming_policy(tmp_path):
+    now = datetime(2026, 11, 26, 20, 0, tzinfo=UTC)
+
+    class Pipeline:
+        def __call__(self, observation, *, decision_at):
+            evaluation = SyntheticPortfolioPipeline()(
+                observation, decision_at=decision_at
+            )
+            return replace(
+                evaluation,
+                audit_payload={
+                    **evaluation.audit_payload,
+                    "performance": {
+                        "benchmark": "SYNTHETIC-SPY",
+                        "portfolio_return": "0.042",
+                        "benchmark_return": "0.035",
+                        "excess_return": "0.007",
+                        "period": "2026-Q4",
+                    },
+                },
+            )
+
+    service = _service(tmp_path, clock=lambda: now, pipeline=Pipeline())
+    try:
+        assert service.start()
+        assert _wait_for(lambda: service.snapshot().performance is not None)
+        performance = service.snapshot().performance
+        assert performance is not None
+        assert performance.benchmark == "SYNTHETIC-SPY"
+        assert performance.excess_return == "0.007"
+        assert service.snapshot().latest is not None
+        assert service.snapshot().latest.preview_legs
+    finally:
+        service.stop()
+        assert _wait_for(service.shutdown_complete)

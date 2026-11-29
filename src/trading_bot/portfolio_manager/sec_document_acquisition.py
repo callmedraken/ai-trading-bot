@@ -544,6 +544,10 @@ def read_bounded_sec_document_response_body(
 
     This helper only consumes an HTTPResponse supplied by its caller. It does
     not open a connection and is shared with inert socket-pair regression tests.
+    For each read, a typed timeout is attributed to the constraint selected
+    before blocking or to the total deadline if that deadline has expired when
+    the timeout is handled. Equal operation and total limits select the total
+    deadline.
     """
 
     if read_chunk_size <= 0:
@@ -583,8 +587,10 @@ def read_bounded_sec_document_response_body(
             )
         if response_socket is None:
             response_socket = _response_socket(response)
+        deadline_limited = remaining <= timeout_seconds
+        operation_timeout = min(timeout_seconds, remaining)
         try:
-            response_socket.settimeout(min(timeout_seconds, remaining))
+            response_socket.settimeout(operation_timeout)
         except (OSError, TimeoutError) as error:
             reason = (
                 "TOTAL_TIME_LIMIT_REACHED_DURING_BODY_READ"
@@ -603,15 +609,15 @@ def read_bounded_sec_document_response_body(
             partial = getattr(error, "partial", b"")
             if isinstance(partial, bytes):
                 body.extend(partial)
-            reason = (
-                (
+            if isinstance(error, TimeoutError):
+                deadline_expired_while_handling = time.monotonic() >= deadline
+                reason = (
                     "TOTAL_TIME_LIMIT_REACHED_DURING_BODY_READ"
-                    if time.monotonic() >= deadline
+                    if deadline_limited or deadline_expired_while_handling
                     else "SOCKET_READ_TIMEOUT"
                 )
-                if isinstance(error, TimeoutError)
-                else "SOCKET_READ_FAILED"
-            )
+            else:
+                reason = "SOCKET_READ_FAILED"
             raise SECDocumentTransportFailure(
                 reason,
                 partial_body=bytes(body),

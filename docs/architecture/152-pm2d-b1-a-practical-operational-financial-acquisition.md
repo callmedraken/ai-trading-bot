@@ -63,10 +63,10 @@ C3-C1 `009ff65e22f23e2d74c96bf1c068a6a54a2bb89c` and terminal-red run
 `3ccc2a5b973db9afc374f1acb72d09d01b8ff30b` and terminal-green run
 `46235538650` are also preserved; that run's exact four-path event range
 resolved PM1/FULL and selected zero B1-specific active modules, so it does not
-establish B1 route acceptance. The new C3-C1-C2 candidate must prove its own
-exact local and hosted ranges resolve to B1/FULL and select all seven B1-owned
-active test modules. It preserves the 25.830-second NO-GO and all existing
-SEC/effect authorization bounds.
+establish B1 route acceptance. C3-C1-C2's hosted range selected B1/FULL and
+all seven B1-owned active modules. Run `46240417707` failed its active test
+bundle on the body-read timeout classification described below. The
+25.830-second NO-GO and existing SEC/effect authorization bounds still apply.
 
 ## 2. Acquisition route
 
@@ -79,8 +79,8 @@ The manually invoked production boundary is
 sec_document_real.observe_sec_documents_once. It is separate from
 sec_document_acquisition.acquire_sec_documents_synthetically, which accepts
 only bounded fake transport in tests. The real boundary is not reachable from
-application startup, source admission, pytest, scheduled work, or CI. No
-network request occurs during normalization, source admission, or tests.
+application startup, source admission, pytest, scheduled work, or CI.
+Normalization, source admission, and tests make no SEC provider request.
 
 The selected plan binds exactly two GET requests: the accession index and one
 generated instance. Current fixed upper bounds are 1,000,000 index bytes,
@@ -89,8 +89,15 @@ socket-operation timeout cap, one shared 30-second monotonic dispatch/body
 budget, and no automatic retry. The shared budget also covers post-reservation
 custody work, both post-intent authority rechecks, and index parsing. It is
 checked before dispatch and after transport returns; body reads cap their
-socket timeout at the lesser of 10 seconds and remaining budget. Python's
-standard HTTPS transport cannot hard-cancel DNS resolution, TLS/setup/header
+socket timeout at the lesser of 10 seconds and remaining budget. The shared
+deadline wins when those limits are equal. A body-read timeout is
+`TOTAL_TIME_LIMIT_REACHED_DURING_BODY_READ` when that deadline set the socket
+timeout or the monotonic deadline has expired by exception handling. The
+same reason covers observed deadline exhaustion before a body read or after
+a completed read. `SOCKET_READ_TIMEOUT` means the operation cap limited the
+read and the monotonic clock still showed time remaining during exception
+handling. Other read failures retain their existing classification.
+Python's standard HTTPS transport cannot hard-cancel DNS resolution, TLS/setup/header
 processing, or kernel/runtime scheduling, so slow header processing may exceed
 30 seconds until control returns; the exhausted budget then prevents another
 dispatch. The plan requests identity encoding and the direct HTTPS SEC host;

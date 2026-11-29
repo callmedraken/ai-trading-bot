@@ -229,6 +229,71 @@ def _read_wire_response(
     )
 
 
+class _ControlledMonotonic:
+    def __init__(self, current: float = 0.0) -> None:
+        self.current = current
+
+    def __call__(self) -> float:
+        return self.current
+
+
+class _InertReadSocket:
+    def __init__(self) -> None:
+        self.timeouts: list[float | None] = []
+
+    def settimeout(self, value: float | None) -> None:
+        self.timeouts.append(value)
+
+
+class _ScriptedResponse:
+    def __init__(
+        self,
+        response_socket: _InertReadSocket,
+        read_actions: list[object],
+        *,
+        length: int = 4,
+    ) -> None:
+        self.fp = SimpleNamespace(raw=SimpleNamespace(_sock=response_socket))
+        self.length = length
+        self.read_actions = list(read_actions)
+        self.read_sizes: list[int] = []
+
+    def isclosed(self) -> bool:
+        return False
+
+    def read(self, size: int) -> bytes:
+        self.read_sizes.append(size)
+        action = self.read_actions.pop(0)
+        if callable(action):
+            action = action()
+        if isinstance(action, BaseException):
+            raise action
+        assert isinstance(action, bytes)
+        return action
+
+
+def _read_scripted_response(
+    response: _ScriptedResponse,
+    *,
+    timeout_seconds: int,
+    deadline: float,
+) -> bytes:
+    return sec.read_bounded_sec_document_response_body(
+        response,  # type: ignore[arg-type]
+        timeout_seconds=timeout_seconds,
+        deadline=deadline,
+        max_bytes=4,
+        declared_content_length=4,
+        response_metadata={"status_code": 200},
+    )
+
+
+def _use_controlled_clock(
+    monkeypatch: pytest.MonkeyPatch, clock: _ControlledMonotonic
+) -> None:
+    monkeypatch.setattr(sec, "time", SimpleNamespace(monotonic=clock))
+
+
 def test_bounded_http_response_reader_completes_content_length_close_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -377,7 +442,10 @@ def test_bounded_http_response_reader_preserves_bytes_before_socket_timeout() ->
                 total_time_limit_seconds=2.0,
                 read_chunk_size=2,
             )
-        assert error.value.reason_code == "SOCKET_READ_TIMEOUT"
+        assert error.value.reason_code in {
+            "SOCKET_READ_TIMEOUT",
+            "TOTAL_TIME_LIMIT_REACHED_DURING_BODY_READ",
+        }
         assert error.value.partial_body == b"ab"
         assert error.value.response_bytes_received == 2
     finally:
@@ -386,26 +454,123 @@ def test_bounded_http_response_reader_preserves_bytes_before_socket_timeout() ->
         peer.close()
 
 
-def test_bounded_http_response_reader_fails_when_deadline_expires_during_read() -> None:
-    response, client, peer = _open_wire_response(
-        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nab",
-        close_peer=False,
-    )
-    try:
-        with pytest.raises(sec.SECDocumentTransportFailure) as error:
-            _read_wire_response(
-                response,
-                timeout_seconds=1,
-                total_time_limit_seconds=0.05,
-                read_chunk_size=2,
-            )
-        assert error.value.reason_code == "TOTAL_TIME_LIMIT_REACHED_DURING_BODY_READ"
-        assert error.value.partial_body == b"ab"
-        assert error.value.response_bytes_received == 2
-    finally:
-        response.close()
-        client.close()
-        peer.close()
+def test_bounded_http_response_reader_rejects_deadline_before_first_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _ControlledMonotonic(5.0)
+    _use_controlled_clock(monkeypatch, clock)
+    response_socket = _InertReadSocket()
+    response = _ScriptedResponse(response_socket, [b"abcd"])
+
+    with pytest.raises(sec.SECDocumentTransportFailure) as error:
+        _read_scripted_response(response, timeout_seconds=10, deadline=5.0)
+
+    assert error.value.reason_code == "TOTAL_TIME_LIMIT_REACHED_DURING_BODY_READ"
+    assert error.value.partial_body == b""
+    assert error.value.response_bytes_received == 0
+    assert response_socket.timeouts == []
+    assert response.read_sizes == []
+
+
+@pytest.mark.parametrize(
+    (
+        "timeout_seconds",
+        "deadline",
+        "handled_at",
+        "expected_reason",
+        "expected_socket_timeout",
+    ),
+    [
+        (10, 2.0, 1.999, "TOTAL_TIME_LIMIT_REACHED_DURING_BODY_READ", 2.0),
+        (10, 2.0, 2.0, "TOTAL_TIME_LIMIT_REACHED_DURING_BODY_READ", 2.0),
+        (10, 2.0, 2.001, "TOTAL_TIME_LIMIT_REACHED_DURING_BODY_READ", 2.0),
+        (1, 5.0, 0.5, "SOCKET_READ_TIMEOUT", 1.0),
+        (1, 5.0, 5.0, "TOTAL_TIME_LIMIT_REACHED_DURING_BODY_READ", 1.0),
+        (1, 5.0, 5.001, "TOTAL_TIME_LIMIT_REACHED_DURING_BODY_READ", 1.0),
+        (1, 1.0, 0.5, "TOTAL_TIME_LIMIT_REACHED_DURING_BODY_READ", 1.0),
+    ],
+)
+def test_bounded_http_response_reader_timeout_uses_selected_bound_and_handler_clock(
+    monkeypatch: pytest.MonkeyPatch,
+    timeout_seconds: int,
+    deadline: float,
+    handled_at: float,
+    expected_reason: str,
+    expected_socket_timeout: float,
+) -> None:
+    clock = _ControlledMonotonic()
+
+    def timeout_after_partial() -> BaseException:
+        clock.current = handled_at
+        error = TimeoutError("inert timeout")
+        error.partial = b"c"  # type: ignore[attr-defined]
+        return error
+
+    _use_controlled_clock(monkeypatch, clock)
+    response_socket = _InertReadSocket()
+    response = _ScriptedResponse(response_socket, [b"ab", timeout_after_partial])
+
+    with pytest.raises(sec.SECDocumentTransportFailure) as error:
+        _read_scripted_response(
+            response,
+            timeout_seconds=timeout_seconds,
+            deadline=deadline,
+        )
+
+    assert error.value.reason_code == expected_reason
+    assert error.value.partial_body == b"abc"
+    assert error.value.response_bytes_received == 3
+    assert response_socket.timeouts == [
+        expected_socket_timeout,
+        expected_socket_timeout,
+    ]
+    assert response.read_sizes == [5, 3]
+    assert response.read_actions == []
+
+
+def test_bounded_http_response_reader_preserves_partial_bytes_on_socket_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _ControlledMonotonic()
+    _use_controlled_clock(monkeypatch, clock)
+    response_socket = _InertReadSocket()
+    failure = OSError("inert socket failure")
+    failure.partial = b"bc"  # type: ignore[attr-defined]
+    response = _ScriptedResponse(response_socket, [b"a", failure])
+
+    with pytest.raises(sec.SECDocumentTransportFailure) as error:
+        _read_scripted_response(response, timeout_seconds=1, deadline=5.0)
+
+    assert error.value.reason_code == "SOCKET_READ_FAILED"
+    assert error.value.partial_body == b"abc"
+    assert error.value.response_bytes_received == 3
+    assert response_socket.timeouts == [1, 1]
+    assert response.read_sizes == [5, 4]
+    assert response.read_actions == []
+
+
+def test_bounded_http_response_reader_rejects_successful_read_crossing_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _ControlledMonotonic()
+
+    def successful_read_after_deadline() -> bytes:
+        clock.current = 1.0
+        return b"ab"
+
+    _use_controlled_clock(monkeypatch, clock)
+    response_socket = _InertReadSocket()
+    response = _ScriptedResponse(response_socket, [successful_read_after_deadline])
+
+    with pytest.raises(sec.SECDocumentTransportFailure) as error:
+        _read_scripted_response(response, timeout_seconds=10, deadline=1.0)
+
+    assert error.value.reason_code == "TOTAL_TIME_LIMIT_REACHED_DURING_BODY_READ"
+    assert error.value.partial_body == b"ab"
+    assert error.value.response_bytes_received == 2
+    assert response_socket.timeouts == [1.0]
+    assert response.read_sizes == [5]
+    assert response.read_actions == []
 
 
 def test_plan_uses_canonical_identity_and_distinguishes_generated_instance() -> None:

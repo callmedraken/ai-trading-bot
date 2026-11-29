@@ -506,7 +506,9 @@ C3-C1-C2 is a new corrective child of the terminal-green C3-C1-C1 commit
 `3ccc2a5b973db9afc374f1acb72d09d01b8ff30b`. It preserves C3-C1
 `009ff65e22f23e2d74c96bf1c068a6a54a2bb89c` and its terminal-red run
 `46233606093` as immutable evidence, and does not rewrite either predecessor.
-This correction is in progress; its admission and mapped CI remain pending.
+C3-C1-C2 subsequently published as
+`45188bfdca123dfff720baf43df8d3cb24748f03`. Its mapped outcome is recorded
+with the C3-C1-C3 correction below.
 
 The remaining source-selection race was that `_prepublication_source` captured
 the verified live FEATURE range, but the R3N authority callback independently
@@ -541,3 +543,52 @@ checks, leaving 4.170 seconds of the unchanged 30-second budget before remote
 reference checks, SEC transport, parsing, and custody. Real acquisition remains
 NO-GO. No provider request, attempt reservation, account access, AI call,
 brokerage effect, scheduler mutation, or sealed Arch149 action occurred.
+
+### C3-C1-C3 — classify body-read timeouts by the selected limit
+
+The actual publication sequence after the C2 docs-only tip
+`6f07d64c8d3e734e6be868c71d93af01e2b212e0` contains four preserved commits.
+This deviated from the previously authorized two-commit publication shape.
+
+| Preserved commit | Mapped run | Terminal result |
+|---|---|---|
+| `b4d5b6bb73f5cb369d99b535d16eabc1d57a8a97` | Included in the first publication range | Authority performance checkpoint. |
+| `009ff65e22f23e2d74c96bf1c068a6a54a2bb89c` | `46233606093` | FAILURE. B1/FULL selected. Active tests, broad-6, and source-gates failed. |
+| `3ccc2a5b973db9afc374f1acb72d09d01b8ff30b` | `46235538650` | SUCCESS. PM1/FULL selected with zero B1-specific active modules. |
+| `45188bfdca123dfff720baf43df8d3cb24748f03` | `46240417707`, attempt 1 | FAILURE. B1/FULL selected. Source-static and all seven broad lanes passed. Active tests had 1 failed and 1,442 passed. Source-gates failed. |
+
+The failed hosted assertion in
+`test_bounded_http_response_reader_fails_when_deadline_expires_during_read`
+observed `SOCKET_READ_TIMEOUT` when the remaining shared budget had selected the
+socket timeout. The parent sampled only the clock during exception handling
+and could see time remaining. This is a `PREPUBLICATION_COVERAGE_DEFECT`.
+The immutable failed run preserves the original assertion and outcome.
+
+The original socket-pair test passed locally before edits. Against unchanged
+parent production, the controlled-clock regression reproduced the incorrect
+`SOCKET_READ_TIMEOUT` both just before the deadline with the remaining budget
+limiting the read and before expiry with equal configured limits.
+
+The reader now retains which constraint set the blocking read's timeout.
+The remaining budget wins ties. A typed timeout is
+`TOTAL_TIME_LIMIT_REACHED_DURING_BODY_READ` if the shared deadline selected
+the timeout or the clock has reached the deadline at handling. Actual
+deadline exhaustion before or after a read also uses that reason.
+`SOCKET_READ_TIMEOUT` requires an operation-limited timeout with shared budget
+still available when handled. Existing non-timeout and framing reasons remain.
+
+| Affected surface | Audit result |
+|---|---|
+| SEC body-reader timeout tests | Replaced socket scheduling assertions with a controlled monotonic clock and inert socket/response. Cases cover pre-read expiry, early and expired deadline-limited timeouts, operation-limited timeouts before and at expiry, equal limits, non-timeout failure, successful reads crossing the deadline, partial byte accounting, and terminal read counts. |
+| Standard-library HTTP lifecycle tests | Retained socket-pair coverage of exact completed bodies, truncation, chunk framing, and partial bytes. |
+| SEC real transport and evidence consumers | The real wrapper propagates the typed transport failure. Acquisition and evidence store the reason as data with byte and metadata accounting. No consumer branches on either body-timeout reason. |
+| B1-A architecture and current coordination docs | Documented the timeout precedence and replaced the superseded pending C3-C1-C2 descriptions. Historical test records and source pins remain intact. |
+
+
+The corrected reader passed all 20 HTTP reader cases. All 10 controlled
+cases passed three consecutive runs. The SEC acquisition and document
+evidence modules passed 76 tests. Focused Ruff lint and format checks and
+`git diff --check` passed.
+
+The 25.830-second post-intent measurement leaves 4.170 seconds of the shared
+30-second budget. Real acquisition remains NO-GO.

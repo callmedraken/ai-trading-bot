@@ -1,35 +1,20 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM2D-B1-A-C3-C1-C2 FEATURE range binding; acquisition remains held
+## Current milestone — PM2D-B1-A-C3-C1-C3 SEC response timeout classification
 
-C3-C1 `009ff65e22f23e2d74c96bf1c068a6a54a2bb89c` remains the immutable
-terminal-red publication-range checkpoint (`46233606093`, classified
-`PREPUBLICATION_COVERAGE_DEFECT`). Its direct child C3-C1-C1
-`3ccc2a5b973db9afc374f1acb72d09d01b8ff30b` is the separately published and
-terminal-green hosted-environment fixture correction (`46235538650`); its exact
-four-path event range resolved PM1/FULL and selected zero B1-specific active
-modules, so that green run did not establish B1 route acceptance. Neither
-commit or its evidence is rewritten. C3-C1-C2 is a new corrective child of
-`3ccc2a5`.
+C3-C1-C2 selected B1/FULL on the hosted publication range. Run
+`46240417707` failed active tests when Windows reported a deadline-limited
+body read as a socket-operation timeout. All seven FULL lanes passed.
+C3-C1-C3 retains the limit selected before each read and uses controlled
+tests for timeout classification. Real HTTP response lifecycle coverage
+continues to exercise completion, truncation, chunking, and partial bytes.
 
-The current correction carries the exact verified FEATURE publication range
-captured by admission into the FEATURE authority callback, checks the returned
-range against that same record, and leaves PROSPECTIVE_DEVELOP evaluation
-unchanged. Final live feature-range revalidation remains in place. SEC runtime
-revalidation continues to use the exact range bound by admission evidence.
-Coverage includes callback/range drift, the real local and hosted two-commit
-route parity, B1's FULL profile and seven owned test modules, and the SEC
-admission route mismatch. The candidate remains unpublished pending focused
-verification and the required exact-source admission. The range change includes
-a B1-owned SEC test so the existing B1/FULL route is selected. Missing, empty,
-or malformed paths on the shared B1/PM1 resolver now fail closed instead of
-defaulting to PM1; verified callers pass their exact route, while conservative
-batch fallback remains available.
-
-The C3 measured post-intent authority workload remains 25.830 seconds against
-the frozen 30-second budget, leaving only 4.170 seconds before other required
-work. Real SEC acquisition remains NO-GO. No provider, attempt, account, AI,
-broker, scheduler, or sealed Arch149 effect is authorized or performed.
+The C3 post-intent authority workload still takes 25.830 seconds, leaving
+4.170 seconds of the shared 30-second budget for the remaining work. Real SEC
+acquisition remains NO-GO. This checkpoint requires exact-source admission
+and mapped GitHub FULL before independent review. See the
+[B1-A validation record](validation/arch152-pm2d-b1-a-practical-operational-financial-acquisition.md)
+for the preserved publication history.
 
 ### Prior checkpoint — PM2D-B1-A-C3-C1-C1 hosted-environment fixture correction
 

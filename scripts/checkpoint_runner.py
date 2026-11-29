@@ -1317,6 +1317,7 @@ ARCH132_R3N_ADMISSION_RUFF_PATHS: Final = CANONICAL_RUFF_ROOTS
 # to the ordinary local admission bundle. Canonical FULL remains GitHub-owned.
 PREPUBLICATION_INFRASTRUCTURE_COHERENCE_TESTS: Final = (
     "tests/runtime/checkpoint_runner/test_core.py",
+    "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py",
     "tests/review_paper/test_arch134_readonly_deployment_admission_diagnostic.py",
     "tests/experiments/test_research_strategy_production_compatibility.py",
     "tests/scripts/certification_runner/test_results.py",
@@ -1377,9 +1378,12 @@ def _prepublication_admission_tests(changed_paths: Sequence[str]) -> tuple[str, 
     b1_paths = (*ARCH152_PM2D_B1_SOURCE_PATHS, *ARCH152_PM2D_B1_TEST_PATHS)
     if any(path in b1_paths for path in changed_paths):
         tests = (*tests, *ARCH152_PM2D_B1_TEST_PATHS)
-    par2_paths = (*ARCH152_PM_PAR2_SOURCE_PATHS, *ARCH152_PM_PAR2_TEST_PATHS)
-    if any(path in par2_paths for path in changed_paths):
-        tests = (*tests, *ARCH152_PM_PAR2_TEST_PATHS)
+    if any(path in ARCH152_PM_PAR2_UNIQUE_PATHS for path in changed_paths):
+        tests = (
+            *tests,
+            "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py",
+            *ARCH152_PM_PAR2_TEST_PATHS,
+        )
     if _prepublication_requires_arch147_prototype(changed_paths):
         tests = (*tests, *ARCH147_PROTOTYPE_TESTS)
     return tuple(dict.fromkeys(tests))
@@ -1506,11 +1510,7 @@ def resolve_ci_checkpoint(
                 return None
             changed.add(normalized)
         if set(ARCH152_PM_PAR2_UNIQUE_PATHS) & changed:
-            return (
-                ARCH152_PM_PAR2_NAME
-                if ARCH152_PM_PAR2_NAME in specs
-                else None
-            )
+            return ARCH152_PM_PAR2_NAME if ARCH152_PM_PAR2_NAME in specs else None
         pm2d_b1_changed = bool(
             changed
             & (set(ARCH152_PM2D_B1_SOURCE_PATHS) | set(ARCH152_PM2D_B1_TEST_PATHS))
@@ -30379,8 +30379,9 @@ def _arch152_pm_par2_graph_failures(
         matching = []
         for commit in merge_commits:
             parents = tuple(
-                _git_output(repo_root, "rev-list", "--parents", "-n", "1", commit)
-                .split()
+                _git_output(
+                    repo_root, "rev-list", "--parents", "-n", "1", commit
+                ).split()
             )
             if len(parents) > 1 and parents[1:] == expected_parents:
                 matching.append(commit)
@@ -30388,9 +30389,7 @@ def _arch152_pm_par2_graph_failures(
             failures.append("PAR2 requires one exact seven-parent campaign merge")
             return tuple(failures)
         campaign_merge = matching[0]
-        _git_output(
-            repo_root, "merge-base", "--is-ancestor", campaign_merge, "HEAD"
-        )
+        _git_output(repo_root, "merge-base", "--is-ancestor", campaign_merge, "HEAD")
         for tip in expected_tips:
             if _git_output(repo_root, "cat-file", "-t", tip) != "commit":
                 failures.append("PAR2 campaign parent is unavailable: " + tip)

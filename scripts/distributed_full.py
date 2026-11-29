@@ -334,6 +334,7 @@ def find_reusable(predecessor: Callable, specs: Any, **kwargs: Any) -> dict:
         ARCH152_PM1_NAME,
         ARCH152_PM2D_B1_BRANCH,
         ARCH152_PM2D_B1_NAME,
+        ARCH152_PM_PAR2_NAME,
         SOURCE_REPOSITORY,
         _github_ci_metadata,
         _github_ci_source_static_lookup,
@@ -343,6 +344,10 @@ def find_reusable(predecessor: Callable, specs: Any, **kwargs: Any) -> dict:
     )
 
     lookup = kwargs["lookup"]
+    repo_root = kwargs.get("repo_root", Path(__file__).resolve().parents[1])
+    predecessor_kwargs = {
+        key: value for key, value in kwargs.items() if key != "repo_root"
+    }
     runs = {}
     details = {}
     job_views = {}
@@ -354,18 +359,27 @@ def find_reusable(predecessor: Callable, specs: Any, **kwargs: Any) -> dict:
         nonlocal route_choice
         if route_choice is not None and route_choice != checkpoint:
             raise ValueError("Ambiguous B1 source-static route checkpoints")
-        if checkpoint not in {ARCH152_PM1_NAME, ARCH152_PM2D_B1_NAME}:
+        if checkpoint not in {
+            ARCH152_PM1_NAME,
+            ARCH152_PM2D_B1_NAME,
+            ARCH152_PM_PAR2_NAME,
+        }:
             raise ValueError("Unsupported B1 source-static checkpoint")
         route_choice = checkpoint
-        other = (
-            ARCH152_PM1_NAME
-            if checkpoint == ARCH152_PM2D_B1_NAME
-            else ARCH152_PM2D_B1_NAME
+        others = tuple(
+            name
+            for name in (
+                ARCH152_PM1_NAME,
+                ARCH152_PM2D_B1_NAME,
+                ARCH152_PM_PAR2_NAME,
+            )
+            if name != checkpoint
         )
-        route_aware_specs[other] = replace(
-            route_aware_specs[other],
-            remote_branch=f"route-proof-disabled/{other}",
-        )
+        for other in others:
+            route_aware_specs[other] = replace(
+                route_aware_specs[other],
+                remote_branch=f"route-proof-disabled/{other}",
+            )
 
     def project_run(run):
         branch = run.get("head_branch")
@@ -411,7 +425,7 @@ def find_reusable(predecessor: Callable, specs: Any, **kwargs: Any) -> dict:
                     raise ValueError("B1 feature commit identity is unavailable")
                 route = verify_source_static_publication_route(
                     route_lookup,
-                    repo_root=Path(__file__).resolve().parents[1],
+                    repo_root=repo_root,
                     repository=SOURCE_REPOSITORY,
                     repository_id=repository_id,
                     run=run,
@@ -477,7 +491,9 @@ def find_reusable(predecessor: Callable, specs: Any, **kwargs: Any) -> dict:
 
     try:
         result = _find_reusable_topology(
-            predecessor, route_aware_specs, **{**kwargs, "lookup": current_attempt_view}
+            predecessor,
+            route_aware_specs,
+            **{**predecessor_kwargs, "lookup": current_attempt_view},
         )
     except (KeyError, ValueError, TypeError, IndexError):
         return {"reuse": False, "reason": "provenance_not_proven"}

@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
+import zipfile
 from dataclasses import replace
 from pathlib import Path
 
@@ -218,6 +220,461 @@ def test_hosted_b1_route_uses_reported_full_push_range_and_fails_closed(
         "checkpoint": None,
         "profile": None,
     }
+
+
+def _par2_octopus_repo(tmp_path):
+    repo = tmp_path / "par2-octopus"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.run(
+            ("git", *args),
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    git("init", "--quiet")
+    git("config", "user.name", "PAR2 routing test")
+    git("config", "user.email", "par2-routing@example.invalid")
+    git("remote", "add", "origin", "https://github.com/callmedraken/ai-trading-bot.git")
+    git("checkout", "-b", runner.ARCH152_PM_PAR2_BRANCH)
+    (repo / "README.md").write_text("accepted base\n", encoding="utf-8")
+    git("add", "README.md")
+    git("commit", "--quiet", "-m", "accepted PM base")
+    base = git("rev-parse", "HEAD")
+
+    stream_paths = (
+        (
+            runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[0],
+            runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[0],
+        ),
+        (
+            runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[1],
+            runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[1],
+        ),
+        (
+            runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[2],
+            runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[2],
+        ),
+        (
+            runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[3],
+            runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[3],
+        ),
+        (
+            runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[4],
+            runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[4],
+        ),
+        (
+            *runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[5:],
+            *runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[5:],
+        ),
+    )
+    tips = []
+    for index, paths in enumerate(stream_paths):
+        branch = f"par2-workstream-{index}"
+        git("checkout", "-b", branch, base)
+        for relative in paths:
+            target = repo / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(f"workstream {index}\n", encoding="utf-8")
+        git("add", "--", *paths)
+        git("commit", "--quiet", "-m", branch)
+        tips.append(git("rev-parse", "HEAD"))
+        git("checkout", runner.ARCH152_PM_PAR2_BRANCH)
+
+    git("merge", "--no-ff", "--no-edit", *tips)
+    octopus = git("rev-parse", "HEAD")
+    assert len(git("rev-list", "--parents", "-n", "1", octopus).split()) == 8
+
+    application = repo / "src/trading_bot/portfolio_manager/application.py"
+    application.write_text(
+        application.read_text(encoding="utf-8") + "completion wiring\n",
+        encoding="utf-8",
+    )
+    campaign = repo / "src/trading_bot/portfolio_manager/campaign_simulation.py"
+    campaign.write_text("campaign wiring\n", encoding="utf-8")
+    campaign_test = repo / "tests/portfolio_manager/test_campaign_simulation.py"
+    campaign_test.parent.mkdir(parents=True, exist_ok=True)
+    campaign_test.write_text("def test_campaign_wiring(): pass\n", encoding="utf-8")
+    git("add", "--", *runner.ARCH152_PM_PAR2_CAMPAIGN_PATHS)
+    git("commit", "--quiet", "-m", "descendant completion wiring")
+    head = git("rev-parse", "HEAD")
+    tree = git("rev-parse", "HEAD^{tree}")
+    ref = f"refs/heads/{runner.ARCH152_PM_PAR2_BRANCH}"
+    event = {
+        "before": base,
+        "after": head,
+        "ref": ref,
+        "created": False,
+        "deleted": False,
+        "forced": False,
+        "head_commit": {"id": head, "tree_id": tree},
+    }
+    route_range = current_source_authority.hosted_push_range(
+        repo,
+        event=event,
+        event_name="push",
+        github_ref=ref,
+        github_ref_name=runner.ARCH152_PM_PAR2_BRANCH,
+        github_sha=head,
+        allowed_origins={"https://github.com/callmedraken/ai-trading-bot.git"},
+    )
+    source_state = runner._git_state(repo)
+    git("checkout", "-b", "develop", head)
+    return repo, base, head, route_range, source_state
+
+
+def _par2_source_static_archive(
+    route_range, source_state, run_id, run_attempt, repository_id
+):
+    report = {
+        "schema": runner.SCHEMA,
+        "kind": "ci_change_classification",
+        "status": "PASS",
+        "identity_stable": True,
+        "base": route_range.base,
+        "changed_paths": list(route_range.changed_paths),
+        "mode": runner.classify_changed_paths(route_range.changed_paths),
+        "source_before": source_state,
+        "source_after": source_state,
+        "publication_route": {
+            "schema": runner._PUBLICATION_ROUTE_SCHEMA,
+            "checkpoint": runner.ARCH152_PM_PAR2_NAME,
+            "profile": "full",
+            "range": route_range.to_record(),
+            "hosted_run": {
+                "run_id": run_id,
+                "run_attempt": run_attempt,
+                "repository_id": repository_id,
+                "repository": runner.SOURCE_REPOSITORY,
+                "event": "push",
+                "head": route_range.head,
+                "tree": route_range.tree,
+                "branch": route_range.branch,
+            },
+        },
+    }
+    archive_bytes = io.BytesIO()
+    with zipfile.ZipFile(
+        archive_bytes, "w", compression=zipfile.ZIP_DEFLATED
+    ) as zipped:
+        zipped.writestr(
+            "ai-trading-bot-checkpoints/ci-changes/report.json",
+            json.dumps(report),
+        )
+    return archive_bytes.getvalue()
+
+
+def test_hosted_par2_route_reproduces_octopus_range_and_descendant_wiring(
+    tmp_path, monkeypatch
+):
+    repo, base, head, route_range, source_state = _par2_octopus_repo(tmp_path)
+    event_path = tmp_path / "par2-event.json"
+    event_path.write_text(
+        json.dumps(
+            {
+                "before": base,
+                "after": head,
+                "ref": f"refs/heads/{runner.ARCH152_PM_PAR2_BRANCH}",
+                "created": False,
+                "deleted": False,
+                "forced": False,
+                "head_commit": {"id": head, "tree_id": route_range.tree},
+            }
+        ),
+        encoding="utf-8",
+    )
+    output_path = tmp_path / "par2-github-output.txt"
+    for key, value in {
+        "GITHUB_EVENT_PATH": str(event_path),
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": f"refs/heads/{runner.ARCH152_PM_PAR2_BRANCH}",
+        "GITHUB_REF_NAME": runner.ARCH152_PM_PAR2_BRANCH,
+        "GITHUB_SHA": head,
+        "GITHUB_REPOSITORY": runner.SOURCE_REPOSITORY,
+        "GITHUB_REPOSITORY_ID": "123",
+        "GITHUB_SERVER_URL": "https://github.com",
+        "GITHUB_RUN_ID": "42360000003",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_OUTPUT": str(output_path),
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    passed, report_path = runner.verify_ci_changes(
+        repo_root=repo, evidence_root=tmp_path / "evidence"
+    )
+    assert passed
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["publication_route"]["checkpoint"] == runner.ARCH152_PM_PAR2_NAME
+    assert report["publication_route"]["range"] == route_range.to_record()
+    assert report["changed_paths"] == list(route_range.changed_paths)
+    assert runner.resolve_hosted_source_gate_route(repo, report_path) == {
+        "route": "ACTIVE",
+        "checkpoint": runner.ARCH152_PM_PAR2_NAME,
+        "profile": "full",
+    }
+
+    archive = _par2_source_static_archive(
+        route_range, source_state, run_id=100, run_attempt=1, repository_id=123
+    )
+    artifact = {
+        "id": 7003,
+        "name": "checkpoint-source-gate-static",
+        "expired": False,
+        "workflow_run": {
+            "id": 100,
+            "repository_id": 123,
+            "head_repository_id": 123,
+            "head_sha": head,
+            "head_branch": runner.ARCH152_PM_PAR2_BRANCH,
+        },
+    }
+    run = {
+        "id": 100,
+        "run_attempt": 1,
+        "head_sha": head,
+        "head_branch": runner.ARCH152_PM_PAR2_BRANCH,
+        "event": "push",
+    }
+
+    def lookup(endpoint):
+        if endpoint == (
+            f"repos/{runner.SOURCE_REPOSITORY}/actions/runs/100/artifacts?per_page=100"
+        ):
+            return {"total_count": 1, "artifacts": [artifact]}
+        if endpoint == (f"repos/{runner.SOURCE_REPOSITORY}/actions/artifacts/7003/zip"):
+            return archive
+        raise AssertionError(f"unexpected artifact lookup: {endpoint}")
+
+    proof = runner.verify_source_static_publication_route(
+        lookup,
+        repo_root=repo,
+        repository=runner.SOURCE_REPOSITORY,
+        repository_id=123,
+        run=run,
+    )
+    assert proof["checkpoint"] == runner.ARCH152_PM_PAR2_NAME
+    assert proof["range"] == route_range.to_record()
+    assert runner.range_from_git_objects(repo, route_range.to_record()).to_record() == (
+        route_range.to_record()
+    )
+
+    stale = route_range.to_record()
+    stale["base"] = "f" * 40
+    with pytest.raises(ValueError):
+        runner.range_from_git_objects(repo, stale)
+
+
+def test_par2_local_and_hosted_routes_agree_on_octopus_range(tmp_path, monkeypatch):
+    repo, base, head, hosted_range, _source_state = _par2_octopus_repo(tmp_path)
+    subprocess.run(
+        ("git", "checkout", runner.ARCH152_PM_PAR2_BRANCH),
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    original_run = current_source_authority._run
+    ref = f"refs/heads/{runner.ARCH152_PM_PAR2_BRANCH}"
+
+    def fake_run(repo_root, *args, check=True):
+        if args == ("remote", "get-url", "origin"):
+            return "https://github.com/callmedraken/ai-trading-bot.git"
+        if args == ("ls-remote", "--refs", "origin", ref):
+            return f"{base}\t{ref}"
+        return original_run(repo_root, *args, check=check)
+
+    monkeypatch.setattr(current_source_authority, "_run", fake_run)
+    local_range = current_source_authority.local_feature_range(
+        repo,
+        expected_branch=runner.ARCH152_PM_PAR2_BRANCH,
+        allowed_origins=runner.SOURCE_ORIGIN_URLS,
+    )
+    event = {
+        "before": base,
+        "after": head,
+        "ref": ref,
+        "created": False,
+        "deleted": False,
+        "forced": False,
+        "head_commit": {"id": head, "tree_id": hosted_range.tree},
+    }
+    hosted = current_source_authority.hosted_push_range(
+        repo,
+        event=event,
+        event_name="push",
+        github_ref=ref,
+        github_ref_name=runner.ARCH152_PM_PAR2_BRANCH,
+        github_sha=head,
+        allowed_origins=runner.SOURCE_ORIGIN_URLS,
+    )
+    assert local_range.base == hosted.base == hosted_range.base
+    assert local_range.head == hosted.head == hosted_range.head
+    assert local_range.tree == hosted.tree == hosted_range.tree
+    assert local_range.branch == hosted.branch == hosted_range.branch
+    assert (
+        local_range.changed_paths == hosted.changed_paths == hosted_range.changed_paths
+    )
+    assert (
+        runner.resolve_ci_checkpoint(
+            runner._checkpoint_specs(),
+            runner.ARCH152_PM_PAR2_BRANCH,
+            "push",
+            changed_paths=local_range.changed_paths,
+        )
+        == runner.ARCH152_PM_PAR2_NAME
+    )
+
+
+def test_develop_exact_reuse_selects_par2_from_verified_source_static_artifact(
+    tmp_path, monkeypatch
+):
+    repo, base, head, route_range, source_state = _par2_octopus_repo(tmp_path)
+    args, responses, run, jobs, runs_path, _jobs_path = _distributed_reuse_fixture()
+    prefix = f"repos/{runner.SOURCE_REPOSITORY}"
+    branch = runner.ARCH152_PM_PAR2_BRANCH
+    detail_path = f"{prefix}/actions/runs/100"
+    detail = responses[detail_path]
+    for value in (run, detail, responses[runs_path]["workflow_runs"][0]):
+        value["head_sha"] = head
+        value["head_branch"] = branch
+    for job in jobs:
+        job["head_sha"] = head
+        job["run_id"] = 100
+    certification = next(
+        job for job in jobs if job["name"].startswith("certification-tests")
+    )
+    certification["name"] = runner.REVIEWED_SKIPPED_CERTIFICATION_JOB
+    responses.pop(f"{prefix}/git/commits/{args['head']}")
+    responses[f"{prefix}/git/commits/{head}"] = {
+        "sha": head,
+        "tree": {"sha": route_range.tree},
+    }
+    responses[f"{prefix}/git/ref/heads/develop"]["object"]["sha"] = head
+    responses[
+        f"{prefix}/actions/workflows/456/runs?head_sha={head}&event=push&per_page=100"
+    ] = responses.pop(runs_path)
+    archive = _par2_source_static_archive(
+        route_range, source_state, run_id=100, run_attempt=1, repository_id=123
+    )
+    responses[f"{prefix}/actions/runs/100/artifacts?per_page=100"] = {
+        "total_count": 1,
+        "artifacts": [
+            {
+                "id": 7003,
+                "name": "checkpoint-source-gate-static",
+                "expired": False,
+                "workflow_run": {
+                    "id": 100,
+                    "repository_id": 123,
+                    "head_repository_id": 123,
+                    "head_sha": head,
+                    "head_branch": branch,
+                },
+            }
+        ],
+    }
+    responses[f"{prefix}/actions/artifacts/7003/zip"] = archive
+    event_path = tmp_path / "develop-event.json"
+    event_path.write_text(
+        json.dumps(
+            {
+                "before": base,
+                "after": head,
+                "ref": "refs/heads/develop",
+                "forced": False,
+                "deleted": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    env = {
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": "refs/heads/develop",
+        "GITHUB_REF_NAME": "develop",
+        "GITHUB_REPOSITORY": runner.SOURCE_REPOSITORY,
+        "GITHUB_SERVER_URL": "https://github.com",
+        "GITHUB_WORKFLOW": "Checkpoint Source Gates",
+        "GITHUB_WORKFLOW_REF": (
+            f"{runner.SOURCE_REPOSITORY}/.github/workflows/"
+            "checkpoint-source-gates.yml@refs/heads/develop"
+        ),
+        "GITHUB_SHA": head,
+        "GITHUB_RUN_ID": "200",
+        "GITHUB_REPOSITORY_ID": "123",
+        "GITHUB_EVENT_PATH": str(event_path),
+    }
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(runner, "_github_ci_metadata", responses.__getitem__)
+    monkeypatch.setattr(
+        runner, "_github_ci_source_static_lookup", responses.__getitem__
+    )
+    original_verify = runner.verify_source_static_publication_route
+
+    def verify_in_temp_repo(lookup, **kwargs):
+        kwargs["repo_root"] = repo
+        try:
+            return original_verify(lookup, **kwargs)
+        except Exception as exc:
+            pytest.fail(f"source-static route failed: {exc!r}")
+
+    monkeypatch.setattr(
+        runner, "verify_source_static_publication_route", verify_in_temp_repo
+    )
+    result = runner.resolve_develop_ci_reuse(repo, "FULL")
+    assert result["reuse"] is True, result
+    assert result["reason"] == "exact_feature_certification"
+    assert result["checkpoint"] == runner.ARCH152_PM_PAR2_NAME
+    assert result["profile"] == "full"
+    assert result["publication_route"]["range"] == route_range.to_record()
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "missing_base",
+        "malformed_head",
+        "wrong_tree",
+        "empty_paths",
+        "stale_paths",
+        "non_ancestor",
+    ],
+)
+def test_par2_git_object_range_rejects_malformed_stale_and_nonancestor_records(
+    tmp_path, mutation
+):
+    repo, base, _head, route_range, _source_state = _par2_octopus_repo(tmp_path)
+    record = route_range.to_record()
+    if mutation == "missing_base":
+        record.pop("base")
+    elif mutation == "malformed_head":
+        record["head"] = "not-a-commit"
+    elif mutation == "wrong_tree":
+        record["tree"] = "f" * 40
+    elif mutation == "empty_paths":
+        record["changed_paths"] = []
+    elif mutation == "stale_paths":
+        record["changed_paths"] = ["docs/stale-range.md"]
+    else:
+        tree = subprocess.run(
+            ("git", "rev-parse", "HEAD^{tree}"),
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        record["base"] = subprocess.run(
+            ("git", "commit-tree", tree, "-m", "non-ancestor"),
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        assert record["base"] != base
+    with pytest.raises(ValueError):
+        runner.range_from_git_objects(repo, record)
 
 
 @pytest.mark.parametrize(
@@ -1965,6 +2422,29 @@ def test_prepublication_admission_selects_infrastructure_coherence_tests(
         assert selected == expected_b1
         for b1_test in runner.ARCH152_PM2D_B1_TEST_PATHS:
             assert selected.count(b1_test) == 1
+
+    expected_par2 = tuple(
+        dict.fromkeys(
+            (
+                *runner.ARCH132_R3N_ADMISSION_TESTS,
+                "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py",
+                *runner.ARCH152_PM_PAR2_TEST_PATHS,
+            )
+        )
+    )
+    assert set(runner.ARCH152_PM1_TESTS) <= set(runner.ARCH152_PM_PAR2_TESTS)
+    assert set(runner.ARCH152_PM2D_B1_TESTS) <= set(runner.ARCH152_PM_PAR2_TESTS)
+    assert set(runner.ARCH152_PM_PAR2_TEST_PATHS) <= set(runner.ARCH152_PM_PAR2_TESTS)
+    assert len(runner.ARCH152_PM_PAR2_TESTS) == len(set(runner.ARCH152_PM_PAR2_TESTS))
+    for path in runner.ARCH152_PM_PAR2_UNIQUE_PATHS:
+        selected = runner._prepublication_admission_tests((path,))
+        assert selected == expected_par2
+        assert (
+            selected.count("tests/runtime/checkpoint_runner/test_arch152_pm_par2.py")
+            == 1
+        )
+        for par2_test in runner.ARCH152_PM_PAR2_TEST_PATHS:
+            assert selected.count(par2_test) == 1
 
     combined = runner._prepublication_admission_tests(
         (

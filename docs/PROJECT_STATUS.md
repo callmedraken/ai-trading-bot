@@ -1,6 +1,6 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM2D-B1-A-C3-C1 route correction; acquisition remains held
+## Current milestone — PM2D-B1-A-C3-C1-C1 CI fixture correction; acquisition remains held
 
 C3 starts from the accepted C2 feature source HEAD
 82a6bb64973c2b48475365eabbf069bad3bed98c / tree
@@ -41,7 +41,7 @@ recompute the range from immutable Git objects. This changes current authority
 and workflow routing. It does not change SEC authorization, attempt/intent
 boundaries, effect grants, transport, or timer placement.
 
-### C3-C1 — admission compatibility correction (unpublished)
+### C3-C1 — admission compatibility and publication-route correction
 
 C3-C1 updates admission-test fixtures to match the invocation-scoped
 `SourceAuthorityEvaluationSession` contract and the evaluator's pre/post
@@ -59,11 +59,26 @@ The additional source-authority, develop-reuse and SEC run passed 214 tests;
 post-lazy-import route/pin confirmation passed 107, and SEC document
 acquisition passed 52. These test counts overlap. Ruff check, Ruff format check,
 and diff check pass. The C3 optimization miss remains 25.830s post-intent, so
-real acquisition is NO-GO. The C3-C1 candidate must use direct parent C3
-HEAD `b4d5b6bb73f5cb369d99b535d16eabc1d57a8a97` / tree
-`3e8591ca85f31cd8a0628a1360397c5e3a7e9411`. Fresh canonical admission and the
-existing mapped B1 FULL remain pending independent diff review and subsequent
-admission; no develop integration or provider request is authorized.
+real acquisition is NO-GO. Published C3-C1 is HEAD
+`009ff65e22f23e2d74c96bf1c068a6a54a2bb89c` / tree
+`5cfc58c1d626bdc43cb56042dd1345d351e77b7c`. Its prepublication FEATURE and
+PROSPECTIVE_DEVELOP admission passed 3,106 tests with one skipped. Mapped FULL
+run `46233606093`, attempt 1, is preserved as terminal FAILURE: source-static
+passed and selected the existing B1 FULL route, while active-tests failed 11
+of 1,429 tests, all in `tests/runtime/checkpoint_runner/test_ci.py`. Broad-6
+recorded the same 11 failures (1,817 passed, one skipped, 258.832s); the other
+six FULL lanes succeeded. Generic temporary-repository tests inherited
+GitHub Actions' `GITHUB_REF_NAME` for the shared B1 feature branch, entered
+the hosted B1 path, and attempted remote identity checks. The local admission
+environment did not expose this branch variable, so ChatGPT classified the
+gap as `PREPUBLICATION_COVERAGE_DEFECT`.
+
+C3-C1-C1 is the bounded fixture correction: clear inherited
+`GITHUB_REF_NAME` for every `test_ci.py` case, retain explicit exact-branch
+setup in hosted route tests, and prove isolation under simulated hosted
+environment. It changes no production route or SEC/effect behavior. The
+candidate remains unaccepted pending replacement admission and mapped CI; the
+terminal red run is immutable and will not be retried unchanged.
 
 No SEC, Apple index/XML, Sharadar, account, broker, scheduler, AI, attempt-
 reservation, or sealed Arch149 access occurred. PM1 remains disarmed and PM2A

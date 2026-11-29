@@ -425,6 +425,7 @@ sealed Arch149 access.
 | Previous B1 hosted selector based on `HEAD^..HEAD` and branch-only PM1 selection | UPDATE | Current route uses the verified full push `before..after` range; local FEATURE uses live origin-feature base..candidate. A real temporary Git repository regression proves a two-commit B1-plus-later-fixture range selects B1 while the last commit alone selects PM1. |
 | `tests/runtime/checkpoint_runner/test_core.py` publication-range/artifact cases | UPDATE | Covers actual temporary Git ranges for one-commit B1, one-commit PM1, and multi-commit B1; NUL-safe no-renames paths, source drift, immutable object reconstruction after checkout advances, report/artifact provenance, run-attempt binding, tampering, corrupt archives, and fail-closed mismatch. |
 | `tests/runtime/checkpoint_runner/test_ci.py` hosted route and workflow cases | UPDATE | Covers local/hosted parity, classifier/report agreement, full-route fallback on missing or altered evidence, current workflow projection, and public distributed reuse for B1/PM1. |
+| `tests/runtime/checkpoint_runner/test_ci.py` generic temporary-repository cases under GitHub Actions | UPDATE | Mapped run `46233606093` exposed inherited `GITHUB_REF_NAME` causing 11 generic tests to take the hosted B1 path; C3-C1-C1 clears it per test and adds a simulated-hosted-environment regression while the hosted B1 case sets its exact branch explicitly. Classified `PREPUBLICATION_COVERAGE_DEFECT`; terminal red evidence remains immutable. |
 | `tests/runtime/checkpoint_runner/test_source_authority.py` | UPDATE | Covers FEATURE range derivation, identical supplied-path versus verified-record requirements, context-preserving PROSPECTIVE_DEVELOP behavior, and fail-closed source/range drift without changing required authority sets. |
 | `tests/runtime/checkpoint_runner/helpers.py` predecessor workflow projection | UPDATE | Removes only the exact current range-backed selector before testing unchanged historical workflow topology. The frozen predecessor predicate and its source pins remain intact. |
 | `tests/runtime/checkpoint_runner/test_develop_reuse_successor.py` | UPDATE | Verifies post-publication B1 route reconstruction from the exact source-static artifact and rejects missing proof. |
@@ -466,8 +467,27 @@ tests. These counts overlap. Ruff check, Ruff format check and diff check pass.
 The original 14 admission failures are included in the passing three-module
 run. No existing regression test or historical document was removed. The C3
 performance measurement remains 25.830s after intent and real acquisition
-remains NO-GO. Fresh C3-C1 FEATURE/PROSPECTIVE_DEVELOP admission and mapped FULL
-remain pending; do not claim real acquisition readiness.
+remains NO-GO. Published C3-C1 HEAD `009ff65e22f23e2d74c96bf1c068a6a54a2bb89c`
+/ tree `5cfc58c1d626bdc43cb56042dd1345d351e77b7c` passed prepublication
+FEATURE/PROSPECTIVE_DEVELOP admission with 3,106 passed and one skipped. Its
+mapped FULL run `46233606093`, attempt 1, is preserved as terminal FAILURE:
+source-static passed and selected B1; active-tests failed 11 of 1,429 tests,
+all in `test_ci.py`. Broad-6 reported the same 11 failures (1,817 passed, one
+skipped, 258.832s); the other six lanes succeeded. Generic temporary-repository
+tests inherited hosted B1 `GITHUB_REF_NAME`, entered the hosted route, and
+attempted remote identity checks. This is classified
+`PREPUBLICATION_COVERAGE_DEFECT`; C3-C1-C1 isolates the variable in fixtures
+and is pending replacement admission and mapped CI. Keep real acquisition
+NO-GO.
+
+### C3-C1-C1 — hosted branch environment fixture correction
+
+The correction clears inherited `GITHUB_REF_NAME` for every `test_ci.py` case,
+adds a regression proving the clear under simulated GitHub Actions environment,
+and retains explicit exact-branch setup in the hosted B1 route regression. No
+production source, route behavior, SEC authorization, effect contract, or
+performance code changes. Run `46233606093` remains immutable and is not
+retried unchanged; the candidate is unaccepted pending replacement gates.
 
 No test or document was removed. The old C2 timing values are retained only as
 the measured historical baseline; their former instruction to begin another

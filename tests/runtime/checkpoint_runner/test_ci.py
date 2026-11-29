@@ -27,6 +27,18 @@ from .helpers import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_inherited_github_branch(monkeypatch):
+    """Keep generic route tests independent of the runner's branch env."""
+    monkeypatch.delenv("GITHUB_REF_NAME", raising=False)
+
+
+def test_ci_test_module_clears_inherited_hosted_branch():
+    # GitHub Actions normally supplies the feature branch here. Route-specific
+    # tests set their own exact branch explicitly.
+    assert os.environ.get("GITHUB_REF_NAME") is None
+
+
 @pytest.mark.parametrize(
     "paths,expected",
     [

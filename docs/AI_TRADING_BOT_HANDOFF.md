@@ -1,14 +1,15 @@
 # AI Trading Bot - Current Handoff
 
-## Current milestone — PM2D-B1-A-C3-C1 route correction; acquisition remains held
+## Current milestone — PM2D-B1-A-C3-C1-C1 CI fixture correction; acquisition remains held
 
-The candidate parent is accepted C2 HEAD
-82a6bb64973c2b48475365eabbf069bad3bed98c / tree
-2b1cffc7fc2c225354229943b4a8ac586cdbae60. C3 reuses exact-source authority
+Published C3-C1 is HEAD `009ff65e22f23e2d74c96bf1c068a6a54a2bb89c` / tree
+`5cfc58c1d626bdc43cb56042dd1345d351e77b7c`, a direct child of C3 HEAD
+`b4d5b6bb73f5cb369d99b535d16eabc1d57a8a97` / tree
+`3e8591ca85f31cd8a0628a1360397c5e3a7e9411`. C3 reuses exact-source authority
 work across one FEATURE/PROSPECTIVE_DEVELOP session and bounded AST/Git-object
-data. It leaves the production integrated-develop guard, authority sets,
-mapped FULL ownership, and acquisition limits unchanged. Expanded C3-C1 adds
-current-source publication-range routing for the existing shared B1 branch.
+data. C3-C1 adds current-source publication-range routing for the existing
+shared B1 branch while retaining the integrated-develop guard, authority sets,
+mapped FULL ownership, and acquisition limits.
 
 Direct no-effect local timings on the C2 Git identity with C3 working-tree
 changes were 21.946s cold and 12.957s warm, with zero authority failures and
@@ -50,13 +51,25 @@ source-authority, develop-reuse and SEC module run passed 214 tests; after the
 final lazy-import adjustment, SEC/native route and pin confirmations passed
 107 tests and SEC document acquisition passed 52 tests. These counts overlap.
 Ruff check, Ruff format check and diff check pass. The C3 performance
-implementation and its 25.830-second
-post-intent result are unchanged, so real acquisition remains NO-GO. C3-C1
-must descend directly from C3 HEAD
-`b4d5b6bb73f5cb369d99b535d16eabc1d57a8a97`; the corrective tip remains
-unpublished and unadmitted pending independent diff review. The existing B1 mapped FULL is
-GitHub-owned after publication. No develop integration or real SEC acquisition
-is authorized.
+implementation and its 25.830-second post-intent result are unchanged, so real
+acquisition remains NO-GO. Published C3-C1 is HEAD
+`009ff65e22f23e2d74c96bf1c068a6a54a2bb89c` / tree
+`5cfc58c1d626bdc43cb56042dd1345d351e77b7c`; its prepublication
+FEATURE/PROSPECTIVE_DEVELOP admission passed 3,106 tests with one skipped.
+Mapped FULL run `46233606093`, attempt 1, is terminal FAILURE and preserved:
+source-static passed and selected B1; active-tests failed 11/1,429, all in
+`test_ci.py`; broad-6 recorded the same 11 failures (1,817 passed, one skipped,
+258.832s), while the other six lanes succeeded. Generic fake-push and
+classification tests inherited GitHub Actions' B1 `GITHUB_REF_NAME` and took
+the hosted route against temporary repositories. Local admission omitted that
+environment, so ChatGPT classified the gap as `PREPUBLICATION_COVERAGE_DEFECT`.
+
+C3-C1-C1 clears inherited `GITHUB_REF_NAME` in each `test_ci.py` case and
+retains explicit branch setup in the hosted B1 route regression. It is a
+test-fixture correction only; no production route or SEC/effect contract
+changes. The candidate remains unaccepted pending replacement admission and
+mapped CI. The red run remains immutable. No develop integration or real SEC
+acquisition is authorized.
 
 Publication requires clean-candidate FEATURE and PROSPECTIVE_DEVELOP admission
 and the existing mapped B1 FULL gate; their exact identities are reported in

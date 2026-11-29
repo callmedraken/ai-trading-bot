@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
+
+import pytest
 
 from scripts import checkpoint_runner as runner
 from scripts import current_source_authority as current
@@ -146,6 +149,81 @@ def test_feature_par2_authority_expands_to_the_accepted_predecessor_union(monkey
         runner.ARCH152_PM2D_B1_NAME,
         runner.ARCH152_PM_PAR2_NAME,
     )
+
+
+@pytest.mark.parametrize(
+    "failing_name",
+    (None, runner.ARCH152_PM1_NAME),
+    ids=("all-authorities-pass", "predecessor-authority-fails"),
+)
+def test_hosted_source_static_par2_verification_checks_predecessor_union(
+    monkeypatch, tmp_path: Path, failing_name: str | None
+):
+    state = {
+        "head": "a" * 40,
+        "tree": "b" * 40,
+        "branch": runner.ARCH152_PM_PAR2_BRANCH,
+        "porcelain": "",
+    }
+    callbacks = []
+    registered = runner._checkpoint_specs()
+
+    def inert(name):
+        def check(_repo):
+            callbacks.append(name)
+            return ("inert predecessor failure",) if name == failing_name else ()
+
+        return check
+
+    selected = {
+        name: replace(registered[name], authority_check=inert(name))
+        for name in (
+            runner.ARCH152_PM1_NAME,
+            runner.ARCH152_PM2D_B1_NAME,
+            runner.ARCH152_PM_PAR2_NAME,
+        )
+    }
+    route = current.PublicationRange(
+        base="c" * 40,
+        head=state["head"],
+        tree=state["tree"],
+        branch=state["branch"],
+        source="LOCAL_LIVE_FEATURE",
+        changed_paths=runner.ARCH152_PM_PAR2_UNIQUE_PATHS,
+    )
+    monkeypatch.setattr(runner, "_git_state", lambda _repo: state.copy())
+    monkeypatch.setattr(runner, "_checkpoint_specs", lambda: selected)
+    monkeypatch.setattr(runner, "_source_gate_phase", lambda: "static")
+    monkeypatch.setattr(runner, "_source_gate_shard", lambda: None)
+    monkeypatch.setattr(current, "current_authority_check", lambda _repo: ())
+    monkeypatch.setattr(current, "local_feature_range", lambda *_a, **_k: route)
+    monkeypatch.setattr(
+        runner,
+        "resolve_ci_checkpoint",
+        lambda *_a, **_k: runner.ARCH152_PM_PAR2_NAME,
+    )
+    monkeypatch.setattr(
+        runner,
+        "build_verification_steps",
+        lambda *_a, **_k: tuple(
+            runner.Step(name, (sys.executable, "-c", "pass"))
+            for name in ("git_diff_check", "ruff_check", "ruff_format")
+        ),
+    )
+
+    passed, report = runner.verify_checkpoint(
+        selected[runner.ARCH152_PM_PAR2_NAME],
+        repo_root=Path(__file__).resolve().parents[3],
+        evidence_root=tmp_path / "evidence",
+    )
+
+    assert passed is (failing_name is None)
+    assert report.is_file()
+    assert callbacks == [
+        runner.ARCH152_PM1_NAME,
+        runner.ARCH152_PM2D_B1_NAME,
+        runner.ARCH152_PM_PAR2_NAME,
+    ]
 
 
 def test_par2_graph_requires_the_true_multi_parent_campaign_topology(tmp_path: Path):

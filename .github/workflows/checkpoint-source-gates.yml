@@ -41,6 +41,7 @@ env:
               arch151-intraday-walkforward-evaluator `
               arch152-portfolio-manager-foundation `
               arch152-pm2d-b1-sec-sharadar-bounded-qualification-source `
+              arch152-pm-parallel-portfolio-manager-completion `
               arch-ai-strategy-discovery-foundation `
               arch-ai-strategy-discovery-g1-engine `
               arch146-a-historical-research-dataset-enforcement `

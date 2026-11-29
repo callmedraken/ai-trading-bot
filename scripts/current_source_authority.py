@@ -886,17 +886,38 @@ def _evaluate_source_authority(
                     "push",
                     changed_paths=route_paths,
                 )
-                names = (
-                    (checkpoint,)
-                    if checkpoint is not None
-                    else develop_static_checkpoints(candidate_source)
-                )
+                if checkpoint == runner.ARCH152_PM_PAR2_NAME:
+                    # PAR2 is a completion boundary over the two accepted
+                    # predecessor authorities plus its six-workstream source.
+                    # FEATURE must certify the full union, never only the
+                    # latest composite callback.
+                    names = (
+                        runner.ARCH152_PM1_NAME,
+                        runner.ARCH152_PM2D_B1_NAME,
+                        runner.ARCH152_PM_PAR2_NAME,
+                    )
+                else:
+                    names = (
+                        (checkpoint,)
+                        if checkpoint is not None
+                        else develop_static_checkpoints(candidate_source)
+                    )
         else:
             names = develop_static_checkpoints(candidate_source)
         checks = tuple(specs[name] for name in names)
     else:
         checks = tuple(checkpoints)
         names = tuple(spec.name for spec in checks)
+    if (
+        context is PublicationContext.FEATURE
+        and names == (runner.ARCH152_PM_PAR2_NAME,)
+    ):
+        names = (
+            runner.ARCH152_PM1_NAME,
+            runner.ARCH152_PM2D_B1_NAME,
+            runner.ARCH152_PM_PAR2_NAME,
+        )
+        checks = tuple(specs[name] for name in names)
     if (
         context is PublicationContext.PROSPECTIVE_DEVELOP
         and before["branch"] == "develop"

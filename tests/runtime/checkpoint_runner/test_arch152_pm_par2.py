@@ -198,11 +198,14 @@ def test_par2_graph_requires_the_true_multi_parent_campaign_topology(tmp_path: P
         _git(tmp_path, "checkout", "--detach", base)
 
     _git(tmp_path, "merge", "--no-ff", "--no-edit", *tips)
-    assert runner._arch152_pm_par2_graph_failures(
-        tmp_path,
-        expected_base=base,
-        expected_tips=tuple(tips),
-    ) == ()
+    assert (
+        runner._arch152_pm_par2_graph_failures(
+            tmp_path,
+            expected_base=base,
+            expected_tips=tuple(tips),
+        )
+        == ()
+    )
     assert runner._arch152_pm_par2_graph_failures(
         tmp_path,
         expected_base=base,

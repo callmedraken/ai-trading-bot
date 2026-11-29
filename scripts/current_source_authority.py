@@ -908,9 +908,8 @@ def _evaluate_source_authority(
     else:
         checks = tuple(checkpoints)
         names = tuple(spec.name for spec in checks)
-    if (
-        context is PublicationContext.FEATURE
-        and names == (runner.ARCH152_PM_PAR2_NAME,)
+    if context is PublicationContext.FEATURE and names == (
+        runner.ARCH152_PM_PAR2_NAME,
     ):
         names = (
             runner.ARCH152_PM1_NAME,

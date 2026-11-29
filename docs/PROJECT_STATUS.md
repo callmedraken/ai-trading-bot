@@ -1,6 +1,37 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM2D-B1-A-C3-C1-C1 CI fixture correction; acquisition remains held
+## Current milestone — PM2D-B1-A-C3-C1-C2 FEATURE range binding; acquisition remains held
+
+C3-C1 `009ff65e22f23e2d74c96bf1c068a6a54a2bb89c` remains the immutable
+terminal-red publication-range checkpoint (`46233606093`, classified
+`PREPUBLICATION_COVERAGE_DEFECT`). Its direct child C3-C1-C1
+`3ccc2a5b973db9afc374f1acb72d09d01b8ff30b` is the separately published and
+terminal-green hosted-environment fixture correction (`46235538650`); its exact
+four-path event range resolved PM1/FULL and selected zero B1-specific active
+modules, so that green run did not establish B1 route acceptance. Neither
+commit or its evidence is rewritten. C3-C1-C2 is a new corrective child of
+`3ccc2a5`.
+
+The current correction carries the exact verified FEATURE publication range
+captured by admission into the FEATURE authority callback, checks the returned
+range against that same record, and leaves PROSPECTIVE_DEVELOP evaluation
+unchanged. Final live feature-range revalidation remains in place. SEC runtime
+revalidation continues to use the exact range bound by admission evidence.
+Coverage includes callback/range drift, the real local and hosted two-commit
+route parity, B1's FULL profile and seven owned test modules, and the SEC
+admission route mismatch. The candidate remains unpublished pending focused
+verification and the required exact-source admission. The range change includes
+a B1-owned SEC test so the existing B1/FULL route is selected. Missing, empty,
+or malformed paths on the shared B1/PM1 resolver now fail closed instead of
+defaulting to PM1; verified callers pass their exact route, while conservative
+batch fallback remains available.
+
+The C3 measured post-intent authority workload remains 25.830 seconds against
+the frozen 30-second budget, leaving only 4.170 seconds before other required
+work. Real SEC acquisition remains NO-GO. No provider, attempt, account, AI,
+broker, scheduler, or sealed Arch149 effect is authorized or performed.
+
+### Prior checkpoint — PM2D-B1-A-C3-C1-C1 hosted-environment fixture correction
 
 C3 starts from the accepted C2 feature source HEAD
 82a6bb64973c2b48475365eabbf069bad3bed98c / tree
@@ -76,9 +107,12 @@ gap as `PREPUBLICATION_COVERAGE_DEFECT`.
 C3-C1-C1 is the bounded fixture correction: clear inherited
 `GITHUB_REF_NAME` for every `test_ci.py` case, retain explicit exact-branch
 setup in hosted route tests, and prove isolation under simulated hosted
-environment. It changes no production route or SEC/effect behavior. The
-candidate remains unaccepted pending replacement admission and mapped CI; the
-terminal red run is immutable and will not be retried unchanged.
+environment. It changes no production route or SEC/effect behavior. Its
+published HEAD `3ccc2a5b973db9afc374f1acb72d09d01b8ff30b` passed mapped run
+`46235538650`, but the exact four-path event range resolved PM1/FULL and
+selected zero B1-specific active modules. That run verifies the fixture fix,
+not B1 route acceptance. The earlier C3-C1 red run remains immutable; C3-C1-C2
+now proves the captured range selects B1 with all seven modules.
 
 No SEC, Apple index/XML, Sharadar, account, broker, scheduler, AI, attempt-
 reservation, or sealed Arch149 access occurred. PM1 remains disarmed and PM2A

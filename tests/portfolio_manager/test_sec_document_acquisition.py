@@ -6,6 +6,7 @@ import json
 import socket
 import subprocess
 import time
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -977,8 +978,12 @@ def test_two_request_effect_authorization_bytes_are_exact_plan_bound() -> None:
 
 
 @pytest.mark.parametrize("develop_head_matches", [True, False])
+@pytest.mark.parametrize("feature_route_matches", [True, False])
 def test_real_source_gate_can_require_exact_integrated_develop(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, develop_head_matches: bool
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    develop_head_matches: bool,
+    feature_route_matches: bool,
 ) -> None:
     hosted_checkout = tmp_path / "independent-hosted-checkout"
     native_module_path = (
@@ -1060,10 +1065,12 @@ def test_real_source_gate_can_require_exact_integrated_develop(
             assert kwargs["changed_paths"] == route.changed_paths
             assert kwargs["publication_range_record"] == route.to_record()
             return SimpleNamespace(
-                passed=True,
+                passed=feature_route_matches,
                 head=HEAD,
                 tree=TREE,
-                publication_range=route,
+                publication_range=(
+                    route if feature_route_matches else replace(route, base="4" * 40)
+                ),
             )
         else:
             assert "changed_paths" not in kwargs
@@ -1076,12 +1083,9 @@ def test_real_source_gate_can_require_exact_integrated_develop(
         fake_evaluate,
     )
 
-    assert (
-        native_sec.sec_source_is_currently_admitted(
-            plan, require_integrated_develop=True, admission=admission
-        )
-        is develop_head_matches
-    )
+    assert native_sec.sec_source_is_currently_admitted(
+        plan, require_integrated_develop=True, admission=admission
+    ) is (develop_head_matches and feature_route_matches)
     expected_git_operations = [
         "rev-parse",
         "show",

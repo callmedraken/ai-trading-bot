@@ -532,7 +532,13 @@ def test_arch152_pm1_is_source_only_and_mapped_to_full():
     assert runner.CURRENT_ACTIVE_CI_CHECKPOINTS.count(name) == 1
     assert runner.CI_CERTIFICATION_PROFILES[name] == "full"
     assert (
-        runner.resolve_ci_checkpoint(specs, runner.ARCH152_PM1_BRANCH, "push") == name
+        runner.resolve_ci_checkpoint(
+            specs,
+            runner.ARCH152_PM1_BRANCH,
+            "push",
+            changed_paths=runner.ARCH152_PM1_SOURCE_PATHS,
+        )
+        == name
     )
     assert (
         runner.resolve_ci_checkpoint(specs, runner.ARCH152_PM1_BRANCH, "pull_request")
@@ -609,6 +615,15 @@ def test_arch152_pm2d_b1_is_source_only_and_diff_selected_on_pm_branch():
     assert runner.CI_CERTIFICATION_PROFILES[name] == "full"
     assert (
         runner.resolve_ci_checkpoint(specs, runner.ARCH152_PM2D_B1_BRANCH, "push")
+        is None
+    )
+    assert (
+        runner.resolve_ci_checkpoint(
+            specs,
+            runner.ARCH152_PM2D_B1_BRANCH,
+            "push",
+            changed_paths=runner.ARCH152_PM1_SOURCE_PATHS,
+        )
         == runner.ARCH152_PM1_NAME
     )
     assert (
@@ -675,6 +690,31 @@ def test_arch152_pm2d_b1_is_source_only_and_diff_selected_on_pm_branch():
         is None
     )
     assert runner._arch152_pm2d_b1_authority_check(repo) == ()
+
+
+@pytest.mark.parametrize(
+    "changed_paths",
+    [
+        (),
+        ("",),
+        ("src//invalid.py",),
+        ("../invalid.py",),
+        ("src/invalid\x00.py",),
+        ("src/example.py", "./src/example.py"),
+        ("src/example.py", None),
+        "src/example.py",
+    ],
+)
+def test_shared_pm_route_rejects_empty_or_malformed_path_sets(changed_paths):
+    assert (
+        runner.resolve_ci_checkpoint(
+            runner._checkpoint_specs(),
+            runner.ARCH152_PM2D_B1_BRANCH,
+            "push",
+            changed_paths=changed_paths,
+        )
+        is None
+    )
 
 
 def test_arch152_pm2d_b1_dispatcher_is_limited_to_manual_boundary(
@@ -2854,6 +2894,42 @@ def test_local_range_uses_live_feature_base_across_source_then_fixture_commits(
     )
     assert first != head
     specs = runner._checkpoint_specs()
+    hosted_result = hosted_push_range(
+        repo,
+        event={
+            "before": base,
+            "after": head,
+            "ref": f"refs/heads/{runner.ARCH152_PM2D_B1_BRANCH}",
+            "created": False,
+            "deleted": False,
+            "forced": False,
+            "head_commit": {"id": head, "tree_id": result.tree},
+        },
+        event_name="push",
+        github_ref=f"refs/heads/{runner.ARCH152_PM2D_B1_BRANCH}",
+        github_ref_name=runner.ARCH152_PM2D_B1_BRANCH,
+        github_sha=head,
+        allowed_origins={str(origin)},
+    )
+    assert (
+        hosted_result.base,
+        hosted_result.head,
+        hosted_result.tree,
+        hosted_result.branch,
+        hosted_result.changed_paths,
+    ) == (
+        result.base,
+        result.head,
+        result.tree,
+        result.branch,
+        result.changed_paths,
+    )
+    b1_spec = specs[runner.ARCH152_PM2D_B1_NAME]
+    assert b1_spec.tests == runner.ARCH152_PM2D_B1_TESTS
+    assert runner.resolve_ci_certification_profile(b1_spec.name) == "full"
+    assert set(runner.ARCH152_PM2D_B1_TEST_PATHS) <= set(
+        runner._prepublication_admission_tests(result.changed_paths)
+    )
     assert (
         runner.resolve_ci_checkpoint(
             specs,

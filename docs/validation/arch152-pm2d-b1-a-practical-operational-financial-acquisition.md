@@ -477,7 +477,10 @@ skipped, 258.832s); the other six lanes succeeded. Generic temporary-repository
 tests inherited hosted B1 `GITHUB_REF_NAME`, entered the hosted route, and
 attempted remote identity checks. This is classified
 `PREPUBLICATION_COVERAGE_DEFECT`; C3-C1-C1 isolates the variable in fixtures
-and is pending replacement admission and mapped CI. Keep real acquisition
+and is terminal green at run `46235538650`. Its exact four-path event range
+resolved PM1/FULL with zero B1-specific active modules, so it did not establish
+B1 route acceptance. C3-C1-C2 requires a B1-owned source/test path in the exact
+candidate range and proves seven B1 modules plus FULL. Keep real acquisition
 NO-GO.
 
 ### C3-C1-C1 — hosted branch environment fixture correction
@@ -485,11 +488,56 @@ NO-GO.
 The correction clears inherited `GITHUB_REF_NAME` for every `test_ci.py` case,
 adds a regression proving the clear under simulated GitHub Actions environment,
 and retains explicit exact-branch setup in the hosted B1 route regression. No
-production source, route behavior, SEC authorization, effect contract, or
-performance code changes. Run `46233606093` remains immutable and is not
-retried unchanged; the candidate is unaccepted pending replacement gates.
+production route, SEC authorization, effect contract, or performance code
+changes. C3-C1-C1 HEAD `3ccc2a5b973db9afc374f1acb72d09d01b8ff30b` and mapped
+run `46235538650` are preserved terminal green. Its exact four-path event range
+resolved PM1/FULL and selected zero B1-specific active modules; that green run
+did not establish B1 route acceptance. C3-C1 run `46233606093` remains
+immutable terminal red and is not retried unchanged.
 
 No test or document was removed. The old C2 timing values are retained only as
 the measured historical baseline; their former instruction to begin another
 performance review is superseded by this C3 result. The duplicate operational
 limits remain owned by the B1-A architecture; C3 changes none of them.
+
+### C3-C1-C2 — bind the captured FEATURE route into admission
+
+C3-C1-C2 is a new corrective child of the terminal-green C3-C1-C1 commit
+`3ccc2a5b973db9afc374f1acb72d09d01b8ff30b`. It preserves C3-C1
+`009ff65e22f23e2d74c96bf1c068a6a54a2bb89c` and its terminal-red run
+`46233606093` as immutable evidence, and does not rewrite either predecessor.
+This correction is in progress; its admission and mapped CI remain pending.
+
+The remaining source-selection race was that `_prepublication_source` captured
+the verified live FEATURE range, but the R3N authority callback independently
+re-derived the FEATURE range. The callback now receives that exact captured
+record and its changed paths; only FEATURE receives them, while
+PROSPECTIVE_DEVELOP keeps its existing semantics. Admission rejects a returned
+FEATURE range that differs and retains final live-range revalidation. The
+existing SEC runtime path continues to consume the exact range bound in the
+source-admission evidence; no effect authorization, plan, expiry, attempt,
+intent, transport, or timer semantics change.
+
+| Affected test/document | Classification | Current coverage or reason |
+|---|---|---|
+| `tests/runtime/checkpoint_runner/test_ci.py` | UPDATE | Proves the captured local route is passed to the FEATURE callback only, FEATURE result substitution fails, FEATURE and PROSPECTIVE_DEVELOP still share one invocation-scoped session, and range drift before report completion invalidates admission. |
+| `tests/runtime/checkpoint_runner/test_core.py` | UPDATE | The actual temporary-Git two-commit regression compares local and hosted ranges, verifies the complete range selects B1 while the last commit alone selects PM1, checks the existing FULL profile and seven B1-owned admission modules, and rejects missing, empty, or malformed shared-branch changed-path sets. Explicit PM1 compatibility coverage supplies PM1-owned paths. |
+| `tests/portfolio_manager/test_sec_document_acquisition.py` | UPDATE | The B1-owned SEC admission regression verifies runtime FEATURE receives the report-bound range and rejects a substituted returned range, ensuring this candidate remains on the existing seven-module B1/FULL route. |
+| `docs/architecture/152-pm2d-b1-a-practical-operational-financial-acquisition.md` | UPDATE | Identifies captured FEATURE range binding, missing-range fail-closed behavior, C3-C1 red and C3-C1-C1 green chronology, and the requirement that this candidate prove B1/FULL with seven modules. |
+| `docs/PROJECT_STATUS.md` and `docs/AI_TRADING_BOT_HANDOFF.md` | UPDATE | Record the new corrective chronology, pending gates, and unchanged 25.830-second post-intent miss / real-acquisition NO-GO. |
+| `docs/AI_DEVELOPMENT_WORKFLOW.md` | RETAIN | It does not assert a latest-commit-only B1 route and remains consistent with the range-bound current workflow. |
+
+Separate audit finding, not changed by this checkpoint: `scripts/develop_reuse_successor.py::_docs_suffix`
+uses rename-enabled `git diff --name-only` while classifying descendant commits
+as `DOCS_ONLY`. A source-to-documentation rename could therefore appear as a
+documentation-only path. The existing `test_non_docs_suffix_blocks_reuse`
+coverage in `tests/runtime/checkpoint_runner/test_develop_reuse_successor.py`
+uses ordinary source paths and does not exercise such a rename. This is outside
+the shared-feature publication-range handoff fix and remains for independent
+scope review; no develop-reuse policy or certification evidence was changed.
+
+The timing result remains 25.830 seconds for the two post-intent authority
+checks, leaving 4.170 seconds of the unchanged 30-second budget before remote
+reference checks, SEC transport, parsing, and custody. Real acquisition remains
+NO-GO. No provider request, attempt reservation, account access, AI call,
+brokerage effect, scheduler mutation, or sealed Arch149 action occurred.

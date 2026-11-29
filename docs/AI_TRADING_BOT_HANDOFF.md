@@ -1,6 +1,46 @@
 # AI Trading Bot - Current Handoff
 
-## Current milestone — PM2D-B1-A-C3-C1-C1 CI fixture correction; acquisition remains held
+## Current milestone — PM2D-B1-A-C3-C1-C2 FEATURE range binding; acquisition remains held
+
+The active feature worktree is
+`F:\AI\worktrees\ai-trading-bot-portfolio-manager-current` on
+`feature/robinhood-portfolio-manager-current`. Current published HEAD is
+`3ccc2a5b973db9afc374f1acb72d09d01b8ff30b`; the working candidate is a new
+C3-C1-C2 child and has not yet completed focused verification or admission.
+
+C3-C1 `009ff65e22f23e2d74c96bf1c068a6a54a2bb89c` and its terminal-red mapped
+run `46233606093` remain immutable as `PREPUBLICATION_COVERAGE_DEFECT`.
+C3-C1-C1 `3ccc2a5b973db9afc374f1acb72d09d01b8ff30b` is the preserved
+terminal-green fixture correction (`46235538650`); its exact four-path event
+range resolved PM1/FULL and selected zero B1-specific active modules. That
+green run does not establish B1 route acceptance. No history is rewritten.
+
+C3-C1-C2 closes the FEATURE range handoff gap: prepublication admission passes
+the exact locally verified range record captured by source selection into the
+FEATURE authority callback, checks that FEATURE returns the same range, and
+retains final live-range revalidation. PROSPECTIVE_DEVELOP remains unchanged.
+The real local/hosted two-commit route regression proves equivalent B1 path
+selection, FULL profile, and all seven B1 owned test modules. A B1-owned SEC
+admission test covers rejection of a substituted FEATURE range. Runtime SEC
+revalidation continues to use the exact report-bound range and existing grant,
+plan, expiry, intent, transport, and timer contracts.
+The shared B1/PM1 selector now returns no narrow checkpoint when changed paths
+are missing, empty, or malformed; verified local/hosted consumers supply exact
+ranges, and existing conservative full-batch fallback remains available.
+
+The C3 post-intent authority workload remains 25.830 seconds, missing the
+10-second target and leaving 4.170 seconds of the frozen 30-second budget
+before transport, parsing, custody, and other required work. Real acquisition
+remains NO-GO. No provider request, attempt reservation, account read, AI call,
+broker effect, scheduler mutation, or sealed Arch149 access occurred.
+
+**Next step:** finish the exact original 14-case and directly affected route,
+source-authority, and SEC verification, then Ruff/format/diff. Preserve fresh
+external evidence. Before publication, admission must prove FEATURE and
+PROSPECTIVE_DEVELOP on the clean exact candidate and show B1/FULL with all seven
+owned modules selected; otherwise stop without pushing.
+
+### Prior checkpoint — PM2D-B1-A-C3-C1-C1 hosted-environment fixture correction
 
 Published C3-C1 is HEAD `009ff65e22f23e2d74c96bf1c068a6a54a2bb89c` / tree
 `5cfc58c1d626bdc43cb56042dd1345d351e77b7c`, a direct child of C3 HEAD
@@ -67,9 +107,12 @@ environment, so ChatGPT classified the gap as `PREPUBLICATION_COVERAGE_DEFECT`.
 C3-C1-C1 clears inherited `GITHUB_REF_NAME` in each `test_ci.py` case and
 retains explicit branch setup in the hosted B1 route regression. It is a
 test-fixture correction only; no production route or SEC/effect contract
-changes. The candidate remains unaccepted pending replacement admission and
-mapped CI. The red run remains immutable. No develop integration or real SEC
-acquisition is authorized.
+changes. Its published HEAD `3ccc2a5b973db9afc374f1acb72d09d01b8ff30b` passed
+mapped run `46235538650`, but that exact four-path event range resolved
+PM1/FULL and selected zero B1-specific active modules. It does not establish
+B1 route acceptance. C3-C1's red run remains immutable; C3-C1-C2 proves its own
+range selects B1/FULL with all seven modules. No develop integration or real
+SEC acquisition is authorized.
 
 Publication requires clean-candidate FEATURE and PROSPECTIVE_DEVELOP admission
 and the existing mapped B1 FULL gate; their exact identities are reported in

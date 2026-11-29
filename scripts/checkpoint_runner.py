@@ -23,6 +23,7 @@ import zipfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Final
 from uuid import uuid4
@@ -1362,9 +1363,31 @@ def resolve_ci_checkpoint(
         ARCH152_PM2D_B1_NAME,
     }:
         if changed_paths is None:
-            # Preserve PM1 as the established fallback for callers without a diff.
-            return ARCH152_PM1_NAME
-        changed = {path.replace("\\", "/").removeprefix("./") for path in changed_paths}
+            # The shared branch requires an exact publication range; callers
+            # without one must take their conservative broader route.
+            return None
+        if isinstance(changed_paths, (str, bytes, bytearray)):
+            return None
+        try:
+            raw_paths = tuple(changed_paths)
+        except Exception:
+            return None
+        if not raw_paths:
+            return None
+        changed: set[str] = set()
+        for path in raw_paths:
+            if type(path) is not str or not path or "\x00" in path:
+                return None
+            normalized = path.replace("\\", "/").removeprefix("./")
+            parts = normalized.split("/")
+            if (
+                not normalized
+                or normalized.startswith("/")
+                or any(part in {"", ".", ".."} for part in parts)
+                or normalized in changed
+            ):
+                return None
+            changed.add(normalized)
         pm2d_b1_changed = bool(
             changed
             & (set(ARCH152_PM2D_B1_SOURCE_PATHS) | set(ARCH152_PM2D_B1_TEST_PATHS))
@@ -25989,12 +26012,18 @@ def prepublication_admission(
         raise RuntimeError(
             "general admission source rejected: " + "; ".join(source.failures)
         )
+    authority_check = _arch134_r3n_prepublication_authority_check
+    if source.feature_publication_range is not None:
+        authority_check = partial(
+            authority_check,
+            feature_publication_range=source.feature_publication_range,
+        )
     spec = CheckpointSpec(
         name=ARCH132_R3N_ADMISSION_NAME,
         description=("Architecture 132-R3N source-only pre-publication admission"),
         tests=_prepublication_admission_tests(source.changed_paths),
         ruff_paths=ARCH132_R3N_ADMISSION_RUFF_PATHS,
-        authority_check=_arch134_r3n_prepublication_authority_check,
+        authority_check=authority_check,
     )
     version = check_ruff_version(sys.executable, repo_root)
     if version["exit_code"]:
@@ -28666,13 +28695,18 @@ def _arch134_readonly_diagnostic_authority_check(
         _arch146a_overlay = previous_overlay
 
 
-def _arch134_r3n_prepublication_authority_check(repo_root: Path) -> tuple[str, ...]:
+def _arch134_r3n_prepublication_authority_check(
+    repo_root: Path,
+    *,
+    feature_publication_range: PublicationRange | None = None,
+) -> tuple[str, ...]:
     """Require identity admission and both publication contexts before push."""
     failures = list(_arch132_r3n_admission_authority_check(repo_root))
     if failures:
         return tuple(failures)
     for result in _prepublication_authority_results(
         repo_root,
+        feature_publication_range=feature_publication_range,
     ):
         failures.extend(
             result.context.value + ": " + failure for failure in result.failures
@@ -28686,9 +28720,16 @@ def _prepublication_authority_results(
     feature_publication_range: PublicationRange | None = None,
 ) -> tuple[AuthorityResult, ...]:
     session = SourceAuthorityEvaluationSession()
+    feature_range_kwargs = {}
+    if feature_publication_range is not None:
+        feature_range_kwargs = {
+            "changed_paths": feature_publication_range.changed_paths,
+            "publication_range_record": feature_publication_range.to_record(),
+        }
     feature = evaluate_source_authority(
         repo_root,
         publication_context=PublicationContext.FEATURE,
+        **feature_range_kwargs,
         session=session,
     )
     prospective = evaluate_source_authority(
@@ -29895,7 +29936,13 @@ def _arch152_pm1_authority_check(repo_root: Path) -> tuple[str, ...]:
         or CI_CERTIFICATION_PROFILES.get(ARCH152_PM1_NAME) != "full"
         or CURRENT_ACTIVE_CI_CHECKPOINTS.count(ARCH152_PM1_NAME) != 1
         or ARCH152_PM1_NAME in ACTIVE_CI_CHECKPOINTS
-        or resolve_ci_checkpoint(specs, ARCH152_PM1_BRANCH, "push") != ARCH152_PM1_NAME
+        or resolve_ci_checkpoint(
+            specs,
+            ARCH152_PM1_BRANCH,
+            "push",
+            changed_paths=ARCH152_PM1_SOURCE_PATHS,
+        )
+        != ARCH152_PM1_NAME
         or resolve_ci_checkpoint(specs, ARCH152_PM1_BRANCH, "pull_request") is not None
     ):
         failures.append("Architecture 152-PM1 source-only registration drift")
@@ -30026,8 +30073,7 @@ def _arch152_pm2d_b1_authority_check(repo_root: Path) -> tuple[str, ...]:
         or CI_CERTIFICATION_PROFILES.get(ARCH152_PM2D_B1_NAME) != "full"
         or CURRENT_ACTIVE_CI_CHECKPOINTS.count(ARCH152_PM2D_B1_NAME) != 1
         or ARCH152_PM2D_B1_NAME in ACTIVE_CI_CHECKPOINTS
-        or resolve_ci_checkpoint(specs, ARCH152_PM2D_B1_BRANCH, "push")
-        != ARCH152_PM1_NAME
+        or resolve_ci_checkpoint(specs, ARCH152_PM2D_B1_BRANCH, "push") is not None
         or resolve_ci_checkpoint(
             specs,
             ARCH152_PM2D_B1_BRANCH,

@@ -36,12 +36,37 @@ the checked-out HEAD/tree and push identity. The existing source-static
 classification report records that range; later develop or distributed FULL
 reuse must verify the exact report from the matching source-static artifact and
 recompute the immutable Git-object range before selecting B1. Missing or
-mismatched evidence falls back or fails reuse closed. This corrects
-latest-commit-only publication routing while retaining B1's mapped seven-lane
-FULL route and the current authority/effect checks. It does not change SEC
-request authorization, attempt/intent boundaries, request limits, or timing.
+mismatched evidence cannot select PM1 from the shared branch's no-diff default;
+the caller fails closed or takes its existing conservative full-batch path.
+This corrects latest-commit-only publication routing while retaining B1's
+mapped seven-lane FULL route and the current authority/effect checks. It does
+not change SEC request authorization, attempt/intent boundaries, request
+limits, or timing.
 The measured 25.830-second post-intent authority workload still misses its
 target, so real acquisition remains NO-GO and no provider request is authorized.
+
+### C3-C1-C2 — admission uses the captured FEATURE range
+
+The R3N prepublication source selector captures the exact local live-feature
+range. Its FEATURE authority callback receives that same record and path list,
+and admission verifies the returned range still matches before the final live
+range recheck. PROSPECTIVE_DEVELOP remains a separate context and does not
+receive FEATURE changed paths. The shared B1/PM1 checkpoint resolver rejects
+missing, empty, or malformed path ranges, so callers cannot infer PM1 from the
+shared branch alone.
+The existing source-static artifact and SEC admission evidence continue to bind
+post-publication/runtime routing; no separate authority store or PASS cache is
+added.
+
+C3-C1 `009ff65e22f23e2d74c96bf1c068a6a54a2bb89c` and terminal-red run
+`46233606093` remain immutable. C3-C1-C1
+`3ccc2a5b973db9afc374f1acb72d09d01b8ff30b` and terminal-green run
+`46235538650` are also preserved; that run's exact four-path event range
+resolved PM1/FULL and selected zero B1-specific active modules, so it does not
+establish B1 route acceptance. The new C3-C1-C2 candidate must prove its own
+exact local and hosted ranges resolve to B1/FULL and select all seven B1-owned
+active test modules. It preserves the 25.830-second NO-GO and all existing
+SEC/effect authorization bounds.
 
 ## 2. Acquisition route
 

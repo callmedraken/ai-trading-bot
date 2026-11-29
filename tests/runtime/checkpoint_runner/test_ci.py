@@ -3180,6 +3180,146 @@ def test_prepublication_authority_session_is_shared_per_pair_and_not_persisted(
     assert sessions[0] is not sessions[2]
 
 
+def test_prepublication_authority_reuses_captured_feature_range_and_rejects_drift(
+    monkeypatch, tmp_path
+):
+    from scripts.current_source_authority import AuthorityResult, PublicationContext
+
+    route = PublicationRange(
+        base="c" * 40,
+        head="a" * 40,
+        tree="b" * 40,
+        branch=runner.ARCH152_PM2D_B1_BRANCH,
+        source="LOCAL_LIVE_FEATURE",
+        changed_paths=(runner.ARCH152_PM2D_B1_SOURCE_PATHS[0],),
+    )
+    substituted = replace(route, base="d" * 40)
+    calls = []
+
+    def evaluate(_repo, *, publication_context, session, **kwargs):
+        calls.append((publication_context, kwargs))
+        if publication_context is PublicationContext.FEATURE:
+            assert kwargs == {
+                "changed_paths": route.changed_paths,
+                "publication_range_record": route.to_record(),
+            }
+            return AuthorityResult(
+                publication_context,
+                route.head,
+                route.tree,
+                (runner.ARCH152_PM2D_B1_NAME,),
+                (),
+                substituted,
+            )
+        assert kwargs == {}
+        return AuthorityResult(publication_context, route.head, route.tree, (), ())
+
+    monkeypatch.setattr(runner, "evaluate_source_authority", evaluate)
+    results = runner._prepublication_authority_results(
+        tmp_path, feature_publication_range=route
+    )
+
+    feature, prospective = results
+    assert calls[0][0] is PublicationContext.FEATURE
+    assert calls[1][0] is PublicationContext.PROSPECTIVE_DEVELOP
+    assert not feature.passed
+    assert any(
+        "publication range changed during admission" in item
+        for item in feature.failures
+    )
+    assert prospective.passed
+
+
+def test_prepublication_admission_binds_captured_range_to_feature_callback(
+    monkeypatch, tmp_path
+):
+    from scripts.current_source_authority import AuthorityResult, PublicationContext
+
+    route = PublicationRange(
+        base="c" * 40,
+        head="a" * 40,
+        tree="b" * 40,
+        branch=runner.ARCH152_PM2D_B1_BRANCH,
+        source="LOCAL_LIVE_FEATURE",
+        changed_paths=(runner.ARCH152_PM2D_B1_SOURCE_PATHS[0],),
+    )
+    source = runner.PrepublicationSource(
+        candidate={
+            "head": route.head,
+            "tree": route.tree,
+            "branch": route.branch,
+            "porcelain": "",
+        },
+        base_head="e" * 40,
+        base_tree="f" * 40,
+        changed_paths=("scripts/checkpoint_runner.py",),
+        mode="FULL",
+        failures=(),
+        feature_publication_range=route,
+    )
+    monkeypatch.setattr(runner, "_source_gate_phase", lambda: "all")
+    monkeypatch.setattr(runner, "_source_gate_shard", lambda: None)
+    monkeypatch.setattr(runner, "_prepublication_source", lambda _root: source)
+    monkeypatch.setattr(
+        runner,
+        "check_ruff_version",
+        lambda *_args, **_kwargs: {
+            "expected": "ruff 0.17.3",
+            "actual": "ruff 0.17.3",
+            "exit_code": 0,
+        },
+    )
+    monkeypatch.setattr(
+        runner, "_arch132_r3n_admission_authority_check", lambda _root: ()
+    )
+    evaluated = []
+
+    def evaluate(_root, *, publication_context, session, **kwargs):
+        evaluated.append((publication_context, session, kwargs))
+        if publication_context is PublicationContext.FEATURE:
+            assert kwargs == {
+                "changed_paths": route.changed_paths,
+                "publication_range_record": route.to_record(),
+            }
+            return AuthorityResult(
+                publication_context,
+                route.head,
+                route.tree,
+                (runner.ARCH152_PM2D_B1_NAME,),
+                (),
+                route,
+            )
+        assert kwargs == {}
+        return AuthorityResult(publication_context, route.head, route.tree, (), ())
+
+    monkeypatch.setattr(runner, "evaluate_source_authority", evaluate)
+    captured = []
+
+    def verify(spec, **kwargs):
+        captured.append((spec, kwargs))
+        return True, tmp_path / "report.json"
+
+    monkeypatch.setattr(runner, "verify_checkpoint", verify)
+    monkeypatch.setattr(
+        runner,
+        "_docs_only_prepublication_admission",
+        lambda **_kwargs: pytest.fail("FULL admission took the docs-only path"),
+    )
+
+    assert runner.prepublication_admission(
+        repo_root=tmp_path, evidence_root=tmp_path / "evidence"
+    ) == (True, tmp_path / "report.json")
+    spec, kwargs = captured[0]
+    assert kwargs["feature_publication_range"] == route
+    assert (
+        spec.authority_check.func is runner._arch134_r3n_prepublication_authority_check
+    )
+    assert spec.authority_check.keywords == {"feature_publication_range": route}
+    assert spec.authority_check(tmp_path) == ()
+    assert [item[0] for item in evaluated] == list(runner.PublicationContext)
+    assert evaluated[0][1] is evaluated[1][1]
+
+
 @pytest.mark.parametrize(
     "failure", ["range", "branch", "tree", "dirty", "live_base", "authority_source"]
 )
@@ -3272,7 +3412,10 @@ def test_full_public_admission_retains_ordinary_complete_verifier(
     assert len(captured) == 1
 
 
-def test_r3n_report_preserves_verified_feature_publication_range(monkeypatch, tmp_path):
+@pytest.mark.parametrize("range_drift", [False, True])
+def test_r3n_report_binds_verified_feature_range_and_rechecks_live_ref(
+    monkeypatch, tmp_path, range_drift
+):
     from scripts.current_source_authority import AuthorityResult, PublicationContext
 
     root = tmp_path / "repo"
@@ -3296,10 +3439,12 @@ def test_r3n_report_preserves_verified_feature_publication_range(monkeypatch, tm
     monkeypatch.setattr(runner, "_source_gate_shard", lambda: None)
     monkeypatch.setattr(runner, "_source_pytest_basetemp", lambda: tmp_path / "pytest")
     monkeypatch.setattr(runner, "range_from_record", lambda _root, _value: route)
+    changed_route = replace(route, base="d" * 40)
+    live_routes = iter((route, changed_route if range_drift else route))
     monkeypatch.setattr(
         runner,
         "local_feature_range",
-        lambda *_args, **_kwargs: route,
+        lambda *_args, **_kwargs: next(live_routes),
     )
     steps = (
         runner.Step("git_diff_check", ("git", "diff", "--check")),
@@ -3319,7 +3464,12 @@ def test_r3n_report_preserves_verified_feature_publication_range(monkeypatch, tm
         runner,
         "evaluate_source_authority",
         lambda *_args, **_kwargs: AuthorityResult(
-            PublicationContext.FEATURE, state["head"], state["tree"], (), ()
+            PublicationContext.FEATURE,
+            state["head"],
+            state["tree"],
+            (),
+            (),
+            route,
         ),
     )
     spec = runner.CheckpointSpec(
@@ -3339,8 +3489,16 @@ def test_r3n_report_preserves_verified_feature_publication_range(monkeypatch, tm
     )
 
     report = json.loads(report_path.read_text(encoding="utf-8"))
-    assert passed
-    assert report["feature_publication_range"] == route.to_record()
+    assert passed is (not range_drift)
+    if range_drift:
+        assert report["identity_stable"] is False
+        assert report["feature_publication_range"] is None
+        assert any(
+            "feature publication range changed during admission" in item
+            for item in report["authority_failures"]
+        )
+    else:
+        assert report["feature_publication_range"] == route.to_record()
 
 
 def test_full_admission_executes_combined_checks_both_authorities_and_test_bundle(

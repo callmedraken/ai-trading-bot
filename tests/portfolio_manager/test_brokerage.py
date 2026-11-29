@@ -205,9 +205,10 @@ def test_fake_reconciliation_is_per_leg_idempotent_and_recovery_bound():
     first = book.apply(proposal, partial, as_of=NOW)
     assert first.status is ReconciliationStatus.PARTIAL
     assert first.cumulative_filled_quantity == Decimal("1")
-    assert (
-        book.apply(proposal, partial, as_of=NOW).status is ReconciliationStatus.REPLAY
-    )
+    partial_replay = book.apply(proposal, partial, as_of=NOW)
+    assert partial_replay.status is ReconciliationStatus.REPLAY
+    assert not partial_replay.recovery_required
+    assert partial_replay.cumulative_filled_quantity == Decimal("1")
 
     unknown = BrokerOrderFact(
         fact_id=UUID("33333333-3333-4333-8333-333333333333"),
@@ -224,6 +225,18 @@ def test_fake_reconciliation_is_per_leg_idempotent_and_recovery_bound():
     assert (
         book.apply(proposal, unknown, as_of=NOW).status is ReconciliationStatus.UNKNOWN
     )
+    unknown_replay = book.apply(proposal, unknown, as_of=NOW)
+    assert unknown_replay.status is ReconciliationStatus.REPLAY
+    assert unknown_replay.recovery_required
+    assert unknown_replay.reason == "UNCERTAIN_LEG_REMAINS"
+    assert unknown_replay.cumulative_filled_quantity == Decimal("1")
+    restored_before_recovery = book.recover()
+    restored_unknown_replay = restored_before_recovery.apply(
+        proposal, unknown, as_of=NOW
+    )
+    assert restored_unknown_replay.status is ReconciliationStatus.REPLAY
+    assert restored_unknown_replay.recovery_required
+    assert restored_unknown_replay.reason == "UNCERTAIN_LEG_REMAINS"
     confirmed = BrokerOrderFact(
         fact_id=UUID("44444444-4444-4444-8444-444444444444"),
         provider_order_id="fake-order-1",
@@ -246,6 +259,86 @@ def test_fake_reconciliation_is_per_leg_idempotent_and_recovery_bound():
         book.recover().apply(proposal, confirmed, as_of=NOW).status
         is ReconciliationStatus.REPLAY
     )
+
+
+def test_unknown_fill_never_promotes_past_confirmed_predecessor_lower_bound():
+    adoption = _adoption()
+    proposal = propose_target(adoption, _target(adoption.observation))
+    trade = proposal.trades[0]
+    book = FakeReconciliationBook()
+    predecessor = _fact(
+        proposal,
+        trade,
+        UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+        filled_quantity="1",
+    )
+    assert book.apply(
+        proposal, predecessor, as_of=NOW
+    ).cumulative_filled_quantity == Decimal("1")
+    uncertain = _fact(
+        proposal,
+        trade,
+        UUID("cccccccc-cccc-4ccc-8ccc-cccccccccccc"),
+        filled_quantity="2",
+        certainty=FactCertainty.UNKNOWN,
+    )
+    result = book.apply(proposal, uncertain, as_of=NOW)
+    assert result.status is ReconciliationStatus.UNKNOWN
+    assert result.recovery_required
+    assert result.cumulative_filled_quantity == Decimal("1")
+
+
+def test_replay_of_confirmed_other_leg_keeps_mixed_unknown_recovery_required():
+    observation = make_observation(
+        (
+            make_position("SPY", "10", price="100"),
+            make_position("IWM", "10", price="20"),
+        ),
+        cash="500",
+    )
+    adoption = _adoption(observation)
+    target = TargetPortfolio(
+        target_id=UUID("dddddddd-dddd-4ddd-8ddd-dddddddddddd"),
+        as_of=NOW,
+        allocations=(
+            TargetAllocation(Symbol("SPY"), Decimal("0.4")),
+            TargetAllocation(Symbol("IWM"), Decimal("0.3")),
+        ),
+        cash_weight=Decimal("0.3"),
+        source=AllocationSource.MANUAL,
+    )
+    proposal = propose_target(adoption, target)
+    assert len(proposal.trades) == 2
+    uncertain_trade, confirmed_trade = proposal.trades
+    uncertain = _fact(
+        proposal,
+        uncertain_trade,
+        UUID("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"),
+        provider_order_id="unknown-leg",
+        filled_quantity="1",
+        certainty=FactCertainty.UNKNOWN,
+    )
+    confirmed = _fact(
+        proposal,
+        confirmed_trade,
+        UUID("ffffffff-ffff-4fff-8fff-ffffffffffff"),
+        provider_order_id="confirmed-leg",
+        filled_quantity=str(confirmed_trade.quantity),
+        certainty=FactCertainty.CONFIRMED,
+        terminal=True,
+    )
+    book = FakeReconciliationBook()
+    assert (
+        book.apply(proposal, uncertain, as_of=NOW).status
+        is ReconciliationStatus.UNKNOWN
+    )
+    second = book.apply(proposal, confirmed, as_of=NOW)
+    assert second.status is ReconciliationStatus.UNKNOWN
+    assert second.recovery_required
+    replay = book.apply(proposal, confirmed, as_of=NOW)
+    assert replay.status is ReconciliationStatus.REPLAY
+    assert replay.recovery_required
+    assert replay.reason == "UNCERTAIN_LEG_REMAINS"
 
 
 def test_dispatch_is_hard_disarmed_even_after_approval():

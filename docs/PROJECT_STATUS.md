@@ -1,6 +1,31 @@
 # AI Trading Bot - Project Status
 
-## Current transition — PM-PAR2-C2 deterministic refresh concurrency correction
+## Current milestone — PM-PAR2-C2 accepted and integrated; PM-PAR3 next
+
+The accepted executable foundation is `838a6d3c5c1881d34d386eeba3100b73ce83709b` / tree
+`7d664fdfe10d57678bd42594fa4d2a5e7f6e8168`. Feature FULL `46326081060`, attempt 1,
+and develop gate `46328831832`, attempt 1, are terminal SUCCESS.
+Develop reported `exact_feature_certification` reuse, stable identity and
+overall PASS; redundant test jobs were skipped. The operator reported
+fast-forward integration, local feature catch-up, and unchanged SHA-256
+fingerprints for all 17 canonical untracked artifacts. C4 remains separate.
+
+PAR1's six workstreams and the PAR2 simulated application are implemented.
+PAR2-C1 corrected fixture provenance, allocation rejection and reconciliation
+uncertainty. Its failed run `46320263699` remains immutable. C2 corrected
+test synchronization, added a campaign-level stale-completion regression,
+and restored GitHub-first review; it changed no production service logic.
+The simulation is not historical strategy validation or live readiness.
+
+PAR3 targets remaining operational gaps, not a repeat of PAR1:
+qualified real data and SEC authority timing; eligible offline strategy
+evaluation with costs and benchmark comparison; durable account/reconciliation
+and operational application readiness. PM1 remains disarmed, PM2A real reads
+unauthorized, SEC NO-GO, Sharadar unqualified, and Arch149 sealed. No real
+provider, credential, AI, broker, scheduler or other protected effect is
+authorized by this closeout.
+
+## Historical transition — PM-PAR2-C2 deterministic refresh concurrency correction
 
 The exact C2 parent is `86e098e490c9ef42c57ec4c0baed6e0c3be0dfce` / tree
 `0a5cd1b198eb6c6bbd07bf04129e1e092ef68b48`, published on the persistent

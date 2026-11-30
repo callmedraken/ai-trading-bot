@@ -1,6 +1,51 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-PAR2-C2 refresh concurrency correction
+## Current transition — PM-PAR3 operational qualification
+
+The accepted executable baseline is `838a6d3c5c1881d34d386eeba3100b73ce83709b` / tree
+`7d664fdfe10d57678bd42594fa4d2a5e7f6e8168`. Feature run `46326081060` and
+develop run `46328831832` passed on attempt 1; develop reused the exact
+feature certification with stable identity. Verify the integrated docs-only
+closeout and exact live refs before starting PAR3. Preserve the canonical
+checkout `F:\AI\ai-trading-bot`, persistent feature worktree
+`F:\AI\worktrees\ai-trading-bot-portfolio-manager-current` and all 17
+untracked artifacts. Integration fingerprint evidence is retained at
+`F:\AI\temp\pm-par2-c2-integration-bfd915d29d0c4e80b974d37e2a6a39c9`.
+
+Use Sol High coordination and up to three Luna Extra High agents. Reuse the
+certified PAR1/PAR2 implementations; assign only residual work:
+
+- Data: SEC filing selection, extraction, offline normalization, evidence
+  ingestion, market-data adapters and PM2C integration already exist.
+  Complete the concrete C4 evaluator input closure and owner-controlled
+  trust/invalidation design using isolated fake-only prototype
+  `1172bd0d88ccff99145c9ae4eb83aa9ebcedcc79`. Production authority
+  substitution requires separate acceptance. Prepare bounded real SEC and
+  Alpaca qualification, including session/correction and corporate-action
+  semantics and adjusted series. Connect qualified data only after
+  qualification. Preserve the 30-second SEC budget, two-request cap and
+  combined post-intent authority target of at most 10 seconds; the recorded
+  25.830-second diagnostic remains NO-GO.
+- Strategy: use existing eligible, provenance-qualified historical datasets
+  and existing AI discovery, candidate lifecycle, backtest and optimizer.
+  Complete campaign evaluation with costs, slippage, turnover, drawdown and
+  S&P 500 total-return comparison. Preserve train/validation/holdout
+  boundaries and sealed Arch149. Do not invent missing historical data or
+  evidence. Eligible offline work need not wait for SEC.
+- Account/runtime: extend the existing fake reconciliation and desktop
+  composition with durable restart recovery, account synchronization
+  qualification preparation and operational monitoring. Preserve identity,
+  order visibility, idempotency and disarmed execution constraints.
+
+Prepare independent source-only and eligible offline work in parallel.
+No provider requests, credential/OAuth access, real account reads, real AI
+calls, SEC reservations, broker review/place/cancel, production scheduler
+mutations or Arch149 access are authorized by this scope freeze. Protected
+qualification/production steps require separately reviewed exact bounds.
+Use canonical admission, ordinary combined feature publication and terminal
+GitHub review; do not require routine owner review uploads or duplicate FULL.
+
+## Historical handoff — PM-PAR2-C2 refresh concurrency correction
 
 The required corrective parent is the exact published feature HEAD
 `86e098e490c9ef42c57ec4c0baed6e0c3be0dfce` / tree

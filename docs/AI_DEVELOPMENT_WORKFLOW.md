@@ -1019,6 +1019,27 @@ staged filename set and run `git diff --cached --check`. A normal feature-branch
 push does not authorize merge, rebase, amend, force-push, PR metadata changes,
 review-thread resolution, branch switching, or unrelated modifications.
 
+### Reviewed parallel feature consolidation
+
+For a coordinated implementation campaign, Sol High decomposes and reviews
+work; Luna Extra High implements and performs assigned repository mutations.
+Use explicitly provisioned canonical F: worktrees, exact common source
+identity and non-overlapping file ownership. A specifically reviewed
+history-preserving local feature consolidation merge may preserve independent
+workstream commits when the exact tips, parent topology, path ownership and
+conflicts are accounted for. This is not general merge authority and never
+authorizes develop integration, history rewrite or protected effects.
+
+A coherent combined candidate uses complete affected authority and active-test
+coverage derived from its verified publication range, focused verification
+and canonical prepublication admission, one ordinary feature push, and the
+mapped terminal GitHub certification. Do not require separate canonical FULL
+runs for each local workstream or routine prepublication owner review-bundle
+uploads. ChatGPT independently reviews the published exact source and terminal
+CI using GitHub; develop integration remains separately accepted and
+fast-forward-only. Preserve historical evidence and stop on unexpected
+topology, source drift, missing coverage or semantic/protected ambiguity.
+
 ## Frozen startup and post-write verification
 
 Before edits, certification, deployment, or operator work in an active worktree,

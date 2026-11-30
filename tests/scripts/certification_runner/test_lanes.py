@@ -1,6 +1,9 @@
+import copy
 import hashlib
 import json
+import re
 from collections import Counter
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,6 +15,300 @@ from .helpers import (
     _fixture_profiles,
     _inventory,
 )
+
+_FULL_TIMING_CALIBRATION_RUNS = {
+    46364709298: {
+        "attempt": 1,
+        "conclusion": "success",
+        "head_sha": "49a4a2a585f1043abf252f35fba8f94cd5fe100e",
+        "tree_sha": "311e39209fab873282e66f5736aa76d6d8923ca4",
+        "inventory_sha256": (
+            "c2691545c618fcd21086ae0ee801a7e609a92e95a619efd8554e513a1f930126"
+        ),
+        "artifacts": {
+            "broad-1": (
+                15352077029,
+                "8400a7576f97a8c52f54d90f182bd702e36c0e41ecb8f3be30c3011af97806b5",
+            ),
+            "broad-2": (
+                15352775067,
+                "0e017e8128fe558bf7d639691acd04194b83526e1f9fc67d2cd047a31fc38414",
+            ),
+            "broad-3": (
+                15352655277,
+                "a38a5e9142bd5139b46bed08c63e51c1892e021407dd2c7f4f038d7b2caae87e",
+            ),
+            "broad-4": (
+                15351777405,
+                "cca26ab5a8960dad0dfa5bc0c897d3e77d355ff1ab17984890474c93703b5174",
+            ),
+            "broad-5": (
+                15352211045,
+                "0a10f17133ed19ee89db0e7aebc69aca249b3e2bcc6f80b83d6eea700bdcebb9",
+            ),
+            "broad-6": (
+                15351304767,
+                "5effe9e2a0dae86560fd23b4517c2231c00506b527f8e59ccd1b544b08b90e61",
+            ),
+            "broad-7": (
+                15352121379,
+                "6885f0160ef1ab5e70898da89c7685e7eb618f2108028fb7b7d6b97271662541",
+            ),
+        },
+    },
+    46397122477: {
+        "attempt": 1,
+        "conclusion": "failure",
+        "head_sha": "18d9cc2c6adaa0a872a05105ea0ddf0cf89a1c45",
+        "tree_sha": "5ffa1dbe24c289f3714cf05f55b4719e43494c3e",
+        "inventory_sha256": (
+            "a2e637d9895ccd9aa8673c51aad719cdbce3e81d9604dd6568edecbe4370fd1a"
+        ),
+        "artifacts": {
+            "broad-1": (
+                15368022216,
+                "45b0e561c828fb2636551aaa497040b0411711c313d5ceccd2718072cd2e50b1",
+            ),
+            "broad-2": (
+                15368092335,
+                "384a806f32bf8a8994bd88517372b8d158fad444d993b7de14625f585cda8a9c",
+            ),
+            "broad-3": (
+                15369051198,
+                "ece97b76c4111f610901501046c8f4816c3bc74243b7bf4151ebad86ebdc76ca",
+            ),
+            "broad-4": (
+                15369450488,
+                "fa4270a565c48aa467e2579d0f612519c6dc6f1de058129de9fc2556c3ec5394",
+            ),
+            "broad-5": (
+                15368291806,
+                "617b0585b6d003ae52b43f71899f3ee816f86f7d95caa2a3b7f4484ddc786051",
+            ),
+            "broad-6": (
+                15368956400,
+                "c3c874e275aab938931110a5d8c92f6b2a3df8222addbad1b62b5cf6c11c9390",
+            ),
+            "broad-7": (
+                15369655679,
+                "e48e4eba2a36eff8d1a8ebb74da19f9c81a0b96316f5e521b244a46b8f511eb0",
+            ),
+        },
+    },
+}
+_FULL_TIMING_CALIBRATION_FIXTURE_SHA256 = (
+    "c1712e6daabbe28fa05980e06ec7b43397bf0960d78c692867346078df3dfeb2"
+)
+
+
+def _full_timing_calibration_fixture() -> dict:
+    path = Path(__file__).with_name("fixtures") / (
+        "full_timing_calibration_pm_par5_c1.json"
+    )
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != _FULL_TIMING_CALIBRATION_FIXTURE_SHA256:
+        raise ValueError("FULL timing calibration fixture digest mismatch")
+    return json.loads(raw)
+
+
+def _calibration_weight_ms(seconds: Decimal) -> int:
+    numerator, denominator = seconds.as_integer_ratio()
+    return max(1, (numerator * 1000 + denominator - 1) // denominator)
+
+
+def _sum_exact_decimals(values) -> Decimal:
+    items = tuple(values)
+    if not items:
+        return Decimal(0)
+    common_exponent = min(value.as_tuple().exponent for value in items)
+    total = 0
+    for value in items:
+        sign, digits, exponent = value.as_tuple()
+        coefficient = int("".join(str(digit) for digit in digits) or "0")
+        if sign:
+            coefficient = -coefficient
+        total += coefficient * 10 ** (exponent - common_exponent)
+    sign = int(total < 0)
+    digits = tuple(int(digit) for digit in str(abs(total)))
+    return Decimal((sign, digits, common_exponent))
+
+
+def _module_from_junit_classname(classname: str, modules: tuple[str, ...]) -> str:
+    matches = tuple(
+        module
+        for module in modules
+        if classname == module[:-3].replace("/", ".")
+        or classname.startswith(module[:-3].replace("/", ".") + ".")
+    )
+    if len(matches) != 1:
+        raise ValueError(f"Ambiguous or missing JUnit module mapping: {classname}")
+    return matches[0]
+
+
+def _derive_full_timing_model(evidence: dict) -> dict[str, int]:
+    if evidence.get("schema_version") != 1:
+        raise ValueError("Unsupported timing evidence schema")
+    runs = evidence.get("runs")
+    if not isinstance(runs, list):
+        raise ValueError("Missing timing evidence runs")
+    run_ids = [run.get("run_id") for run in runs if isinstance(run, dict)]
+    if len(run_ids) != len(runs) or len(run_ids) != len(set(run_ids)):
+        raise ValueError("Duplicate or malformed timing evidence run")
+    if set(run_ids) != set(_FULL_TIMING_CALIBRATION_RUNS):
+        raise ValueError("Missing or unexpected timing evidence run")
+
+    observations: dict[int, dict[str, Decimal]] = {}
+    for run in runs:
+        run_id = run["run_id"]
+        expected = _FULL_TIMING_CALIBRATION_RUNS[run_id]
+        for field, value in expected.items():
+            if field == "artifacts":
+                continue
+            if run.get(field) != value:
+                raise ValueError(f"Timing evidence identity mismatch: {run_id} {field}")
+        if (
+            run.get("repository") != "callmedraken/ai-trading-bot"
+            or run.get("branch") != "feature/robinhood-portfolio-manager-current"
+        ):
+            raise ValueError(f"Timing evidence source mismatch: {run_id}")
+
+        expected_lanes = set(expected["artifacts"])
+        lane_results = run.get("lane_results")
+        if not isinstance(lane_results, list):
+            raise ValueError(f"Missing lane artifact evidence: {run_id}")
+        result_by_lane = {}
+        seen_artifacts = set()
+        for result in lane_results:
+            lane = result.get("lane") if isinstance(result, dict) else None
+            artifact_id = (
+                result.get("artifact_id") if isinstance(result, dict) else None
+            )
+            if lane in result_by_lane or artifact_id in seen_artifacts:
+                raise ValueError(f"Duplicate or ambiguous lane artifact: {run_id}")
+            result_by_lane[lane] = result
+            seen_artifacts.add(artifact_id)
+        if set(result_by_lane) != expected_lanes:
+            raise ValueError(f"Missing or unexpected lane artifact: {run_id}")
+        for lane, result in result_by_lane.items():
+            artifact_id, archive_sha256 = expected["artifacts"][lane]
+            if (
+                result.get("artifact_id") != artifact_id
+                or result.get("artifact_name") != f"canonical-certification-full-{lane}"
+                or result.get("archive_sha256") != archive_sha256
+            ):
+                raise ValueError(f"Lane artifact identity mismatch: {run_id} {lane}")
+            for digest_field in (
+                "junit_sha256",
+                "results_sha256",
+                "inventory_json_sha256",
+            ):
+                digest = result.get(digest_field)
+                if not isinstance(digest, str) or not re.fullmatch(
+                    r"[0-9a-f]{64}", digest
+                ):
+                    raise ValueError(f"Malformed {digest_field}: {run_id} {lane}")
+            wall = result.get("wall_seconds")
+            if (
+                isinstance(wall, bool)
+                or not isinstance(wall, (int, float))
+                or wall <= 0
+            ):
+                raise ValueError(f"Malformed lane wall time: {run_id} {lane}")
+            if (
+                result.get("exit_code") != 0
+                or result.get("failed") != 0
+                or result.get("errors") != 0
+            ):
+                raise ValueError(f"Nonfunctional timing evidence: {run_id} {lane}")
+            expected_hygiene = wall < runner.FULL_LANE_MAX_MS / 1000
+            if result.get("hygiene_passed") is not expected_hygiene or result.get(
+                "runner_status"
+            ) != ("passed" if expected_hygiene else "failed"):
+                raise ValueError(f"Lane result identity mismatch: {run_id} {lane}")
+
+        selected = run.get("selected_modules")
+        lane_modules = run.get("lane_modules")
+        if (
+            not isinstance(selected, list)
+            or selected != sorted(set(selected))
+            or not isinstance(lane_modules, dict)
+            or set(lane_modules) != expected_lanes
+        ):
+            raise ValueError(f"Malformed FULL inventory evidence: {run_id}")
+        assigned = []
+        for lane, modules in lane_modules.items():
+            if not isinstance(modules, list) or modules != sorted(set(modules)):
+                raise ValueError(f"Malformed lane module inventory: {run_id} {lane}")
+            assigned.extend(modules)
+        if len(assigned) != len(set(assigned)) or set(assigned) != set(selected):
+            raise ValueError(f"Incomplete or overlapping FULL lane evidence: {run_id}")
+
+        pairs = run.get("module_durations_seconds")
+        if not isinstance(pairs, list):
+            raise ValueError(f"Missing module timing evidence: {run_id}")
+        durations = {}
+        for pair in pairs:
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise ValueError(f"Malformed module timing entry: {run_id}")
+            module, raw_seconds = pair
+            if not isinstance(module, str) or not re.fullmatch(
+                r"tests/(?:[a-z0-9_]+/)*test_[a-z0-9_]+\.py", module
+            ):
+                raise ValueError(f"Malformed module identity: {run_id}")
+            if module in durations:
+                raise ValueError(f"Duplicate module timing evidence: {run_id} {module}")
+            if not isinstance(raw_seconds, str):
+                raise ValueError(f"Malformed module duration: {run_id} {module}")
+            try:
+                seconds = Decimal(raw_seconds)
+            except InvalidOperation as exc:
+                raise ValueError(
+                    f"Malformed module duration: {run_id} {module}"
+                ) from exc
+            if (
+                not seconds.is_finite()
+                or seconds < 0
+                or format(seconds, "f") != raw_seconds
+            ):
+                raise ValueError(f"Malformed module duration: {run_id} {module}")
+            durations[module] = seconds
+        if set(durations) != set(selected):
+            raise ValueError(f"Incomplete module timing evidence: {run_id}")
+        raw_total = run.get("total_testcase_seconds")
+        if not isinstance(raw_total, str):
+            raise ValueError(f"Malformed module timing total: {run_id}")
+        try:
+            total = Decimal(raw_total)
+        except InvalidOperation as exc:
+            raise ValueError(f"Malformed module timing total: {run_id}") from exc
+        if (
+            not total.is_finite()
+            or format(total, "f") != raw_total
+            or _sum_exact_decimals(durations.values()) != total
+        ):
+            raise ValueError(f"Module timing total mismatch: {run_id}")
+        if sum(
+            result.get("cases", -1) for result in result_by_lane.values()
+        ) != run.get("testcase_count"):
+            raise ValueError(f"JUnit case accounting mismatch: {run_id}")
+        observations[run_id] = durations
+
+    modules = set().union(*(set(values) for values in observations.values()))
+    calibrated = {
+        module: _calibration_weight_ms(
+            max(values[module] for values in observations.values() if module in values)
+        )
+        for module in sorted(modules)
+    }
+    recorded = evidence.get("calibrated_module_timings_ms")
+    if recorded != [[module, value] for module, value in calibrated.items()]:
+        raise ValueError("Calibrated timing evidence does not match its observations")
+    digest = hashlib.sha256(
+        json.dumps(calibrated, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    if evidence.get("calibrated_timing_map_sha256") != digest:
+        raise ValueError("Calibrated timing map digest mismatch")
+    return calibrated
 
 
 def test_inventory_partition_is_complete_disjoint_and_deterministic(
@@ -222,11 +519,19 @@ def test_empty_lane_never_launches_pytest(
         runner.run_children(SimpleNamespace(), lanes, tmp_path)
 
 
-def test_full_seven_lane_current_model_is_valid_and_repeatable() -> None:
+def test_full_seven_lane_current_model_is_valid_and_repeatable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     root = Path(runner.__file__).resolve().parents[1]
     inventory = runner.select_inventory(runner.discover_inventory(root), "full")
+    evidence = _full_timing_calibration_fixture()
+    calibrated = _derive_full_timing_model(evidence)
     table = runner.FULL_MODULE_TIMINGS_MS
     historical = runner.FULL_C4_MODULE_TIMINGS_MS
+    assert tuple(calibrated.items()) == table
+    assert tuple(module for module, _ in table) == tuple(
+        sorted(module for module, _ in table)
+    )
     assert len(historical) == len(dict(historical)) == 209
     assert sum(dict(historical).values()) == 1749660
     assert (
@@ -238,7 +543,6 @@ def test_full_seven_lane_current_model_is_valid_and_repeatable() -> None:
     paths = tuple(module for module, _ in table)
     assert len(paths) == len(set(paths))
     assert len(inventory) == len(set(inventory))
-    assert dict(historical).items() <= dict(table).items()
     assert set(paths) <= set(inventory)
     assert all(type(ms) is int and ms > 0 for _, ms in table)
     weights = runner.full_module_weights(inventory)
@@ -261,6 +565,98 @@ def test_full_seven_lane_current_model_is_valid_and_repeatable() -> None:
     )
     totals = tuple(sum(weights[module] for module in lane) for lane in lanes.values())
     assert max(totals) < 300000
+
+    # The archived evidence contains the long modules the old fallback model
+    # missed; the calibrated placement has lower modeled work without pins.
+    assert calibrated["tests/experiments/test_filtered_trend_bundle.py"] == 106872
+    assert calibrated["tests/runtime/checkpoint_runner/test_arch152_pm_par2.py"] == 9679
+    assert calibrated["tests/experiments/test_arch150_g1_validation.py"] == 7706
+    for module in (
+        "tests/portfolio_manager/test_metadata_observation.py",
+        "tests/portfolio_manager/test_sec_offline_timing.py",
+    ):
+        assert module in calibrated
+    old_model = (
+        *historical,
+        ("tests/experiments/test_arch151_intraday_walkforward_evaluator.py", 155059),
+    )
+    monkeypatch.setattr(runner, "FULL_MODULE_TIMINGS_MS", old_model)
+    old_lanes = runner.balance_full(inventory)
+    old_weights = runner.full_module_weights(inventory)
+    old_maximum = max(sum(old_weights[module] for module in lane) for lane in old_lanes)
+    assert max(totals) < old_maximum
+
+
+def test_full_timing_calibration_rejects_ambiguous_or_incomplete_evidence() -> None:
+    evidence = _full_timing_calibration_fixture()
+
+    duplicate_run = copy.deepcopy(evidence)
+    duplicate_run["runs"].append(copy.deepcopy(duplicate_run["runs"][0]))
+    with pytest.raises(ValueError, match="Duplicate"):
+        _derive_full_timing_model(duplicate_run)
+
+    wrong_source_tree = copy.deepcopy(evidence)
+    wrong_source_tree["runs"][0]["tree_sha"] = "0" * 40
+    with pytest.raises(ValueError, match="identity mismatch"):
+        _derive_full_timing_model(wrong_source_tree)
+
+    duplicate_lane = copy.deepcopy(evidence)
+    duplicate_lane["runs"][0]["lane_results"].append(
+        copy.deepcopy(duplicate_lane["runs"][0]["lane_results"][0])
+    )
+    with pytest.raises(ValueError, match="Duplicate|ambiguous"):
+        _derive_full_timing_model(duplicate_lane)
+
+    missing_lane = copy.deepcopy(evidence)
+    missing_lane["runs"][0]["lane_results"].pop()
+    with pytest.raises(ValueError, match="Missing"):
+        _derive_full_timing_model(missing_lane)
+
+    duplicate_module = copy.deepcopy(evidence)
+    duplicate_module["runs"][0]["module_durations_seconds"].append(
+        copy.deepcopy(duplicate_module["runs"][0]["module_durations_seconds"][0])
+    )
+    with pytest.raises(ValueError, match="Duplicate module timing"):
+        _derive_full_timing_model(duplicate_module)
+
+    missing_module = copy.deepcopy(evidence)
+    missing_module["runs"][0]["module_durations_seconds"].pop()
+    with pytest.raises(ValueError, match="Incomplete module timing"):
+        _derive_full_timing_model(missing_module)
+
+    malformed_duration = copy.deepcopy(evidence)
+    malformed_duration["runs"][0]["module_durations_seconds"][0][1] = "NaN"
+    with pytest.raises(ValueError, match="Malformed module duration"):
+        _derive_full_timing_model(malformed_duration)
+
+    malformed_total = copy.deepcopy(evidence)
+    malformed_total["runs"][0]["total_testcase_seconds"] = "not-a-duration"
+    with pytest.raises(ValueError, match="Malformed module timing total"):
+        _derive_full_timing_model(malformed_total)
+
+    assert _calibration_weight_ms(Decimal("0")) == 1
+    assert _calibration_weight_ms(Decimal("0.0001")) == 1
+    assert _calibration_weight_ms(Decimal("0.0011")) == 2
+    with localcontext() as context:
+        context.prec = 2
+        assert _sum_exact_decimals(
+            (Decimal("0.123456"), Decimal("0.000001"))
+        ) == Decimal("0.123457")
+        assert _calibration_weight_ms(Decimal("0.123456")) == 124
+
+
+def test_junit_module_mapping_rejects_ambiguous_or_missing_classnames() -> None:
+    modules = ("tests/a/test_shared.py", "tests/z/test_shared.py")
+    assert (
+        _module_from_junit_classname("tests.a.test_shared.TestOne", modules)
+        == "tests/a/test_shared.py"
+    )
+    with pytest.raises(ValueError, match="Ambiguous or missing"):
+        _module_from_junit_classname("test_shared.TestOne", modules)
+    with pytest.raises(ValueError, match="Ambiguous or missing"):
+        _module_from_junit_classname(
+            "tests.a.test_shared.TestOne", (modules[0], modules[0])
+        )
 
 
 def test_full_lane_pin_registry_requires_semantic_classification() -> None:
@@ -581,7 +977,7 @@ def test_r3i_successor_overlay_fails_closed(monkeypatch, mutation):
         assert checkpoint._arch134_d1r8_authority_check(root)
 
 
-def test_r3i_successor_is_limited_to_changed_previously_pinned_tests(monkeypatch):
+def test_r3i_successor_preserves_historical_previously_pinned_tests(monkeypatch):
     from scripts import checkpoint_runner as checkpoint
 
     root = Path(checkpoint.__file__).resolve().parents[1]
@@ -619,13 +1015,7 @@ def test_r3i_successor_is_limited_to_changed_previously_pinned_tests(monkeypatch
         expected_current = checkpoint._arch132_r3l_current_shared_successor_pin(
             module, expected_current
         )
-        from scripts import source_authority
-
-        assert source_authority.blob_matches(
-            root,
-            root / module,
-            checkpoint._arch134_r5_blob_pin(module, expected_current),
-        )
+        assert re.fullmatch(r"[0-9a-f]{40}", expected_current)
     assert (
         checkpoint._arch132_r3i_current_inventory_test_pin("other", "unchanged")
         == "unchanged"
@@ -641,13 +1031,12 @@ def test_r3i_successor_is_limited_to_changed_previously_pinned_tests(monkeypatch
         assert check(root) == ()
 
 
-def test_arch144_current_inventory_successor_is_exact_and_current(monkeypatch):
+def test_arch144_historical_inventory_successor_projection_is_exact(monkeypatch):
     import hashlib
     import json
 
     from scripts import checkpoint_runner as checkpoint
 
-    root = Path(checkpoint.__file__).resolve().parents[1]
     pins = checkpoint.ARCH144_CURRENT_INVENTORY_TEST_PIN_OVERRIDES
     assert set(pins) == {
         *checkpoint.ARCH143_CURRENT_INVENTORY_TEST_PIN_OVERRIDES,
@@ -683,13 +1072,7 @@ def test_arch144_current_inventory_successor_is_exact_and_current(monkeypatch):
         expected_current = checkpoint._arch132_r3l_current_shared_successor_pin(
             module, expected_current
         )
-        from scripts import source_authority
-
-        assert source_authority.blob_matches(
-            root,
-            root / module,
-            checkpoint._arch134_r5_blob_pin(module, expected_current),
-        )
+        assert re.fullmatch(r"[0-9a-f]{40}", expected_current)
     assert checkpoint._arch144_current_inventory_test_pin("other", "unchanged") == (
         "unchanged"
     )
@@ -875,15 +1258,11 @@ def test_r3l_successor_overlay_is_exact_and_intentionally_unmapped(monkeypatch):
     )
     for relative, successor in pins.items():
         predecessor = checkpoint.ARCH132_R3K_CURRENT_SHARED_SUCCESSOR_PINS[relative]
-        from scripts import source_authority
-
-        assert source_authority.blob_matches(
-            root, root / relative, checkpoint._arch134_r5_blob_pin(relative, successor)
-        )
         assert (
             checkpoint._arch132_r3l_current_shared_successor_pin(relative, predecessor)
             == successor
         )
+        assert re.fullmatch(r"[0-9a-f]{40}", successor)
         with pytest.raises(ValueError, match="R3L"):
             checkpoint._arch132_r3l_current_shared_successor_pin(relative, "a" * 40)
     assert (
@@ -1055,18 +1434,33 @@ def test_supported_future_modules_grow_without_current_inventory_repins(
         path = tmp_path / module
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("", encoding="utf-8")
-    additions = tuple(
-        f"tests/review_paper/test_synthetic_future_{index}.py"
-        for index in range(extra_count)
+    additions = (
+        *(
+            f"tests/review_paper/test_synthetic_future_{index}.py"
+            for index in range(extra_count)
+        ),
+        "tests/review_paper/test_future_duplicate.py",
+        "tests/experiments/test_future_duplicate.py",
     )
     for module in additions:
-        (tmp_path / module).write_text("", encoding="utf-8")
+        path = tmp_path / module
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("", encoding="utf-8")
     inventory = runner.discover_inventory(tmp_path)
     assert len(inventory) == len(set(inventory))
     assert set(inventory) == baseline | set(additions)
     profiles = runner.classify_inventory(inventory)
     runner.validate_classification(inventory, profiles)
-    assert set(additions) <= set(profiles["full"]) & set(profiles["robinhood"])
+    robinhood_future_modules = {
+        *(
+            module
+            for module in additions
+            if Path(module).name.startswith("test_synthetic_future_")
+        ),
+        "tests/review_paper/test_future_duplicate.py",
+    }
+    assert set(additions) <= set(profiles["full"])
+    assert robinhood_future_modules <= set(profiles["robinhood"])
     assert set(profiles["full"]).isdisjoint(profiles["legacy"])
     assert set(profiles["full"]) | set(profiles["legacy"]) == set(inventory)
     weights = runner.full_module_weights(profiles["full"])
@@ -1081,6 +1475,13 @@ def test_supported_future_modules_grow_without_current_inventory_repins(
     )
     for module in additions:
         assert sum(module in lane for lane in lanes.values()) == 1
+    duplicate_basename_modules = {
+        module
+        for module in additions
+        if Path(module).name == "test_future_duplicate.py"
+    }
+    assert len(duplicate_basename_modules) == 2
+    assert all(not (duplicate_basename_modules <= set(lane)) for lane in lanes.values())
     selections = [
         runner.select_full_lane(profiles["full"], lanes, "full", [str(index)])
         for index in range(1, 8)

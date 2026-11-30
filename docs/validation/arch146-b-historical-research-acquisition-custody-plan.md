@@ -501,3 +501,121 @@ the historical attempt sections describes their original boundary, not current
 milestone authority. The consolidated [pre-B2 source record](arch146-b-pre-b2-readiness.md)
 owns accepted published sessions, two-date model reconciliation and native
 adapter/preflight validation. B2 effects remain unauthorized.
+
+## PM-PAR5-C1 — evidence-derived current FULL timing calibration
+
+Classification: `PREPUBLICATION_COVERAGE_DEFECT / STALE_CURRENT_FULL_TIMING_MODEL`.
+The prior prepublication gate did not exercise whether the current FULL weights
+represented the archived workload. The independently reviewed PAR5 run showed
+all 2,084 broad-6 tests passing with zero skips, failures or errors, but the
+lane exceeded its strict 300-second hygiene limit at 316.171 seconds. The
+accepted PAR3-C1 broad-6 wall was 213.077 seconds. The two new PAR5 modules did
+not land in broad-6; its 32 retained modules' aggregate JUnit time rose from
+195.120 to 286.716 seconds, while net changed-module work contributed 10.063
+additional seconds. This supports stale model attribution and observed hosted
+runtime variation; it does not establish an exclusively infrastructure-caused
+failure.
+
+The source runner blob was identical in the accepted baseline and PAR5:
+`f3f0f997ab253f9d75281a2a1d890c7c8c56574a`. The accepted comparison is run
+`46364709298`, attempt 1, success, source `49a4a2a585f1043abf252f35fba8f94cd5fe100e`,
+tree `311e39209fab873282e66f5736aa76d6d8923ca4`, inventory SHA256
+`c2691545c618fcd21086ae0ee801a7e609a92e95a619efd8554e513a1f930126`.
+It executed 379 selected modules / 19,176 JUnit cases with 1,152.576 seconds
+total module testcase time. PAR5 is run `46397122477`, attempt 1, failure,
+source `18d9cc2c6adaa0a872a05105ea0ddf0cf89a1c45`, tree
+`5ffa1dbe24c289f3714cf05f55b4719e43494c3e`, inventory SHA256
+`a2e637d9895ccd9aa8673c51aad719cdbce3e81d9604dd6568edecbe4370fd1a`. It
+executed 381 selected modules / 19,189 JUnit cases with 1,211.923 seconds
+total module testcase time. All seven lane artifacts in each run reported the
+same inventory and plan; each run's lane sets were complete, disjoint and
+exactly-once. JUnit classnames resolved uniquely to executed module paths.
+PAR5 broad-6 is retained only as timing observation evidence, not successful
+certification evidence. Neither workflow was rerun.
+
+Original archives and extraction are preserved in the fresh external evidence
+directory `F:\AI\temp\pm-par5-c1-evidence-bce49927641740558afa86db82e9cb5a`.
+Each archive SHA256 was checked against GitHub's artifact digest. The committed
+fixture `tests/scripts/certification_runner/fixtures/full_timing_calibration_pm_par5_c1.json`
+preserves both run identities, the full selected module lists and lane plans,
+all per-module Decimal duration strings, artifact IDs, archive and payload
+digests, lane outcomes, and the derived map. Fixture SHA256:
+`c1712e6daabbe28fa05980e06ec7b43397bf0960d78c692867346078df3dfeb2`. The
+focused regression pins this fixture digest as well as the archived run and
+artifact identities. The exact archive manifest is:
+
+| Run | Lane | Artifact ID | Archive SHA256 | Wall seconds | JUnit passed / cases (skipped) |
+|---|---|---:|---|---:|---:|
+| PAR3-C1 | broad-1 | 15352077029 | `8400a7576f97a8c52f54d90f182bd702e36c0e41ecb8f3be30c3011af97806b5` | 214.163 | 2910 / 2911 (1) |
+| PAR3-C1 | broad-2 | 15352775067 | `0e017e8128fe558bf7d639691acd04194b83526e1f9fc67d2cd047a31fc38414` | 159.563 | 3132 / 3135 (3) |
+| PAR3-C1 | broad-3 | 15352655277 | `a38a5e9142bd5139b46bed08c63e51c1892e021407dd2c7f4f038d7b2caae87e` | 176.348 | 2813 / 2813 (0) |
+| PAR3-C1 | broad-4 | 15351777405 | `cca26ab5a8960dad0dfa5bc0c897d3e77d355ff1ab17984890474c93703b5174` | 141.323 | 3670 / 3670 (0) |
+| PAR3-C1 | broad-5 | 15352211045 | `0a10f17133ed19ee89db0e7aebc69aca249b3e2bcc6f80b83d6eea700bdcebb9` | 140.983 | 1944 / 1949 (5) |
+| PAR3-C1 | broad-6 | 15351304767 | `5effe9e2a0dae86560fd23b4517c2231c00506b527f8e59ccd1b544b08b90e61` | 213.077 | 2099 / 2100 (1) |
+| PAR3-C1 | broad-7 | 15352121379 | `6885f0160ef1ab5e70898da89c7685e7eb618f2108028fb7b7d6b97271662541` | 216.829 | 2598 / 2598 (0) |
+| PAR5 | broad-1 | 15368022216 | `45b0e561c828fb2636551aaa497040b0411711c313d5ceccd2718072cd2e50b1` | 162.325 | 2730 / 2732 (2) |
+| PAR5 | broad-2 | 15368092335 | `384a806f32bf8a8994bd88517372b8d158fad444d993b7de14625f585cda8a9c` | 188.134 | 3012 / 3015 (3) |
+| PAR5 | broad-3 | 15369051198 | `ece97b76c4111f610901501046c8f4816c3bc74243b7bf4151ebad86ebdc76ca` | 224.974 | 2517 / 2517 (0) |
+| PAR5 | broad-4 | 15369450488 | `fa4270a565c48aa467e2579d0f612519c6dc6f1de058129de9fc2556c3ec5394` | 74.643 | 3940 / 3940 (0) |
+| PAR5 | broad-5 | 15368291806 | `617b0585b6d003ae52b43f71899f3ee816f86f7d95caa2a3b7f4484ddc786051` | 140.839 | 2232 / 2237 (5) |
+| PAR5 | broad-6 | 15368956400 | `c3c874e275aab938931110a5d8c92f6b2a3df8222addbad1b62b5cf6c11c9390` | 316.171 | 2084 / 2084 (0) |
+| PAR5 | broad-7 | 15369655679 | `e48e4eba2a36eff8d1a8ebb74da19f9c81a0b96316f5e521b244a46b8f511eb0` | 209.060 | 2664 / 2664 (0) |
+
+The current model owner remains `FULL_MODULE_TIMINGS_MS` and uses the existing
+C4 deterministic longest-weight-first whole-module allocator. For each run,
+exact Decimal JUnit testcase durations were summed by uniquely resolved module
+path. Each current module's conservative observation is the larger per-run
+sum; modules present only in PAR5 use that observation. The positive integer
+weight is `max(1, ceil(seconds * 1000))`, independent of ambient float or
+Decimal rounding. The 381 calibrated weights sum to 1,332,253 ms; their sorted
+compact JSON map SHA256 is
+`fbbb7f14183a707748b22040f17d9622d5007e93f92ca9ed71ff5b4aaa369a2`.
+Replaying the existing balancer on the archived inventory reproduces diagnostic
+lane totals 190322/190393/190322/190322/190322/190322/190250 ms (190.322,
+190.393, 190.322, 190.322, 190.322, 190.322 and 190.250 seconds). These are
+reproduction evidence, not permanent lane-total or cardinality pins.
+
+The prior current model had 210 measured weights (the unchanged 209-entry C4
+table plus the 155,059-ms Arch151 E1 weight) and 171 selected modules at the
+1,000-ms fallback. Its total current-inventory estimate was 2,075,719 ms, with
+deterministic modeled lane totals 295539/296532/296531/296532/296532/297530/296523
+ms. The recalibrated maximum is 190,393 ms on this archived inventory. The
+reduction corrects stale placement estimates; it does not promise hosted wall
+time or rule out runtime variation. The C4 table remains exactly 209 entries,
+1,749,660 ms and digest
+`a3b23aab842af7bb042c848b58d8aa0f17704d40937b89d85a3e11c524935710`; it is
+historical evidence only, not current calibration.
+
+Evidence review also checked the two conspicuously underweighted modules:
+`tests/experiments/test_filtered_trend_bundle.py` measured 62.139 seconds in
+PAR3-C1 and 106.872 seconds in PAR5 while the old fallback was 1,000 ms;
+`tests/runtime/checkpoint_runner/test_arch152_pm_par2.py` measured 9.679
+seconds in PAR5 at the same fallback; and
+`tests/experiments/test_arch150_g1_validation.py` measured 7.706 seconds in
+PAR5 at that fallback. The two PAR5-only modules measured 246 ms and 1 ms.
+
+Public implementation review was independently completed at
+[`pytest-split` commit `19abca7cc357247632cf033e0f38314339a63fb3`](https://github.com/jerry-git/pytest-split/tree/19abca7cc357247632cf033e0f38314339a63fb3),
+covering `src/pytest_split/algorithms.py`, `tests/test_algorithms.py` and
+`LICENSE`. The repository is MIT licensed and uses deterministic
+longest-duration-first assignment. The existing local balancer already uses
+the relevant greedy pattern at whole-module granularity; no external code was
+imported, no dependency was installed, and no framework replacement was
+needed. The mandatory public implementation review rule is preserved.
+
+Focused regressions bind the fixture to exact run/source/tree/attempt,
+inventory, lane, artifact and payload identities; validate complete/disjoint
+module accounting and exact Decimal totals; derive max-observation weights and
+ceil-to-millisecond values; reject malformed, duplicate, missing or ambiguous
+evidence; preserve the C4 historical table identity; and exercise deterministic
+seven-lane placement, fallback admission, basename collision safety and the
+modeled-work improvement. ROBINHOOD, LEGACY and EXHAUSTIVE semantics are
+unchanged. No timing-specific lane pins or mutable current inventory counts or
+modeled totals were added. The actual hosted strict 300-second wall gate
+remains unchanged.
+
+This is certification-only work. No local FULL, provider, credential,
+acquisition, custody, scheduler, broker, account, production or live operation
+occurred; the 17 canonical untracked artifacts were preserved. No develop
+integration or unrelated Portfolio Manager/product change is part of this
+checkpoint.

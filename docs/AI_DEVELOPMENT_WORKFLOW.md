@@ -509,10 +509,13 @@ For an unmapped active non-docs push, retain active-tests plus the four-shard
 broad checkpoint-union safety net. FULL fallback retains the four-shard broad
 path unless the exact develop-only R3M provenance proof above succeeds. Docs-only retains the reviewed cheap path.
 
-A terminal-green CI-owned canonical certification on the exact source satisfies
-that profile obligation. Do not ask the human operator to rerun the same profile
-locally. Local certification is reserved for an unmapped selected gate, invalid
-or incomplete CI evidence, or materially different host/runtime evidence.
+For an exact source with a mapped GitHub-owned canonical profile, preserve the
+terminal CI result and do not repeat that profile locally after either outcome.
+A terminal-green result satisfies the profile obligation; a terminal-red result
+is classified from its evidence and corrected only through the bounded
+corrective-checkpoint workflow. Local certification is reserved for an unmapped
+gate, invalid or incomplete CI evidence, or materially different required
+host/runtime evidence.
 
 ### Terminal selected-certification ownership — normative
 
@@ -526,8 +529,9 @@ Use this order:
 
 1. Prefer registering the exact feature/checkpoint in the source-owned
    `CI_CERTIFICATION_PROFILES` mapping before its terminal publication. The
-   checkpoint's one ordinary push then owns the selected canonical profile in CI,
-   and no duplicate local run is performed.
+   checkpoint's one ordinary push then owns the selected canonical profile in CI.
+   Do not repeat that profile locally after either terminal result; green
+   satisfies the obligation, while red is handled from its preserved evidence.
 2. If the terminal feature is intentionally or historically unmapped, Codex runs
    focused verification first, creates the one intended final local commit without
    pushing it, proves the exact clean HEAD/TREE and live base, runs the required
@@ -801,10 +805,13 @@ After every accepted checkpoint, ChatGPT must automatically:
 5. continue automatically into the next safe docs-only, source-only,
    design-only, or read-only checkpoint when no protected approval boundary is
    crossed; and
-6. enforce the exact reviewed approval boundary for production/provider effects,
-   provisioning, scheduler mutation, merge/rebase/amend/force-push, PR metadata
-   or review-thread changes, broker/live effects, or another explicitly
-   protected action.
+6. enforce exact reviewed boundaries for production/provider effects,
+   provisioning, scheduler mutation, PR metadata or review-thread changes,
+   broker/live effects, and other protected actions; and
+7. allow develop integration only under ChatGPT's standing authorization after
+   exact review, required certification, and merge-readiness. Codex has no merge
+   authority; a local consolidation merge requires its own exact reviewed scope.
+   Rebase, amend, and force-push remain separately prohibited.
 
 ### CI ownership continuity
 
@@ -994,8 +1001,10 @@ ChatGPT scopes/finalizes the contract and explicitly authorizes the checkpoint
 -> ChatGPT reviews the exact GitHub commit/diff
 -> ChatGPT accepts the reviewed source checkpoint
 -> when the checkpoint has an explicit CI profile mapping, terminal GitHub CI
-   supplies the canonical certification and no duplicate local profile is run
--> otherwise ChatGPT selects a materially distinct local certification only when required
+   supplies the canonical result; do not repeat that profile locally after
+   either a green or red terminal result
+-> otherwise local certification is required only for an unmapped gate, invalid
+   or incomplete CI evidence, or materially distinct required host/owner-local scope
 -> ChatGPT accepts/rejects the resulting certification evidence
 -> ChatGPT reviews PROJECT_STATUS + HANDOFF and publishes one closeout,
    optionally after the immediately following reviewed read-only observation
@@ -1500,7 +1509,10 @@ At a declared certification boundary:
 - every local certification attempt uses a fresh unique external evidence
   directory (normally purpose + GUID suffix); an existing/ambiguous evidence
   path is preserved and never deleted/reused merely to retry;
-- the user runs the selected profile and required source/artifact checks;
+- the user runs a local profile only for an unmapped gate, invalid or incomplete
+  CI evidence, or materially distinct required host/owner-local scope, plus any
+  required source/artifact checks; never repeat a mapped canonical profile after
+  either a green or red terminal result;
 - review-driven source corrections return to focused verification first;
 - if the environment invalidates the run, repair it before interpreting failures
   as source defects;
@@ -1741,10 +1753,12 @@ otherwise resolve `trading_bot` from the wrong checkout. Pytest's configured
 `pythonpath = ["src"]` protects normal pytest collection, but it does not protect
 standalone `python -c`, module, script, Ruff, or operator invocations.
 
-For a standalone provenance probe, bind the expected source root only inside
-that one Python process instead of exporting persistent `PYTHONPATH`. Nontrivial
-Python under PowerShell must be delivered through a single-quoted here-string on
-stdin rather than `python -c`. For the current personal-desktop worktree:
+For a one-off tiny, read-only, non-reusable provenance diagnostic, bind the
+expected source root only inside that Python process instead of exporting
+persistent `PYTHONPATH`. Use a single-quoted here-string piped to `python -B -`;
+put larger, multi-step, or reusable logic in a UTF-8 `.py` file, with reusable or
+protected logic in reviewed repository source. For the current personal-desktop
+worktree:
 
 ```powershell
 Set-Location 'F:\AI\worktrees\ai-trading-bot-personal-desktop'
@@ -1752,15 +1766,9 @@ Set-Location 'F:\AI\worktrees\ai-trading-bot-personal-desktop'
 @'
 import sys
 from pathlib import Path
-
-root = Path(
-    r'F:\AI\worktrees\ai-trading-bot-personal-desktop\src'
-).resolve()
-
+root = Path(r'F:\AI\worktrees\ai-trading-bot-personal-desktop\src').resolve()
 sys.path.insert(0, str(root))
-
 import trading_bot
-
 module = Path(trading_bot.__file__).resolve()
 assert root in module.parents, (root, module)
 print(module)
@@ -1813,9 +1821,11 @@ requires them.
 Windows operator commands are part of the reviewed control surface. Keep their
 syntax deliberately boring and parser-stable:
 
-- nontrivial Python under PowerShell uses a single-quoted here-string piped to
-  `python -B -`; do not use `python -c` for multiline, quote-heavy, path-heavy,
-  or security-sensitive probes;
+- only a one-off tiny, read-only, non-reusable Python diagnostic may use a
+  single-quoted here-string piped to `python -B -`; put larger or reusable logic
+  in a UTF-8 `.py` file and reusable or protected logic in reviewed repository
+  source. Never use `python -c` for multiline, quote-heavy, path-heavy, or
+  security-sensitive probes;
 - inline Python text containing Windows paths must use raw string literals or
   escaped backslashes so diagnostic commands do not emit invalid-escape
   warnings that can hide real output;
@@ -1828,7 +1838,8 @@ syntax deliberately boring and parser-stable:
   the preflight must prove its own Administrator/source/host admission rather
   than relying on a prior shell variable that may not have been assigned;
 - structured diagnostic or operator logic belongs in a reviewed `.ps1`/`.py`
-  file or a stdin Python block; PowerShell should remain a short launcher and
+  file or repository helper; stdin is only for one tiny, read-only,
+  non-reusable Python diagnostic. PowerShell should remain a short launcher and
   exact-state fence;
 - do not define a PowerShell function, alias, or wrapper whose name collides
   case-insensitively with the native command it invokes. For example, a
@@ -1846,12 +1857,19 @@ operate only in the explicitly named worktree and branch. Do not switch, clean,
 reset, delete generated artifacts from, or otherwise disturb another active
 worktree as part of a scoped task.
 
-## Safety and prohibited operations without explicit approval
+## Merge authority and prohibited operations
 
-The following remain prohibited unless the current task explicitly authorizes
-them:
+ChatGPT may integrate an accepted feature into `develop` only after independent
+exact-source review, required certification, and merge-readiness review. Prefer
+exact-SHA fast-forward integration; PR merge is fallback-only. This standing
+authority does not grant Codex merge authority. A local workstream consolidation
+merge requires an exact reviewed scope naming the workstream tips and remains
+separate from develop integration.
 
-- merge;
+Outside those narrow cases, the following remain prohibited unless the current
+task explicitly authorizes their exact bounds:
+
+- any other merge;
 - rebase;
 - amend;
 - force-push;

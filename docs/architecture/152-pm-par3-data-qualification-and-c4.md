@@ -161,16 +161,17 @@ invalidates the attempt. The independently issued record's UTC `issued_at` and
 extends the monotonic acquisition budget.
 
 The record is bound to one plan and one planned attempt, with a durable use
-marker for each ordinal. Revalidation after intent and immediately before
-dispatch refers to the same ordinal state; it is not a second use. The marker
-is consumed before the network boundary and can never be reset. If ordinal 1
-does not complete and its response/receipt/manifest checks do not establish the
-exact predecessor required by the existing route, ordinal 2 is ineligible.
-Ordinal 2 is allowed only after ordinal 1's exact index and manifest
-verification succeeds. A consumed or ambiguous ordinal, duplicate dispatch,
-plan/custody/attempt substitution, changed custody, or use under another
-attempt fails closed. C4 creates no attempt and cannot make a consumed attempt
-reusable.
+marker for each ordinal. Revalidation after intent and at the dispatch seam
+refers to the same ordinal state; it is not a second use. Before final seam
+revalidation, the ordinal marker is durably consumed and read back. It can
+never be reset; any later drift, rejection, or crash leaves that ordinal
+consumed and terminal, with no redispatch. If ordinal 1 does not complete and
+its response/receipt/manifest checks do not establish the exact predecessor
+required by the existing route, ordinal 2 is ineligible. Ordinal 2 is allowed
+only after ordinal 1's exact index and manifest verification succeeds. A
+consumed or ambiguous ordinal, duplicate dispatch, plan/custody/attempt
+substitution, changed custody, or use under another attempt fails closed. C4
+creates no attempt and cannot make a consumed attempt reusable.
 
 The record contains hashes and typed identities only; it never contains API
 keys, secrets, raw credentials, or provider payloads. It grants
@@ -190,22 +191,37 @@ For each of the existing at-most-two SEC requests:
    Ordinal 2 also requires verified ordinal-1 response custody and manifest
    predecessor evidence. Failure writes the existing blocked/no-dispatch
    terminal evidence and ends the attempt.
-3. After any potentially slow verification or source-state probe, the runtime
-   repeats the bound checks immediately before crossing the existing HTTP
-   dispatch seam. It re-reads the trusted revocation/input snapshot and
-   deadline; no earlier PASS is reused across a mutable-input boundary. The
-   exact ordinal marker is durably consumed before dispatch; if that write or
-   read-back fails, no network call is made. After crash or ambiguity, it
-   cannot be replayed.
-4. Only the separate existing effect-authorization gate can permit the
-   request. C4 PASS itself is recorded as `REVALIDATED / effect_authority=NONE`.
+3. Before the final dispatch-seam check, the runtime completes all potentially
+   slow operations: the separate existing plan-bound effect-authorization
+   gate, durable ordinal-marker consumption and read-back, and construction of
+   a coherent dispatch-generation snapshot. That snapshot pins the exact
+   source/ref and evaluator-input generation, issuer trust and revocation
+   generation, plan/custody/attempt/ordinal, durable marker, and separate
+   effect-authorization identity. The marker is already terminal consumed
+   before entering the final check; if it cannot be persisted/read back, the
+   request is not dispatched.
+4. At the dispatch seam, the runtime performs the last clock, trust, and
+   source-generation check against the pinned snapshot and its invalidation
+   fence. This check must be bounded and complete before dispatcher entry,
+   with no filesystem/database/network I/O, persistence, signature parsing,
+   credential lookup, authorization call, logging, queue handoff, or other
+   potentially slow work after it. The check and dispatcher handoff must use a
+   coherent seal/fence so that a changed generation rejects entry; if the
+   implementation cannot prove that property, it fails closed. On drift, the
+   dispatcher is never entered and the already-consumed ordinal remains
+   terminal. On PASS, dispatcher entry follows immediately. C4 PASS itself is
+   still recorded as `REVALIDATED / effect_authority=NONE`; only the separate
+   effect-authorization gate can permit the request.
 
 The first invalidation consumes the attempt and prevents every later request.
 There is no retry, refreshed authorization, fallback transport, or automatic
-repair. A future source implementation must account every C4, source/ref, and
-revocation check inside the unchanged shared 30-second acquisition budget and
-10-second operation caps. The **combined post-intent authority work across the
-whole attempt**, including immediate pre-dispatch revalidation, must measure at
+repair. The source-generation seal/invalidation fence is a required reviewed
+design property, not an implemented mechanism in this checkpoint. A future
+source implementation must account every C4, effect-authorization,
+source/ref, marker, and revocation step inside the unchanged shared 30-second
+acquisition budget and 10-second operation caps. The **combined post-intent
+authority work across the whole attempt**, including marker persistence,
+effect authorization, and immediate pre-dispatch revalidation, must measure at
 most 10 seconds. The preserved 25.830-second post-intent diagnostic remains
 NO-GO; only new exact-source timing and authority evidence can change that
 status.
@@ -225,9 +241,11 @@ future source checkpoint would still need:
 4. Durable binding of one record to one plan/attempt and the ordered request
    specification set, with one-time use markers per ordinal and a host-local
    monotonic clock/boot binding created by the existing attempt owner.
-5. Complete runtime revalidation after each durable request intent and
-   immediately before each of the at-most-two dispatches, with failure before
-   any network call on drift. All checks share one attempt budget.
+5. Complete runtime revalidation after each durable request intent; complete
+   the separate effect-authorization gate and durable marker write/read-back
+   before the final seam check; then verify the pinned source/trust generation
+   and deadline at dispatcher entry with no remaining slow work. All checks
+   share one attempt budget and any drift/crash leaves the ordinal consumed.
 6. Exact-source authority/security regressions over missing, changed, stale,
    revoked, replayed, substituted, and incomplete inputs; fake counters prove
    zero provider/effect calls on rejection and on C4 PASS.

@@ -18,6 +18,10 @@ from uuid import UUID
 
 from trading_bot.domain._validation import normalize_utc
 from trading_bot.live_prototype.application_service import DesktopWorkers
+from trading_bot.portfolio_manager.account_reconciliation import (
+    DurableFakeReconciliationBook,
+    SyntheticReconciliationRequest,
+)
 from trading_bot.portfolio_manager.models import (
     AccountBinding,
     PortfolioObservation,
@@ -202,6 +206,31 @@ class PerformanceDisplay:
 
 
 @dataclass(frozen=True, slots=True)
+class ReconciliationDisplay:
+    """Sanitized status of the synthetic, disarmed reconciliation path."""
+
+    status: str
+    cumulative_filled_quantity: str
+    fact_count: int
+    recovery_required: bool
+    reason: str | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("status", "cumulative_filled_quantity"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} must be nonblank")
+        if type(self.fact_count) is not int or self.fact_count < 0:
+            raise ValueError("fact_count must be a nonnegative integer")
+        if not isinstance(self.recovery_required, bool):
+            raise TypeError("recovery_required must be bool")
+        if self.reason is not None and (
+            not isinstance(self.reason, str) or not self.reason.strip()
+        ):
+            raise ValueError("reason must be nonblank or None")
+
+
+@dataclass(frozen=True, slots=True)
 class RiskSummary:
     """Aggregated display facts; deterministic risk remains owned by ``risk.py``."""
 
@@ -362,10 +391,17 @@ class PipelineEvaluation:
     presentation: OutcomePresentation
     semantic_inputs: dict[str, object]
     audit_payload: dict[str, object]
+    reconciliation_request: SyntheticReconciliationRequest | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.presentation, OutcomePresentation):
             raise TypeError("presentation must be OutcomePresentation")
+        if self.reconciliation_request is not None and not isinstance(
+            self.reconciliation_request, SyntheticReconciliationRequest
+        ):
+            raise TypeError(
+                "reconciliation_request must be SyntheticReconciliationRequest or None"
+            )
         for name in ("semantic_inputs", "audit_payload"):
             value = getattr(self, name)
             if not isinstance(value, dict):
@@ -401,6 +437,7 @@ class PortfolioManagerSnapshot:
     risk: RiskSummary = RiskSummary(0, 0, 0)
     performance: PerformanceDisplay | None = None
     unavailable: tuple[UnavailabilityDisplay, ...] = ()
+    reconciliation: ReconciliationDisplay | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.lifecycle, ServiceLifecycle):
@@ -434,6 +471,10 @@ class PortfolioManagerSnapshot:
             self.performance, PerformanceDisplay
         ):
             raise TypeError("performance must be PerformanceDisplay or None")
+        if self.reconciliation is not None and not isinstance(
+            self.reconciliation, ReconciliationDisplay
+        ):
+            raise TypeError("reconciliation must be ReconciliationDisplay or None")
         unavailable = tuple(self.unavailable)
         if any(not isinstance(item, UnavailabilityDisplay) for item in unavailable):
             raise TypeError("unavailable must contain UnavailabilityDisplay values")
@@ -492,6 +533,7 @@ class PortfolioManagerApplicationService:
         research_interval: float = 0.0,
         freshness_limit: float = 300.0,
         clock: Callable[[], datetime] | None = None,
+        state_store: PortfolioManagerStore | None = None,
     ) -> None:
         if not isinstance(account_binding, AccountBinding):
             raise TypeError("an explicit AccountBinding is required")
@@ -521,6 +563,15 @@ class PortfolioManagerApplicationService:
             raise ValueError("freshness_limit must be from 0.01 to 86400 seconds")
         if clock is not None and not callable(clock):
             raise TypeError("clock must be callable")
+        if state_store is not None and not isinstance(
+            state_store, PortfolioManagerStore
+        ):
+            raise TypeError("state_store must be PortfolioManagerStore or None")
+        if (
+            state_store is not None
+            and state_store.account_fingerprint != account_binding.fingerprint
+        ):
+            raise ValueError("state_store account does not match AccountBinding")
         self._binding = account_binding
         self._source = observation_source
         self._pipeline = pipeline
@@ -528,7 +579,9 @@ class PortfolioManagerApplicationService:
         self._research_interval = float(research_interval)
         self._freshness_limit = float(freshness_limit)
         self._clock = clock or (lambda: datetime.now(UTC))
-        self._store = PortfolioManagerStore(state_root, account_binding.fingerprint)
+        self._store = state_store or PortfolioManagerStore(
+            state_root, account_binding.fingerprint
+        )
         self._lock = Lock()
         self._condition = Condition(self._lock)
         # Shared only by monitor publication and worker-side DB admission. Stop
@@ -659,6 +712,7 @@ class PortfolioManagerApplicationService:
                 risk=RiskSummary(0, 0, 0),
                 performance=None,
                 unavailable=(),
+                reconciliation=None,
             )
             try:
                 started, _ = self._desktop_workers.start_workers(
@@ -967,6 +1021,18 @@ class PortfolioManagerApplicationService:
                 ):
                     self._fail("PORTFOLIO_RESEARCH_FAILED", "research_health")
                     return
+                request = evaluation.reconciliation_request
+                if request is not None and (
+                    request.proposal.account_fingerprint != self._binding.fingerprint
+                    or request.proposal.snapshot_id != observation.snapshot_id
+                    or request.proposal.snapshot_id
+                    != evaluation.presentation.portfolio_snapshot_id
+                    or request.proposal.decision_batch_id
+                    != evaluation.presentation.decision_batch_id
+                    or request.as_of != evaluation.presentation.decision_at
+                ):
+                    self._fail("PORTFOLIO_RESEARCH_FAILED", "research_health")
+                    return
                 if stop.is_set():
                     break
 
@@ -976,13 +1042,6 @@ class PortfolioManagerApplicationService:
                     evaluation.semantic_inputs,
                 )
                 semantic_digest = _semantic_digest(evaluation.presentation)
-                payload = {
-                    "schema": "portfolio-manager-outcome/v1",
-                    "account_fingerprint": self._binding.fingerprint,
-                    "observation": _observation_record(observation),
-                    "audit": evaluation.audit_payload,
-                    "presentation": _presentation_record(evaluation.presentation),
-                }
                 # This is the commit linearization boundary. A monitor update
                 # and a preview transaction cannot cross it at the same time.
                 with self._preview_admission:
@@ -1000,13 +1059,87 @@ class PortfolioManagerApplicationService:
                             retry_after_stale_completion = True
                             continue
                     try:
-                        stored, inserted = self._store.record_outcome(
-                            intent_key=intent_key,
-                            snapshot_id=observation.snapshot_id,
-                            semantic_digest=semantic_digest,
-                            recorded_at=evaluation.presentation.decision_at,
-                            payload=payload,
-                        )
+                        if request is not None:
+                            durable_book = DurableFakeReconciliationBook(self._store)
+
+                            def build_payload(
+                                events,
+                                append,
+                                request=request,
+                                evaluation=evaluation,
+                                observation=observation,
+                                durable_book=durable_book,
+                            ):
+                                primary_results, replay_results = (
+                                    durable_book.apply_many_in_transaction(
+                                        request.proposal,
+                                        request.facts,
+                                        as_of=request.as_of,
+                                        maximum_age=request.maximum_age,
+                                        recovery=False,
+                                        events=events,
+                                        append=append,
+                                    )
+                                )
+                                primary_result = primary_results[-1]
+                                replay_result = replay_results[-1]
+                                audit_payload = deepcopy(evaluation.audit_payload)
+                                brokerage = audit_payload.get("brokerage")
+                                if not isinstance(brokerage, dict):
+                                    raise ValueError(
+                                        "reconciliation requires brokerage audit data"
+                                    )
+                                brokerage["reconciliation"] = {
+                                    "durability": "DURABLE_SYNTHETIC",
+                                    "status": primary_result.status.value,
+                                    "fact_ids": [
+                                        str(item) for item in primary_result.fact_ids
+                                    ],
+                                    "recovery_required": (
+                                        primary_result.recovery_required
+                                    ),
+                                    "reason": primary_result.reason,
+                                    "cumulative_filled_quantity": canonical_decimal(
+                                        primary_result.cumulative_filled_quantity
+                                    ),
+                                }
+                                brokerage["replay"] = replay_result.status.value
+                                return {
+                                    "schema": "portfolio-manager-outcome/v1",
+                                    "account_fingerprint": self._binding.fingerprint,
+                                    "observation": _observation_record(observation),
+                                    "audit": audit_payload,
+                                    "presentation": _presentation_record(
+                                        evaluation.presentation
+                                    ),
+                                }
+
+                            stored, inserted = (
+                                self._store.record_outcome_with_reconciliation(
+                                    intent_key=intent_key,
+                                    snapshot_id=observation.snapshot_id,
+                                    semantic_digest=semantic_digest,
+                                    recorded_at=evaluation.presentation.decision_at,
+                                    build_payload=build_payload,
+                                )
+                            )
+                        else:
+                            payload = {
+                                "schema": "portfolio-manager-outcome/v1",
+                                "account_fingerprint": self._binding.fingerprint,
+                                "observation": _observation_record(observation),
+                                "audit": evaluation.audit_payload,
+                                "presentation": _presentation_record(
+                                    evaluation.presentation
+                                ),
+                            }
+                            stored, inserted = self._store.record_outcome(
+                                intent_key=intent_key,
+                                snapshot_id=observation.snapshot_id,
+                                semantic_digest=semantic_digest,
+                                recorded_at=evaluation.presentation.decision_at,
+                                payload=payload,
+                            )
                     except PortfolioManagerStoreError:
                         self._fail("DURABLE_HISTORY_FAILED", "research_health")
                         return
@@ -1017,6 +1150,16 @@ class PortfolioManagerApplicationService:
                         evaluation.presentation
                         if inserted
                         else _presentation_from_stored(stored)
+                    )
+                    retained_payload = json.loads(stored.payload_json)
+                    retained_audit = retained_payload.get("audit")
+                    if not isinstance(retained_audit, dict):
+                        self._fail("DURABLE_HISTORY_FAILED", "research_health")
+                        return
+                    evaluation = replace(
+                        evaluation,
+                        presentation=presentation,
+                        audit_payload=retained_audit,
                     )
                     entry = HistoryEntry(
                         stored,
@@ -1064,6 +1207,9 @@ class PortfolioManagerApplicationService:
                             allocation=_allocation_display(observation),
                             risk=_risk_summary(evaluation.presentation),
                             performance=_performance_display(evaluation.audit_payload),
+                            reconciliation=_reconciliation_display(
+                                evaluation.audit_payload
+                            ),
                             unavailable=_unavailable_from_evaluation(
                                 evaluation.audit_payload,
                                 evaluation.presentation,
@@ -1306,6 +1452,39 @@ def _performance_display(payload: dict[str, object]) -> PerformanceDisplay | Non
         benchmark_return,
         excess if isinstance(excess, str) else None,
         period if isinstance(period, str) else None,
+    )
+
+
+def _reconciliation_display(
+    payload: dict[str, object],
+) -> ReconciliationDisplay | None:
+    brokerage = payload.get("brokerage")
+    if not isinstance(brokerage, dict):
+        return None
+    raw = brokerage.get("reconciliation")
+    if not isinstance(raw, dict) or raw.get("durability") != "DURABLE_SYNTHETIC":
+        return None
+    status = raw.get("status")
+    cumulative = raw.get("cumulative_filled_quantity")
+    fact_ids = raw.get("fact_ids")
+    recovery_required = raw.get("recovery_required")
+    if (
+        not isinstance(status, str)
+        or not status.strip()
+        or not isinstance(cumulative, str)
+        or not cumulative.strip()
+        or not isinstance(fact_ids, list)
+        or any(not isinstance(value, str) for value in fact_ids)
+        or not isinstance(recovery_required, bool)
+    ):
+        return None
+    reason = raw.get("reason")
+    return ReconciliationDisplay(
+        status,
+        cumulative,
+        len(fact_ids),
+        recovery_required,
+        reason if isinstance(reason, str) and reason.strip() else None,
     )
 
 

@@ -885,6 +885,8 @@ def _evaluate_source_authority(
                     str(before["branch"]),
                     "push",
                     changed_paths=route_paths,
+                    publication_range=route_evidence,
+                    repo_root=candidate_source,
                 )
                 if checkpoint == runner.ARCH152_PM_PAR2_NAME:
                     # PAR2 is a completion boundary over the two accepted

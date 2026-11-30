@@ -97,6 +97,8 @@ class PortfolioManagerWindow(QMainWindow):
         self._risk_summary.setObjectName("portfolioManagerRiskSummary")
         self._performance_summary = QLabel(central)
         self._performance_summary.setObjectName("portfolioManagerPerformance")
+        self._reconciliation_summary = QLabel(central)
+        self._reconciliation_summary.setObjectName("portfolioManagerReconciliation")
         layout.addWidget(self._account)
         layout.addWidget(self._portfolio_summary)
         layout.addWidget(self._worker_health)
@@ -105,6 +107,7 @@ class PortfolioManagerWindow(QMainWindow):
         layout.addWidget(self._allocation_summary)
         layout.addWidget(self._risk_summary)
         layout.addWidget(self._performance_summary)
+        layout.addWidget(self._reconciliation_summary)
 
         summary_layout = QGridLayout()
         self._holdings = _table(
@@ -247,6 +250,22 @@ class PortfolioManagerWindow(QMainWindow):
                 f"{performance.benchmark} | portfolio {performance.portfolio_return} | "
                 f"benchmark {performance.benchmark_return} | "
                 f"excess {performance.excess_return or 'Unknown'}"
+            )
+        if snapshot.reconciliation is None:
+            self._reconciliation_summary.setText(
+                "Synthetic reconciliation: unavailable; account-wide order visibility "
+                "is not established."
+            )
+        else:
+            reconciliation = snapshot.reconciliation
+            self._reconciliation_summary.setText(
+                "Synthetic reconciliation / DISARMED: "
+                f"{reconciliation.status} | filled "
+                f"{reconciliation.cumulative_filled_quantity} | "
+                f"facts {reconciliation.fact_count} | recovery required "
+                f"{'YES' if reconciliation.recovery_required else 'NO'} | "
+                f"{reconciliation.reason or 'NONE'} | account-wide order visibility "
+                "is not established."
             )
         running = snapshot.lifecycle.value in {"STARTING", "RUNNING", "STOPPING"}
         self._start.setEnabled(not running and not self._closing)

@@ -278,8 +278,10 @@ exact source/remote admission and final verification, JUnit/evidence validation,
 and external temporary-root requirements. ChatGPT chooses the appropriate tier
 after exact GitHub code review and source acceptance. When an exact checkpoint
 has a reviewed CI certification-profile mapping, GitHub owns that canonical
-ROBINHOOD/FULL run and the human operator must not rerun the same profile locally.
-Unmapped or materially host-specific certification remains local when selected.
+ROBINHOOD/FULL run for every outcome. Do not ask the human operator to repeat
+the same profile locally after either a green or red terminal result. Local
+certification is reserved for an unmapped gate, invalid or incomplete CI
+evidence, or materially distinct host/runtime evidence.
 The normal handoff is implementation + focused checks -> exact-file commit/push
 -> terminal GitHub source gate/canonical mapped certification -> ChatGPT exact
 GitHub review/acceptance -> local host/protected gate only when materially
@@ -345,6 +347,7 @@ standing rule; never present a protected effect as ordinary verification.
 - After every accepted checkpoint, ChatGPT must automatically review `docs/PROJECT_STATUS.md` and `docs/AI_TRADING_BOT_HANDOFF.md`. Publish required updates before closing; only the bounded same-session read-only observation deferral below may batch publication. If no material wording change is needed in one, explicitly report that it was reviewed and remains current.
 - `develop` remains the sole primary/default startup integration reference. The former `feature/project-history-storage-foundation` compatibility/history mirror is retired at final synchronized tip `19e5859fa83656cc50dbe69f89f3badd57841165` and must not be recreated or used as an integration/startup ref. Historical references to that branch are retrieval context only. Pending feature checkpoints do not move `develop`.
 - After every accepted checkpoint, ChatGPT must determine the next milestone, choose ChatGPT/Luna/Astra/Sol High according to these rules, and continue automatically into the next safe docs-only, source-only, design-only, or read-only checkpoint when no protected effect or repository-control approval is required. Apply the standing reviewed-bounds authorization rule at effect boundaries; stop on unexpected/ambiguous scope or explicit NO-GO. Source/commit authority alone does not grant integration; the separate standing ChatGPT merge authorization above applies only after independent merge-readiness review and never permits rebase/amend/force-push or PR mutation.
+- Codex's local source commit and feature push are the source-publication transaction. A later ChatGPT-direct status, handoff, or workflow closeout is separate: build one Git tree and commit for the complete closeout file set against its exact reviewed remote parent, then advance that ref once. Do not use sequential file commits or fold the closeout into the earlier local source push.
 - ChatGPT may directly implement small, tightly scoped, low-risk mechanical source, test, documentation, status, handoff, or workflow changes when delegation would add overhead without useful isolation. Codex should not receive every implementation task automatically.
 - Codex is primarily a bounded implementation agent for changes already scoped and discussed.
 - After Codex ordinary-pushes a branch that has a CI/source gate, its implementation handoff is not complete merely because the run is `queued` or `in_progress`. Codex should wait/poll until the relevant CI run reaches a terminal state. GitHub CI is an admission gate, not an iterative debugger: one logical checkpoint gets one fully prepared atomic commit/push and one push-triggered CI run. If that run fails, preserve the terminal red attempt and inspect/classify the exact failing job/logs. The same implementing Codex session retains ownership across separately named bounded mechanical corrective checkpoints only when the required prepublication gate actually executed the failing behavior and the failure is fully reproduced, with no protected effect or semantic/authority ambiguity. An exact test that was executed successfully in focused or admission evidence counts as exercised; selection without execution, a skip, or absent coverage does not. A failure the required gate did not exercise is `PREPUBLICATION_COVERAGE_DEFECT` and stops for ChatGPT review before corrective publication. For an exercised failure, add or retain a deterministic regression where practical, rerun the complete focused/local pre-publication gate, create one new atomic commit/push, and poll its CI to terminal. There is no arbitrary C1/C2/C3 cap. Hand back on terminal green, a non-reproducible or unclassified failure, semantic/security/authority uncertainty, protected effects, unexpected remote/source state, or material scope expansion. Never rerun unchanged CI, amend/overwrite failed evidence, rebase, force-push, hide a red gate behind an "in progress" handoff, or use repeated pushes for ordinary pre-CI debugging.
@@ -409,9 +412,10 @@ operational details. These mandatory rules apply to current work:
   boundary. Do not duplicate long chronology or every SHA/run paragraph;
   historical detail belongs once in architecture/validation/history.
 - `CI_ROUTING_OVERCERTIFICATION` means local exact admission proved a cheaper
-  route, GitHub unexpectedly ran a strictly stronger route terminal green,
-  source stayed exact and no required gate was skipped. Preserve/classify the
-  run and correct workflow separately. It is not source failure or
+  route and GitHub selected a strictly stronger route, regardless of that run's
+  terminal outcome, while source stayed exact and no required gate was skipped.
+  Record route classification separately from the terminal result, preserve the
+  run, and correct workflow separately. It is not source failure or
   `PREPUBLICATION_COVERAGE_DEFECT`, and warrants no unchanged rerun or
   replacement source commit. Under-certification/skipped evidence remains STOP.
 - Zero-before push classification may use current origin/develop only with the
@@ -441,6 +445,7 @@ operational details. These mandatory rules apply to current work:
 - Do not commit or push unless the current task explicitly authorizes it; explicit commit/push authorization in the task prompt satisfies this rule.
 - Keep progress updates minimal; report only when blocked or when implementation is complete.
 - Never amend, rebase, force-push, resolve review threads, modify PR metadata, or merge unless the task explicitly authorizes that action.
+- A specifically reviewed, explicitly authorized history-preserving local feature-consolidation merge is limited to its exact named workstream tips and remains separate from arbitrary merges and develop integration.
 
 ## Architecture boundaries
 
@@ -577,11 +582,12 @@ PowerShell, never transport multiline Python through `python -c`.** This
 includes `python -c $Code`, `& $Python -c $Code`, `python -c $hereString`,
 and equivalent variable-expanded forms, even for temporary/read-only
 diagnostics. PowerShell/native argument parsing can strip or reinterpret quoting
-before Python sees the program. For a tiny diagnostic, use a single-quoted
-PowerShell here-string and pipe it to `python -B -`. For anything more than a
-tiny diagnostic, write UTF-8 source to an approved temporary `.py` file and
-invoke that file; reusable or protected logic belongs in reviewed repository
-source. Never pass a here-string as the `-c` argument. A `SyntaxError` caused
+before Python sees the program. Use stdin only for one tiny, read-only,
+non-reusable diagnostic, with a single-quoted PowerShell here-string piped to
+`python -B -`. For anything larger, multi-step, or reusable, write UTF-8 source
+to an approved temporary `.py` file and invoke that file; reusable or protected
+logic belongs in reviewed repository source. Never pass a here-string as the
+`-c` argument. A `SyntaxError` caused
 by shell transport is a workflow regression, not diagnostic evidence, and must
 not be worked around by trying alternate `-c` quoting.
 

@@ -680,6 +680,27 @@ ARCH152_PM2D_B1_RUFF: Final = (
 ARCH152_PM_PAR2_NAME: Final = "arch152-pm-parallel-portfolio-manager-completion"
 ARCH152_PM_PAR2_BRANCH: Final = ARCH152_PM1_BRANCH
 ARCH152_PM_PAR2_BASE: Final = "dc208174043723ca2d3f0bef2b3566a92b18c28b"
+# PAR3 routing is an additive current-workflow extension. PAR2's accepted
+# predecessor graph and its exact source/merge predicates remain frozen.
+ARCH152_PM_PAR3_BASE: Final = "419cfe74b0358def08a4b77303dfa337daf2baed"
+ARCH152_PM_PAR3_ROUTE_PATHS: Final = (
+    "AGENTS.md",
+    ".github/workflows/checkpoint-source-gates.yml",
+    "docs/AI_DEVELOPMENT_WORKFLOW.md",
+    "docs/architecture/152-pm-par3-strategy-research.md",
+    "docs/validation/152-pm-par3-strategy-evaluation-plan.md",
+    "scripts/checkpoint_runner.py",
+    "scripts/current_source_authority.py",
+    "scripts/distributed_full.py",
+    "scripts/run_test_certification.py",
+    "scripts/source_authority.py",
+    "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py",
+    "tests/runtime/checkpoint_runner/test_ci.py",
+    "tests/runtime/checkpoint_runner/test_core.py",
+    "tests/runtime/checkpoint_runner/test_source_authority.py",
+    "tests/scripts/certification_runner/test_lanes.py",
+    "tests/scripts/certification_runner/test_profiles.py",
+)
 # The six independent PAR1 tips are immutable campaign inputs.  The first
 # parent of the reviewed octopus is the accepted PM1/B1 source tip; each
 # remaining parent owns one disjoint workstream (desktop deliberately overlaps
@@ -1418,8 +1439,53 @@ def _pm_campaign_test_applies(
     return (repo_root / ARCH152_PM_CAMPAIGN_SOURCE_PATH).is_file()
 
 
+def _current_portfolio_manager_test_paths(repo_root: Path) -> tuple[str, ...]:
+    from scripts import run_test_certification as certification
+
+    inventory = certification.discover_inventory(repo_root)
+    if "tests/portfolio_manager" not in certification.FULL_DIRECTORIES:
+        raise RuntimeError("Portfolio Manager tests are not a supported FULL family")
+    return tuple(
+        path for path in inventory if path.startswith("tests/portfolio_manager/")
+    )
+
+
+def _current_portfolio_manager_python_paths(repo_root: Path) -> tuple[str, ...]:
+    roots = (
+        repo_root / "src" / "trading_bot" / "portfolio_manager",
+        repo_root / "tests" / "portfolio_manager",
+    )
+    return tuple(
+        sorted(
+            path.relative_to(repo_root).as_posix()
+            for root in roots
+            if root.is_dir()
+            for path in root.rglob("*.py")
+            if path.is_file()
+        )
+    )
+
+
+def _portfolio_manager_test_import_mode(test_paths: Sequence[str]) -> str | None:
+    modules = tuple(
+        path for path in test_paths if path.startswith("tests/portfolio_manager/")
+    )
+    if not modules:
+        return None
+    basenames: set[str] = set()
+    for path in modules:
+        basename = PurePosixPath(path).name
+        if basename in basenames:
+            return "importlib"
+        basenames.add(basename)
+    return None
+
+
 def _prepublication_admission_tests(
-    changed_paths: Sequence[str], *, repo_root: Path | None = None
+    changed_paths: Sequence[str],
+    *,
+    repo_root: Path | None = None,
+    publication_range: PublicationRange | None = None,
 ) -> tuple[str, ...]:
     tests = (
         (
@@ -1429,6 +1495,17 @@ def _prepublication_admission_tests(
         if _prepublication_requires_infrastructure_coherence(changed_paths)
         else (*ARCH132_R3N_ADMISSION_TESTS,)
     )
+    normalized_paths = _normalized_changed_paths_for_campaign(changed_paths)
+    if (
+        repo_root is not None
+        and normalized_paths is not None
+        and any(
+            path.startswith("src/trading_bot/portfolio_manager/")
+            or path.startswith("tests/portfolio_manager/")
+            for path in normalized_paths
+        )
+    ):
+        tests = (*tests, *_current_portfolio_manager_test_paths(repo_root))
     b1_paths = (*ARCH152_PM2D_B1_SOURCE_PATHS, *ARCH152_PM2D_B1_TEST_PATHS)
     if any(path in b1_paths for path in changed_paths):
         tests = (*tests, *ARCH152_PM2D_B1_TEST_PATHS)
@@ -1437,6 +1514,15 @@ def _prepublication_admission_tests(
             *tests,
             "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py",
             *ARCH152_PM_PAR2_TEST_PATHS,
+        )
+    if _arch152_pm_par3_completion_range_is_verified(
+        repo_root, publication_range, changed_paths
+    ):
+        tests = (
+            *tests,
+            "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py",
+            *ARCH152_PM_PAR2_TEST_PATHS,
+            *_current_portfolio_manager_test_paths(repo_root),
         )
     if _pm_campaign_test_applies(changed_paths, repo_root=repo_root):
         tests = (*tests, ARCH152_PM_CAMPAIGN_TEST_PATH)
@@ -1477,12 +1563,97 @@ def _current_commit_changed_paths(repo_root: Path) -> tuple[str, ...]:
     return paths
 
 
+def _arch152_pm_par3_completion_path(path: str) -> bool:
+    """Recognize PM completion paths without pinning future PM modules."""
+    return (
+        path.startswith("src/trading_bot/portfolio_manager/")
+        or path.startswith("tests/portfolio_manager/")
+        or path in ARCH152_PM_PAR3_ROUTE_PATHS
+        or (
+            path.startswith("docs/architecture/")
+            and PurePosixPath(path).name.startswith("152-pm-par3-")
+        )
+        or (
+            path.startswith("docs/validation/")
+            and PurePosixPath(path).name.startswith(
+                ("152-pm-par3-", "arch152-pm-par3-")
+            )
+        )
+    )
+
+
+def _arch152_pm_docs_only_path(path: str) -> bool:
+    """Allow only paths accepted by the shared closed docs classifier."""
+    return classify_changed_paths((path,)) == "DOCS_ONLY"
+
+
+def _arch152_pm_par3_publication_range_is_verified(
+    repo_root: Path | None,
+    publication_range: PublicationRange | Mapping[str, object] | None,
+    changed_paths: Sequence[str],
+) -> bool:
+    """Prove a PAR3-era range from the exact base and its Git ancestry."""
+    if repo_root is None:
+        return False
+    if isinstance(publication_range, PublicationRange):
+        record: object = publication_range.to_record()
+    else:
+        record = publication_range
+    try:
+        verified = range_from_git_objects(repo_root, record)
+        if (
+            verified.branch != ARCH152_PM_PAR2_BRANCH
+            or verified.source not in {"LOCAL_LIVE_FEATURE", "GITHUB_PUSH"}
+            or verified.changed_paths != tuple(changed_paths)
+        ):
+            return False
+        _git_output(
+            repo_root,
+            "merge-base",
+            "--is-ancestor",
+            ARCH152_PM_PAR3_BASE,
+            verified.base,
+        )
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+    return True
+
+
+def _arch152_pm_par3_completion_range_is_verified(
+    repo_root: Path | None,
+    publication_range: PublicationRange | Mapping[str, object] | None,
+    changed_paths: Sequence[str],
+) -> bool:
+    """Require a PAR3 range and a closed set of supported completion paths."""
+    if not _arch152_pm_par3_publication_range_is_verified(
+        repo_root, publication_range, changed_paths
+    ):
+        return False
+    known_paths = set(
+        (
+            *ARCH152_PM1_PATHS,
+            *ARCH152_PM2D_B1_PATHS,
+            *ARCH152_PM_PAR2_PATHS,
+        )
+    )
+    return any(
+        _arch152_pm_par3_completion_path(path) for path in changed_paths
+    ) and all(
+        path in known_paths
+        or _arch152_pm_par3_completion_path(path)
+        or _arch152_pm_docs_only_path(path)
+        for path in changed_paths
+    )
+
+
 def resolve_ci_checkpoint(
     specs: Mapping[str, CheckpointSpec],
     branch: str,
     event_name: str,
     *,
     changed_paths: Iterable[str] | None = None,
+    publication_range: PublicationRange | Mapping[str, object] | None = None,
+    repo_root: Path | None = None,
 ) -> str | None:
     """Resolve a registered push route, selecting shared branches by diff."""
     if event_name != "push" or type(branch) is not str or not branch:
@@ -1565,6 +1736,21 @@ def resolve_ci_checkpoint(
             ):
                 return None
             changed.add(normalized)
+        if _arch152_pm_par3_completion_range_is_verified(
+            repo_root, publication_range, raw_paths
+        ):
+            return ARCH152_PM_PAR2_NAME if ARCH152_PM_PAR2_NAME in specs else None
+        known_paths = set(
+            (
+                *ARCH152_PM1_PATHS,
+                *ARCH152_PM2D_B1_PATHS,
+                *ARCH152_PM_PAR2_PATHS,
+            )
+        )
+        if not all(
+            path in known_paths or _arch152_pm_docs_only_path(path) for path in changed
+        ):
+            return None
         if set(ARCH152_PM_PAR2_UNIQUE_PATHS) & changed:
             return ARCH152_PM_PAR2_NAME if ARCH152_PM_PAR2_NAME in specs else None
         pm2d_b1_changed = bool(
@@ -1786,6 +1972,8 @@ def _verify_source_static_publication_route(
         branch,
         "push",
         changed_paths=verified_range.changed_paths,
+        publication_range=verified_range,
+        repo_root=repo_root,
     )
     profile = resolve_ci_certification_profile(checkpoint)
     if (
@@ -25705,9 +25893,17 @@ def build_verification_steps(
     python_executable: str,
     basetemp: Path,
     tests: Sequence[str] | None = None,
+    ruff_paths: Sequence[str] | None = None,
+    pytest_import_mode: str | None = None,
     junitxml: Path | None = None,
 ) -> tuple[Step, ...]:
     test_paths = spec.tests if tests is None else tuple(tests)
+    selected_ruff_paths = spec.ruff_paths if ruff_paths is None else tuple(ruff_paths)
+    pytest_options = (
+        (f"--import-mode={pytest_import_mode}",)
+        if pytest_import_mode is not None
+        else ()
+    )
     canonical = canonical_ruff_commands(python_executable)
     return (
         Step("git_diff_check", ("git", "diff", "--check")),
@@ -25722,7 +25918,7 @@ def build_verification_steps(
                     "ruff",
                     "check",
                     "--no-cache",
-                    *spec.ruff_paths,
+                    *selected_ruff_paths,
                 )
             ),
             (
@@ -25732,7 +25928,7 @@ def build_verification_steps(
                 "check",
                 "--diff",
                 "--no-cache",
-                *spec.ruff_paths,
+                *selected_ruff_paths,
             ),
         ),
         Step(
@@ -25747,7 +25943,7 @@ def build_verification_steps(
                     "format",
                     "--check",
                     "--no-cache",
-                    *spec.ruff_paths,
+                    *selected_ruff_paths,
                 )
             ),
             (
@@ -25757,7 +25953,7 @@ def build_verification_steps(
                 "format",
                 "--diff",
                 "--no-cache",
-                *spec.ruff_paths,
+                *selected_ruff_paths,
             ),
         ),
         Step(
@@ -25766,6 +25962,7 @@ def build_verification_steps(
                 python_executable,
                 "-m",
                 "pytest",
+                *pytest_options,
                 *test_paths,
                 f"--basetemp={basetemp}",
                 "-p",
@@ -25972,13 +26169,35 @@ def _active_checkpoint_tests(
 ) -> tuple[str, ...]:
     """Add current shared-PM campaign coverage without pinning history."""
     tests = spec.tests
-    if phase != "tests" or spec.name != ARCH152_PM1_NAME:
+    if phase != "tests" or spec.name not in {
+        ARCH152_PM1_NAME,
+        ARCH152_PM_PAR2_NAME,
+    }:
         return tests
     try:
         changes = _ci_changes(repo_root, str(_git_state(repo_root)["head"]))
     except (OSError, RuntimeError, ValueError):
         changes = {}
     changed_paths = changes.get("changed_paths")
+    if spec.name == ARCH152_PM_PAR2_NAME:
+        route = changes.get("publication_route")
+        route_range = route.get("range") if isinstance(route, dict) else None
+        if (
+            isinstance(route, dict)
+            and route.get("checkpoint") == ARCH152_PM_PAR2_NAME
+            and type(changed_paths) is list
+            and _arch152_pm_par3_completion_range_is_verified(
+                repo_root, route_range, tuple(changed_paths)
+            )
+        ):
+            return tuple(
+                dict.fromkeys(
+                    (*tests, *_current_portfolio_manager_test_paths(repo_root))
+                )
+            )
+        return tests
+    if spec.name != ARCH152_PM1_NAME:
+        return tests
     if changes.get("base") is not None and type(changed_paths) is list:
         verified_paths = tuple(changed_paths)
         if not _pm_campaign_test_applies(verified_paths, repo_root=repo_root):
@@ -26041,6 +26260,17 @@ def verify_checkpoint(
     if phase != "tests" and shard is not None:
         raise RuntimeError("test shard is valid only for tests phase")
     selected_tests = _active_checkpoint_tests(spec, repo_root=repo_root, phase=phase)
+    pytest_import_mode = _portfolio_manager_test_import_mode(selected_tests)
+    selected_ruff_paths = spec.ruff_paths
+    if spec.name == ARCH152_PM_PAR2_NAME:
+        selected_ruff_paths = tuple(
+            dict.fromkeys(
+                (
+                    *selected_ruff_paths,
+                    *_current_portfolio_manager_python_paths(repo_root),
+                )
+            )
+        )
     if phase == "tests" and shard is not None:
         selected_tests = duration_balanced_test_shards(selected_tests, shard[1])[
             shard[0]
@@ -26052,6 +26282,8 @@ def verify_checkpoint(
         basetemp=basetemp,
         junitxml=evidence_dir / "pytest-results.xml",
         tests=selected_tests,
+        ruff_paths=selected_ruff_paths,
+        pytest_import_mode=pytest_import_mode,
     )
     static_steps, test_steps = _source_gate_steps(steps, phase)
     counter = 0
@@ -26226,7 +26458,9 @@ def prepublication_admission(
         name=ARCH132_R3N_ADMISSION_NAME,
         description=("Architecture 132-R3N source-only pre-publication admission"),
         tests=_prepublication_admission_tests(
-            source.changed_paths, repo_root=repo_root
+            source.changed_paths,
+            repo_root=repo_root,
+            publication_range=source.feature_publication_range,
         ),
         ruff_paths=ARCH132_R3N_ADMISSION_RUFF_PATHS,
         authority_check=authority_check,
@@ -26619,17 +26853,33 @@ def _ci_changes(repo_root: Path, head: str) -> dict[str, object]:
             if route.head != head:
                 return fallback
             hosted_identity = _hosted_publication_identity(route)
+            paths = list(route.changed_paths)
+            mode = classify_changed_paths(paths)
+            if mode == "DOCS_ONLY":
+                return {
+                    "mode": mode,
+                    "base": route.base,
+                    "changed_paths": paths,
+                    "reason": "all changed paths under docs/",
+                    "publication_route": {
+                        "schema": _PUBLICATION_ROUTE_SCHEMA,
+                        "checkpoint": None,
+                        "profile": None,
+                        "range": route.to_record(),
+                        "hosted_run": hosted_identity,
+                    },
+                }
             checkpoint = resolve_ci_checkpoint(
                 _checkpoint_specs(),
                 route.branch,
                 "push",
                 changed_paths=route.changed_paths,
+                publication_range=route,
+                repo_root=repo_root,
             )
             profile = resolve_ci_certification_profile(checkpoint)
             if checkpoint is None or profile != "full":
                 return fallback
-            paths = list(route.changed_paths)
-            mode = classify_changed_paths(paths)
             return {
                 "mode": mode,
                 "base": route.base,
@@ -26787,11 +27037,24 @@ def resolve_hosted_source_gate_route(
                 return fallback
             if route.get("hosted_run") != _hosted_publication_identity(event_range):
                 return fallback
+            if report.get("mode") == "DOCS_ONLY":
+                if (
+                    route.get("checkpoint") is not None
+                    or route.get("profile") is not None
+                ):
+                    return fallback
+                return {
+                    "route": "DOCS_ONLY",
+                    "checkpoint": None,
+                    "profile": None,
+                }
             checkpoint = resolve_ci_checkpoint(
                 _checkpoint_specs(),
                 branch,
                 event_name,
                 changed_paths=event_range.changed_paths,
+                publication_range=event_range,
+                repo_root=repo_root,
             )
             profile = resolve_ci_certification_profile(checkpoint)
             if (
@@ -30320,14 +30583,14 @@ def _arch152_pm2d_b1_authority_check(repo_root: Path) -> tuple[str, ...]:
             "push",
             changed_paths=("README.md",),
         )
-        != ARCH152_PM1_NAME
+        is not None
         or resolve_ci_checkpoint(
             specs,
             ARCH152_PM2D_B1_BRANCH,
             "push",
             changed_paths=("src/trading_bot/portfolio_manager/research_snapshot.py",),
         )
-        != ARCH152_PM1_NAME
+        is not None
         or resolve_ci_checkpoint(
             specs,
             ARCH152_PM2D_B1_BRANCH,

@@ -1,0 +1,515 @@
+{
+  "schema": "arch152-pm-par4-strategy-spec/v1",
+  "identity_version": "arch152-pm-par4-strategy-spec-identity/v1",
+  "uuid5_namespace": "6ba7b811-9dad-11d1-80b4-00c04fd430c8",
+  "canonical_identity_rule": "spec_id = uuid5(uuid5_namespace, identity_version + ':' + canonical_json(spec_without_spec_id)); canonical_json is UTF-8 JSON with sorted keys, compact separators, ensure_ascii=false, no trailing newline.",
+  "status": "BLOCKED_PREREGISTRATION",
+  "executable_freeze": false,
+  "current_outcome": {
+    "candidate_evaluations": 0,
+    "authorized_candidate_evaluation_ceiling": 0,
+    "survivor_count": null,
+    "survivor_count_status": "UNDETERMINED",
+    "candidate_population_materialized": false,
+    "candidate_outcomes_opened": false,
+    "return_rows_opened": false,
+    "final_holdout_opened": false,
+    "prior_consumed_campaign_reopened": false
+  },
+  "source_base": {
+    "head": "0cb5cfdfe1e4862975b4d2d73511da70c108fa8b",
+    "tree": "891058359330dc2dd6fa14f6c29f969a41f199c0",
+    "origin": "https://github.com/callmedraken/ai-trading-bot.git",
+    "reviewed_code_blobs": {
+      "src/trading_bot/experiments/ai_strategy_discovery_generation1_plan.py": "1cc5a09932aefdbb2aedebab94a62d8c62b4835c",
+      "src/trading_bot/experiments/ai_strategy_discovery_generation1.py": "44abad5462de92ab1a51b0fbfb19cc81c06fd724",
+      "src/trading_bot/experiments/ai_strategy_discovery_generation1_analysis.py": "d5213fe0f3f6bc6e8778516a85ef3bfc7808f9c8",
+      "src/trading_bot/experiments/filtered_trend_data.py": "60460b3499733799fd30e27016e89862df421329",
+      "src/trading_bot/experiments/filtered_trend_strategies.py": "ecd906071cd07b75ba0eec4ded021a0eee2c02d5",
+      "src/trading_bot/experiments/filtered_trend_campaign.py": "f2e5a414e0cc4328b27d91554a84759482bfd037",
+      "src/trading_bot/experiments/historical.py": "e9bf0b4f6a3e6e8436df9b360e88e0edb5d043ec",
+      "src/trading_bot/experiments/grid.py": "e696ccb00c35815f1309cfdc646272ebf0e49e8c",
+      "src/trading_bot/experiments/walk_forward.py": "38c9e7d273880d8f70bfec3a9c1d184b3ce2dc65",
+      "src/trading_bot/experiments/research_candidate.py": "5e617d976278a9a97b990284dfd17fd2abc87f18",
+      "src/trading_bot/experiments/research_candidate_walk_forward.py": "b068100e27c290769dc3d8dd4b475edef3d9cfe8",
+      "src/trading_bot/experiments/research_strategy_backtest.py": "40eed9d699c3ccc106f20f37890d847460edfbd8",
+      "src/trading_bot/experiments/research_strategy_robustness.py": "80073f28c98ff81792e16b01098eaf61437d4690",
+      "src/trading_bot/portfolio_manager/ai_strategy.py": "2099d0e6d945d6c5a30c75eb6f3dc9c82022d9c5",
+      "src/trading_bot/portfolio/mean_cvar.py": "4b97df92574797f49a454ee5196ddae29fab1d9d",
+      "src/trading_bot/portfolio/historical_scenarios.py": "3a1120f0c0647104a0515dbb85122ada9259039a"
+    }
+  },
+  "current_data_inventory": {
+    "par4_daily_multi_asset_dataset_identity": null,
+    "items": [
+      {
+        "source": "Arch148 sparse requalification",
+        "dataset_id": "0308b694-c718-5b1a-a51c-9fcc4516bb81",
+        "custody_id": "dbcced6a-b4cc-5d36-a33b-5e6df3d82baa",
+        "frequency": "5Min",
+        "symbols": [
+          "QQQ",
+          "TQQQ",
+          "SQQQ"
+        ],
+        "open_interval": [
+          "2016-01-01T00:00:00Z",
+          "2024-01-01T00:00:00Z"
+        ],
+        "missing_slot_summary": {
+          "QQQ": 17,
+          "TQQQ": 20,
+          "SQQQ": 20,
+          "common": 17,
+          "union": 23
+        },
+        "status": "CONDITIONAL_TECHNICAL_CUSTODY_CANDIDATE_REUSE_RIGHTS_UNRESOLVED",
+        "par4_status": "INCOMPATIBLE_WITH_DAILY_EIGHT_ETF_SCOPE",
+        "content_access": "NOT_OPENED",
+        "final_holdout": "2024_PLUS_SEALED",
+        "prior_failed_attempts": "CONSUMED_IMMUTABLE_NO_RETRY"
+      },
+      {
+        "source": "Arch150 D1R sparse custody successor",
+        "dataset_id": "ff5a3847-09c2-5902-b174-9e77eebf7d53",
+        "custody_id": "21e121dc-a9da-538d-bc88-c15fe7ea7f50",
+        "frequency": "1Min",
+        "symbols": [
+          "SPY",
+          "QQQ"
+        ],
+        "open_interval": [
+          "2016-01-01T00:00:00Z",
+          "2024-01-01T00:00:00Z"
+        ],
+        "status": "SPARSE_CUSTODY_READY_NOT_EXPOSED_STRATEGY_PNL_PATH",
+        "par4_status": "INCOMPATIBLE_WITH_DAILY_EIGHT_ETF_SCOPE",
+        "content_access": "NOT_OPENED",
+        "final_holdout": "2024_PLUS_SEALED",
+        "prior_failed_attempts": "CONSUMED_IMMUTABLE_NO_RETRY"
+      },
+      {
+        "source": "Arch147-associated local dataset.json",
+        "dataset_id": null,
+        "custody_id": null,
+        "status": "QUARANTINED_MANIFESTLESS",
+        "par4_status": "NO_CONTENT_ACCESS_OR_EVALUATION",
+        "content_access": "NOT_OPENED"
+      },
+      {
+        "source": "Arch146 design",
+        "dataset_id": null,
+        "custody_id": null,
+        "status": "NO_ACCEPTED_DATA_OR_CUSTODY_ADMISSION",
+        "par4_status": "NO_DATASET"
+      },
+      {
+        "source": "Arch149 confirmation/final-holdout material",
+        "status": "SEALED",
+        "par4_status": "EXCLUDED_NOT_OPENED"
+      }
+    ]
+  },
+  "frozen_data_independent_boundaries": {
+    "target_universe": {
+      "symbols": [
+        "SPY",
+        "QQQ",
+        "IWM",
+        "EFA",
+        "EEM",
+        "TLT",
+        "GLD",
+        "PDBC"
+      ],
+      "symbol_order_is_semantic": true,
+      "authority_reference": "Architecture 147 fixed ETF universe",
+      "status": "TARGET_ONLY_NOT_ADMITTED",
+      "universe_expansion": "PROHIBITED_WITHOUT_NEW_REVIEW"
+    },
+    "market_data_target": {
+      "frequency": "1Day",
+      "currency": "USD",
+      "open_interval_start_inclusive": "2016-01-01T00:00:00Z",
+      "open_interval_end_exclusive": "2024-01-01T00:00:00Z",
+      "calendar": "XNYS",
+      "status": "NO_ELIGIBLE_DATASET_BOUND",
+      "required_semantics": [
+        "exact source version",
+        "adjustment/corporate-action version",
+        "rights and retention",
+        "complete session coverage",
+        "aligned symbol coverage",
+        "effective availability/lifecycle of each ETF symbol"
+      ]
+    },
+    "target_split": {
+      "development": [
+        "2016-01-01T00:00:00Z",
+        "2022-01-01T00:00:00Z"
+      ],
+      "validation": [
+        "2022-01-01T00:00:00Z",
+        "2024-01-01T00:00:00Z"
+      ],
+      "validation_folds": [
+        {
+          "ordinal": 0,
+          "training": [
+            "2016-01-01T00:00:00Z",
+            "2022-01-01T00:00:00Z"
+          ],
+          "test": [
+            "2022-01-01T00:00:00Z",
+            "2023-01-01T00:00:00Z"
+          ],
+          "test_duration_calendar_days": 365
+        },
+        {
+          "ordinal": 1,
+          "training": [
+            "2016-01-01T00:00:00Z",
+            "2023-01-01T00:00:00Z"
+          ],
+          "test": [
+            "2023-01-01T00:00:00Z",
+            "2024-01-01T00:00:00Z"
+          ],
+          "test_duration_calendar_days": 365
+        }
+      ],
+      "target_monthly_rebalance_count_per_test_fold": 12,
+      "rebalance_count_unit": "XNYS sessions, if monthly cadence is later selected",
+      "fold_duration_unit": "calendar days, not market sessions",
+      "status": "TARGET_BOUNDARIES_ONLY_NOT_EXECUTABLE",
+      "fold_dates_must_match_admitted_partition_rows": true
+    },
+    "final_holdout": {
+      "start_inclusive": "2024-01-01T00:00:00Z",
+      "end": null,
+      "status": "SEALED_NEVER_OPENED_IN_PAR4"
+    },
+    "information_timing": {
+      "daily_signals_may_use_through": "previous completed XNYS session only",
+      "earliest_fill": "next eligible XNYS session open",
+      "same_bar_lookahead": false,
+      "exact_rebalance_cadence": null,
+      "cadence_status": "OPEN_UNTIL_FAMILY_AND_EXISTING_EVALUATOR_ARE_SELECTED"
+    },
+    "missing_data": {
+      "policy": "UNAVAILABLE_AND_INVALIDATE_OR_QUALIFY_AFFECTED_METRIC_PER_FROZEN_RULE",
+      "forward_fill": false,
+      "zero_fill": false,
+      "interpolation": false,
+      "substitute_symbol_or_benchmark": false
+    },
+    "effects": {
+      "external_ai": false,
+      "provider_requests": false,
+      "credential_reads": false,
+      "account_reads": false,
+      "broker_effects": false,
+      "scheduler_or_production_effects": false,
+      "promotion_or_arming": false
+    },
+    "identity_and_ordering": {
+      "domain_identity": "UUID5 with explicit versioned canonical semantic material",
+      "random_seed": "NOT_APPLICABLE_TO_INSPECTED_DETERMINISTIC_GENERATORS",
+      "caller_order_preserved": true,
+      "winner_or_objective_inference": false
+    }
+  },
+  "existing_candidate_contracts": {
+    "arch147_filtered_trend_grid": {
+      "source": "src/trading_bot/experiments/filtered_trend_strategies.py::strategy_grid",
+      "schema": "filtered-trend-multi-asset-dataset/v1",
+      "candidate_count": 30,
+      "order": "family, then MA pair ((35,50),(55,100),(50,200)), then declared parameter",
+      "families_and_parameters": {
+        "BASE_MA": [
+          "none"
+        ],
+        "MA_PERCENT_BAND": [
+          "0.005",
+          "0.010",
+          "0.015"
+        ],
+        "MA_ADX": [
+          "20",
+          "25"
+        ],
+        "MA_DONCHIAN": [
+          "20",
+          "55"
+        ],
+        "MA_LONG_MOMENTUM": [
+          "return252_positive",
+          "close_at_least_90pct_prior252_high"
+        ]
+      },
+      "data_contract": {
+        "universe": [
+          "SPY",
+          "QQQ",
+          "IWM",
+          "EFA",
+          "EEM",
+          "TLT",
+          "GLD",
+          "PDBC"
+        ],
+        "frequency": "1Day",
+        "price_basis": "ALPACA_ALL_ADJUSTED_PRICE_V1",
+        "adjustment": "all",
+        "currency": "USD",
+        "feed": "sip",
+        "asof": "-",
+        "interval": [
+          "2016-01-01T00:00:00Z",
+          "2024-01-01T00:00:00Z"
+        ]
+      },
+      "metrics_and_costs": {
+        "account_scope": "one independent 100000 USD account per symbol/configuration/regime",
+        "allocation": "95% target, 5% cash reserve, whole shares, long only",
+        "information_and_fill": "prior completed session signals; next session open fill with adverse slippage",
+        "base_costs": {
+          "fixed_commission_usd": "1",
+          "slippage_bps": "5"
+        },
+        "stress_costs": {
+          "fixed_commission_usd": "2",
+          "slippage_bps": "10"
+        },
+        "outputs": [
+          "net return",
+          "maximum drawdown",
+          "turnover",
+          "fills",
+          "realized P&L",
+          "buy-and-hold per-symbol controls",
+          "stress return and drawdown"
+        ]
+      },
+      "limitation": "Per-symbol cells are not one diversified portfolio; no combined portfolio allocation or concentration evidence. Existing price basis is not exact S&P total return.",
+      "par4_status": "REFERENCE_ONLY_NOT_SELECTED_NOT_EXECUTED"
+    },
+    "arch147_generation1_proposal_pool": {
+      "source": "src/trading_bot/experiments/ai_strategy_discovery_generation1_plan.py::frozen_generation1_specs",
+      "schema": "ai-strategy-discovery-generation1-proposal-set/v1",
+      "exact_ordered_population": 22,
+      "conditional_proposal_budget_ceiling": 22,
+      "families": {
+        "MOVING_AVERAGE_TREND": {
+          "count": 6,
+          "pairs": [
+            [
+              35,
+              50
+            ],
+            [
+              55,
+              100
+            ],
+            [
+              50,
+              200
+            ]
+          ],
+          "rules": [
+            "BASE_MA",
+            "MA_PERCENT_BAND_010"
+          ]
+        },
+        "DONCHIAN_BREAKOUT": {
+          "count": 6,
+          "pairs": [
+            [
+              35,
+              50
+            ],
+            [
+              55,
+              100
+            ],
+            [
+              50,
+              200
+            ]
+          ],
+          "lookbacks": [
+            20,
+            55
+          ]
+        },
+        "ABSOLUTE_MOMENTUM": {
+          "count": 6,
+          "lookbacks": [
+            63,
+            126,
+            252
+          ],
+          "gates": [
+            "NONE",
+            "ABOVE_SMA200"
+          ]
+        },
+        "MULTI_HORIZON_TREND": {
+          "count": 4,
+          "horizons": [
+            [
+              21,
+              63,
+              126
+            ],
+            [
+              63,
+              126,
+              252
+            ]
+          ],
+          "votes": [
+            "2_OF_3",
+            "3_OF_3"
+          ]
+        }
+      },
+      "budget_is_not_execution_authority": true,
+      "evaluator_scope": "eight independent symbol series times four fixed G1 regimes; no cross-asset allocation",
+      "campaign_state": "PRIOR_ONE_SHOT_DISCOVERY_AND_VALIDATION_CONSUMED_DO_NOT_REOPEN",
+      "par4_status": "CONTRACT_INSPECTION_ONLY_NOT_SELECTED_NOT_EXECUTED"
+    },
+    "historical_multi_asset_optimizer_path": {
+      "generator": "HistoricalExperimentGridGenerator / historical-experiment-grid-v1",
+      "generator_parameters": [
+        "WINDOW_OBSERVATION_COUNT",
+        "SCENARIO_CASH_RETURN",
+        "RISK_AVERSION",
+        "PROPOSAL_CONFIDENCE",
+        "TRADING_ENABLED"
+      ],
+      "runner": "HistoricalExperimentRunner over MultiSymbolHistoricalDataResult",
+      "portfolio_metrics": [
+        "net return",
+        "drawdown",
+        "commission",
+        "adverse slippage",
+        "turnover",
+        "allocation drift",
+        "orders/fills",
+        "rejections",
+        "risk diagnostics"
+      ],
+      "strategy_family_binding": "ABSENT_FOR_ARCH147_OR_G1_LONG_HORIZON_SEMANTICS",
+      "candidate_ranges_and_budget": null,
+      "par4_status": "NOT_SELECTED_NOT_EXECUTED"
+    },
+    "arch138_qualification": {
+      "source": "src/trading_bot/experiments/research_candidate_walk_forward.py",
+      "candidate_must_rank_first_each_fold": true,
+      "policy_requires": [
+        "minimum fold count",
+        "minimum fold return",
+        "minimum median return",
+        "maximum drawdown",
+        "equal test duration and rebalance count"
+      ],
+      "qualification_thresholds": null,
+      "status": "REUSABLE_CONTRACT_NOT_MATERIALIZED"
+    }
+  },
+  "per_family_minimum_data_contracts": {
+    "moving_average_trend": [
+      "all target ETF symbols",
+      "daily adjusted close",
+      "at least 200 prior completed sessions for the largest MA pair",
+      "aligned XNYS dates",
+      "source and adjustment vintage"
+    ],
+    "donchian_breakout": [
+      "all target ETF symbols",
+      "daily adjusted high and close",
+      "at least 200 prior sessions for the largest MA pair and 55 for channel",
+      "aligned XNYS dates",
+      "source and adjustment vintage"
+    ],
+    "absolute_momentum": [
+      "all target ETF symbols",
+      "daily adjusted close",
+      "252-session lookback and 200-session gate where selected",
+      "aligned XNYS dates",
+      "source and adjustment vintage"
+    ],
+    "multi_horizon_trend": [
+      "all target ETF symbols",
+      "daily adjusted close",
+      "up to 252 completed prior sessions",
+      "aligned XNYS dates",
+      "source and adjustment vintage"
+    ],
+    "any_portfolio_level_result": [
+      "one exact admitted multi-asset open partition",
+      "all target symbols on every required session",
+      "effective availability/lifecycle of each ETF symbol",
+      "constituent membership/fundamentals only if the selected family uses them",
+      "explicit non-imputation of missing rows",
+      "portfolio-level cost/risk/allocation rules",
+      "aligned licensed S&P TR series"
+    ]
+  },
+  "benchmark_target_not_qualified": {
+    "index": "official S&P Dow Jones Indices S&P 500 Total Return USD",
+    "series": "SPTR (USD)",
+    "dividend_method": "gross dividend reinvestment as defined by the source",
+    "level_convention": "official daily close levels on XNYS sessions, including early closes",
+    "return_convention": "level[t] / level[previous XNYS close] - 1",
+    "alignment": "same eligible XNYS sessions, exact development and validation windows/folds, explicit previous close for the first return",
+    "no_substitution": [
+      "SPX price return",
+      "SPY price return",
+      "FRED SP500 price-only series",
+      "constituent reconstruction"
+    ],
+    "written_license_required_for": [
+      "internal research",
+      "local storage and retention",
+      "derived analytics"
+    ],
+    "current_series_manifest": null,
+    "current_license_evidence": null,
+    "current_status": "NO_QUALIFIED_SERIES_OR_RIGHTS_EVIDENCE"
+  },
+  "required_report_fields_if_reopened": [
+    "candidate ID and ordered family/configuration",
+    "source, dataset, partition, custody, and benchmark identities",
+    "gross and net return and aligned S&P total-return comparison per fold/window",
+    "maximum drawdown and all frozen risk-adjusted metrics with exact risk-free assumption",
+    "commission, spread/slippage, total execution cost, and stress diagnostics",
+    "one-way and two-way turnover, orders, fills, rejected/resized decisions",
+    "per-symbol target/actual weights, cash weight, max allocation concentration and drift",
+    "fold-level selection, training/test provenance, aggregate and stability/sensitivity metrics",
+    "candidate rejection reason and all unavailable/incomplete observations",
+    "tie resolution, overfitting diagnostic, exact spec/source identities"
+  ],
+  "open_policy_fields_before_any_row_access": [
+    "exact eligible dataset and partition IDs, digests, rights, source/adjustment vintages, coverage and ETF symbol availability/lifecycle evidence; constituent membership/fundamentals only if the selected family requires them",
+    "one existing portfolio-compatible family and its exact version",
+    "one existing ordered candidate generator, exact candidate parameter ranges and actual evaluation budget",
+    "family-specific signal, rebalance and fill cadence",
+    "portfolio initial state, long-only exposure, cash, concentration, turnover, and risk constraints",
+    "exact base and stress commissions, spreads, slippage, corporate-action, and correction rules",
+    "all missing-data validity rules and any excluded-symbol behavior",
+    "licensed benchmark manifest, source version, daily levels, and exact aligned folds/windows",
+    "fold metric definitions, risk-free assumption if needed, explicit selection objectives and thresholds",
+    "stability, parameter-neighborhood, regime, tie, and overfitting diagnostics",
+    "actual existing offline entry point and exact source HEAD/tree; deterministic seed proof"
+  ],
+  "reopen_conditions": [
+    "A provides a complete immutable admitted OPEN multi-asset daily manifest/custody package for the frozen target universe and target windows; no row access before identity, partition, rights, and coverage verification.",
+    "A provides a licensed source-qualified SPTR (USD) total-return manifest and aligned daily levels under the frozen XNYS close-to-close convention.",
+    "Sol reviews an exact family-to-existing-portfolio-evaluator compatibility decision; if eligible inputs and the frozen family expose a concrete necessary evaluator deficiency, separately review the smallest reusable correction before implementation; do not add speculative infrastructure.",
+    "A new versioned executable specification binds every open policy field and receives Sol review before any permitted development or validation rows/outcomes are opened.",
+    "All runs exclude the 2024-01-01 onward final holdout and sealed Arch149 material, preserve input order, and use only the exact bounded existing offline entry point."
+  ],
+  "spec_id": "460e80b0-0ce4-53e3-9dda-b2a0699c2e11"
+}

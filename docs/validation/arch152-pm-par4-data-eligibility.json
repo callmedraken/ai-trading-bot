@@ -1,0 +1,313 @@
+{
+  "schema": "arch152-pm-par4-data-eligibility/v1",
+  "review_date": "2026-11-29",
+  "source": {
+    "repository": "https://github.com/callmedraken/ai-trading-bot.git",
+    "startup_commit": "0cb5cfdfe1e4862975b4d2d73511da70c108fa8b",
+    "startup_tree": "891058359330dc2dd6fa14f6c29f969a41f199c0",
+    "worktree": "F:\\AI\\worktrees\\ai-trading-bot-pm-par4-data-qualification",
+    "branch": "codex/pm-par4-data-qualification"
+  },
+  "review_boundary": {
+    "mode": "metadata_only",
+    "price_rows_opened": false,
+    "research_result_rows_or_reports_opened": false,
+    "arch149_or_final_holdout_accessed": false,
+    "par3_manifestless_dataset_accessed": false,
+    "accepted_metadata_files_read": [
+      "Arch148 evidence.json only",
+      "Arch150 D1R evidence.json only"
+    ],
+    "provider_requests": 0,
+    "credential_reads": 0,
+    "sec_attempts_or_reservations": 0,
+    "strategy_evaluations": 0
+  },
+  "decision": {
+    "par4_strategy_evaluation_ready": false,
+    "blocking_facts": [
+      "No exact S&P 500 TOTAL_RETURN benchmark series, license, or source/custody manifest is currently qualified.",
+      "No independent Alpaca entitlement/license evidence proves retained A148 or A150 data can be reused and stored for this distinct PM-PAR4 purpose.",
+      "B's planned daily eight-ETF Arch147 data contract is unmet because no exact admitted A147 artifact identity was established.",
+      "The Arch147-associated dataset candidate is manifestless and excluded.",
+      "Arch146 has no accepted price-data custody admission.",
+      "The available Arch148 sparse input requires a new frozen campaign and exact artifact admission before row access."
+    ]
+  },
+  "datasets": [
+    {
+      "id": "arch148_sparse_open",
+      "custody_status": "accepted_sparse_requalification",
+      "eligible_as_input_to_new_open_campaign": false,
+      "conditional_technical_custody_candidate": true,
+      "distinct_purpose_reuse_rights_proven": false,
+      "dataset": {
+        "identity": "0308b694-c718-5b1a-a51c-9fcc4516bb81",
+        "sha256": "0ba8b2437ef27a98fc48855aa8bb8d27ca3cdc0f2888e214305dde760686dbe0"
+      },
+      "custody": {
+        "identity": "dbcced6a-b4cc-5d36-a33b-5e6df3d82baa",
+        "sha256": "93db9a9163cf445fdfd61abe68559196d240b09c1c9b70cdc0f7f452e3e8708b"
+      },
+      "requalification": {
+        "evidence_sha256": "bdad3ab1f387617e2cef35644680e397c94d113f77f48cc242857151b352788d",
+        "metadata_file_sha256": "bdad3ab1f387617e2cef35644680e397c94d113f77f48cc242857151b352788d",
+        "baseline_sha256": "38cbba9beae664c675670af1ad96e86a56df2a9060c6cb924c1ad51ea4f9b85f"
+      },
+      "source_contract": {
+        "provider": "Alpaca",
+        "symbols": ["QQQ", "TQQQ", "SQQQ"],
+        "timeframe": "5Min",
+        "adjustment": "all",
+        "price_basis": "ALPACA_ALL_ADJUSTED_INTRADAY_PRICE_V1",
+        "feed": "sip",
+        "currency": "USD",
+        "asof": "-",
+        "calendar": "XNYS"
+      },
+      "open_partition": {
+        "start_inclusive": "2016-01-01T00:00:00Z",
+        "end_exclusive": "2024-01-01T00:00:00Z",
+        "final_holdout_starts": "2024-01-01T00:00:00Z",
+        "expected_slots_per_symbol": 156396,
+        "observed_bars": {"QQQ": 156379, "TQQQ": 156376, "SQQQ": 156376},
+        "common_missing_slots": 17,
+        "union_missing_slots": 23,
+        "fill_or_interpolation": false
+      },
+      "normalized_artifacts": [
+        {"symbol": "QQQ", "bar_count": 156379, "byte_length": 10379623, "sha256": "c7d5a52f5b2aba5ead60b6f85313890c0c93ee191b5ccb909eb1af306e686f92"},
+        {"symbol": "TQQQ", "bar_count": 156376, "byte_length": 10046801, "sha256": "c3242825b0777978c1c4f2377ca83b73eb8eb2fe26bec14c0bdf808af0b93055"},
+        {"symbol": "SQQQ", "bar_count": 156376, "byte_length": 10976573, "sha256": "60194d5c40d0f9ab2c95259ec021be33b45e16d3ace478b6bcee5161f7005ae8"}
+      ],
+      "consumed_predecessors": [
+        {"attempt": "fd8aa437-c748-4d5b-a52f-1e58b2ca5953", "classification": "PAGE_LIMIT_REACHED", "retry": "forbidden"},
+        {"attempt": "bb1a784b-98d1-41fd-8d95-aa9fa463d5c9", "classification": "QUALIFICATION_BAR_COUNT_MISMATCH", "retry": "forbidden"}
+      ],
+      "reuse_boundary": "Conditional technical/custody candidate only. Do not open content until independent proof of Alpaca distinct-purpose reuse and local-retention rights plus exact artifact admission; never reinterpret the failed dense B1 contract or reopen the prior campaign."
+    },
+    {
+      "id": "arch150_d1r_sparse_open",
+      "custody_status": "accepted_sparse_custody",
+      "eligible_as_input_to_new_par4_evaluation_now": false,
+      "distinct_purpose_reuse_rights_proven": false,
+      "dataset": {
+        "identity": "ff5a3847-09c2-5902-b174-9e77eebf7d53",
+        "sha256": "0070a5c0cfa5cd7878253d93bc0895b46da28d8b5e2a71395e66ce904b3f85dd"
+      },
+      "custody": {
+        "identity": "21e121dc-a9da-538f-bc88-c15fe7ea7f50",
+        "sha256": "5b6ac554eda73b588f2f6d664c14e5c7fca3c151966cb546c17621d0c7e6ad83"
+      },
+      "evidence": {
+        "identity": "c31bb29d-3d53-5e2f-a01f-55a42ec96295",
+        "semantic_sha256": "e58a6e5d95c44b33eb34311f705e6cc26982120689f98ddb207768dc304b4ecd",
+        "metadata_file": "F:\\AI\\temp\\arch150-d1r-offline-requalification-a46c4ad1-4287-4e51-8741-0316f784f1de\\evidence.json",
+        "metadata_file_sha256": "1e481ac8d9f48f6c3f4ce6c9c4a49325e7e63ae2021d03f9c600278f37e9e528",
+        "classification": "OFFLINE_SPARSE_CUSTODY_READY_FOR_INDEPENDENT_REVIEW"
+      },
+      "source_contract": {
+        "provider": "Alpaca",
+        "symbols": ["SPY", "QQQ"],
+        "timeframe": "1Min",
+        "adjustment": "all",
+        "feed": "sip",
+        "currency": "USD",
+        "asof": "-",
+        "calendar": "XNYS"
+      },
+      "open_partition": {
+        "start_inclusive": "2016-01-01T00:00:00Z",
+        "end_exclusive": "2024-01-01T00:00:00Z",
+        "final_holdout_starts": "2024-01-01T00:00:00Z",
+        "scheduled_slots_per_symbol": 781980,
+        "observed_bars": {"SPY": 781876, "QQQ": 781865},
+        "missing_slots": {"SPY": 104, "QQQ": 115},
+        "common_missing_slots": 64,
+        "union_missing_slots": 155,
+        "fill_or_interpolation": false
+      },
+      "failed_original": {
+        "attempt": "a8d5975b-a3e9-4917-a8a8-2809e191fa20",
+        "dataset_identity": "6085afed-b870-59d7-9c0d-407db940777b",
+        "dataset_sha256": "70bf65d5b5c8726285215ed8337ae06bfaac8371cdb07b5dfd625ed800a96e23",
+        "classification": "BLOCKED/MISSING_EXPECTED_SLOT",
+        "retry": "forbidden"
+      },
+      "reuse_boundary": "D1R source has no strategy P&L path; the original G1 discovery/validation campaign is consumed and must not be reopened. A new evaluator requires separately reviewed source and campaign admission."
+    },
+    {
+      "id": "arch147_daily_etf",
+      "custody_status": "exact_eligible_identity_not_established",
+      "eligible_for_par4_rows": false,
+      "source_contract": {
+        "symbols": ["SPY", "QQQ", "IWM", "EFA", "EEM", "TLT", "GLD", "PDBC"],
+        "timeframe": "1Day",
+        "adjustment": "all",
+        "price_basis": "ALPACA_ALL_ADJUSTED_PRICE_V1",
+        "open_start_inclusive": "2016-01-01T00:00:00Z",
+        "open_end_exclusive": "2024-01-01T00:00:00Z",
+        "is_total_return": false
+      },
+      "reuse_boundary": "Source design and historical campaign status do not replace an exact admitted dataset/custody identity. The named manifestless candidate is quarantined and was not opened."
+    },
+    {
+      "id": "arch146_price_snapshot",
+      "custody_status": "no_accepted_custody_admissions",
+      "eligible_for_par4_rows": false,
+      "published_calendar_authority": {
+        "identity": "nyse-published-regular-sessions-2016-2026-v1",
+        "digest": "7129170764896ad87c8110ec83523c234149393ae53739fed3764ed371ade6e1",
+        "calendar": "XNYS"
+      },
+      "designed_partitions_only": {
+        "open_start_inclusive": "2016-01-01T00:00:00Z",
+        "open_end_exclusive": "2024-01-01T00:00:00Z",
+        "final_holdout_start": "2024-01-01T00:00:00Z",
+        "final_holdout_end_exclusive": "2026-10-24T00:00:00Z"
+      },
+      "reuse_boundary": "Calendar metadata only; no admitted price snapshot or OPEN rows."
+    },
+    {
+      "id": "desktop_v1_snapshot",
+      "snapshot_identity": "cf9cb708-89ab-589f-a75c-add17dba25a4",
+      "open_manifest_identity": "19ac19ef-aeed-5fcd-a3ee-7e55cec15796",
+      "custody_status": "MATERIALIZED_AWAITING_INDEPENDENT_ADMISSION",
+      "eligible_for_par4_rows": false,
+      "source_contract": {
+        "symbols": ["SPY"],
+        "timeframe": "1Day",
+        "price_basis": "PRICE_RETURN",
+        "open_start_inclusive": "2016-01-01T00:00:00Z",
+        "open_end_exclusive": "2024-01-01T00:00:00Z",
+        "final_holdout_start": "2024-01-01T00:00:00Z"
+      }
+    }
+  ],
+  "benchmark": {
+    "status": "target_selected_but_not_licensed_or_available",
+    "recommended_exact_target": {
+      "provider": "S&P Dow Jones Indices",
+      "index": "S&P 500 Total Return",
+      "identifier": "SPTR",
+      "currency": "USD",
+      "return_variant": "gross_total_return"
+    },
+    "comparison_contract": {
+      "calendar": "XNYS",
+      "timezone": "America/New_York",
+      "sampling": "official_daily_close_per_XNYS_session",
+      "return": "SPTR[t] / SPTR[t-1] - 1",
+      "early_close": "use the official early-session close for that date",
+      "missing": "no carry, interpolation, or zero fill; block affected fold",
+      "rights_required": [
+        "historical benchmark subscription/license",
+        "internal research/backtesting and derived-metric rights",
+        "local raw/normalized retention and custody permission",
+        "source version, publication timing, correction lineage, coverage, and precision"
+      ],
+      "fetched": false,
+      "manifest_available": false
+    },
+    "procurement": {
+      "preferred_delivery": "one licensed official SPTR USD gross-total-return daily-close offline payload plus source-authenticated manifest",
+      "actual_quote_known": false,
+      "current_entitlement_proven": false,
+      "archived_2015_12_31_through_2023_12_29_coverage_confirmed": false,
+      "price_assumption": null,
+      "vendor_contacted": false,
+      "requests_this_campaign": 0,
+      "future_request_bound": {
+        "payloads": 1,
+        "frequency": "daily close",
+        "start_inclusive": "2015-12-31",
+        "end_inclusive": "2023-12-29",
+        "include_2024_or_later": false,
+        "rows_opened_before_rights_and_manifest_admission": false
+      },
+      "qualification_order": [
+        "execute and verify rights for SPTR USD gross total return, historical research, derived metrics, local raw/normalized custody, retention, and reports",
+        "inspect authenticated delivery receipt and manifest only; verify index/variant, currency, frequency, date bounds, version/as-of, publication/correction lineage, precision, close convention, entitlement, byte length, and payload SHA-256",
+        "reconcile manifest coverage against XNYS OPEN sessions including the 2015-12-31 baseline anchor and excluding 2024+",
+        "verify payload hash and schema against admitted manifest without opening price rows",
+        "after independent rights and artifact admission, parse only frozen OPEN rows under a separately admitted campaign"
+      ]
+    },
+    "rejected_substitutes": [
+      "SPY price or adjusted-price return",
+      "FRED SP500 price index",
+      "current or reconstructed constituent returns"
+    ],
+    "public_sources": [
+      "https://www.spglobal.com/spdji/en/about-us/data-index-licensing/",
+      "https://www.spglobal.com/spdji/en/documents/additional-material/sp-risk-control-indices-parameters.pdf",
+      "https://www.spglobal.com/spdji/en/documents/legal/dow-jones-indexes-terms-conditions.pdf",
+      "https://fred.stlouisfed.org/series/SP500/downloaddata.2"
+    ]
+  },
+  "alpaca_qualification": {
+    "plan_reused": "Architecture 152-PM-PAR3 bounded qualification plan",
+    "maximum_http_sse_gets": 10,
+    "separate_websocket_sessions": 1,
+    "websocket_caps": {"minutes": 30, "messages": 10000, "megabytes": 10},
+    "execution_performed": false,
+    "blocking_preconditions": [
+      "verify exact account SIP entitlement",
+      "document exchange/vendor rights for local raw and normalized retention",
+      "obtain provider evidence for historical corporate-action replay retention and completeness",
+      "confirm current endpoint/schema and correction/publication semantics"
+    ],
+    "first_next_operation": "documentary entitlement, rights, and retention preflight; if any fact is missing, stop before credentials or API calls"
+  },
+  "sec_c4": {
+    "status": "NO_GO",
+    "shared_deadline_seconds": 30,
+    "shared_deadline_scope": "monotonic whole-attempt deadline across multiple operations",
+    "socket_operation_cap_seconds": 10,
+    "get_cap": 2,
+    "combined_post_intent_authority_target_seconds": 10,
+    "measured_post_intent_seconds": 25.83,
+    "over_target_seconds": 15.83,
+    "remaining_shared_seconds_before_unmeasured_work": 4.17,
+    "remote_reference_transport_parse_custody_included": false,
+    "timing_alternatives": [
+      {
+        "name": "shared_deadline_only_45_seconds",
+        "shared_deadline_seconds": 45,
+        "socket_operation_cap_seconds": 10,
+        "combined_authority_target_seconds": 10,
+        "measured_authority_over_target_seconds": 15.83,
+        "nominal_shared_headroom_after_measured_pair_seconds": 19.17,
+        "contract_satisfied_by_measurement": false,
+        "entire_path_proven": false
+      },
+      {
+        "name": "separately_reviewed_dual_limit_candidate",
+        "shared_deadline_seconds": 45,
+        "socket_operation_cap_seconds": 10,
+        "combined_authority_target_seconds": 30,
+        "nominal_authority_headroom_after_measured_pair_seconds": 4.17,
+        "nominal_shared_headroom_after_measured_pair_seconds": 19.17,
+        "get_cap": 2,
+        "retry": "forbidden",
+        "entire_path_proven": false,
+        "status": "illustrative_only_requires_separate_architecture_security_review"
+      },
+      {
+        "name": "retain_current_evaluator_measure_then_optimize",
+        "shared_deadline_seconds": 30,
+        "socket_operation_cap_seconds": 10,
+        "combined_authority_target_seconds": 10,
+        "current_measured_authority_over_target_seconds": 15.83,
+        "nominal_shared_headroom_after_measured_pair_seconds": 4.17,
+        "new_trust_root": false,
+        "recommended_first_step": true,
+        "contract_satisfied_by_measurement": false,
+        "entire_path_proven": false
+      }
+    ],
+    "retry": "forbidden",
+    "recommended_direction": "retain 30/10/10; first measure and optimize the current evaluator without removing predicates or adding a trust root; consider prequalification plus immediate current-source/revocation/attempt seam only after separate review",
+    "runtime_change_or_sec_request_performed": false
+  }
+}

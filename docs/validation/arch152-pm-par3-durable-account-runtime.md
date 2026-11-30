@@ -21,15 +21,20 @@ PAR3 adds a readiness checklist; it does not authorize an attempt.
 | Durable exact-fact replay survives restart and stale redelivery adds no event | `tests/portfolio_manager/test_account_reconciliation.py::test_durable_fact_replay_survives_restart_without_stale_duplicate_mutation` |
 | Stale facts retain a hold until a newer explicit known recovery | `test_stale_fact_hold_persists_until_explicit_newer_recovery`; `test_unknown_recovery_observation_does_not_clear_the_persistent_hold` |
 | Equal-time conflict, another leg, and global fact identity remain conservative across restore | `test_equal_time_conflict_remains_unknown_while_another_leg_updates`; `test_fact_identity_is_global_across_intents_and_survives_restart` |
+| A terminal economics conflict remains quarantined after a newer known recovery observation and restart | `tests/portfolio_manager/test_account_reconciliation.py::test_terminal_economics_conflict_keeps_leg_quarantined_after_recovery` |
 | Independent service instances serialize an identical fact and append one event | `test_concurrent_process_instances_accept_one_identical_fact` |
 | The retained event log fails before its configured bound and remains unchanged | `test_reconciliation_event_limit_fails_without_overflow_or_rewrite` |
 | Restore rejects checksum-valid fact/outcome corruption, including malformed decimals and derived-state mismatches | `test_restore_rejects_checksum_valid_event_corruption` |
 | Wrong-account durable binding fails before creating state | `test_wrong_account_fails_before_creating_durable_state` |
 | Campaign composition remains pure; its durable request uses observation-bound fact time and the existing account store | `test_campaign_and_desktop_share_the_existing_account_store` |
-| A repeated campaign observation after process restart reuses the retained semantic outcome and appends no events | `tests/portfolio_manager/test_application_service.py::test_campaign_restart_does_not_append_for_retained_semantic_intent` |
+| A clean restart reuses the immutable outcome, validates the original retained facts, and appends no events | `tests/portfolio_manager/test_application_service.py::test_campaign_restart_does_not_append_for_retained_semantic_intent`; `test_retained_replay_outcome_validates_its_original_fact_projection` |
+| A later recovery hold, including a cross-intent provider-ID collision, remains visible for the original intent after restart and repeated economic input | `test_campaign_restart_displays_later_persistent_hold_for_retained_intent`; `test_campaign_restart_displays_cross_intent_recovery_hold` |
+| The no-request history path still validates a durable marker against the retained identity | `test_campaign_no_request_restart_validates_retained_durable_reconciliation` |
+| Checksum corruption, a checksum-valid inconsistent projection, or a missing required event fails closed without changing the retained outcome or appending history | `test_campaign_restart_fails_closed_on_invalid_retained_reconciliation` |
+| Same-process durable-history failure clears current reconciliation while keeping historical outcome readable | `test_campaign_same_process_integrity_failure_clears_current_reconciliation` |
 | Historical campaign outcomes remain immutable and do not surface their older in-memory reconciliation as durable status | `test_legacy_campaign_outcome_is_preserved_without_durable_recon_claim` |
 | V1 history remains lazy, while an explicit reconciliation request validates account identity before migration | `tests/portfolio_manager/test_store.py::test_history_reads_keep_v1_lazy_until_reconciliation_is_requested`; `test_v1_reconciliation_migration_checks_account_before_schema_change` |
-| An existing matching outcome skips reconciliation/migration; failures roll back reconciliation and outcome together | `test_retained_outcome_skips_reconciliation_and_keeps_v1_schema`; `test_reconciliation_and_outcome_roll_back_together_on_builder_failure` |
+| A retained legacy v1 outcome remains schema-lazy; a new outcome and its reconciliation events roll back together on builder failure | `test_retained_outcome_skips_reconciliation_and_keeps_v1_schema`; `test_reconciliation_and_outcome_roll_back_together_on_builder_failure` |
 | A stale worker completion is fenced before reconciliation writes; the newer admitted request is recorded | `tests/portfolio_manager/test_application_service.py::test_newer_monitor_snapshot_discards_stale_pipeline_completion` |
 | Existing campaign, desktop, and display behavior remains covered | `tests/portfolio_manager/test_campaign_simulation.py`; `tests/portfolio_manager/test_application_service.py`; `tests/portfolio_manager/test_window.py` |
 
@@ -47,9 +52,14 @@ New-Item -ItemType Directory -Force 'F:\AI\temp\pytest' | Out-Null
   --basetemp="$BaseTemp" -p no:cacheprovider
 ```
 
-The final focused set passed: **57 tests passed**. Focused Ruff check, format
-check and `git diff --check` passed. No full repository suite or mapped
-canonical CI result is claimed by this local implementation stage.
+The original PAR3 implementation's focused set passed **57 tests**. The C1
+correction focused set passed **68 tests**, with **2 optional desktop tests
+skipped** because PySide6 is not installed in the shared interpreter; there
+were no failures or errors. JUnit evidence is retained at
+`F:\AI\temp\arch152-pm-par3-c1-focused-4aeeb5d70a9a4c61802598a184b0c709\junit.xml`.
+Focused Ruff check, format check and `git diff --check` passed. No full
+repository suite or mapped canonical CI result is claimed by this local
+implementation stage.
 
 ## PM2A readiness checklist for a later separately reviewed operation
 

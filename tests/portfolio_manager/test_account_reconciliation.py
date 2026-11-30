@@ -310,6 +310,72 @@ def test_equal_time_conflict_remains_unknown_while_another_leg_updates(tmp_path)
     assert not recovered.recovery_required
 
 
+def test_terminal_economics_conflict_keeps_leg_quarantined_after_recovery(tmp_path):
+    proposal = _proposal()
+    trade = proposal.trades[0]
+    store = PortfolioManagerStore(tmp_path, ACCOUNT_FP)
+    book = DurableFakeReconciliationBook(store)
+    terminal = _fact(
+        proposal,
+        trade,
+        31,
+        filled_quantity=trade.quantity,
+        certainty=FactCertainty.CONFIRMED,
+        terminal=True,
+    )
+    assert book.apply(proposal, terminal, as_of=NOW).status is (
+        ReconciliationStatus.CONFIRMED
+    )
+
+    conflict = _fact(
+        proposal,
+        trade,
+        32,
+        observed_at=NOW + timedelta(seconds=1),
+        filled_quantity=trade.quantity / Decimal("2"),
+        certainty=FactCertainty.CONFIRMED,
+        terminal=True,
+    )
+    rejected = DurableFakeReconciliationBook(store).apply(
+        proposal,
+        conflict,
+        as_of=NOW + timedelta(seconds=1),
+    )
+    assert rejected.status is ReconciliationStatus.REPLAY_REJECTED
+    assert rejected.reason == "TERMINAL_ECONOMICS_CONFLICT"
+    assert rejected.recovery_required
+
+    newer_known = _fact(
+        proposal,
+        trade,
+        33,
+        observed_at=NOW + timedelta(seconds=2),
+        filled_quantity=trade.quantity,
+        certainty=FactCertainty.CONFIRMED,
+        terminal=True,
+    )
+    still_held = DurableFakeReconciliationBook(store).apply(
+        proposal,
+        newer_known,
+        as_of=NOW + timedelta(seconds=2),
+        recovery=True,
+    )
+    assert still_held.status is ReconciliationStatus.UNKNOWN
+    assert still_held.recovery_required
+    assert still_held.reason == "PERSISTENT_RECOVERY_REQUIRED"
+    event_count = _event_count(store)
+
+    after_restart = DurableFakeReconciliationBook(store).apply(
+        proposal,
+        newer_known,
+        as_of=NOW + timedelta(seconds=3),
+        recovery=True,
+    )
+    assert after_restart.status is ReconciliationStatus.UNKNOWN
+    assert after_restart.recovery_required
+    assert _event_count(store) == event_count
+
+
 def test_fact_identity_is_global_across_intents_and_survives_restart(tmp_path):
     first_proposal = _proposal()
     second_proposal = _proposal(multi_leg=True)

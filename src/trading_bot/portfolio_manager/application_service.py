@@ -21,7 +21,9 @@ from trading_bot.live_prototype.application_service import DesktopWorkers
 from trading_bot.portfolio_manager.account_reconciliation import (
     DurableFakeReconciliationBook,
     SyntheticReconciliationRequest,
+    restore_retained_reconciliation,
 )
+from trading_bot.portfolio_manager.brokerage import ReconciliationResult
 from trading_bot.portfolio_manager.models import (
     AccountBinding,
     PortfolioObservation,
@@ -1059,6 +1061,39 @@ class PortfolioManagerApplicationService:
                             retry_after_stale_completion = True
                             continue
                     try:
+                        current_reconciliation: ReconciliationResult | None = None
+
+                        def restore_retained(stored, events) -> None:
+                            nonlocal current_reconciliation
+                            payload = json.loads(stored.payload_json)
+                            audit = payload.get("audit")
+                            brokerage = (
+                                audit.get("brokerage")
+                                if isinstance(audit, dict)
+                                else None
+                            )
+                            reconciliation = (
+                                brokerage.get("reconciliation")
+                                if isinstance(brokerage, dict)
+                                else None
+                            )
+                            if (
+                                payload.get("account_fingerprint")
+                                != self._binding.fingerprint
+                                or not isinstance(brokerage, dict)
+                                or not isinstance(reconciliation, dict)
+                                or not isinstance(brokerage.get("proposal_id"), str)
+                            ):
+                                raise PortfolioManagerStoreError(
+                                    "retained reconciliation binding is malformed"
+                                )
+                            current_reconciliation = restore_retained_reconciliation(
+                                events,
+                                self._binding.fingerprint,
+                                proposal_id=UUID(brokerage["proposal_id"]),
+                                reconciliation=reconciliation,
+                            )
+
                         if request is not None:
                             durable_book = DurableFakeReconciliationBook(self._store)
 
@@ -1070,6 +1105,7 @@ class PortfolioManagerApplicationService:
                                 observation=observation,
                                 durable_book=durable_book,
                             ):
+                                nonlocal current_reconciliation
                                 primary_results, replay_results = (
                                     durable_book.apply_many_in_transaction(
                                         request.proposal,
@@ -1083,6 +1119,7 @@ class PortfolioManagerApplicationService:
                                 )
                                 primary_result = primary_results[-1]
                                 replay_result = replay_results[-1]
+                                current_reconciliation = primary_result
                                 audit_payload = deepcopy(evaluation.audit_payload)
                                 brokerage = audit_payload.get("brokerage")
                                 if not isinstance(brokerage, dict):
@@ -1121,6 +1158,7 @@ class PortfolioManagerApplicationService:
                                     semantic_digest=semantic_digest,
                                     recorded_at=evaluation.presentation.decision_at,
                                     build_payload=build_payload,
+                                    restore_retained=restore_retained,
                                 )
                             )
                         else:
@@ -1139,6 +1177,7 @@ class PortfolioManagerApplicationService:
                                 semantic_digest=semantic_digest,
                                 recorded_at=evaluation.presentation.decision_at,
                                 payload=payload,
+                                restore_retained=restore_retained,
                             )
                     except PortfolioManagerStoreError:
                         self._fail("DURABLE_HISTORY_FAILED", "research_health")
@@ -1207,8 +1246,8 @@ class PortfolioManagerApplicationService:
                             allocation=_allocation_display(observation),
                             risk=_risk_summary(evaluation.presentation),
                             performance=_performance_display(evaluation.audit_payload),
-                            reconciliation=_reconciliation_display(
-                                evaluation.audit_payload
+                            reconciliation=_reconciliation_display_from_result(
+                                current_reconciliation
                             ),
                             unavailable=_unavailable_from_evaluation(
                                 evaluation.audit_payload,
@@ -1262,6 +1301,7 @@ class PortfolioManagerApplicationService:
                 self._snapshot,
                 lifecycle=ServiceLifecycle.BLOCKED,
                 diagnostic=diagnostic,
+                reconciliation=None,
                 progress=ResearchProgress(
                     ResearchRunStatus.FAILED,
                     generation=self._generation,
@@ -1432,6 +1472,20 @@ def _risk_summary(presentation: OutcomePresentation) -> RiskSummary:
     return RiskSummary(approved, blocked, unavailable, tuple(reasons))
 
 
+def _reconciliation_display_from_result(
+    result: ReconciliationResult | None,
+) -> ReconciliationDisplay | None:
+    if result is None:
+        return None
+    return ReconciliationDisplay(
+        result.status.value,
+        canonical_decimal(result.cumulative_filled_quantity),
+        len(result.fact_ids),
+        result.recovery_required,
+        result.reason,
+    )
+
+
 def _performance_display(payload: dict[str, object]) -> PerformanceDisplay | None:
     raw = payload.get("performance")
     if not isinstance(raw, dict):
@@ -1452,39 +1506,6 @@ def _performance_display(payload: dict[str, object]) -> PerformanceDisplay | Non
         benchmark_return,
         excess if isinstance(excess, str) else None,
         period if isinstance(period, str) else None,
-    )
-
-
-def _reconciliation_display(
-    payload: dict[str, object],
-) -> ReconciliationDisplay | None:
-    brokerage = payload.get("brokerage")
-    if not isinstance(brokerage, dict):
-        return None
-    raw = brokerage.get("reconciliation")
-    if not isinstance(raw, dict) or raw.get("durability") != "DURABLE_SYNTHETIC":
-        return None
-    status = raw.get("status")
-    cumulative = raw.get("cumulative_filled_quantity")
-    fact_ids = raw.get("fact_ids")
-    recovery_required = raw.get("recovery_required")
-    if (
-        not isinstance(status, str)
-        or not status.strip()
-        or not isinstance(cumulative, str)
-        or not cumulative.strip()
-        or not isinstance(fact_ids, list)
-        or any(not isinstance(value, str) for value in fact_ids)
-        or not isinstance(recovery_required, bool)
-    ):
-        return None
-    reason = raw.get("reason")
-    return ReconciliationDisplay(
-        status,
-        cumulative,
-        len(fact_ids),
-        recovery_required,
-        reason if isinstance(reason, str) and reason.strip() else None,
     )
 
 

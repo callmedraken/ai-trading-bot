@@ -36,6 +36,9 @@ Readiness remains unknown while any hold applies to the proposal.
 Restore validates the checksum, accepted-fact and cumulative-fill projections,
 chronological hold transitions and recovery/status consistency before exposing
 reconstructed state.
+An accepted terminal fact's economics cannot be replaced. A later terminal
+economics conflict quarantines that leg; even a newer known recovery observation
+does not clear the hold or rewrite the terminal fact.
 
 All legs in a synthetic batch are reconciled in one SQLite `BEGIN IMMEDIATE`
 transaction. Independent service instances serialize through SQLite. Existing
@@ -55,10 +58,19 @@ application service consumes that request only after its existing
 stale worker therefore cannot append reconciliation state.
 
 The service commits the reconciliation event batch and decision outcome in one
-SQLite transaction. The store first checks for a retained outcome under the stable
-semantic intent key; when one exists, it returns that immutable outcome without
-running reconciliation or migrating the schema. A crash therefore leaves
-either both the new outcome and event batch or neither.
+SQLite transaction. When a matching outcome already exists, the store keeps its
+payload immutable and does not run the request builder, append facts, or migrate
+the schema. If that payload carries a durable reconciliation marker, the same
+transaction validates the existing v2 event log, account binding, original
+proposal-to-intent identity, and the required fact IDs retained in the audit.
+It projects current status from that original intent's latest valid event and
+active holds. The current poll's proposal ID is not used to rebind the old
+outcome. This validation applies whether the current evaluation carries a new
+reconciliation request or reaches the retained outcome through the ordinary
+history path. A durable marker without its v2 event log fails closed without
+creating replacement schema or evidence. Legacy v1 outcomes remain lazy.
+A crash during a new write leaves either both the outcome and event batch or
+neither.
 
 The offline campaign's `PM-PAR3-DURABLE-INTENT/v1` key material excludes
 poll-time snapshot and evidence IDs. It retains source byte digests, catalog

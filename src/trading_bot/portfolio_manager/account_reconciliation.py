@@ -19,6 +19,7 @@ from trading_bot.portfolio_manager.brokerage import (
     FakeReconciliationBook,
     ReconciliationResult,
     ReconciliationStatus,
+    _id,
 )
 from trading_bot.portfolio_manager.models import canonical_decimal, decimal_sum
 from trading_bot.portfolio_manager.planning import PreviewSide
@@ -32,6 +33,29 @@ from trading_bot.portfolio_manager.store import (
 _EVENT_SCHEMA = "portfolio-manager-reconciliation-event/v1"
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _MAX_PROVIDER_ORDER_ID = 256
+_RECONCILIATION_REASONS = frozenset(
+    {
+        "STALE_RECONCILIATION_FACT",
+        "FACT_ID_REUSED_WITH_DIFFERENT_CONTENT",
+        "PROVIDER_ORDER_ID_REUSED",
+        "PROVIDER_ORDER_ID_REPLACED",
+        "OBSERVATION_TIME_REGRESSED",
+        "TERMINAL_STATE_REGRESSED",
+        "TERMINAL_ECONOMICS_CONFLICT",
+        "FILLED_QUANTITY_REGRESSED",
+        "PRIOR_FACT_IS_UNCERTAIN",
+        "UNCERTAIN_BROKER_UPDATE",
+        "PARTIAL_BROKER_UPDATE",
+        "INTENT_ID_BOUND_TO_DIFFERENT_PREVIEW",
+        "PERSISTENT_RECOVERY_REQUIRED",
+        "RECOVERY_FACT_NOT_NEWER_THAN_HOLD",
+        "EQUAL_TIME_OBSERVATION_CONFLICT",
+        "RECONCILIATION_CONFLICT",
+        "RECONCILIATION_UNCERTAIN",
+        "UNCERTAIN_LEG_REMAINS",
+        "PARTIAL_LEG_SET",
+    }
+)
 _FACT_KEYS = frozenset(
     {
         "fact_id",
@@ -598,7 +622,11 @@ def _restore(events, account_fingerprint):
             or not isinstance(outcome["status"], str)
             or outcome["status"] not in {item.value for item in ReconciliationStatus}
             or (
-                outcome["reason"] is not None and not isinstance(outcome["reason"], str)
+                outcome["reason"] is not None
+                and (
+                    not isinstance(outcome["reason"], str)
+                    or outcome["reason"] not in _RECONCILIATION_REASONS
+                )
             )
             or not isinstance(outcome["cumulative_filled_quantity"], str)
             or not isinstance(outcome["fact_ids"], list)
@@ -681,7 +709,7 @@ def _restore(events, account_fingerprint):
                     not isinstance(scope, str)
                     or not scope
                     or not isinstance(reason, str)
-                    or not reason
+                    or reason not in _RECONCILIATION_REASONS
                     or held_at.tzinfo is None
                     or held_at.utcoffset() is None
                 ):
@@ -717,6 +745,184 @@ def _restore(events, account_fingerprint):
                 "stored ready reconciliation retains a recovery hold"
             )
     return book, intent_digests, holds
+
+
+def restore_retained_reconciliation(
+    events: tuple[tuple[str, ReconciliationEvent], ...],
+    account_fingerprint: str,
+    *,
+    proposal_id: UUID,
+    reconciliation: dict[str, object],
+) -> ReconciliationResult:
+    """Validate retained history and project its latest status for the old intent."""
+    if not isinstance(proposal_id, UUID):
+        raise PortfolioManagerStoreCorruption(
+            "stored reconciliation identity is malformed"
+        )
+    if not isinstance(reconciliation, dict) or set(reconciliation) != {
+        "durability",
+        "status",
+        "fact_ids",
+        "recovery_required",
+        "reason",
+        "cumulative_filled_quantity",
+    }:
+        raise PortfolioManagerStoreCorruption(
+            "stored reconciliation outcome is malformed"
+        )
+    if reconciliation["durability"] != "DURABLE_SYNTHETIC":
+        raise PortfolioManagerStoreCorruption(
+            "stored reconciliation durability is malformed"
+        )
+    raw_ids = reconciliation["fact_ids"]
+    raw_status = reconciliation["status"]
+    raw_quantity = reconciliation["cumulative_filled_quantity"]
+    recovery_required = reconciliation["recovery_required"]
+    reason = reconciliation["reason"]
+    if (
+        not isinstance(raw_ids, list)
+        or any(not isinstance(item, str) for item in raw_ids)
+        or not isinstance(raw_status, str)
+        or not isinstance(raw_quantity, str)
+        or not isinstance(recovery_required, bool)
+        or (reason is not None and not isinstance(reason, str))
+    ):
+        raise PortfolioManagerStoreCorruption(
+            "stored reconciliation outcome is malformed"
+        )
+    try:
+        required_ids = tuple(UUID(item) for item in raw_ids)
+        original_status = ReconciliationStatus(raw_status)
+        original_quantity = Decimal(raw_quantity)
+    except (InvalidOperation, TypeError, ValueError):
+        raise PortfolioManagerStoreCorruption(
+            "stored reconciliation outcome is malformed"
+        ) from None
+    if (
+        len(set(required_ids)) != len(required_ids)
+        or not original_quantity.is_finite()
+        or original_quantity < 0
+        or canonical_decimal(original_quantity) != raw_quantity
+        or (reason is not None and reason not in _RECONCILIATION_REASONS)
+        or (
+            original_status
+            in {ReconciliationStatus.UNKNOWN, ReconciliationStatus.REPLAY_REJECTED}
+            and not recovery_required
+        )
+        or (
+            original_status
+            in {ReconciliationStatus.CONFIRMED, ReconciliationStatus.PARTIAL}
+            and recovery_required
+        )
+    ):
+        raise PortfolioManagerStoreCorruption(
+            "stored reconciliation outcome is malformed"
+        )
+
+    intent_id = _id("intent", proposal_id)
+    book, intent_digests, holds = _restore(events, account_fingerprint)
+    if intent_id not in intent_digests:
+        raise PortfolioManagerStoreCorruption("stored reconciliation intent is missing")
+    bound_digest = intent_digests[intent_id]
+    for fact_id in required_ids:
+        fact = book._by_fact.get(fact_id)
+        if (
+            fact is None
+            or fact.intent_id != intent_id
+            or fact.account_fingerprint != account_fingerprint
+        ):
+            raise PortfolioManagerStoreCorruption(
+                "stored reconciliation facts do not match their outcome"
+            )
+
+    expected_projection = {
+        "fact_ids": list(raw_ids),
+        "recovery_required": recovery_required,
+        "cumulative_filled_quantity": raw_quantity,
+    }
+    if original_status is not ReconciliationStatus.REPLAY:
+        expected_projection.update(
+            status=original_status.value,
+            reason=reason,
+        )
+    intent_events = [
+        event
+        for _, event in events
+        if event.get("intent_id") == str(intent_id)
+        and event.get("proposal_digest") == bound_digest
+    ]
+    if not any(
+        all(
+            event["outcome"].get(key) == value
+            for key, value in expected_projection.items()
+        )
+        for event in intent_events
+    ):
+        raise PortfolioManagerStoreCorruption(
+            "stored reconciliation outcome is not retained in event history"
+        )
+
+    current = intent_events[-1]["outcome"]
+    try:
+        current_status = ReconciliationStatus(str(current["status"]))
+        current_fact_ids = tuple(UUID(item) for item in current["fact_ids"])
+        current_quantity = Decimal(str(current["cumulative_filled_quantity"]))
+    except (InvalidOperation, TypeError, ValueError):
+        raise PortfolioManagerStoreCorruption(
+            "stored current reconciliation is malformed"
+        ) from None
+    if (
+        len(set(current_fact_ids)) != len(current_fact_ids)
+        or not current_quantity.is_finite()
+        or current_quantity < 0
+        or canonical_decimal(current_quantity) != current["cumulative_filled_quantity"]
+        or any(
+            fact_id not in book._by_fact
+            or book._by_fact[fact_id].intent_id != intent_id
+            or book._by_fact[fact_id].account_fingerprint != account_fingerprint
+            for fact_id in current_fact_ids
+        )
+    ):
+        raise PortfolioManagerStoreCorruption(
+            "stored current reconciliation is inconsistent"
+        )
+    if current_status is ReconciliationStatus.CONFIRMED:
+        latest_facts = [
+            facts[-1]
+            for (fact_intent, _symbol, _side), facts in book._facts.items()
+            if fact_intent == intent_id and facts
+        ]
+        if not latest_facts or any(
+            fact.certainty is FactCertainty.UNKNOWN or not fact.terminal
+            for fact in latest_facts
+        ):
+            raise PortfolioManagerStoreCorruption(
+                "stored confirmation contradicts retained order facts"
+            )
+    current_recovery_required = current["recovery_required"]
+    if not isinstance(current_recovery_required, bool):
+        raise PortfolioManagerStoreCorruption(
+            "stored current reconciliation is malformed"
+        )
+    active_hold = any(held_intent == intent_id for held_intent, _ in holds)
+    current_reason = current["reason"]
+    if current_reason is not None and current_reason not in _RECONCILIATION_REASONS:
+        raise PortfolioManagerStoreCorruption(
+            "stored current reconciliation is malformed"
+        )
+    if active_hold:
+        current_status = ReconciliationStatus.UNKNOWN
+        current_recovery_required = True
+        current_reason = "PERSISTENT_RECOVERY_REQUIRED"
+    return ReconciliationResult(
+        intent_id=intent_id,
+        account_fingerprint=account_fingerprint,
+        status=current_status,
+        cumulative_filled_quantity=current_quantity,
+        fact_ids=current_fact_ids,
+        reason=current_reason,
+        recovery_required=current_recovery_required,
+    )
 
 
 def _validate_outcome_projection(

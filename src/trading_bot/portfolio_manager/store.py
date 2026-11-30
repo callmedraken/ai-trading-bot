@@ -73,6 +73,11 @@ class StoredOutcome:
             raise ValueError("payload_json must contain a JSON object")
 
 
+ReconciliationRestore = Callable[
+    [StoredOutcome, tuple[tuple[str, ReconciliationEvent], ...]], None
+]
+
+
 class PortfolioManagerStore:
     """Persist one account's restart-safe, idempotent decision history.
 
@@ -133,12 +138,15 @@ class PortfolioManagerStore:
         semantic_digest: str,
         recorded_at: datetime,
         payload: dict[str, object],
+        restore_retained: ReconciliationRestore | None = None,
     ) -> tuple[StoredOutcome, bool]:
-        """Insert one immutable outcome or return the matching prior record.
+        """Insert one immutable outcome or validate and return its prior record.
 
         ``semantic_digest`` deliberately excludes wall-clock audit time and
         recommendation identifiers.  Callers bind it to the stable semantic
-        inputs and the resulting action, risk, and preview facts.
+        inputs and the resulting action, risk, and preview facts. A prior
+        durable reconciliation marker is checked against its retained event log
+        without changing the outcome or migrating its schema.
         """
         if _HEX64.fullmatch(intent_key) is None:
             raise ValueError("intent_key must be lowercase SHA-256 hex")
@@ -178,6 +186,7 @@ class PortfolioManagerStore:
                     raise PortfolioManagerStoreConflict(
                         "stable preview intent produced different semantic facts"
                     )
+                _restore_existing_reconciliation(connection, outcome, restore_retained)
                 return outcome, False
             connection.execute(
                 "INSERT INTO outcomes "
@@ -225,12 +234,13 @@ class PortfolioManagerStore:
         semantic_digest: str,
         recorded_at: datetime,
         build_payload: ReconciliationOperation[dict[str, object]],
+        restore_retained: ReconciliationRestore | None = None,
     ) -> tuple[StoredOutcome, bool]:
         """Admit one semantic outcome and its fake facts in a single transaction.
 
-        A retained outcome wins before schema migration or reconciliation work;
-        repeating a poll for an existing semantic intent therefore adds no
-        reconciliation events.
+        A retained outcome is never rewritten. A durable reconciliation marker
+        is validated against the current event log without running the request
+        builder, appending events, or migrating the schema.
         """
         if _HEX64.fullmatch(intent_key) is None:
             raise ValueError("intent_key must be lowercase SHA-256 hex")
@@ -260,6 +270,7 @@ class PortfolioManagerStore:
                     raise PortfolioManagerStoreConflict(
                         "stable preview intent produced different semantic facts"
                     )
+                _restore_existing_reconciliation(connection, outcome, restore_retained)
                 return outcome, False
 
             # The v1 identity and exact columns were validated by transaction
@@ -543,10 +554,23 @@ def _load_reconciliation_events(
     connection: sqlite3.Connection,
 ) -> tuple[tuple[str, dict[str, object]], ...]:
     rows = connection.execute(
-        "SELECT event_digest, payload_json FROM reconciliation_events ORDER BY sequence"
+        "SELECT sequence, event_digest, payload_json "
+        "FROM reconciliation_events ORDER BY sequence"
     ).fetchall()
+    high_water_row = connection.execute(
+        "SELECT seq FROM sqlite_sequence WHERE name = 'reconciliation_events'"
+    ).fetchone()
+    high_water = 0 if high_water_row is None else high_water_row[0]
+    if (
+        type(high_water) is not int
+        or high_water != len(rows)
+        or any(row[0] != index for index, row in enumerate(rows, start=1))
+    ):
+        raise PortfolioManagerStoreCorruption(
+            "stored reconciliation history is incomplete"
+        )
     events = []
-    for event_digest, payload_json in rows:
+    for _, event_digest, payload_json in rows:
         payload_text = str(payload_json)
         try:
             payload_bytes = payload_text.encode("ascii")
@@ -573,6 +597,41 @@ def _load_reconciliation_events(
             )
         events.append((str(event_digest), payload))
     return tuple(events)
+
+
+def _restore_existing_reconciliation(
+    connection: sqlite3.Connection,
+    outcome: StoredOutcome,
+    restore: ReconciliationRestore | None,
+) -> None:
+    try:
+        payload = json.loads(outcome.payload_json)
+    except json.JSONDecodeError:
+        raise PortfolioManagerStoreCorruption(
+            "stored decision history is malformed"
+        ) from None
+    audit = payload.get("audit")
+    brokerage = audit.get("brokerage") if isinstance(audit, dict) else None
+    reconciliation = (
+        brokerage.get("reconciliation") if isinstance(brokerage, dict) else None
+    )
+    if (
+        not isinstance(reconciliation, dict)
+        or reconciliation.get("durability") != "DURABLE_SYNTHETIC"
+    ):
+        return
+    schema = connection.execute(
+        "SELECT value FROM store_metadata WHERE name = 'schema'"
+    ).fetchone()
+    if schema is None or schema[0] != _SCHEMA_V2:
+        raise PortfolioManagerStoreCorruption(
+            "durable reconciliation history is unavailable"
+        )
+    if restore is None:
+        raise PortfolioManagerStoreCorruption(
+            "durable reconciliation restore is required"
+        )
+    restore(outcome, _load_reconciliation_events(connection))
 
 
 def _stored(row: tuple[object, ...]) -> StoredOutcome:

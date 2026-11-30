@@ -238,6 +238,55 @@ def test_retained_outcome_skips_reconciliation_and_keeps_v1_schema(tmp_path):
     assert tables == {"store_metadata", "outcomes"}
 
 
+def test_v1_durable_marker_fails_without_creating_reconciliation_schema(tmp_path):
+    store = PortfolioManagerStore(tmp_path, _ACCOUNT_A)
+    payload = {
+        "audit": {
+            "brokerage": {
+                "proposal_id": "11111111-1111-4111-8111-111111111111",
+                "reconciliation": {"durability": "DURABLE_SYNTHETIC"},
+            }
+        }
+    }
+    saved, inserted = store.record_outcome(
+        intent_key=_INTENT,
+        snapshot_id=_SNAPSHOT,
+        semantic_digest=_SEMANTIC,
+        recorded_at=_AT,
+        payload=payload,
+    )
+    assert inserted
+
+    def unexpected_restore(_outcome, _events):
+        raise AssertionError("v1 durable marker must fail before restore")
+
+    with pytest.raises(
+        PortfolioManagerStoreCorruption,
+        match="durable reconciliation history is unavailable",
+    ):
+        store.record_outcome_with_reconciliation(
+            intent_key=_INTENT,
+            snapshot_id=_SNAPSHOT,
+            semantic_digest=_SEMANTIC,
+            recorded_at=_AT,
+            build_payload=lambda _events, _append: {},
+            restore_retained=unexpected_restore,
+        )
+
+    assert store.load_recent() == (saved,)
+    with sqlite3.connect(store.path) as connection:
+        metadata = dict(connection.execute("SELECT name, value FROM store_metadata"))
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%'"
+            )
+        }
+    assert metadata["schema"] == "portfolio-manager-history/v1"
+    assert tables == {"store_metadata", "outcomes"}
+
+
 def test_reconciliation_and_outcome_roll_back_together_on_builder_failure(tmp_path):
     store = PortfolioManagerStore(tmp_path, _ACCOUNT_A)
     _record(store)

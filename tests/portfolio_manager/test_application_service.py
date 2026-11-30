@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from threading import Event, Lock, get_ident
 from time import monotonic, sleep
+from uuid import NAMESPACE_URL, uuid5
 
+import pytest
+
+from trading_bot.portfolio_manager.account_reconciliation import (
+    DurableFakeReconciliationBook,
+)
 from trading_bot.portfolio_manager.application_service import (
     PipelineEvaluation,
     PortfolioManagerApplicationService,
@@ -16,13 +23,14 @@ from trading_bot.portfolio_manager.application_service import (
     _intent_key,
     _observation_record,
     _presentation_record,
-    _reconciliation_display,
     _semantic_digest,
     _stable_observation_record,
 )
+from trading_bot.portfolio_manager.brokerage import FactCertainty
 from trading_bot.portfolio_manager.campaign_simulation import (
     CampaignObservationSource,
     CampaignPipeline,
+    CampaignScenario,
 )
 from trading_bot.portfolio_manager.models import PortfolioObservation
 from trading_bot.portfolio_manager.store import PortfolioManagerStore
@@ -303,7 +311,12 @@ def test_campaign_restart_does_not_append_for_retained_semantic_intent(tmp_path)
     try:
         assert first.start()
         assert _wait_for(lambda: len(first.snapshot().history) == 1)
+        first_snapshot = first.snapshot()
+        assert first_snapshot.reconciliation is not None
+        assert first_snapshot.reconciliation.status == "CONFIRMED"
+        assert not first_snapshot.reconciliation.recovery_required
         retained_outcome = first.snapshot().history[0].stored
+        retained_audit = json.loads(retained_outcome.payload_json)["audit"]
         first_events = store.with_reconciliation_transaction(
             lambda events, _append: events
         )
@@ -319,7 +332,12 @@ def test_campaign_restart_does_not_append_for_retained_semantic_intent(tmp_path)
                 and second.snapshot().observation.observed_at == second_time
             )
         )
-        assert second.snapshot().history[0].stored == retained_outcome
+        second_snapshot = second.snapshot()
+        assert second_snapshot.history[0].stored == retained_outcome
+        assert second_snapshot.reconciliation == first_snapshot.reconciliation
+        assert json.loads(second_snapshot.history[0].stored.payload_json)["audit"] == (
+            retained_audit
+        )
         second_events = store.with_reconciliation_transaction(
             lambda events, _append: events
         )
@@ -329,6 +347,619 @@ def test_campaign_restart_does_not_append_for_retained_semantic_intent(tmp_path)
         second.stop()
         assert _wait_for(first.shutdown_complete)
         assert _wait_for(second.shutdown_complete)
+
+
+def _campaign_service_with_store(tmp_path, binding, store, at):
+    pipeline = CampaignPipeline(
+        account_binding=binding,
+        reconciliation_store=store,
+    )
+    service = PortfolioManagerApplicationService(
+        account_binding=binding,
+        state_root=tmp_path,
+        observation_source=CampaignObservationSource(clock=lambda: at),
+        pipeline=pipeline,
+        monitoring_interval=0.02,
+        clock=lambda: at,
+        state_store=store,
+    )
+    return service, pipeline
+
+
+def _exercise_retained_reconciliation_restart(
+    tmp_path, fault, *, suppress_request=False
+):
+    first_time = datetime(2026, 11, 26, 20, 0, tzinfo=UTC)
+    second_time = first_time + timedelta(seconds=10)
+    binding = synthetic_account_binding()
+    store = PortfolioManagerStore(tmp_path, binding.fingerprint)
+    first, first_pipeline = _campaign_service_with_store(
+        tmp_path, binding, store, first_time
+    )
+    second_pipeline = CampaignPipeline(
+        account_binding=binding,
+        reconciliation_store=store,
+    )
+    if suppress_request:
+
+        class NoRequestPipeline:
+            def __call__(self, observation, *, decision_at):
+                evaluation = second_pipeline(observation, decision_at=decision_at)
+                return replace(evaluation, reconciliation_request=None)
+
+        pipeline = NoRequestPipeline()
+    else:
+        pipeline = second_pipeline
+    second = PortfolioManagerApplicationService(
+        account_binding=binding,
+        state_root=tmp_path,
+        observation_source=CampaignObservationSource(clock=lambda: second_time),
+        pipeline=pipeline,
+        monitoring_interval=0.02,
+        clock=lambda: second_time,
+        state_store=store,
+    )
+    try:
+        assert first.start()
+        assert _wait_for(
+            lambda: (
+                first.snapshot().reconciliation is not None
+                and first.snapshot().progress.status is ResearchRunStatus.COMPLETE
+            )
+        )
+        first_snapshot = first.snapshot()
+        assert first_snapshot.reconciliation is not None
+        assert first_snapshot.reconciliation.status == "CONFIRMED"
+        assert not first_snapshot.reconciliation.recovery_required
+        original_reconciliation = first_snapshot.reconciliation
+        retained_outcome = first_snapshot.history[0].stored
+        retained_payload = retained_outcome.payload_json
+        retained_audit = json.loads(retained_payload)["audit"]
+        reconciliation_audit = retained_audit["brokerage"]["reconciliation"]
+        retained_fact_ids = set(reconciliation_audit["fact_ids"])
+        assert retained_fact_ids
+        initial_event_count = store.with_reconciliation_transaction(
+            lambda events, _append: len(events)
+        )
+        first_run = first_pipeline.last_run
+        assert first_run is not None
+        request = first_run.evaluation.reconciliation_request
+        assert request is not None
+        first.stop()
+        assert _wait_for(first.shutdown_complete)
+
+        expected_event_count = initial_event_count
+        if fault in {"later_hold", "missing_hold_event"}:
+            original_fact = request.facts[0]
+            hold_fact = replace(
+                original_fact,
+                fact_id=uuid5(
+                    NAMESPACE_URL,
+                    f"pm-par3-c1-later-stale:{request.proposal.intent_id}",
+                ),
+                provider_order_id=(
+                    f"pm-par3-c1-later-stale:{request.proposal.intent_id}"
+                ),
+                observed_at=first_time + timedelta(seconds=1),
+            )
+            held = DurableFakeReconciliationBook(store).apply(
+                request.proposal,
+                hold_fact,
+                as_of=first_time + timedelta(minutes=10),
+            )
+            assert held.recovery_required
+            assert held.status.value == "UNKNOWN"
+            assert held.reason == "STALE_RECONCILIATION_FACT"
+            expected_event_count += 1
+            if fault == "missing_hold_event":
+                with sqlite3.connect(store.path) as connection:
+                    last_sequence = connection.execute(
+                        "SELECT max(sequence) FROM reconciliation_events"
+                    ).fetchone()[0]
+                    connection.execute(
+                        "DELETE FROM reconciliation_events WHERE sequence = ?",
+                        (last_sequence,),
+                    )
+                expected_event_count -= 1
+        elif fault == "cross_intent_hold":
+            other_time = first_time + timedelta(seconds=20)
+            other_observation = CampaignObservationSource(
+                clock=lambda: other_time
+            ).observe()
+            other_pipeline = CampaignPipeline(
+                account_binding=binding,
+                reconciliation_store=store,
+            )
+            other_pipeline(other_observation, decision_at=other_time)
+            other_run = other_pipeline.last_run
+            assert other_run is not None
+            other_request = other_run.evaluation.reconciliation_request
+            assert other_request is not None
+            original_fact = request.facts[0]
+            conflicting_fact = replace(
+                other_request.facts[0],
+                provider_order_id=original_fact.provider_order_id,
+            )
+            assert conflicting_fact.intent_id != original_fact.intent_id
+            held = DurableFakeReconciliationBook(store).apply(
+                other_request.proposal,
+                conflicting_fact,
+                as_of=other_time,
+            )
+            assert held.status.value == "REPLAY_REJECTED"
+            assert held.recovery_required
+            expected_event_count += 1
+        elif fault == "conflicting_preview_hold":
+            alternative = replace(
+                request.proposal,
+                snapshot_id=uuid5(
+                    NAMESPACE_URL,
+                    f"pm-par3-c1-alternative-preview:{request.proposal.intent_id}",
+                ),
+            )
+            assert alternative.intent_id == request.proposal.intent_id
+            assert alternative.preview_digest != request.proposal.preview_digest
+            conflict_fact = replace(
+                request.facts[0],
+                fact_id=uuid5(
+                    NAMESPACE_URL,
+                    f"pm-par3-c1-alternative-fact:{request.proposal.intent_id}",
+                ),
+                provider_order_id=(
+                    f"pm-par3-c1-alternative-order:{request.proposal.intent_id}"
+                ),
+                observed_at=first_time + timedelta(seconds=1),
+            )
+            held = DurableFakeReconciliationBook(store).apply(
+                alternative,
+                conflict_fact,
+                as_of=first_time + timedelta(seconds=2),
+            )
+            assert held.status.value == "REPLAY_REJECTED"
+            assert held.reason == "INTENT_ID_BOUND_TO_DIFFERENT_PREVIEW"
+            assert held.recovery_required
+            expected_event_count += 1
+        else:
+            with sqlite3.connect(store.path) as connection:
+                rows = connection.execute(
+                    "SELECT sequence, event_digest, payload_json "
+                    "FROM reconciliation_events ORDER BY sequence"
+                ).fetchall()
+                matching = next(
+                    (
+                        (sequence, event_digest, payload_text)
+                        for sequence, event_digest, payload_text in rows
+                        if json.loads(payload_text)["fact"]["fact_id"]
+                        in retained_fact_ids
+                    ),
+                    None,
+                )
+                assert matching is not None
+                sequence, event_digest, payload_text = matching
+                if fault == "checksum_corruption":
+                    connection.execute(
+                        "UPDATE reconciliation_events SET event_digest = ? "
+                        "WHERE sequence = ?",
+                        ("0" * 64, sequence),
+                    )
+                elif fault == "checksum_valid_inconsistency":
+                    payload = json.loads(payload_text)
+                    payload["outcome"]["fact_ids"] = []
+                    inconsistent_text = json.dumps(
+                        payload,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        ensure_ascii=True,
+                        allow_nan=False,
+                    )
+                    connection.execute(
+                        "UPDATE reconciliation_events "
+                        "SET event_digest = ?, payload_json = ? WHERE sequence = ?",
+                        (
+                            sha256(inconsistent_text.encode("ascii")).hexdigest(),
+                            inconsistent_text,
+                            sequence,
+                        ),
+                    )
+                elif fault == "missing_required_event":
+                    connection.execute(
+                        "DELETE FROM reconciliation_events WHERE sequence = ?",
+                        (sequence,),
+                    )
+                    expected_event_count -= 1
+                else:
+                    raise AssertionError(f"unexpected fault: {fault}")
+
+        with sqlite3.connect(store.path) as connection:
+            event_count_before_restart = connection.execute(
+                "SELECT count(*) FROM reconciliation_events"
+            ).fetchone()[0]
+        assert event_count_before_restart == expected_event_count
+
+        assert second.start()
+        assert _wait_for(
+            lambda: (
+                second.snapshot().progress.status
+                in {ResearchRunStatus.COMPLETE, ResearchRunStatus.FAILED}
+            )
+        )
+        second_snapshot = second.snapshot()
+        assert second_snapshot.history
+        assert second_snapshot.history[0].stored == retained_outcome
+        assert second_snapshot.history[0].stored.payload_json == retained_payload
+        assert json.loads(second_snapshot.history[0].stored.payload_json)["audit"] == (
+            retained_audit
+        )
+        if fault in {
+            "later_hold",
+            "cross_intent_hold",
+            "conflicting_preview_hold",
+        }:
+            assert second_snapshot.reconciliation is not None
+            assert second_snapshot.reconciliation.status == "UNKNOWN"
+            assert second_snapshot.reconciliation.recovery_required
+            assert (
+                second_snapshot.reconciliation.cumulative_filled_quantity
+                == original_reconciliation.cumulative_filled_quantity
+            )
+            assert (
+                second_snapshot.reconciliation.fact_count
+                == original_reconciliation.fact_count
+            )
+        else:
+            assert second_snapshot.diagnostic == "DURABLE_HISTORY_FAILED"
+            assert second_snapshot.reconciliation is None
+        with sqlite3.connect(store.path) as connection:
+            assert (
+                connection.execute("SELECT count(*) FROM outcomes").fetchone()[0] == 1
+            )
+            assert (
+                connection.execute(
+                    "SELECT count(*) FROM reconciliation_events"
+                ).fetchone()[0]
+                == event_count_before_restart
+            )
+    finally:
+        first.stop()
+        second.stop()
+        assert _wait_for(first.shutdown_complete)
+        assert _wait_for(second.shutdown_complete)
+
+
+def test_campaign_restart_displays_later_persistent_hold_for_retained_intent(
+    tmp_path,
+):
+    _exercise_retained_reconciliation_restart(tmp_path, "later_hold")
+
+
+def test_campaign_restart_displays_cross_intent_recovery_hold(tmp_path):
+    _exercise_retained_reconciliation_restart(tmp_path, "cross_intent_hold")
+
+
+def test_campaign_restart_uses_original_preview_projection_for_intent(tmp_path):
+    _exercise_retained_reconciliation_restart(tmp_path, "conflicting_preview_hold")
+
+
+def test_campaign_no_request_restart_validates_retained_durable_reconciliation(
+    tmp_path,
+):
+    _exercise_retained_reconciliation_restart(
+        tmp_path, "later_hold", suppress_request=True
+    )
+
+
+def test_retained_replay_outcome_validates_its_original_fact_projection(tmp_path):
+    first_time = datetime(2026, 11, 26, 20, 0, tzinfo=UTC)
+    second_time = first_time + timedelta(seconds=10)
+    binding = synthetic_account_binding()
+    store = PortfolioManagerStore(tmp_path, binding.fingerprint)
+    first_observation = CampaignObservationSource(clock=lambda: first_time).observe()
+    first_pipeline = CampaignPipeline(
+        account_binding=binding,
+        reconciliation_store=store,
+    )
+    first_evaluation = first_pipeline(first_observation, decision_at=first_time)
+    request = first_evaluation.reconciliation_request
+    assert request is not None
+    admitted, _replays = DurableFakeReconciliationBook(store).apply_many(
+        request.proposal,
+        request.facts,
+        as_of=request.as_of,
+    )
+    assert admitted[-1].status.value == "CONFIRMED"
+    initial_events = store.with_reconciliation_transaction(
+        lambda events, _append: events
+    )
+    first, _ = _campaign_service_with_store(tmp_path, binding, store, first_time)
+    second, _ = _campaign_service_with_store(tmp_path, binding, store, second_time)
+    try:
+        assert first.start()
+        assert _wait_for(
+            lambda: (
+                first.snapshot().progress.status is ResearchRunStatus.COMPLETE
+                and first.snapshot().reconciliation is not None
+            )
+        )
+        first_snapshot = first.snapshot()
+        retained = first_snapshot.history[0].stored
+        retained_audit = json.loads(retained.payload_json)["audit"]
+        assert retained_audit["brokerage"]["reconciliation"]["status"] == "REPLAY"
+        assert first_snapshot.reconciliation.status == "REPLAY"
+        first.stop()
+        assert _wait_for(first.shutdown_complete)
+
+        assert second.start()
+        assert _wait_for(
+            lambda: (
+                second.snapshot().progress.status is ResearchRunStatus.COMPLETE
+                and second.snapshot().reconciliation is not None
+            )
+        )
+        second_snapshot = second.snapshot()
+        assert second_snapshot.history[0].stored == retained
+        assert json.loads(retained.payload_json)["audit"] == retained_audit
+        assert second_snapshot.reconciliation.status == "CONFIRMED"
+        assert not second_snapshot.reconciliation.recovery_required
+        assert (
+            store.with_reconciliation_transaction(lambda events, _append: events)
+            == initial_events
+        )
+    finally:
+        first.stop()
+        second.stop()
+        assert _wait_for(first.shutdown_complete)
+        assert _wait_for(second.shutdown_complete)
+
+
+def test_retained_partial_projection_stays_partial_after_restart(tmp_path):
+    first_time = datetime(2026, 11, 26, 20, 0, tzinfo=UTC)
+    second_time = first_time + timedelta(seconds=10)
+    binding = synthetic_account_binding()
+    store = PortfolioManagerStore(tmp_path, binding.fingerprint)
+    scenario = CampaignScenario(reconciliation_certainty=FactCertainty.PARTIAL)
+
+    def campaign_service(at):
+        return PortfolioManagerApplicationService(
+            account_binding=binding,
+            state_root=tmp_path,
+            observation_source=CampaignObservationSource(clock=lambda: at),
+            pipeline=CampaignPipeline(
+                scenario=scenario,
+                account_binding=binding,
+                reconciliation_store=store,
+            ),
+            monitoring_interval=0.02,
+            clock=lambda: at,
+            state_store=store,
+        )
+
+    first = campaign_service(first_time)
+    second = campaign_service(second_time)
+    try:
+        assert first.start()
+        assert _wait_for(
+            lambda: (
+                first.snapshot().progress.status is ResearchRunStatus.COMPLETE
+                and first.snapshot().reconciliation is not None
+            )
+        )
+        first_snapshot = first.snapshot()
+        assert first_snapshot.reconciliation.status == "PARTIAL"
+        assert not first_snapshot.reconciliation.recovery_required
+        retained = first_snapshot.history[0].stored
+        events = store.with_reconciliation_transaction(lambda items, _append: items)
+        first.stop()
+        assert _wait_for(first.shutdown_complete)
+
+        assert second.start()
+        assert _wait_for(
+            lambda: (
+                second.snapshot().progress.status is ResearchRunStatus.COMPLETE
+                and second.snapshot().reconciliation is not None
+            )
+        )
+        second_snapshot = second.snapshot()
+        assert second_snapshot.reconciliation.status == "PARTIAL"
+        assert not second_snapshot.reconciliation.recovery_required
+        assert second_snapshot.history[0].stored == retained
+        assert (
+            store.with_reconciliation_transaction(lambda items, _append: items)
+            == events
+        )
+    finally:
+        first.stop()
+        second.stop()
+        assert _wait_for(first.shutdown_complete)
+        assert _wait_for(second.shutdown_complete)
+
+
+def test_checksum_valid_confirmation_cannot_override_partial_retained_fact(tmp_path):
+    at = datetime(2026, 11, 26, 20, 0, tzinfo=UTC)
+    binding = synthetic_account_binding()
+    store = PortfolioManagerStore(tmp_path, binding.fingerprint)
+    scenario = CampaignScenario(reconciliation_certainty=FactCertainty.PARTIAL)
+
+    def campaign_service(stamp):
+        pipeline = CampaignPipeline(
+            scenario=scenario,
+            account_binding=binding,
+            reconciliation_store=store,
+        )
+        service = PortfolioManagerApplicationService(
+            account_binding=binding,
+            state_root=tmp_path,
+            observation_source=CampaignObservationSource(clock=lambda: stamp),
+            pipeline=pipeline,
+            monitoring_interval=0.02,
+            clock=lambda: stamp,
+            state_store=store,
+        )
+        return service, pipeline
+
+    first, first_pipeline = campaign_service(at)
+    second, _second_pipeline = campaign_service(at + timedelta(seconds=10))
+    try:
+        assert first.start()
+        assert _wait_for(
+            lambda: (
+                first.snapshot().progress.status is ResearchRunStatus.COMPLETE
+                and first.snapshot().reconciliation is not None
+            )
+        )
+        first_snapshot = first.snapshot()
+        assert first_snapshot.reconciliation.status == "PARTIAL"
+        retained = first_snapshot.history[0].stored
+        first_run = first_pipeline.last_run
+        assert first_run is not None
+        request = first_run.evaluation.reconciliation_request
+        assert request is not None
+        first.stop()
+        assert _wait_for(first.shutdown_complete)
+
+        next_fact = replace(
+            request.facts[0],
+            fact_id=uuid5(
+                NAMESPACE_URL,
+                f"pm-par3-c1-later-partial:{request.proposal.intent_id}",
+            ),
+            observed_at=at + timedelta(seconds=1),
+        )
+        later = DurableFakeReconciliationBook(store).apply(
+            request.proposal,
+            next_fact,
+            as_of=at + timedelta(seconds=1),
+        )
+        assert later.status.value == "PARTIAL"
+        assert not later.recovery_required
+
+        with sqlite3.connect(store.path) as connection:
+            sequence, payload_text = connection.execute(
+                "SELECT sequence, payload_json FROM reconciliation_events "
+                "ORDER BY sequence DESC LIMIT 1"
+            ).fetchone()
+            payload = json.loads(payload_text)
+            assert payload["outcome"]["status"] == "PARTIAL"
+            payload["outcome"]["status"] = "CONFIRMED"
+            inconsistent_text = json.dumps(
+                payload,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=True,
+                allow_nan=False,
+            )
+            connection.execute(
+                "UPDATE reconciliation_events "
+                "SET event_digest = ?, payload_json = ? WHERE sequence = ?",
+                (
+                    sha256(inconsistent_text.encode("ascii")).hexdigest(),
+                    inconsistent_text,
+                    sequence,
+                ),
+            )
+            event_count = connection.execute(
+                "SELECT count(*) FROM reconciliation_events"
+            ).fetchone()[0]
+
+        assert second.start()
+        assert _wait_for(
+            lambda: (
+                second.snapshot().progress.status
+                in {ResearchRunStatus.COMPLETE, ResearchRunStatus.FAILED}
+            )
+        )
+        after = second.snapshot()
+        assert after.diagnostic == "DURABLE_HISTORY_FAILED"
+        assert after.reconciliation is None
+        assert after.history[0].stored == retained
+        with sqlite3.connect(store.path) as connection:
+            assert (
+                connection.execute("SELECT count(*) FROM outcomes").fetchone()[0] == 1
+            )
+            assert (
+                connection.execute(
+                    "SELECT count(*) FROM reconciliation_events"
+                ).fetchone()[0]
+                == event_count
+            )
+    finally:
+        first.stop()
+        second.stop()
+        assert _wait_for(first.shutdown_complete)
+        assert _wait_for(second.shutdown_complete)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    (
+        "checksum_corruption",
+        "checksum_valid_inconsistency",
+        "missing_required_event",
+        "missing_hold_event",
+    ),
+)
+def test_campaign_restart_fails_closed_on_invalid_retained_reconciliation(
+    tmp_path, fault
+):
+    _exercise_retained_reconciliation_restart(tmp_path, fault)
+
+
+def test_campaign_same_process_integrity_failure_clears_current_reconciliation(
+    tmp_path,
+):
+    now = datetime(2026, 11, 26, 20, 0, tzinfo=UTC)
+    binding = synthetic_account_binding()
+    store = PortfolioManagerStore(tmp_path, binding.fingerprint)
+    service, _pipeline = _campaign_service_with_store(tmp_path, binding, store, now)
+    try:
+        assert service.start()
+        assert _wait_for(
+            lambda: (
+                service.snapshot().progress.status is ResearchRunStatus.COMPLETE
+                and service.snapshot().reconciliation is not None
+            )
+        )
+        before = service.snapshot()
+        assert before.reconciliation is not None
+        assert before.reconciliation.status == "CONFIRMED"
+        assert before.history
+        retained_outcome = before.history[0].stored
+        with sqlite3.connect(store.path) as connection:
+            sequence = connection.execute(
+                "SELECT sequence FROM reconciliation_events ORDER BY sequence LIMIT 1"
+            ).fetchone()[0]
+            connection.execute(
+                "UPDATE reconciliation_events SET event_digest = ? WHERE sequence = ?",
+                ("0" * 64, sequence),
+            )
+            event_count = connection.execute(
+                "SELECT count(*) FROM reconciliation_events"
+            ).fetchone()[0]
+
+        assert service.refresh()
+        assert _wait_for(
+            lambda: (
+                service.snapshot().progress.status
+                in {ResearchRunStatus.COMPLETE, ResearchRunStatus.FAILED}
+            )
+        )
+        after = service.snapshot()
+        assert after.diagnostic == "DURABLE_HISTORY_FAILED"
+        assert after.reconciliation is None
+        assert after.history[0].stored == retained_outcome
+        assert after.history[0].stored.payload_json == retained_outcome.payload_json
+        with sqlite3.connect(store.path) as connection:
+            assert (
+                connection.execute("SELECT count(*) FROM outcomes").fetchone()[0] == 1
+            )
+            assert (
+                connection.execute(
+                    "SELECT count(*) FROM reconciliation_events"
+                ).fetchone()[0]
+                == event_count
+            )
+    finally:
+        service.stop()
+        assert _wait_for(service.shutdown_complete)
 
 
 def test_legacy_campaign_outcome_is_preserved_without_durable_recon_claim(tmp_path):
@@ -350,7 +981,7 @@ def test_legacy_campaign_outcome_is_preserved_without_durable_recon_claim(tmp_pa
         legacy_semantic_inputs,
     )
     legacy_audit = json.loads(json.dumps(legacy_evaluation.audit_payload))
-    assert _reconciliation_display(legacy_audit) is None
+    assert legacy_audit["brokerage"]["reconciliation"].get("durability") is None
     legacy_payload = {
         "schema": "portfolio-manager-outcome/v1",
         "account_fingerprint": binding.fingerprint,
@@ -391,7 +1022,7 @@ def test_legacy_campaign_outcome_is_preserved_without_durable_recon_claim(tmp_pa
         assert history[0].stored == legacy_outcome
         old_audit = json.loads(history[0].stored.payload_json)["audit"]
         new_audit = json.loads(history[1].stored.payload_json)["audit"]
-        assert _reconciliation_display(old_audit) is None
+        assert old_audit["brokerage"]["reconciliation"].get("durability") is None
         assert new_audit["brokerage"]["reconciliation"]["durability"] == (
             "DURABLE_SYNTHETIC"
         )

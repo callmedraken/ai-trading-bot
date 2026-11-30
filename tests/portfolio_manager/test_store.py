@@ -143,3 +143,134 @@ def test_populated_unmarked_database_is_not_silently_account_bound(tmp_path):
             )
         }
     assert "store_metadata" not in tables
+
+
+def test_history_reads_keep_v1_lazy_until_reconciliation_is_requested(tmp_path):
+    store = PortfolioManagerStore(tmp_path, _ACCOUNT_A)
+    saved, inserted = _record(store)
+    assert inserted
+
+    with sqlite3.connect(store.path) as connection:
+        metadata = dict(connection.execute("SELECT name, value FROM store_metadata"))
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%'"
+            )
+        }
+    assert metadata["schema"] == "portfolio-manager-history/v1"
+    assert tables == {"store_metadata", "outcomes"}
+    assert store.load_recent() == (saved,)
+
+    assert (
+        store.with_reconciliation_transaction(lambda events, _append: len(events)) == 0
+    )
+    with sqlite3.connect(store.path) as connection:
+        metadata = dict(connection.execute("SELECT name, value FROM store_metadata"))
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%'"
+            )
+        }
+    assert metadata["schema"] == "portfolio-manager-history/v2"
+    assert tables == {"store_metadata", "outcomes", "reconciliation_events"}
+    assert store.load_recent() == (saved,)
+
+
+def test_v1_reconciliation_migration_checks_account_before_schema_change(tmp_path):
+    original = PortfolioManagerStore(tmp_path, _ACCOUNT_A)
+    _record(original)
+    mismatched = PortfolioManagerStore(tmp_path, _ACCOUNT_B)
+    mismatched.path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(original.path, mismatched.path)
+
+    with pytest.raises(PortfolioManagerStoreCorruption):
+        mismatched.with_reconciliation_transaction(lambda _events, _append: None)
+
+    with sqlite3.connect(mismatched.path) as connection:
+        metadata = dict(connection.execute("SELECT name, value FROM store_metadata"))
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%'"
+            )
+        }
+    assert metadata["schema"] == "portfolio-manager-history/v1"
+    assert metadata["account_fingerprint"] == _ACCOUNT_A
+    assert tables == {"store_metadata", "outcomes"}
+
+
+def test_retained_outcome_skips_reconciliation_and_keeps_v1_schema(tmp_path):
+    store = PortfolioManagerStore(tmp_path, _ACCOUNT_A)
+    saved, inserted = _record(store)
+    assert inserted
+    invoked = False
+
+    def should_not_run(_events, _append):
+        nonlocal invoked
+        invoked = True
+        raise AssertionError("retained semantic intent must skip reconciliation")
+
+    duplicate, inserted_again = store.record_outcome_with_reconciliation(
+        intent_key=_INTENT,
+        snapshot_id=_SNAPSHOT,
+        semantic_digest=_SEMANTIC,
+        recorded_at=_AT,
+        build_payload=should_not_run,
+    )
+    assert duplicate == saved
+    assert not inserted_again
+    assert not invoked
+    with sqlite3.connect(store.path) as connection:
+        metadata = dict(connection.execute("SELECT name, value FROM store_metadata"))
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%'"
+            )
+        }
+    assert metadata["schema"] == "portfolio-manager-history/v1"
+    assert tables == {"store_metadata", "outcomes"}
+
+
+def test_reconciliation_and_outcome_roll_back_together_on_builder_failure(tmp_path):
+    store = PortfolioManagerStore(tmp_path, _ACCOUNT_A)
+    _record(store)
+
+    def fail_after_append(_events, append):
+        append({"synthetic": "bounded-event"})
+        raise RuntimeError("bounded callback failure")
+
+    with pytest.raises(RuntimeError, match="bounded callback failure"):
+        store.record_outcome_with_reconciliation(
+            intent_key="f" * 64,
+            snapshot_id=_SNAPSHOT,
+            semantic_digest=_OTHER_SEMANTIC,
+            recorded_at=_AT,
+            build_payload=fail_after_append,
+        )
+    with sqlite3.connect(store.path) as connection:
+        metadata = dict(connection.execute("SELECT name, value FROM store_metadata"))
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%'"
+            )
+        }
+        count = (
+            connection.execute("SELECT count(*) FROM reconciliation_events").fetchone()[
+                0
+            ]
+            if "reconciliation_events" in tables
+            else 0
+        )
+    assert metadata["schema"] == "portfolio-manager-history/v1"
+    assert tables == {"store_metadata", "outcomes"}
+    assert count == 0
+    assert len(store.load_recent()) == 1

@@ -35,6 +35,9 @@ from trading_bot.market_data import (
     SourcePayloadEvidence,
 )
 from trading_bot.portfolio import PortfolioConstraints, TargetPortfolio
+from trading_bot.portfolio_manager.account_reconciliation import (
+    SyntheticReconciliationRequest,
+)
 from trading_bot.portfolio_manager.ai_strategy import (
     AIResearchStrategy,
     BenchmarkAdjustmentBasis,
@@ -139,6 +142,7 @@ from trading_bot.portfolio_manager.sec_runtime_ingestion import (
     SECVerifiedFilingMetadata,
     ingest_verified_sec_filing,
 )
+from trading_bot.portfolio_manager.store import PortfolioManagerStore
 
 _CATALOG_VERSION = "pm-par2-campaign-v1"
 _SOURCE_IDENTITY = "offline-byte-campaign"
@@ -272,6 +276,7 @@ class CampaignPipeline:
         financial_bytes: bytes = _default_financial_bytes(),
         market_bytes: bytes = b"SPY|500|520|SP500|100|103",
         portfolio_bytes: bytes | None = _default_portfolio_bytes(),
+        reconciliation_store: PortfolioManagerStore | None = None,
     ) -> None:
         self.scenario = scenario or CampaignScenario()
         self.account_binding = account_binding or AccountBinding(_DEFAULT_ACCOUNT)
@@ -283,9 +288,22 @@ class CampaignPipeline:
             type(portfolio_bytes) is not bytes or not portfolio_bytes
         ):
             raise TypeError("portfolio_bytes must be nonempty bytes or None")
+        if reconciliation_store is not None and not isinstance(
+            reconciliation_store, PortfolioManagerStore
+        ):
+            raise TypeError(
+                "reconciliation_store must be PortfolioManagerStore or None"
+            )
+        if (
+            reconciliation_store is not None
+            and reconciliation_store.account_fingerprint
+            != self.account_binding.fingerprint
+        ):
+            raise ValueError("reconciliation store account does not match campaign")
         self.financial_bytes = financial_bytes
         self.market_bytes = market_bytes
         self.portfolio_bytes = portfolio_bytes
+        self.reconciliation_store = reconciliation_store
         self._last_run: CampaignArtifacts | None = None
 
     @property
@@ -304,6 +322,29 @@ class CampaignPipeline:
             market_bytes=self.market_bytes,
             portfolio_bytes=self.portfolio_bytes,
         )
+        if (
+            self.reconciliation_store is not None
+            and run.proposal.ready_for_manual_approval
+        ):
+            facts = tuple(
+                _broker_fact(
+                    run.proposal,
+                    trade,
+                    self.scenario.reconciliation_certainty,
+                    observation.observed_at,
+                    ordinal=ordinal,
+                )
+                for ordinal, trade in enumerate(run.proposal.trades)
+            )
+            evaluation = replace(
+                run.evaluation,
+                reconciliation_request=SyntheticReconciliationRequest(
+                    run.proposal,
+                    facts,
+                    decision_at,
+                ),
+            )
+            run = replace(run, evaluation=evaluation)
         self._last_run = run
         return run.evaluation
 
@@ -753,23 +794,45 @@ def compose_campaign(
         presentation=presentation,
         semantic_inputs={
             "campaign": "PM-PAR2-OFFLINE",
+            "semantic_key_version": "PM-PAR3-DURABLE-INTENT/v1",
             "catalog_id": str(snapshot.catalog_id),
-            "snapshot_id": str(snapshot.snapshot_id),
+            "strategy_id": presentation.strategy_id,
+            "strategy_version": presentation.strategy_version,
             "financial_digest": financial_digest,
             "market_digest": market_digest,
             "portfolio_digest": portfolio_digest,
-            "financial_feature_id": str(financial_feature.evidence_id),
-            "technical_feature_id": str(technical_feature.evidence_id),
             "financial_status": financial_feature.status.value,
             "technical_status": technical_feature.status.value,
-            "proposal_refs": [str(item) for item in refs],
+            "benchmark_status": benchmark_fact.status.value,
+            "benchmark_adjustment_basis": (
+                BenchmarkAdjustmentBasis.TOTAL_RETURN.value
+                if benchmark_fact.status is AvailabilityStatus.AVAILABLE
+                else None
+            ),
+            "scenario_financial_status": scenario.financial_status.value,
+            "scenario_technical_status": scenario.technical_status.value,
+            "scenario_fabricated_ai_references": (scenario.fabricated_ai_references),
+            "scenario_reconciliation_certainty": (
+                scenario.reconciliation_certainty.value
+            ),
             "target_quantity": canonical_decimal(target_quantity),
-            "allocation_target_id": None
+            "allocation_target": None
             if allocation_target is None
-            else str(allocation_target.target_id),
-            "benchmark_evidence_id": None
-            if benchmark_fact.status is not AvailabilityStatus.AVAILABLE
-            else str(benchmark_fact.evidence_id),
+            else {
+                "allocations": [
+                    {
+                        "symbol": str(item.symbol),
+                        "weight": canonical_decimal(item.weight),
+                    }
+                    for item in allocation_target.allocations
+                ],
+                "cash_weight": canonical_decimal(allocation_target.cash_weight),
+                "source": allocation_target.source.value,
+            },
+            "allocation_status": None
+            if allocation_proposal is None
+            else allocation_proposal.status.value,
+            "allocation_diagnostics": list(allocation_diagnostics),
         },
         audit_payload=audit,
     )
@@ -1899,6 +1962,10 @@ def _audit(
                 "status": reconciliation.status.value,
                 "fact_ids": [str(item) for item in reconciliation.fact_ids],
                 "recovery_required": reconciliation.recovery_required,
+                "reason": reconciliation.reason,
+                "cumulative_filled_quantity": canonical_decimal(
+                    reconciliation.cumulative_filled_quantity
+                ),
             },
             "replay": None if replay is None else replay.status.value,
         },

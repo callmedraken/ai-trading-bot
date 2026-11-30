@@ -22,6 +22,7 @@ from trading_bot.portfolio_manager.campaign_simulation import (
     CampaignObservationSource,
     CampaignPipeline,
 )
+from trading_bot.portfolio_manager.store import PortfolioManagerStore
 from trading_bot.portfolio_manager.synthetic_demo import synthetic_account_binding
 
 PM1_STATE_ROOT = Path(r"F:\AI\portfolio-manager-state\pm1")
@@ -31,12 +32,18 @@ def build_synthetic_service(
     *, state_root: str | Path = PM1_STATE_ROOT, research_interval: float = 0.0
 ) -> PortfolioManagerApplicationService:
     """Build the no-provider demo service; no files open until Start."""
+    binding = synthetic_account_binding()
+    store = PortfolioManagerStore(state_root, binding.fingerprint)
     return PortfolioManagerApplicationService(
-        account_binding=synthetic_account_binding(),
+        account_binding=binding,
         state_root=state_root,
         observation_source=CampaignObservationSource(),
-        pipeline=CampaignPipeline(account_binding=synthetic_account_binding()),
+        pipeline=CampaignPipeline(
+            account_binding=binding,
+            reconciliation_store=store,
+        ),
         research_interval=research_interval,
+        state_store=store,
     )
 
 

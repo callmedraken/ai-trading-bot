@@ -1,21 +1,35 @@
-"""Account-namespaced durable synthetic decision history.
+"""Account-namespaced durable history for synthetic decisions and reconciliation.
 
-The store records decision and preview facts only.  It has no provider, broker,
-credential, or order-dispatch dependency.
+The optional reconciliation event log contains only bounded, injected facts; it
+has no provider, broker, credential, or order-dispatch dependency.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TypeVar
 from uuid import UUID
 
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _SCHEMA = "portfolio-manager-history/v1"
+_SCHEMA_V2 = "portfolio-manager-history/v2"
+_V1_TABLES = frozenset({"store_metadata", "outcomes"})
+_V2_TABLES = frozenset({"store_metadata", "outcomes", "reconciliation_events"})
+_MAX_RECONCILIATION_EVENT_BYTES = 8192
+_MAX_RECONCILIATION_EVENTS = 10_000
+_ResultT = TypeVar("_ResultT")
+ReconciliationEvent = dict[str, object]
+ReconciliationAppend = Callable[[ReconciliationEvent], None]
+ReconciliationOperation = Callable[
+    [tuple[tuple[str, ReconciliationEvent], ...], ReconciliationAppend], _ResultT
+]
 
 
 class PortfolioManagerStoreError(RuntimeError):
@@ -89,6 +103,11 @@ class PortfolioManagerStore:
     def path(self) -> Path:
         """Return the account-specific state path without opening it."""
         return self._path
+
+    @property
+    def account_fingerprint(self) -> str:
+        """Return the opaque account binding used for this store."""
+        return self._account_fingerprint
 
     def load_recent(self, *, limit: int = 100) -> tuple[StoredOutcome, ...]:
         if type(limit) is not int or not 1 <= limit <= 1000:
@@ -186,11 +205,121 @@ class PortfolioManagerStore:
     def _transaction(self) -> _StoreTransaction:
         return _StoreTransaction(self._path, self._account_fingerprint)
 
+    def with_reconciliation_transaction(
+        self, operation: ReconciliationOperation[_ResultT]
+    ) -> _ResultT:
+        """Atomically evaluate and append bounded fake reconciliation events."""
+        if not callable(operation):
+            raise TypeError("operation must be callable")
+        with _StoreTransaction(
+            self._path, self._account_fingerprint, reconciliation=True
+        ) as connection:
+            events = _load_reconciliation_events(connection)
+            return operation(events, _reconciliation_appender(connection, len(events)))
+
+    def record_outcome_with_reconciliation(
+        self,
+        *,
+        intent_key: str,
+        snapshot_id: UUID,
+        semantic_digest: str,
+        recorded_at: datetime,
+        build_payload: ReconciliationOperation[dict[str, object]],
+    ) -> tuple[StoredOutcome, bool]:
+        """Admit one semantic outcome and its fake facts in a single transaction.
+
+        A retained outcome wins before schema migration or reconciliation work;
+        repeating a poll for an existing semantic intent therefore adds no
+        reconciliation events.
+        """
+        if _HEX64.fullmatch(intent_key) is None:
+            raise ValueError("intent_key must be lowercase SHA-256 hex")
+        if not isinstance(snapshot_id, UUID):
+            raise TypeError("snapshot_id must be UUID")
+        if _HEX64.fullmatch(semantic_digest) is None:
+            raise ValueError("semantic_digest must be lowercase SHA-256 hex")
+        if (
+            not isinstance(recorded_at, datetime)
+            or recorded_at.tzinfo is None
+            or recorded_at.utcoffset() is None
+        ):
+            raise ValueError("recorded_at must be timezone-aware")
+        if not callable(build_payload):
+            raise TypeError("build_payload must be callable")
+        timestamp = recorded_at.astimezone(UTC).isoformat()
+
+        with self._transaction() as connection:
+            existing = connection.execute(
+                "SELECT intent_key, snapshot_id, semantic_digest, recorded_at, "
+                "payload_json FROM outcomes WHERE intent_key = ?",
+                (intent_key,),
+            ).fetchone()
+            if existing is not None:
+                outcome = _stored(existing)
+                if outcome.semantic_digest != semantic_digest:
+                    raise PortfolioManagerStoreConflict(
+                        "stable preview intent produced different semantic facts"
+                    )
+                return outcome, False
+
+            # The v1 identity and exact columns were validated by transaction
+            # entry. Upgrade only for a new outcome that actually needs recon.
+            _initialize_schema(
+                connection,
+                self._account_fingerprint,
+                require_reconciliation=True,
+            )
+            events = _load_reconciliation_events(connection)
+            payload = build_payload(
+                events, _reconciliation_appender(connection, len(events))
+            )
+            if not isinstance(payload, dict):
+                raise TypeError("outcome payload must be a JSON object")
+            try:
+                payload_json = json.dumps(
+                    payload,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=True,
+                    allow_nan=False,
+                )
+            except (TypeError, ValueError):
+                raise ValueError("payload must contain canonical JSON values") from None
+            connection.execute(
+                "INSERT INTO outcomes "
+                "(intent_key, snapshot_id, semantic_digest, recorded_at, payload_json) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    intent_key,
+                    str(snapshot_id),
+                    semantic_digest,
+                    timestamp,
+                    payload_json,
+                ),
+            )
+            return (
+                StoredOutcome(
+                    intent_key,
+                    snapshot_id,
+                    semantic_digest,
+                    datetime.fromisoformat(timestamp),
+                    payload_json,
+                ),
+                True,
+            )
+
 
 class _StoreTransaction:
-    def __init__(self, path: Path, account_fingerprint: str) -> None:
+    def __init__(
+        self,
+        path: Path,
+        account_fingerprint: str,
+        *,
+        reconciliation: bool = False,
+    ) -> None:
         self._path = path
         self._account_fingerprint = account_fingerprint
+        self._reconciliation = reconciliation
         self._connection: sqlite3.Connection | None = None
 
     def __enter__(self) -> sqlite3.Connection:
@@ -200,67 +329,11 @@ class _StoreTransaction:
             connection.execute("PRAGMA busy_timeout = 2000")
             connection.execute("PRAGMA synchronous = FULL")
             connection.execute("BEGIN IMMEDIATE")
-            expected = {
-                "schema": _SCHEMA,
-                "account_fingerprint": self._account_fingerprint,
-            }
-            existing_tables = {
-                row[0]
-                for row in connection.execute(
-                    "SELECT name FROM sqlite_master "
-                    "WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
-                ).fetchall()
-            }
-            if not existing_tables:
-                connection.execute(
-                    "CREATE TABLE store_metadata "
-                    "(name TEXT PRIMARY KEY, value TEXT NOT NULL)"
-                )
-                connection.execute(
-                    "CREATE TABLE outcomes ("
-                    "sequence INTEGER PRIMARY KEY AUTOINCREMENT, "
-                    "intent_key TEXT NOT NULL UNIQUE, "
-                    "snapshot_id TEXT NOT NULL, "
-                    "semantic_digest TEXT NOT NULL, "
-                    "recorded_at TEXT NOT NULL, "
-                    "payload_json TEXT NOT NULL)"
-                )
-                for name, value in expected.items():
-                    connection.execute(
-                        "INSERT INTO store_metadata (name, value) VALUES (?, ?)",
-                        (name, value),
-                    )
-            elif existing_tables != {"store_metadata", "outcomes"}:
-                raise PortfolioManagerStoreCorruption(
-                    "history database schema is incomplete"
-                )
-            else:
-                metadata = dict(
-                    connection.execute(
-                        "SELECT name, value FROM store_metadata"
-                    ).fetchall()
-                )
-                if any(metadata.get(name) != value for name, value in expected.items()):
-                    raise PortfolioManagerStoreCorruption(
-                        "history database identity or schema mismatch"
-                    )
-                outcome_columns = {
-                    row[1]
-                    for row in connection.execute(
-                        "PRAGMA table_info(outcomes)"
-                    ).fetchall()
-                }
-                if outcome_columns != {
-                    "sequence",
-                    "intent_key",
-                    "snapshot_id",
-                    "semantic_digest",
-                    "recorded_at",
-                    "payload_json",
-                }:
-                    raise PortfolioManagerStoreCorruption(
-                        "history database schema is incomplete"
-                    )
+            _initialize_schema(
+                connection,
+                self._account_fingerprint,
+                require_reconciliation=self._reconciliation,
+            )
         except PortfolioManagerStoreError:
             if "connection" in locals():
                 connection.rollback()
@@ -297,6 +370,209 @@ class _StoreTransaction:
             finally:
                 connection.close()
         return False
+
+
+def _initialize_schema(
+    connection: sqlite3.Connection,
+    account_fingerprint: str,
+    *,
+    require_reconciliation: bool,
+) -> None:
+    existing_tables = {
+        row[0]
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+    }
+    if not existing_tables:
+        _create_history_tables(connection)
+        schema = _SCHEMA
+        if require_reconciliation:
+            _create_reconciliation_table(connection)
+            schema = _SCHEMA_V2
+        connection.executemany(
+            "INSERT INTO store_metadata (name, value) VALUES (?, ?)",
+            (("schema", schema), ("account_fingerprint", account_fingerprint)),
+        )
+        return
+
+    metadata = (
+        dict(connection.execute("SELECT name, value FROM store_metadata").fetchall())
+        if "store_metadata" in existing_tables
+        else {}
+    )
+    if existing_tables == _V1_TABLES:
+        if (
+            metadata.get("schema") != _SCHEMA
+            or metadata.get("account_fingerprint") != account_fingerprint
+        ):
+            raise PortfolioManagerStoreCorruption(
+                "history database identity or schema mismatch"
+            )
+        _require_columns(connection, "store_metadata", {"name", "value"})
+        _require_columns(
+            connection,
+            "outcomes",
+            {
+                "sequence",
+                "intent_key",
+                "snapshot_id",
+                "semantic_digest",
+                "recorded_at",
+                "payload_json",
+            },
+        )
+        if require_reconciliation:
+            _create_reconciliation_table(connection)
+            connection.execute(
+                "UPDATE store_metadata SET value = ? WHERE name = 'schema'",
+                (_SCHEMA_V2,),
+            )
+        return
+
+    if existing_tables != _V2_TABLES:
+        raise PortfolioManagerStoreCorruption("history database schema is incomplete")
+    if (
+        metadata.get("schema") != _SCHEMA_V2
+        or metadata.get("account_fingerprint") != account_fingerprint
+    ):
+        raise PortfolioManagerStoreCorruption(
+            "history database identity or schema mismatch"
+        )
+    _require_columns(connection, "store_metadata", {"name", "value"})
+    _require_columns(
+        connection,
+        "outcomes",
+        {
+            "sequence",
+            "intent_key",
+            "snapshot_id",
+            "semantic_digest",
+            "recorded_at",
+            "payload_json",
+        },
+    )
+    _require_columns(
+        connection,
+        "reconciliation_events",
+        {"sequence", "event_digest", "payload_json"},
+    )
+
+
+def _create_history_tables(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        "CREATE TABLE store_metadata (name TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    )
+    connection.execute(
+        "CREATE TABLE outcomes ("
+        "sequence INTEGER PRIMARY KEY AUTOINCREMENT, intent_key TEXT NOT NULL UNIQUE, "
+        "snapshot_id TEXT NOT NULL, semantic_digest TEXT NOT NULL, "
+        "recorded_at TEXT NOT NULL, payload_json TEXT NOT NULL)"
+    )
+
+
+def _create_reconciliation_table(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        "CREATE TABLE reconciliation_events ("
+        "sequence INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "event_digest TEXT NOT NULL UNIQUE, payload_json TEXT NOT NULL)"
+    )
+
+
+def _reconciliation_appender(
+    connection: sqlite3.Connection, existing_count: int
+) -> ReconciliationAppend:
+    appended = 0
+
+    def append(event: dict[str, object]) -> None:
+        nonlocal appended
+        payload_json = _canonical_json(event)
+        payload_bytes = payload_json.encode("ascii")
+        if len(payload_bytes) > _MAX_RECONCILIATION_EVENT_BYTES:
+            raise ValueError("reconciliation event exceeds the bounded size")
+        event_digest = hashlib.sha256(payload_bytes).hexdigest()
+        prior = connection.execute(
+            "SELECT payload_json FROM reconciliation_events WHERE event_digest = ?",
+            (event_digest,),
+        ).fetchone()
+        if prior is not None:
+            if prior[0] != payload_json:
+                raise PortfolioManagerStoreCorruption(
+                    "reconciliation event identity is inconsistent"
+                )
+            return
+        if existing_count + appended >= _MAX_RECONCILIATION_EVENTS:
+            raise PortfolioManagerStoreError("reconciliation history capacity reached")
+        connection.execute(
+            "INSERT INTO reconciliation_events "
+            "(event_digest, payload_json) VALUES (?, ?)",
+            (event_digest, payload_json),
+        )
+        appended += 1
+
+    return append
+
+
+def _require_columns(
+    connection: sqlite3.Connection, table: str, expected: set[str]
+) -> None:
+    columns = {
+        row[1] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
+    }
+    if columns != expected:
+        raise PortfolioManagerStoreCorruption("history database schema is incomplete")
+
+
+def _canonical_json(payload: dict[str, object]) -> str:
+    if not isinstance(payload, dict):
+        raise TypeError("reconciliation event must be an object")
+    try:
+        return json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        )
+    except (TypeError, ValueError):
+        raise ValueError("reconciliation event must contain canonical JSON") from None
+
+
+def _load_reconciliation_events(
+    connection: sqlite3.Connection,
+) -> tuple[tuple[str, dict[str, object]], ...]:
+    rows = connection.execute(
+        "SELECT event_digest, payload_json FROM reconciliation_events ORDER BY sequence"
+    ).fetchall()
+    events = []
+    for event_digest, payload_json in rows:
+        payload_text = str(payload_json)
+        try:
+            payload_bytes = payload_text.encode("ascii")
+        except UnicodeEncodeError:
+            raise PortfolioManagerStoreCorruption(
+                "stored reconciliation event is malformed"
+            ) from None
+        if (
+            len(payload_bytes) > _MAX_RECONCILIATION_EVENT_BYTES
+            or hashlib.sha256(payload_bytes).hexdigest() != event_digest
+        ):
+            raise PortfolioManagerStoreCorruption(
+                "stored reconciliation event is malformed"
+            )
+        try:
+            payload = json.loads(payload_text)
+        except json.JSONDecodeError:
+            raise PortfolioManagerStoreCorruption(
+                "stored reconciliation event is malformed"
+            ) from None
+        if not isinstance(payload, dict) or _canonical_json(payload) != payload_text:
+            raise PortfolioManagerStoreCorruption(
+                "stored reconciliation event is malformed"
+            )
+        events.append((str(event_digest), payload))
+    return tuple(events)
 
 
 def _stored(row: tuple[object, ...]) -> StoredOutcome:

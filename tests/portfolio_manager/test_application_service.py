@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -9,10 +10,22 @@ from time import monotonic, sleep
 from trading_bot.portfolio_manager.application_service import (
     PipelineEvaluation,
     PortfolioManagerApplicationService,
+    ResearchRunStatus,
     ServiceLifecycle,
     WorkerHealth,
+    _intent_key,
+    _observation_record,
+    _presentation_record,
+    _reconciliation_display,
+    _semantic_digest,
+    _stable_observation_record,
+)
+from trading_bot.portfolio_manager.campaign_simulation import (
+    CampaignObservationSource,
+    CampaignPipeline,
 )
 from trading_bot.portfolio_manager.models import PortfolioObservation
+from trading_bot.portfolio_manager.store import PortfolioManagerStore
 from trading_bot.portfolio_manager.synthetic_demo import (
     SyntheticDemoObservationSource,
     SyntheticPortfolioPipeline,
@@ -122,7 +135,7 @@ def test_stop_drops_analysis_that_has_not_reached_preview_admission(tmp_path):
 
 def test_newer_monitor_snapshot_discards_stale_pipeline_completion(tmp_path):
     now = datetime(2026, 11, 26, 20, 0, tzinfo=UTC)
-    initial = SyntheticDemoObservationSource(clock=lambda: now).observe()
+    initial = CampaignObservationSource(clock=lambda: now).observe()
     first_decision_at = now + timedelta(seconds=1)
     newer_observed_at = now + timedelta(seconds=2)
     newer_decision_at = now + timedelta(seconds=3)
@@ -132,16 +145,7 @@ def test_newer_monitor_snapshot_discards_stale_pipeline_completion(tmp_path):
     refresh_ready = Event()
     allow_refresh = Event()
 
-    changed_position = replace(
-        initial.positions[0],
-        quantity=initial.positions[0].quantity + 1,
-        available_to_sell=initial.positions[0].available_to_sell + 1,
-    )
-    newer = replace(
-        initial,
-        observed_at=newer_observed_at,
-        positions=(changed_position, initial.positions[1]),
-    )
+    newer = replace(initial, observed_at=newer_observed_at)
 
     class SequenceSource:
         calls = 0
@@ -159,10 +163,9 @@ def test_newer_monitor_snapshot_discards_stale_pipeline_completion(tmp_path):
 
         def __call__(self, observation, *, decision_at) -> PipelineEvaluation:
             self.calls += 1
-            evaluation = SyntheticPortfolioPipeline()(
-                observation, decision_at=decision_at
-            )
+            evaluation = campaign_pipeline(observation, decision_at=decision_at)
             evaluations.append((observation.snapshot_id, decision_at))
+            reconciliation_requests.append(evaluation.reconciliation_request)
             if self.calls == 1:
                 first_started.set()
                 release_first.wait()
@@ -171,12 +174,21 @@ def test_newer_monitor_snapshot_discards_stale_pipeline_completion(tmp_path):
     source = SequenceSource()
     pipeline = BlockFirstPipeline()
     evaluations = []
-    service = _service(
-        tmp_path,
-        clock=clock,
-        source=source,
+    reconciliation_requests = []
+    binding = synthetic_account_binding()
+    store = PortfolioManagerStore(tmp_path, binding.fingerprint)
+    campaign_pipeline = CampaignPipeline(
+        account_binding=binding,
+        reconciliation_store=store,
+    )
+    service = PortfolioManagerApplicationService(
+        account_binding=binding,
+        state_root=tmp_path,
+        observation_source=source,
         pipeline=pipeline,
-        interval=0.02,
+        monitoring_interval=0.02,
+        clock=clock,
+        state_store=store,
     )
     try:
         assert service.start()
@@ -202,7 +214,7 @@ def test_newer_monitor_snapshot_discards_stale_pipeline_completion(tmp_path):
             ),
         )
         with service._condition:
-            assert service._generation == initial_generation + 1
+            assert service._generation == initial_generation
             assert service._observation_revision == initial_revision + 1
         release_first.set()
         assert _wait_for_service_snapshot(
@@ -224,6 +236,16 @@ def test_newer_monitor_snapshot_discards_stale_pipeline_completion(tmp_path):
         durable = service._store.load_recent(limit=10)
         assert len(durable) == 1
         assert durable[0].snapshot_id == newer.snapshot_id
+        reconciliation_events = store.with_reconciliation_transaction(
+            lambda events, _append: [event for _, event in events]
+        )
+        requested_intents = {event["intent_id"] for event in reconciliation_events}
+        new_request = campaign_pipeline.last_run.evaluation.reconciliation_request
+        assert new_request is not None
+        stale_request = reconciliation_requests[0]
+        assert stale_request is not None
+        assert stale_request.proposal.intent_id != new_request.proposal.intent_id
+        assert requested_intents == {str(new_request.proposal.intent_id)}
     finally:
         allow_refresh.set()
         release_first.set()
@@ -254,6 +276,132 @@ def test_restart_same_financial_input_does_not_duplicate_a_completed_intent(tmp_
         second.stop()
         assert _wait_for(first.shutdown_complete)
         assert _wait_for(second.shutdown_complete)
+
+
+def test_campaign_restart_does_not_append_for_retained_semantic_intent(tmp_path):
+    first_time = datetime(2026, 11, 26, 20, 0, tzinfo=UTC)
+    second_time = first_time + timedelta(seconds=10)
+    binding = synthetic_account_binding()
+    store = PortfolioManagerStore(tmp_path, binding.fingerprint)
+
+    def campaign_service(at):
+        return PortfolioManagerApplicationService(
+            account_binding=binding,
+            state_root=tmp_path,
+            observation_source=CampaignObservationSource(clock=lambda: at),
+            pipeline=CampaignPipeline(
+                account_binding=binding,
+                reconciliation_store=store,
+            ),
+            monitoring_interval=0.02,
+            clock=lambda: at,
+            state_store=store,
+        )
+
+    first = campaign_service(first_time)
+    second = campaign_service(second_time)
+    try:
+        assert first.start()
+        assert _wait_for(lambda: len(first.snapshot().history) == 1)
+        retained_outcome = first.snapshot().history[0].stored
+        first_events = store.with_reconciliation_transaction(
+            lambda events, _append: events
+        )
+        assert first_events
+        first.stop()
+        assert _wait_for(first.shutdown_complete)
+
+        assert second.start()
+        assert _wait_for(
+            lambda: (
+                second.snapshot().progress.status is ResearchRunStatus.COMPLETE
+                and second.snapshot().observation is not None
+                and second.snapshot().observation.observed_at == second_time
+            )
+        )
+        assert second.snapshot().history[0].stored == retained_outcome
+        second_events = store.with_reconciliation_transaction(
+            lambda events, _append: events
+        )
+        assert second_events == first_events
+    finally:
+        first.stop()
+        second.stop()
+        assert _wait_for(first.shutdown_complete)
+        assert _wait_for(second.shutdown_complete)
+
+
+def test_legacy_campaign_outcome_is_preserved_without_durable_recon_claim(tmp_path):
+    at = datetime(2026, 11, 26, 20, 0, tzinfo=UTC)
+    observation = CampaignObservationSource(clock=lambda: at).observe()
+    binding = synthetic_account_binding()
+    store = PortfolioManagerStore(tmp_path, binding.fingerprint)
+    legacy_evaluation = CampaignPipeline(account_binding=binding)(
+        observation, decision_at=at
+    )
+    legacy_semantic_inputs = {
+        **legacy_evaluation.semantic_inputs,
+        "semantic_key_version": "PM-PAR2-LEGACY/v1",
+        "snapshot_id": "legacy-time-bound-research-snapshot",
+    }
+    legacy_key = _intent_key(
+        binding.fingerprint,
+        _stable_observation_record(observation),
+        legacy_semantic_inputs,
+    )
+    legacy_audit = json.loads(json.dumps(legacy_evaluation.audit_payload))
+    assert _reconciliation_display(legacy_audit) is None
+    legacy_payload = {
+        "schema": "portfolio-manager-outcome/v1",
+        "account_fingerprint": binding.fingerprint,
+        "observation": _observation_record(observation),
+        "audit": legacy_audit,
+        "presentation": _presentation_record(legacy_evaluation.presentation),
+    }
+    legacy_outcome, inserted = store.record_outcome(
+        intent_key=legacy_key,
+        snapshot_id=observation.snapshot_id,
+        semantic_digest=_semantic_digest(legacy_evaluation.presentation),
+        recorded_at=at,
+        payload=legacy_payload,
+    )
+    assert inserted
+
+    service = PortfolioManagerApplicationService(
+        account_binding=binding,
+        state_root=tmp_path,
+        observation_source=CampaignObservationSource(clock=lambda: at),
+        pipeline=CampaignPipeline(
+            account_binding=binding,
+            reconciliation_store=store,
+        ),
+        monitoring_interval=0.02,
+        clock=lambda: at,
+        state_store=store,
+    )
+    try:
+        assert service.start()
+        assert _wait_for(
+            lambda: (
+                service.snapshot().progress.status is ResearchRunStatus.COMPLETE
+                and len(service.snapshot().history) == 2
+            )
+        )
+        history = service.snapshot().history
+        assert history[0].stored == legacy_outcome
+        old_audit = json.loads(history[0].stored.payload_json)["audit"]
+        new_audit = json.loads(history[1].stored.payload_json)["audit"]
+        assert _reconciliation_display(old_audit) is None
+        assert new_audit["brokerage"]["reconciliation"]["durability"] == (
+            "DURABLE_SYNTHETIC"
+        )
+        assert (
+            len(store.with_reconciliation_transaction(lambda events, _append: events))
+            == 1
+        )
+    finally:
+        service.stop()
+        assert _wait_for(service.shutdown_complete)
 
 
 def test_cached_snapshot_reads_do_not_start_workers_or_create_state(tmp_path):

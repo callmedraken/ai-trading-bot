@@ -1,6 +1,67 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-PAR4 qualified data and strategy activation
+## Current transition — PM-PAR4 blocked; concrete data enablement
+
+Accepted executable baseline `49a4a2a585f1043abf252f35fba8f94cd5fe100e`
+/ tree `311e39209fab873282e66f5736aa76d6d8923ca4` is unchanged.
+PAR4 feature `f952d96888465ac55815fdef166c60ca98cea465` / tree
+`3f7af99c01badcf2c84f57f74b0d8ee8a2d8224f` passed docs-only run 46377811327 attempt 1.
+The three workstreams produced blocked qualification records, not a strategy
+campaign. The corrected blocked preregistration UUID5 is
+`521fa3b7-05de-5285-a9cb-42565198acfe`; its Arch150 custody reference
+matches the accepted validation ledger. No candidates generated or evaluated;
+survivor count undetermined. The original feature remains historical evidence.
+
+Before local work, independently establish terminal acceptance and exact
+fast-forward integration of this docs closeout, both local/remote identities,
+clean tracked/index state, and all 17 canonical untracked fingerprints.
+Preserve `F:\AI\ai-trading-bot` and the persistent feature worktree
+`F:\AI\worktrees\ai-trading-bot-portfolio-manager-current`.
+The previous operator manifest is
+`F:\AI\temp\pm-par3-c1-closeout-integration-bd82cd208a90478389b092102f5cf481\untracked-after.txt`.
+
+### Next actionable scope
+
+- Owner/documentary data gate: obtain applicable existing Alpaca account/product
+  terms and retention/reuse evidence for personal private offline research;
+  do not assume a new bespoke license is needed if existing terms demonstrably
+  cover the intended use. No secrets or credential access. Bind an exact
+  eligible OPEN daily eight-ETF artifact to authenticated manifest and custody
+  records, or classify artifact unavailable and prepare a finite new daily
+  acquisition plan. Keep the manifestless candidate excluded; do not access
+  Arch149, final holdout, or prior consumed outcomes. A148/A150 sparse
+  intraday datasets do not satisfy the frozen daily scope.
+- Benchmark: obtain documentary availability/rights/price information for
+  exact official SPTR USD gross total-return daily closes, 2015-12-31 baseline
+  through 2023-12-29, from existing entitled access, a lawful licensed
+  distributor or S&P DJI directly. Public product descriptions alone are not
+  account-specific permission. No purchase, subscription, provider data
+  request or vendor contact by agents without separately reviewed authority.
+  If unaffordable/unavailable, return a separate design decision for any
+  explicitly labeled research proxy; it cannot qualify canonical outperformance.
+- Research: keep evaluation closed until exact admitted OPEN data and benchmark
+  and a versioned executable policy are reviewed. Choose a genuinely compatible
+  existing multi-asset optimizer strategy family or prove the minimal required
+  G1/portfolio binding; do not equate independent single-symbol accounts to
+  a shared portfolio. Resolve warmup, execution-price basis, costs, cash/risk,
+  dividend accounting, fold/selection and stability policies before outcomes.
+- Independent residual source work may be proposed separately: one bounded
+  fresh-process SEC evaluator timing diagnostic with deterministic fake
+  transport/reference paths and per-stage timing, preserving 30/10/10,
+  two GETs and no retries; fake timing cannot qualify real network latency.
+  No SEC reservation or runtime bound change. Brokerage: prepare a source-only
+  metadata-only observer with zero read dispatch surface, durable one-shot
+  custody, up to 20 tools/list pages and explicit terminal unknowns; a live
+  metadata session requires separate reviewed authority and does not prove
+  provider completeness. No existing PM2A account-reading invocation.
+  Do not delay owner documentary work on either residual source task.
+
+No protected provider, credential/OAuth, account, real AI, brokerage, production
+or scheduler effect is authorized; PM1 disarmed, SEC NO-GO, Sharadar unqualified,
+Arch149 sealed. Reuse existing infrastructure; do not start another general
+three-agent inventory simply to restate blocked prerequisites.
+
+## Historical transition — PM-PAR4 qualified data and strategy activation
 
 Accepted executable foundation: `49a4a2a585f1043abf252f35fba8f94cd5fe100e` / tree
 `311e39209fab873282e66f5736aa76d6d8923ca4`. Feature FULL 46364709298 and develop

@@ -1,6 +1,42 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-PAR3-C1 accepted and integrated; PM-PAR4 next
+## Current milestone — PM-PAR4 blocked qualification accepted; data enablement next
+
+The accepted executable foundation remains
+`49a4a2a585f1043abf252f35fba8f94cd5fe100e` / tree
+`311e39209fab873282e66f5736aa76d6d8923ca4`. The prior docs closeout
+`0cb5cfdfe1e4862975b4d2d73511da70c108fa8b` passed develop run 46371925769.
+PAR4 combined feature `f952d96888465ac55815fdef166c60ca98cea465` / tree
+`3f7af99c01badcf2c84f57f74b0d8ee8a2d8224f` is an exact four-parent consolidation with
+five documentation paths only, feature run 46377811327 terminal SUCCESS
+attempt 1, DOCS_ONLY. Independent review verified source/parent/file identities
+and hosted routing. Local admission, fingerprints and zero protected effects
+are implementer-reported. No executable changes or historical evaluation
+occurred. Zero candidates generated/evaluated; survivor count undetermined.
+
+The blocked strategy preregistration is not an executable freeze. The
+Arch150 custody ID transcription in its JSON is corrected to
+`21e121dc-a9da-538f-bc88-c15fe7ea7f50`, matching the accepted Arch150
+validation ledger and PAR4 data inventory. UUID5 changes from
+`460e80b0-0ce4-53e3-9dda-b2a0699c2e11` to
+`521fa3b7-05de-5285-a9cb-42565198acfe`; original feature evidence remains
+immutable. No evaluation permission or data eligibility is changed.
+
+Next: concrete data enablement, not another general inventory campaign.
+Obtain exact daily eight-ETF OPEN artifact custody and permitted use/retention,
+or prepare a finite replacement acquisition if no such artifact exists.
+Qualify the exact SPTR USD gross daily-close benchmark (existing lawful access
+or licensed distributor/direct delivery); no purchase or data request is
+authorized by this closeout. Resolve the existing portfolio-evaluator family
+binding and executable policy before evaluation. SEC remains NO-GO under
+30/10/10; fresh offline full-path measurement is recommended, not completed.
+PM2A remains unauthorized; schema-only source preparation is a separate
+bounded next step, not account-wide qualification. PM1 remains disarmed,
+Sharadar unqualified, Arch149/final holdout sealed. Begin the next checkpoint
+only after the exact docs correction/closeout is terminal green and integrated
+with synchronized local worktrees.
+
+## Historical transition — PM-PAR3-C1 accepted and integrated; PM-PAR4 next
 
 The accepted executable foundation is `49a4a2a585f1043abf252f35fba8f94cd5fe100e` / tree
 `311e39209fab873282e66f5736aa76d6d8923ca4`. Original PAR3 feature run 46344272715 and corrective

@@ -72,7 +72,7 @@
       {
         "source": "Arch150 D1R sparse custody successor",
         "dataset_id": "ff5a3847-09c2-5902-b174-9e77eebf7d53",
-        "custody_id": "21e121dc-a9da-538d-bc88-c15fe7ea7f50",
+        "custody_id": "21e121dc-a9da-538f-bc88-c15fe7ea7f50",
         "frequency": "1Min",
         "symbols": [
           "SPY",
@@ -511,5 +511,5 @@
     "A new versioned executable specification binds every open policy field and receives Sol review before any permitted development or validation rows/outcomes are opened.",
     "All runs exclude the 2024-01-01 onward final holdout and sealed Arch149 material, preserve input order, and use only the exact bounded existing offline entry point."
   ],
-  "spec_id": "460e80b0-0ce4-53e3-9dda-b2a0699c2e11"
+  "spec_id": "521fa3b7-05de-5285-a9cb-42565198acfe"
 }

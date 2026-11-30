@@ -1,6 +1,80 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-PAR3 operational qualification
+## Current transition — PM-PAR4 qualified data and strategy activation
+
+Accepted executable foundation: `49a4a2a585f1043abf252f35fba8f94cd5fe100e` / tree
+`311e39209fab873282e66f5736aa76d6d8923ca4`. Feature FULL 46364709298 and develop
+46367232019 are terminal SUCCESS, attempt 1; exact feature certification
+reuse passed. Original PAR3 46344272715 is preserved. C1 resolved stale
+retained reconciliation display; the durable fake account runtime is accepted
+but remains synthetic and disarmed. Verify the docs-only closeout and exact
+live refs before starting. Preserve canonical checkout
+`F:\AI\ai-trading-bot`, persistent feature worktree
+`F:\AI\worktrees\ai-trading-bot-portfolio-manager-current` and all 17
+canonical untracked fingerprints, recorded in
+`F:\AI\temp\pm-par3-c1-integration-c3a777cafcf34a5fa8610985ae1cef62\untracked-after.txt`.
+
+### PAR4 scope freeze
+
+Sol High coordinates; at most three Luna Extra High workstreams own bounded
+implementation and focused verification. Reuse PAR1/PAR2/PAR3 foundations.
+Do not repeat completed synthetic desktop work. Distinguish actual research
+results, design, qualification plans and protected acquisition.
+
+- A — Data: inventory prior qualified datasets and custody (including A147
+  daily ETF, A148 sparse requalification, A150 D1R successor custody and
+  A146 partitions), verify eligibility, allowed reuse, partition, source
+  provenance, adjustments, costs inputs and benchmark coverage from metadata
+  before accessing eligible content. Do not reopen retired campaigns or
+  inspect Arch149/final holdout. Quarantine the previously previewed
+  manifestless dataset; no additional content access. Select and justify a
+  lawful S&P 500 TOTAL_RETURN source with exact comparison calendar and
+  return convention; do not substitute SPY price return. Prepare concrete
+  Alpaca entitlement/retention prerequisites and bounded qualification
+  from PAR3's plan; do not execute requests. Compare simpler bounded SEC
+  acquisition timing/separate prequalification with full C4. Preserve
+  exact source/authorization/revocation, immediate pre-dispatch authority,
+  durable attempt and request identity, no unauthorized retry, two GET cap,
+  coherent invalidation and fail-closed deadline. The existing 30-second
+  shared deadline, 10-second socket bound and <=10-second combined
+  post-intent authority target remain binding unless independently
+  superseded. The 25.830-second result remains NO-GO. Do not implement
+  production C4 authority substitution or change numerical bounds without
+  a separate reviewed decision; no SEC reservation or network access.
+- B — Strategy: use existing discovery/candidate/backtest/optimizer framework,
+  not a new manual-rule-only engine. Coordinate eligible admitted inputs
+  with A; freeze universe, candidate policy, train/validation/holdout
+  boundaries, costs/slippage/turnover, drawdown and benchmark comparison
+  before research. Use fixed ex ante ETF universe where appropriate;
+  financial data is not a prerequisite for eligible ETF research.
+  Execute actual eligible offline historical candidate evaluation where
+  provenance and benchmark are sufficient. Report reproducible evidence,
+  rejection and survivor counts only from executed evaluations. Do not
+  access sealed final holdout/Arch149, invent data, reopen retired campaigns
+  or claim outperformance from synthetic simulations. If blocked, report
+  exact missing dependency and prepare the smallest next reviewed operation.
+- C — Brokerage: reuse PM2A and existing reconciliation/runtime contracts.
+  Resolve account-wide order visibility limitations of the existing agentic
+  seven-day query, account identity and multiple-account ambiguity; prepare
+  exact bounded read-only synchronization qualification, prerequisites,
+  negative tests and fail-closed evidence. No real account read, credentials,
+  OAuth, review/place/cancel, scheduler or production authority. Do not use
+  intraday proof as portfolio-manager authority.
+
+Prioritize eligible historical research in parallel with data qualification
+preparation. Distinct owners and nonoverlapping paths, reviewed exact
+history-preserving consolidation, one combined clean candidate and ordinary
+feature push, canonical FEATURE + PROSPECTIVE_DEVELOP admission, mapped
+terminal CI owned by the implementing Luna; no duplicate local FULL or
+routine owner ZIP. ChatGPT independently accepts source and integration.
+Sol coordinates/reviews only, no repository mutation or tests. Follow
+AGENTS and workflow, including exact startup/remote/index/worktree proofs,
+fresh external evidence and focused tests. Protected effects require their
+own exact reviewed bounds. No provider requests, real AI, SEC attempt,
+credential/OAuth, real brokerage/account, production/scheduler, Arch149
+or sealed holdout effects are authorized here.
+
+## Historical transition — PM-PAR3 operational qualification
 
 The accepted executable baseline is `838a6d3c5c1881d34d386eeba3100b73ce83709b` / tree
 `7d664fdfe10d57678bd42594fa4d2a5e7f6e8168`. Feature run `46326081060` and

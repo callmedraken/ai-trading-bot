@@ -1,6 +1,43 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-PAR2-C2 accepted and integrated; PM-PAR3 next
+## Current milestone — PM-PAR3-C1 accepted and integrated; PM-PAR4 next
+
+The accepted executable foundation is `49a4a2a585f1043abf252f35fba8f94cd5fe100e` / tree
+`311e39209fab873282e66f5736aa76d6d8923ca4`. Original PAR3 feature run 46344272715 and corrective
+feature FULL 46364709298 are preserved terminal SUCCESS, attempt 1. Develop
+run 46367232019 is terminal SUCCESS, attempt 1: MODE=FULL,
+DEVELOP_CERTIFICATION_REUSE=True, REASON=exact_feature_certification,
+IDENTITY_STABLE=True and OVERALL=PASS. Redundant execution was skipped.
+Independent GitHub review verified exact ancestry, the eight corrective
+paths, all seven FULL lanes and their hygiene budgets (maximum 216.829 s).
+The operator reported fast-forward integration, both local worktrees caught
+up and all 17 canonical untracked SHA-256 fingerprints unchanged; retained
+evidence: `F:\AI\temp\pm-par3-c1-integration-c3a777cafcf34a5fa8610985ae1cef62`.
+
+PAR3's data qualification/C4 design and strategy evaluation plan are accepted
+as design boundaries, not qualified real data or evaluated strategies. C1
+closes PM_PAR3_RETAINED_OUTCOME_RECOVERY_VALIDATION_GAP: retained outcome/audit
+is immutable, current status is restored from original intent and validated
+durable facts/holds, deleted events fail the sequence high-water check,
+corrupt history clears current reconciliation with DURABLE_HISTORY_FAILED,
+and clean replay creates no duplicate events or outcomes. Terminal economics
+conflict remains quarantined. This is synthetic/disarmed runtime evidence,
+not tamper-proof storage or live brokerage qualification. Local reproduction,
+admission counts and fingerprint/zero-effect records are operator/implementer
+reported, not independently rerun by ChatGPT.
+
+PM-PAR4 targets qualified data and actual historical strategy activation,
+plus bounded brokerage qualification preparation. Sol High coordinates up to
+three Luna Extra High workstreams; reuse existing implementation and eligible
+historical data rather than repeat synthetic application completion.
+See current handoff for the frozen scope. No changed SEC timing contract is
+approved: reassess the 30-second shared deadline and 10-second combined
+post-intent authority hygiene before further production C4 engineering.
+The 25.830-second diagnostic remains NO-GO. PM1 remains disarmed, PM2A real
+reads unauthorized, Sharadar unqualified, Arch149 sealed; no protected effects
+are authorized. Strategy survivor count remains undetermined, not zero.
+
+## Historical transition — PM-PAR2-C2 accepted and integrated; PM-PAR3 next
 
 The accepted executable foundation is `838a6d3c5c1881d34d386eeba3100b73ce83709b` / tree
 `7d664fdfe10d57678bd42594fa4d2a5e7f6e8168`. Feature FULL `46326081060`, attempt 1,

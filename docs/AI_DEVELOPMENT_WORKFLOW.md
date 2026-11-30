@@ -1029,6 +1029,24 @@ GitHub commit/diff after the mapped run reaches terminal. Manual patch-file
 transfer or pasting a large diff into chat is a fallback only when GitHub/tool
 access fails. It is not the normal review path.
 
+### Public source review before substantial custom solutions
+
+Before designing a substantial custom integration, request, pagination path,
+or signal-to-portfolio component, first compare it with the current repository
+and relevant public implementations. Review the exact implementation and
+focused tests at an immutable commit, plus that revision's license. Record the
+source revision and paths, license, contract fit, security and effect
+boundaries, dependency and maintenance costs, and which patterns are adopted
+or rejected. Prefer a suitable existing project path or a small adapter when
+the reviewed contract supports it; do not copy a library wholesale or assume
+its defaults meet this project's requirements.
+
+This is a public-source design review only. Do not execute or install external
+code, transmit private repository material or secrets, or infer provider,
+account, data, credential, broker, order, production, or scheduler authority
+from the review. Data rights and any external-effect permission require their
+own current evidence and review.
+
 For a scoped checkpoint with known paths, do not use `git add .` or
 `git add -A`. Stage the exact intended files. Before committing, verify the
 staged filename set and run `git diff --cached --check`. A normal feature-branch

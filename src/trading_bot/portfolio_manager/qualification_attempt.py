@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
@@ -34,6 +35,9 @@ from trading_bot.portfolio_manager.observation import (
 )
 from trading_bot.robinhood_mcp.current_read_schema_qualification import (
     CurrentReadSchemaQualification,
+    OrderScopeQualification,
+    ReadToolSchemaFact,
+    SchemaFieldStatus,
     SchemaQualificationStatus,
     qualify_current_read_provider,
 )
@@ -46,6 +50,7 @@ _REPO_ROOT: Final = Path(__file__).resolve().parents[3]
 _EXPECTED_WORKTREE: Final = Path(
     r"F:\AI\worktrees\ai-trading-bot-portfolio-manager-current"
 )
+_EXPECTED_BRANCH: Final = "feature/robinhood-portfolio-manager-current"
 _ATTEMPT_ROOT: Final = Path(r"F:\AI\temp")
 _STATIC_FIRST_CALL_ARGUMENTS: Final[dict[str, frozenset[str]]] = {
     "get_accounts": frozenset(),
@@ -60,10 +65,31 @@ _EXPECTED_ORIGIN: Final = "https://github.com/callmedraken/ai-trading-bot.git"
 _FEATURE_REF: Final = "refs/heads/feature/robinhood-portfolio-manager-current"
 _DEVELOP_REF: Final = "refs/heads/develop"
 _OBJECT_ID = re.compile(r"[0-9a-f]{40}\Z")
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _FINGERPRINT = re.compile(r"[0-9a-f]{64}\Z")
 _ATTEMPT_ID = re.compile(r"[0-9a-f]{32}\Z")
 _SAFE_REASON = re.compile(r"[A-Z0-9_]{1,64}\Z")
 _QUOTE_MAX_AGE = timedelta(minutes=5)
+_MAX_METADATA_RESERVATION_BYTES: Final = 16_384
+_MAX_METADATA_TOTAL_DEADLINE_SECONDS: Final = 60.0
+_MAX_METADATA_REQUEST_DEADLINE_SECONDS: Final = 10.0
+_METADATA_OUTCOME_REASONS: Final = {
+    "CAPTURED_FOR_REVIEW": frozenset({"SCHEMAS_CAPTURED_FOR_REVIEW_ONLY"}),
+    "SCHEMA_INCOMPLETE": frozenset(
+        {"PROVIDER_SCHEMA_INCOMPLETE", "TOOLS_LIST_PAGE_LIMIT_REACHED"}
+    ),
+    "SCHEMA_MALFORMED": frozenset({"PROVIDER_SCHEMA_MALFORMED"}),
+    "AMBIGUOUS": frozenset(
+        {
+            "OBSERVATION_CANCELLED",
+            "PROVIDER_SESSION_OR_LIST_FAILED",
+            "TOOLS_LIST_REQUEST_DEADLINE_EXCEEDED",
+            "TOTAL_DEADLINE_EXCEEDED",
+        }
+    ),
+    "SOURCE_CHANGED_BEFORE_PROVIDER": frozenset({"SOURCE_CHANGED_BEFORE_PROVIDER"}),
+    "SOURCE_CHANGED_DURING_ATTEMPT": frozenset({"SOURCE_CHANGED_DURING_ATTEMPT"}),
+}
 
 
 class QualificationAttemptStatus(StrEnum):
@@ -98,6 +124,99 @@ class _SourceIdentity:
     remote_develop_head: str
     feature_authority: str
     prospective_develop_authority: str
+
+
+class _AttemptProfileName(StrEnum):
+    PM2A_READ = "PM2A_READ"
+    PM2A_METADATA = "PM2A_METADATA"
+
+
+@dataclass(frozen=True, slots=True)
+class _AttemptProfile:
+    name: _AttemptProfileName
+    expected_worktree: Path
+    expected_branch: str
+    feature_ref: str
+    attempt_prefix: str
+    reservation_schema: str
+    requires_account_fingerprint: bool
+
+
+_PM2A_READ_PROFILE: Final = _AttemptProfile(
+    _AttemptProfileName.PM2A_READ,
+    _EXPECTED_WORKTREE,
+    _EXPECTED_BRANCH,
+    _FEATURE_REF,
+    "arch152-pm2a-attempt-",
+    "arch152-pm2a-attempt-reservation/v1",
+    True,
+)
+_PM2A_METADATA_PROFILE: Final = _AttemptProfile(
+    _AttemptProfileName.PM2A_METADATA,
+    _EXPECTED_WORKTREE,
+    _EXPECTED_BRANCH,
+    _FEATURE_REF,
+    "arch152-pm2a-metadata-attempt-",
+    "arch152-pm2a-metadata-attempt-reservation/v1",
+    False,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PM2AMetadataAttemptReservation:
+    """Source-bound custody handle for the separately reviewed metadata step."""
+
+    attempt_id: str
+    expected_source_head: str
+    expected_source_tree: str
+    source: _SourceIdentity
+    attempt_directory: Path
+    attempt_record_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class PM2AMetadataToolClassification:
+    """Closed-schema facts without raw descriptions, values, or provider text."""
+
+    tool_name: str
+    input_schema_shape: str
+    output_schema_shape: str
+    account_argument_status: str
+    account_echo_status: str
+    cursor_argument_status: str
+    cursor_response_status: str
+
+
+@dataclass(frozen=True, slots=True)
+class PM2AMetadataAttemptOutcome:
+    """Allowlisted, sanitized terminal facts for a metadata-only attempt."""
+
+    status: str
+    reason: str
+    source_stable: bool
+    oauth_factory_invocation_attempts: int
+    session_context_attempts: int
+    session_contexts_opened: int
+    tools_list_call_attempts: int
+    tools_list_pages_received: int
+    total_deadline_seconds: float
+    per_request_deadline_seconds: float
+    schema_qualification: CurrentReadSchemaQualification | None
+    tool_classifications: tuple[PM2AMetadataToolClassification, ...]
+
+
+class PM2AMetadataPreparationStatus(StrEnum):
+    READY = "READY"
+    SOURCE_AUTHORITY_BLOCKED = "SOURCE_AUTHORITY_BLOCKED"
+    ATTEMPT_ALREADY_CONSUMED = "ATTEMPT_ALREADY_CONSUMED"
+    RESERVATION_FAILED = "RESERVATION_FAILED"
+
+
+@dataclass(frozen=True, slots=True)
+class PM2AMetadataAttemptPreparation:
+    status: PM2AMetadataPreparationStatus
+    reason: str
+    reservation: PM2AMetadataAttemptReservation | None
 
 
 @dataclass(slots=True)
@@ -395,7 +514,9 @@ class _SourceChanged(RuntimeError):
     pass
 
 
-def _capture_source_identity() -> _SourceIdentity:
+def _capture_source_identity(
+    profile: _AttemptProfile = _PM2A_READ_PROFILE,
+) -> _SourceIdentity:
     root = Path(_git_text(_REPO_ROOT, "rev-parse", "--show-toplevel")).resolve(
         strict=True
     )
@@ -407,8 +528,8 @@ def _capture_source_identity() -> _SourceIdentity:
     )
     origin = _git_text(_REPO_ROOT, "remote", "get-url", "origin")
     if (
-        root != _EXPECTED_WORKTREE
-        or branch != "feature/robinhood-portfolio-manager-current"
+        root != profile.expected_worktree
+        or branch != profile.expected_branch
         or origin != _EXPECTED_ORIGIN
         or porcelain
         or _OBJECT_ID.fullmatch(head) is None
@@ -420,7 +541,7 @@ def _capture_source_identity() -> _SourceIdentity:
         "ls-remote",
         "--refs",
         "origin",
-        _FEATURE_REF,
+        profile.feature_ref,
         _DEVELOP_REF,
     )
     refs: dict[str, str] = {}
@@ -429,10 +550,10 @@ def _capture_source_identity() -> _SourceIdentity:
         if len(parts) != 2 or parts[1] in refs:
             raise _SourceChanged
         refs[parts[1]] = parts[0].lower()
-    feature_head = refs.get(_FEATURE_REF)
+    feature_head = refs.get(profile.feature_ref)
     develop_head = refs.get(_DEVELOP_REF)
     if (
-        set(refs) != {_FEATURE_REF, _DEVELOP_REF}
+        set(refs) != {profile.feature_ref, _DEVELOP_REF}
         or feature_head != head
         or _OBJECT_ID.fullmatch(develop_head or "") is None
         or _git_status(_REPO_ROOT, "merge-base", "--is-ancestor", develop_head, head)
@@ -482,23 +603,406 @@ def _reserve_attempt(
     expected_source_tree: str,
     selected_account_fingerprint: str,
 ) -> tuple[Path, str]:
-    root = _resolve_attempt_root()
-    directory = root / f"arch152-pm2a-attempt-{attempt_id}"
-    directory.mkdir()
-    _, digest = _write_once(
-        directory / "attempt.json",
-        {
-            "schema": "arch152-pm2a-attempt-reservation/v1",
-            "attempt_id": attempt_id,
-            "expected_source_head": expected_source_head,
-            "expected_source_tree": expected_source_tree,
-            "selected_account_fingerprint": selected_account_fingerprint,
-            "consumption": "CONSUMED_ON_RESERVATION",
-            "source": asdict(source),
-            "reserved_at_utc": datetime.now(UTC).isoformat(),
-        },
+    return _reserve_profile_attempt(
+        profile=_PM2A_READ_PROFILE,
+        attempt_id=attempt_id,
+        source=source,
+        expected_source_head=expected_source_head,
+        expected_source_tree=expected_source_tree,
+        selected_account_fingerprint=selected_account_fingerprint,
     )
+
+
+def _reserve_profile_attempt(
+    *,
+    profile: _AttemptProfile,
+    attempt_id: str,
+    source: _SourceIdentity,
+    expected_source_head: str,
+    expected_source_tree: str,
+    selected_account_fingerprint: str | None = None,
+) -> tuple[Path, str]:
+    if profile.requires_account_fingerprint != (
+        selected_account_fingerprint is not None
+    ):
+        raise ValueError("attempt profile facts rejected")
+    if (
+        selected_account_fingerprint is not None
+        and _FINGERPRINT.fullmatch(selected_account_fingerprint) is None
+    ):
+        raise ValueError("account fingerprint rejected")
+    root = _resolve_attempt_root()
+    directory = root / f"{profile.attempt_prefix}{attempt_id}"
+    directory.mkdir()
+    material: dict[str, object] = {
+        "schema": profile.reservation_schema,
+        "attempt_id": attempt_id,
+        "expected_source_head": expected_source_head,
+        "expected_source_tree": expected_source_tree,
+        "consumption": "CONSUMED_ON_RESERVATION",
+        "source": asdict(source),
+        "reserved_at_utc": datetime.now(UTC).isoformat(),
+    }
+    if selected_account_fingerprint is not None:
+        material["selected_account_fingerprint"] = selected_account_fingerprint
+    _, digest = _write_once(directory / "attempt.json", material)
     return directory, digest
+
+
+def prepare_pm2a_metadata_attempt(
+    *, attempt_id: str, expected_source_head: str, expected_source_tree: str
+) -> PM2AMetadataAttemptPreparation:
+    """Admit and reserve one metadata-only attempt under its closed profile.
+
+    The profile fixes the canonical portfolio-manager worktree, feature ref,
+    origin, and metadata-specific custody namespace. It never accepts an
+    account identifier or caller-supplied trust path.
+    """
+    if not isinstance(attempt_id, str) or _ATTEMPT_ID.fullmatch(attempt_id) is None:
+        raise ValueError("attempt_id must be 32 lowercase hexadecimal characters")
+    if (
+        not isinstance(expected_source_head, str)
+        or _OBJECT_ID.fullmatch(expected_source_head) is None
+        or not isinstance(expected_source_tree, str)
+        or _OBJECT_ID.fullmatch(expected_source_tree) is None
+    ):
+        raise ValueError("expected source HEAD and tree must be lowercase Git IDs")
+
+    try:
+        source = _capture_source_identity(_PM2A_METADATA_PROFILE)
+    except Exception:
+        return PM2AMetadataAttemptPreparation(
+            PM2AMetadataPreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+            "SOURCE_AUTHORITY_BLOCKED",
+            None,
+        )
+    if source.head != expected_source_head or source.tree != expected_source_tree:
+        return PM2AMetadataAttemptPreparation(
+            PM2AMetadataPreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+            "REVIEWED_SOURCE_MISMATCH",
+            None,
+        )
+    try:
+        directory, record_digest = _reserve_profile_attempt(
+            profile=_PM2A_METADATA_PROFILE,
+            attempt_id=attempt_id,
+            source=source,
+            expected_source_head=expected_source_head,
+            expected_source_tree=expected_source_tree,
+        )
+    except FileExistsError:
+        return PM2AMetadataAttemptPreparation(
+            PM2AMetadataPreparationStatus.ATTEMPT_ALREADY_CONSUMED,
+            "ATTEMPT_ALREADY_CONSUMED",
+            None,
+        )
+    except Exception:
+        return PM2AMetadataAttemptPreparation(
+            PM2AMetadataPreparationStatus.RESERVATION_FAILED,
+            "ATTEMPT_RESERVATION_FAILED",
+            None,
+        )
+    reservation = PM2AMetadataAttemptReservation(
+        attempt_id,
+        expected_source_head,
+        expected_source_tree,
+        source,
+        directory,
+        record_digest,
+    )
+    return PM2AMetadataAttemptPreparation(
+        PM2AMetadataPreparationStatus.READY, "READY", reservation
+    )
+
+
+def pm2a_metadata_source_is_current(
+    reservation: PM2AMetadataAttemptReservation,
+) -> bool:
+    """Recheck the exact metadata profile source without accepting new paths."""
+    if not _valid_metadata_reservation(reservation):
+        return False
+    try:
+        current = _capture_source_identity(_PM2A_METADATA_PROFILE)
+    except Exception:
+        return False
+    return (
+        current == reservation.source
+        and current.head == reservation.expected_source_head
+        and current.tree == reservation.expected_source_tree
+    )
+
+
+def write_pm2a_metadata_evidence(
+    reservation: PM2AMetadataAttemptReservation,
+    outcome: PM2AMetadataAttemptOutcome,
+) -> tuple[Path, str]:
+    """Persist the fixed, allowlisted metadata outcome create-once."""
+    if not _valid_metadata_reservation(reservation):
+        raise ValueError("metadata reservation rejected")
+    if (
+        not isinstance(outcome, PM2AMetadataAttemptOutcome)
+        or type(outcome.status) is not str
+        or outcome.status not in _METADATA_OUTCOME_REASONS
+        or type(outcome.reason) is not str
+        or outcome.reason
+        not in _METADATA_OUTCOME_REASONS.get(outcome.status, frozenset())
+        or type(outcome.source_stable) is not bool
+        or any(
+            type(value) is not int or value < 0
+            for value in (
+                outcome.oauth_factory_invocation_attempts,
+                outcome.session_context_attempts,
+                outcome.session_contexts_opened,
+                outcome.tools_list_call_attempts,
+                outcome.tools_list_pages_received,
+            )
+        )
+        or type(outcome.total_deadline_seconds) not in {int, float}
+        or type(outcome.per_request_deadline_seconds) not in {int, float}
+        or not 0
+        < outcome.total_deadline_seconds
+        <= _MAX_METADATA_TOTAL_DEADLINE_SECONDS
+        or not 0
+        < outcome.per_request_deadline_seconds
+        <= _MAX_METADATA_REQUEST_DEADLINE_SECONDS
+        or outcome.per_request_deadline_seconds > outcome.total_deadline_seconds
+        or outcome.oauth_factory_invocation_attempts > 1
+        or outcome.session_context_attempts > 1
+        or outcome.session_contexts_opened > 1
+        or outcome.session_contexts_opened > outcome.session_context_attempts
+        or outcome.oauth_factory_invocation_attempts > outcome.session_context_attempts
+        or outcome.tools_list_call_attempts > 20
+        or outcome.tools_list_pages_received > outcome.tools_list_call_attempts
+        or (
+            outcome.tools_list_call_attempts > 0
+            and outcome.session_contexts_opened != 1
+        )
+        or (
+            outcome.schema_qualification is not None
+            and not isinstance(
+                outcome.schema_qualification, CurrentReadSchemaQualification
+            )
+        )
+        or (
+            outcome.schema_qualification is not None
+            and not _valid_metadata_schema_result(outcome.schema_qualification)
+        )
+        or type(outcome.tool_classifications) is not tuple
+        or any(
+            not isinstance(item, PM2AMetadataToolClassification)
+            or type(item.tool_name) is not str
+            or item.tool_name not in READ_TOOLS
+            or type(item.input_schema_shape) is not str
+            or item.input_schema_shape not in {"CLOSED", "INCOMPLETE", "UNKNOWN"}
+            or type(item.output_schema_shape) is not str
+            or item.output_schema_shape not in {"CLOSED", "INCOMPLETE", "UNKNOWN"}
+            or type(item.account_argument_status) is not str
+            or item.account_argument_status
+            not in {field_status.value for field_status in SchemaFieldStatus}
+            or type(item.account_echo_status) is not str
+            or item.account_echo_status
+            not in {"PRESENT", "ABSENT", "UNKNOWN", "NOT_REQUIRED"}
+            or type(item.cursor_argument_status) is not str
+            or item.cursor_argument_status
+            not in {"PRESENT", "ABSENT", "UNKNOWN", "NOT_REQUIRED"}
+            or type(item.cursor_response_status) is not str
+            or item.cursor_response_status
+            not in {"PRESENT", "ABSENT", "UNKNOWN", "NOT_REQUIRED"}
+            for item in outcome.tool_classifications
+        )
+        or (
+            outcome.schema_qualification is not None
+            and len(outcome.tool_classifications)
+            != len(outcome.schema_qualification.read_tools)
+        )
+        or (
+            outcome.schema_qualification is not None
+            and tuple(item.tool_name for item in outcome.tool_classifications)
+            != tuple(item.name for item in outcome.schema_qualification.read_tools)
+        )
+        or (outcome.schema_qualification is None and outcome.tool_classifications)
+    ):
+        raise ValueError("metadata outcome rejected")
+    schema_result = outcome.schema_qualification
+    material: dict[str, object] = {
+        "schema": "arch152-pm2a-metadata-observation/v1",
+        "attempt_id": reservation.attempt_id,
+        "expected_source_head": reservation.expected_source_head,
+        "expected_source_tree": reservation.expected_source_tree,
+        "source": asdict(reservation.source),
+        "source_stable_after_attempt": outcome.source_stable,
+        "attempt_record_sha256": reservation.attempt_record_sha256,
+        "status": outcome.status,
+        "reason": outcome.reason,
+        "attempt_consumption": "CONSUMED_ON_RESERVATION",
+        "automatic_retry": "FORBIDDEN",
+        "deadlines_seconds": {
+            "total": outcome.total_deadline_seconds,
+            "per_request": outcome.per_request_deadline_seconds,
+        },
+        "provider_attempts": {
+            "oauth_factory_invocation_attempts": (
+                outcome.oauth_factory_invocation_attempts
+            ),
+            "session_context_attempts": outcome.session_context_attempts,
+            "session_contexts_opened": outcome.session_contexts_opened,
+            "tools_list_call_attempts": outcome.tools_list_call_attempts,
+            "tools_list_pages_received": outcome.tools_list_pages_received,
+        },
+        "dispatch_attempts": {
+            "read_tool": 0,
+            "account_read": 0,
+            "order_read": 0,
+            "review": 0,
+            "placement": 0,
+            "cancellation": 0,
+            "other_tool": 0,
+        },
+        "provider_order_scope": "CURRENT_PROVIDER_ORDER_SCOPE_UNQUALIFIED",
+        "schema_qualification": _metadata_schema_material(
+            schema_result, outcome.tool_classifications
+        ),
+    }
+    return _write_once(reservation.attempt_directory / "evidence.json", material)
+
+
+def _metadata_schema_material(
+    result: CurrentReadSchemaQualification | None,
+    classifications: tuple[PM2AMetadataToolClassification, ...],
+) -> dict[str, object] | None:
+    if result is None:
+        return None
+    return {
+        "status": result.status.value,
+        "tools_list_pages": result.tools_list_pages,
+        "pagination_complete": result.pagination_complete,
+        "quarantined_tool_count": result.quarantined_tool_count,
+        "order_scope": "SCHEMA_ONLY_UNPROVEN",
+        "tool_schema_hashes": [
+            {
+                "tool_name": item.name,
+                "input_schema_sha256": item.input_schema_sha256,
+                "output_schema_sha256": item.output_schema_sha256,
+            }
+            for item in result.read_tools
+        ],
+        "tool_classifications": [asdict(item) for item in classifications],
+    }
+
+
+def _valid_metadata_schema_result(
+    result: CurrentReadSchemaQualification,
+) -> bool:
+    if (
+        not isinstance(result.status, SchemaQualificationStatus)
+        or type(result.tools_list_pages) is not int
+        or not 0 <= result.tools_list_pages <= 20
+        or type(result.pagination_complete) is not bool
+        or type(result.quarantined_tool_count) is not int
+        or not 0 <= result.quarantined_tool_count <= 1_000_000
+        or result.order_scope is not OrderScopeQualification.SCHEMA_ONLY_UNPROVEN
+        or type(result.read_tools) is not tuple
+        or len(result.read_tools) != len(READ_TOOLS)
+    ):
+        return False
+    for expected_name, fact in zip(READ_TOOLS, result.read_tools, strict=True):
+        if (
+            not isinstance(fact, ReadToolSchemaFact)
+            or type(fact.name) is not str
+            or fact.name != expected_name
+            or type(fact.advertised) is not bool
+            or (
+                fact.input_schema_sha256 is not None
+                and (
+                    not isinstance(fact.input_schema_sha256, str)
+                    or _SHA256.fullmatch(fact.input_schema_sha256) is None
+                )
+            )
+            or (
+                fact.output_schema_sha256 is not None
+                and (
+                    not isinstance(fact.output_schema_sha256, str)
+                    or _SHA256.fullmatch(fact.output_schema_sha256) is None
+                )
+            )
+        ):
+            return False
+    return True
+
+
+def _valid_metadata_reservation(
+    reservation: PM2AMetadataAttemptReservation,
+) -> bool:
+    if not isinstance(reservation, PM2AMetadataAttemptReservation):
+        return False
+    if (
+        not isinstance(reservation.attempt_id, str)
+        or _ATTEMPT_ID.fullmatch(reservation.attempt_id) is None
+        or not isinstance(reservation.expected_source_head, str)
+        or _OBJECT_ID.fullmatch(reservation.expected_source_head) is None
+        or not isinstance(reservation.expected_source_tree, str)
+        or _OBJECT_ID.fullmatch(reservation.expected_source_tree) is None
+        or not isinstance(reservation.attempt_record_sha256, str)
+        or _SHA256.fullmatch(reservation.attempt_record_sha256) is None
+        or not isinstance(reservation.source, _SourceIdentity)
+    ):
+        return False
+    try:
+        expected_directory = _resolve_attempt_root() / (
+            f"{_PM2A_METADATA_PROFILE.attempt_prefix}{reservation.attempt_id}"
+        )
+        directory = reservation.attempt_directory
+        directory_info = directory.lstat()
+        if (
+            not stat.S_ISDIR(directory_info.st_mode)
+            or _is_reparse_point(directory_info)
+            or directory.resolve(strict=True) != expected_directory.resolve(strict=True)
+        ):
+            return False
+        record = directory / "attempt.json"
+        record_info = record.lstat()
+        if (
+            not stat.S_ISREG(record_info.st_mode)
+            or _is_reparse_point(record_info)
+            or record_info.st_size > _MAX_METADATA_RESERVATION_BYTES
+        ):
+            return False
+        with record.open("rb") as stream:
+            opened_info = os.fstat(stream.fileno())
+            if (
+                opened_info.st_dev != record_info.st_dev
+                or opened_info.st_ino != record_info.st_ino
+                or _is_reparse_point(opened_info)
+            ):
+                return False
+            material = stream.read(_MAX_METADATA_RESERVATION_BYTES + 1)
+        if (
+            len(material) > _MAX_METADATA_RESERVATION_BYTES
+            or hashlib.sha256(material).hexdigest() != reservation.attempt_record_sha256
+        ):
+            return False
+        record_material = json.loads(material.decode("ascii"))
+        return (
+            isinstance(record_material, dict)
+            and record_material.get("schema")
+            == _PM2A_METADATA_PROFILE.reservation_schema
+            and record_material.get("attempt_id") == reservation.attempt_id
+            and record_material.get("expected_source_head")
+            == reservation.expected_source_head
+            and record_material.get("expected_source_tree")
+            == reservation.expected_source_tree
+            and record_material.get("consumption") == "CONSUMED_ON_RESERVATION"
+            and "selected_account_fingerprint" not in record_material
+            and record_material.get("source") == asdict(reservation.source)
+        )
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
+
+
+def _is_reparse_point(info: os.stat_result) -> bool:
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    attributes = getattr(info, "st_file_attributes", 0)
+    return stat.S_ISLNK(info.st_mode) or bool(attributes & reparse_flag)
 
 
 def _resolve_attempt_root() -> Path:

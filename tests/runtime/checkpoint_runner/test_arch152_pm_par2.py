@@ -5,6 +5,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from xml.etree import ElementTree
 
 import pytest
 
@@ -23,6 +24,40 @@ def _git(root: Path, *arguments: str) -> str:
         text=True,
     )
     return completed.stdout.strip()
+
+
+def _par3_range(root: Path, paths: tuple[str, ...]) -> current.PublicationRange:
+    _git(root, "init", "--quiet")
+    _git(root, "config", "user.email", "par3@example.invalid")
+    _git(root, "config", "user.name", "PAR3 tests")
+    _git(root, "checkout", "-b", runner.ARCH152_PM_PAR2_BRANCH)
+    (root / "README.md").write_text("base\n", encoding="utf-8")
+    _git(root, "add", "README.md")
+    _git(root, "commit", "--quiet", "-m", "base")
+    base = _git(root, "rev-parse", "HEAD")
+    for relative in paths:
+        target = root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        contents = (
+            "def test_par3_fixture():\n    assert True\n"
+            if relative.startswith("tests/")
+            else "PAR3 fixture\n"
+        )
+        target.write_text(contents, encoding="utf-8")
+    _git(root, "add", "--", *paths)
+    _git(root, "commit", "--quiet", "-m", "PAR3 completion")
+    changed_paths = tuple(_git(root, "diff", "--name-only", base, "HEAD").splitlines())
+    return current.range_from_git_objects(
+        root,
+        {
+            "base": base,
+            "head": _git(root, "rev-parse", "HEAD"),
+            "tree": _git(root, "rev-parse", "HEAD^{tree}"),
+            "branch": runner.ARCH152_PM_PAR2_BRANCH,
+            "source": "LOCAL_LIVE_FEATURE",
+            "changed_paths": list(changed_paths),
+        },
+    )
 
 
 def test_par2_route_requires_the_complete_mixed_campaign_path_set():
@@ -108,6 +143,238 @@ def test_par2_route_preserves_pm1_and_b1_precedence_for_partial_ranges():
         )
         is None
     )
+
+
+def test_par3_route_requires_a_verified_descendant_range_and_uses_par2(
+    monkeypatch, tmp_path: Path
+):
+    specs = runner._checkpoint_specs()
+    account_source = "src/trading_bot/portfolio_manager/future_runtime.py"
+    account_test = "tests/portfolio_manager/test_future_runtime.py"
+    route = _par3_range(tmp_path, (account_source, account_test))
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", route.base)
+    assert (
+        runner.resolve_ci_checkpoint(
+            specs,
+            runner.ARCH152_PM_PAR2_BRANCH,
+            "push",
+            changed_paths=route.changed_paths,
+        )
+        is None
+    )
+    assert (
+        runner.resolve_ci_checkpoint(
+            specs,
+            runner.ARCH152_PM_PAR2_BRANCH,
+            "push",
+            changed_paths=route.changed_paths,
+            publication_range=route,
+            repo_root=tmp_path,
+        )
+        == runner.ARCH152_PM_PAR2_NAME
+    )
+    assert (
+        runner.resolve_ci_checkpoint(
+            specs,
+            runner.ARCH152_PM_PAR2_BRANCH,
+            "push",
+            changed_paths=(*route.changed_paths, "README.md"),
+            publication_range=route,
+            repo_root=tmp_path,
+        )
+        is None
+    )
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", route.head)
+    assert (
+        runner.resolve_ci_checkpoint(
+            specs,
+            runner.ARCH152_PM_PAR2_BRANCH,
+            "push",
+            changed_paths=route.changed_paths,
+            publication_range=route,
+            repo_root=tmp_path,
+        )
+        is None
+    )
+
+
+def test_pm_docs_only_range_bypasses_unknown_narrow_source_routing(
+    monkeypatch, tmp_path: Path
+):
+    route = _par3_range(tmp_path, ("docs/validation/future-closeout.md",))
+    event_path = tmp_path / "event.json"
+    event_path.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event_path))
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.setenv("GITHUB_REF_NAME", runner.ARCH152_PM_PAR2_BRANCH)
+    git_state = {
+        "head": route.head,
+        "tree": route.tree,
+        "branch": route.branch,
+        "porcelain": "",
+    }
+    monkeypatch.setattr(runner, "_git_state", lambda _repo: git_state.copy())
+    monkeypatch.setattr(runner, "hosted_push_range", lambda *_a, **_k: route)
+    monkeypatch.setattr(
+        runner, "_hosted_publication_identity", lambda _route: {"head": route.head}
+    )
+    monkeypatch.setattr(
+        runner,
+        "resolve_ci_checkpoint",
+        lambda *_a, **_k: pytest.fail("docs-only input used a source checkpoint route"),
+    )
+
+    classification = runner._ci_changes(tmp_path, route.head)
+
+    assert classification["mode"] == "DOCS_ONLY"
+    assert classification["publication_route"]["checkpoint"] is None
+    assert classification["publication_route"]["profile"] is None
+    git_state = runner._git_state(tmp_path)
+    report = {
+        "schema": runner.SCHEMA,
+        "kind": "ci_change_classification",
+        "status": "PASS",
+        "identity_stable": True,
+        "mode": "DOCS_ONLY",
+        "base": route.base,
+        "changed_paths": list(route.changed_paths),
+        "source_before": git_state,
+        "source_after": git_state,
+        "publication_route": classification["publication_route"],
+    }
+    report_path = tmp_path / "classification.json"
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    monkeypatch.setattr(runner, "range_from_record", lambda *_a, **_k: route)
+
+    decision = runner.resolve_hosted_source_gate_route(tmp_path, report_path)
+
+    assert decision == {
+        "route": "DOCS_ONLY",
+        "checkpoint": None,
+        "profile": None,
+    }
+
+
+def test_feature_par3_authority_expands_to_the_predecessor_union(
+    monkeypatch, tmp_path: Path
+):
+    route = _par3_range(
+        tmp_path,
+        (
+            "src/trading_bot/portfolio_manager/account_reconciliation.py",
+            "tests/portfolio_manager/test_account_reconciliation.py",
+        ),
+    )
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", route.base)
+    state = runner._git_state(tmp_path)
+    registered = runner._checkpoint_specs()
+    selected = {
+        name: replace(registered[name], authority_check=lambda _repo: ())
+        for name in (
+            runner.ARCH152_PM1_NAME,
+            runner.ARCH152_PM2D_B1_NAME,
+            runner.ARCH152_PM_PAR2_NAME,
+        )
+    }
+    monkeypatch.setattr(runner, "_checkpoint_specs", lambda: selected)
+    monkeypatch.setattr(current, "current_authority_check", lambda _repo: ())
+    monkeypatch.setattr(current, "local_feature_range", lambda *_a, **_k: route)
+
+    result = current.evaluate_source_authority(
+        tmp_path, publication_context=current.PublicationContext.FEATURE
+    )
+
+    assert result.passed
+    assert result.checkpoints == (
+        runner.ARCH152_PM1_NAME,
+        runner.ARCH152_PM2D_B1_NAME,
+        runner.ARCH152_PM_PAR2_NAME,
+    )
+    assert state["branch"] == runner.ARCH152_PM_PAR2_BRANCH
+
+
+def test_par3_active_and_prepublication_selection_include_current_pm_inventory(
+    monkeypatch, tmp_path: Path
+):
+    paths = (
+        "src/trading_bot/portfolio_manager/account_reconciliation.py",
+        "tests/portfolio_manager/test_account_reconciliation.py",
+        "tests/portfolio_manager/first/test_growth.py",
+        "tests/portfolio_manager/second/test_growth.py",
+    )
+    route = _par3_range(tmp_path, paths)
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", route.base)
+    monkeypatch.setattr(
+        runner,
+        "_ci_changes",
+        lambda _repo, _head: {
+            "base": route.base,
+            "changed_paths": list(route.changed_paths),
+            "publication_route": {
+                "checkpoint": runner.ARCH152_PM_PAR2_NAME,
+                "range": route.to_record(),
+            },
+        },
+    )
+    spec = runner._checkpoint_specs()[runner.ARCH152_PM_PAR2_NAME]
+
+    active = runner._active_checkpoint_tests(spec, repo_root=tmp_path, phase="tests")
+    prepublication = runner._prepublication_admission_tests(
+        route.changed_paths,
+        repo_root=tmp_path,
+        publication_range=route,
+    )
+    steps = runner.build_verification_steps(
+        spec,
+        python_executable="python",
+        basetemp=tmp_path / "pytest-temp",
+        tests=active,
+        ruff_paths=(
+            *spec.ruff_paths,
+            *runner._current_portfolio_manager_python_paths(tmp_path),
+        ),
+        pytest_import_mode=runner._portfolio_manager_test_import_mode(active),
+    )
+
+    for selected in (active, prepublication):
+        assert "tests/portfolio_manager/test_account_reconciliation.py" in selected
+        assert "tests/portfolio_manager/first/test_growth.py" in selected
+        assert "tests/portfolio_manager/second/test_growth.py" in selected
+    assert set(runner.ARCH152_PM_PAR2_TEST_PATHS) <= set(active)
+    assert "tests/portfolio_manager/test_account_reconciliation.py" in steps[-1].argv
+    assert (
+        "src/trading_bot/portfolio_manager/account_reconciliation.py" in steps[1].argv
+    )
+    assert "--import-mode=importlib" in steps[-1].argv
+    assert runner._portfolio_manager_test_import_mode(prepublication) == "importlib"
+
+    growth_modules = (
+        "tests/portfolio_manager/first/test_growth.py",
+        "tests/portfolio_manager/second/test_growth.py",
+    )
+    focused_spec = replace(spec, tests=growth_modules, ruff_paths=())
+    growth_step = runner.build_verification_steps(
+        focused_spec,
+        python_executable=sys.executable,
+        basetemp=tmp_path / "growth-pytest-temp",
+        tests=growth_modules,
+        ruff_paths=(),
+        pytest_import_mode=runner._portfolio_manager_test_import_mode(prepublication),
+        junitxml=tmp_path / "growth-junit.xml",
+    )[-1]
+    completed = subprocess.run(
+        growth_step.argv,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "2 passed" in completed.stdout
+    junit = ElementTree.parse(tmp_path / "growth-junit.xml").getroot()
+    assert len(junit.findall(".//testcase")) == 2
+    assert not junit.findall(".//failure")
+    assert not junit.findall(".//error")
 
 
 def test_feature_par2_authority_expands_to_the_accepted_predecessor_union(monkeypatch):

@@ -660,7 +660,7 @@ def test_arch152_pm2d_b1_is_source_only_and_diff_selected_on_pm_branch():
             "push",
             changed_paths=("README.md",),
         )
-        == runner.ARCH152_PM1_NAME
+        is None
     )
     assert (
         runner.resolve_ci_checkpoint(
@@ -669,7 +669,16 @@ def test_arch152_pm2d_b1_is_source_only_and_diff_selected_on_pm_branch():
             "push",
             changed_paths=("src/trading_bot/portfolio_manager/research_snapshot.py",),
         )
-        == runner.ARCH152_PM1_NAME
+        is None
+    )
+    assert (
+        runner.resolve_ci_checkpoint(
+            specs,
+            runner.ARCH152_PM2D_B1_BRANCH,
+            "push",
+            changed_paths=(runner.ARCH152_PM1_SOURCE_PATHS[0], "README.md"),
+        )
+        is None
     )
     assert (
         runner.resolve_ci_checkpoint(

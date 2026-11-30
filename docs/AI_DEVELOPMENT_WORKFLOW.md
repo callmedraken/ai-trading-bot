@@ -1004,6 +1004,13 @@ ChatGPT scopes/finalizes the contract and explicitly authorizes the checkpoint
    actionable milestone
 ```
 
+Codex's local source commit and feature push are the source-publication
+transaction. A later ChatGPT-direct status, handoff, or workflow closeout is a
+separate Git-object transaction against its exact reviewed remote parent: build
+one tree and commit for the complete closeout file set, then advance the ref
+once. Do not turn a multi-file closeout into sequential file-by-file commits or
+fold it into the earlier local source push.
+
 When ChatGPT intentionally withholds commit/push authorization, Codex stops
 after focused verification and reports the local change set instead.
 
@@ -1024,11 +1031,12 @@ review-thread resolution, branch switching, or unrelated modifications.
 For a coordinated implementation campaign, Sol High decomposes and reviews
 work; Luna Extra High implements and performs assigned repository mutations.
 Use explicitly provisioned canonical F: worktrees, exact common source
-identity and non-overlapping file ownership. A specifically reviewed
-history-preserving local feature consolidation merge may preserve independent
-workstream commits when the exact tips, parent topology, path ownership and
-conflicts are accounted for. This is not general merge authority and never
-authorizes develop integration, history rewrite or protected effects.
+identity and non-overlapping file ownership. Only a local consolidation merge
+explicitly named in the reviewed workstream scope may preserve independent
+workstream commits; the exact tips, parent topology, path ownership and
+conflicts must be accounted for before that merge. This bounded merge does not
+authorize another merge, develop integration, history rewrite or protected
+effects.
 
 A coherent combined candidate uses complete affected authority and active-test
 coverage derived from its verified publication range, focused verification
@@ -1378,6 +1386,10 @@ When the human operator must run broad current-product certification, use the
 reviewed selected-profile runner rather than a raw monolithic
 `python -m pytest` command and rather than reconstructing the pre-R1
 three-lane suite manually. Focused one/few-module verification remains focused.
+For an exact checkpoint with a mapped GitHub-owned profile, do not repeat that
+profile locally after either a green or red terminal run. Use local certification
+only for an unmapped gate, invalid or incomplete CI evidence, or materially
+different host/runtime evidence.
 
 Audit chronology is normative provenance, not a timing threshold:
 
@@ -1582,11 +1594,12 @@ PowerShell, never transport multiline Python through `python -c`.** This
 includes `python -c $Code`, `& $Python -c $Code`, `python -c $hereString`,
 and equivalent variable-expanded forms, even for temporary/read-only
 diagnostics. PowerShell/native argument parsing can strip or reinterpret quoting
-before Python sees the program. For a tiny diagnostic, use a single-quoted
-PowerShell here-string and pipe it to `python -B -`. For anything more than a
-tiny diagnostic, write UTF-8 source to an approved temporary `.py` file and
-invoke that file; reusable or protected logic belongs in reviewed repository
-source. Never pass a here-string as the `-c` argument. A `SyntaxError` caused
+before Python sees the program. Use stdin only for one tiny, read-only,
+non-reusable diagnostic, with a single-quoted PowerShell here-string piped to
+`python -B -`. For anything larger, multi-step, or reusable, write UTF-8 source
+to an approved temporary `.py` file and invoke that file; reusable or protected
+logic belongs in reviewed repository source. Never pass a here-string as the
+`-c` argument. A `SyntaxError` caused
 by shell transport is a workflow regression, not diagnostic evidence, and must
 not be worked around by trying alternate `-c` quoting.
 

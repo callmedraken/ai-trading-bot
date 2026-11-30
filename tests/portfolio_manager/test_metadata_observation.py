@@ -97,7 +97,9 @@ def _tool(name: str) -> SimpleNamespace:
 
 
 def _install_fake_custody(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(custody, "_ATTEMPT_ROOT", tmp_path)
+    monkeypatch.setattr(
+        custody, "_resolve_attempt_root", lambda: tmp_path.resolve(strict=True)
+    )
     monkeypatch.setattr(custody, "_capture_source_identity", lambda _profile: _source())
     monkeypatch.setattr(
         custody, "pm2a_metadata_source_is_current", lambda _reservation: True

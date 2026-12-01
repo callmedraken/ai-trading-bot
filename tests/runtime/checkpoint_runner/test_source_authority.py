@@ -58,6 +58,10 @@ def test_classification_has_one_current_owner_and_preserves_security_evidence():
         ownership.current_owner("scripts/current_source_authority.py")
         == "checkpoint_runner"
     )
+    assert (
+        ownership.current_owner("scripts/develop_reuse_successor.py")
+        == "checkpoint_runner"
+    )
     for symbol in (
         "PREPUBLICATION_INFRASTRUCTURE_COHERENCE_TESTS",
         "PREPUBLICATION_INFRASTRUCTURE_PATHS",

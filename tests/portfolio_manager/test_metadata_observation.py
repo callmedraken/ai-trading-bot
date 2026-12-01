@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from contextlib import asynccontextmanager
 from time import sleep
@@ -15,6 +16,36 @@ from trading_bot.robinhood_mcp.current_read_transport import READ_TOOLS
 _HEAD = "a" * 40
 _TREE = "b" * 40
 _ATTEMPT_ID = "c" * 32
+_SOURCE_RUN_ID = 46582202505
+_SOURCE_PROOF = json.dumps(
+    {
+        "schema": "arch152-pm-par7-retained-source-proof/v1",
+        "repository": "callmedraken/ai-trading-bot",
+        "repository_id": 1317968317,
+        "branch": "feature/robinhood-portfolio-manager-current",
+        "run_id": _SOURCE_RUN_ID,
+        "run_attempt": 1,
+        "artifact_id": 15455437586,
+        "checkpoint": "arch152-pm-parallel-portfolio-manager-completion",
+        "profile": "full",
+        "certified_head": _HEAD,
+        "certified_tree": _TREE,
+        "publication_range": {
+            "base": "f" * 40,
+            "head": _HEAD,
+            "tree": _TREE,
+            "branch": "feature/robinhood-portfolio-manager-current",
+            "source": "GITHUB_PUSH",
+            "changed_paths": ["src/trading_bot/portfolio_manager/models.py"],
+        },
+        "current_head": _HEAD,
+        "current_tree": _TREE,
+        "docs_only_descendants": [],
+        "docs_only_path_digest": hashlib.sha256(b"[]").hexdigest(),
+    },
+    sort_keys=True,
+    separators=(",", ":"),
+)
 
 
 def _source() -> custody._SourceIdentity:
@@ -28,6 +59,8 @@ def _source() -> custody._SourceIdentity:
         remote_develop_head="d" * 40,
         feature_authority="PASS",
         prospective_develop_authority="PASS",
+        source_certification_run_id=_SOURCE_RUN_ID,
+        retained_source_proof_json=_SOURCE_PROOF,
     )
 
 
@@ -100,7 +133,11 @@ def _install_fake_custody(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         custody, "_resolve_attempt_root", lambda: tmp_path.resolve(strict=True)
     )
-    monkeypatch.setattr(custody, "_capture_source_identity", lambda _profile: _source())
+    monkeypatch.setattr(
+        custody,
+        "_capture_source_identity",
+        lambda _profile, **_kwargs: _source(),
+    )
     monkeypatch.setattr(
         custody, "pm2a_metadata_source_is_current", lambda _reservation: True
     )
@@ -182,6 +219,7 @@ def test_metadata_observer_is_write_once_and_classifies_schema_echo_and_cursor(
         attempt_id="e" * 32,
         expected_source_head=_HEAD,
         expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
         oauth_factory=lambda: oauth_calls.append(1) or object(),
     )
 
@@ -189,6 +227,8 @@ def test_metadata_observer_is_write_once_and_classifies_schema_echo_and_cursor(
     assert result.reason == "SCHEMAS_CAPTURED_FOR_REVIEW_ONLY"
     assert result.evidence_file is not None
     evidence = json.loads(result.evidence_file.read_text(encoding="ascii"))
+    source = evidence["source"]
+    retained_source_proof = json.loads(source["retained_source_proof_json"])
     reservation = json.loads(
         (
             tmp_path / f"arch152-pm2a-metadata-attempt-{'e' * 32}" / "attempt.json"
@@ -201,6 +241,9 @@ def test_metadata_observer_is_write_once_and_classifies_schema_echo_and_cursor(
 
     assert reservation["schema"] == "arch152-pm2a-metadata-attempt-reservation/v1"
     assert "selected_account_fingerprint" not in reservation
+    assert source["source_certification_run_id"] == _SOURCE_RUN_ID
+    assert retained_source_proof["artifact_id"] == 15455437586
+    assert retained_source_proof["publication_range"]["head"] == _HEAD
     assert len(evidence["attempt_record_sha256"]) == 64
     assert evidence["automatic_retry"] == "FORBIDDEN"
     assert evidence["attempt_consumption"] == "CONSUMED_ON_RESERVATION"
@@ -256,6 +299,7 @@ def test_metadata_observer_exhausts_list_pages_with_one_session(
         attempt_id="f" * 32,
         expected_source_head=_HEAD,
         expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
         oauth_factory=lambda: object(),
     )
 
@@ -286,6 +330,7 @@ def test_metadata_observer_classifies_repeated_cursor_and_consumes_attempt(
         attempt_id="1" * 32,
         expected_source_head=_HEAD,
         expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
         oauth_factory=lambda: oauth_calls.append(1) or object(),
     )
 
@@ -300,6 +345,7 @@ def test_metadata_observer_classifies_repeated_cursor_and_consumes_attempt(
         attempt_id="1" * 32,
         expected_source_head=_HEAD,
         expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
     )
     assert (
         prepared_again.status
@@ -335,6 +381,7 @@ def test_metadata_observer_deadlines_are_bounded_and_ambiguous_no_retry(
         attempt_id="2" * 32,
         expected_source_head=_HEAD,
         expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
         oauth_factory=lambda: object(),
     )
 
@@ -365,6 +412,7 @@ def test_schema_page_ceiling_is_twenty_and_unallowlisted_names_are_not_saved(
         attempt_id="3" * 32,
         expected_source_head=_HEAD,
         expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
         oauth_factory=lambda: object(),
     )
 
@@ -399,6 +447,7 @@ def test_late_oauth_factory_does_not_open_session_or_reach_tools_list(
         attempt_id="5" * 32,
         expected_source_head=_HEAD,
         expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
         oauth_factory=late_oauth_factory,
     )
 
@@ -436,6 +485,7 @@ def test_async_oauth_factory_timeout_does_not_open_session_or_reach_tools_list(
             attempt_id="a" * 32,
             expected_source_head=_HEAD,
             expected_source_tree=_TREE,
+            source_certification_run_id=_SOURCE_RUN_ID,
             async_oauth_factory=late_async_oauth_factory,
         )
     )
@@ -472,6 +522,7 @@ def test_async_oauth_factory_builds_auth_before_existing_session(
             attempt_id="b" * 32,
             expected_source_head=_HEAD,
             expected_source_tree=_TREE,
+            source_certification_run_id=_SOURCE_RUN_ID,
             async_oauth_factory=build_oauth,
         )
     )
@@ -516,6 +567,7 @@ def test_async_oauth_factory_cannot_open_session_after_suppressed_timeout_cancel
                 attempt_id="d" * 32,
                 expected_source_head=_HEAD,
                 expected_source_tree=_TREE,
+                source_certification_run_id=_SOURCE_RUN_ID,
                 async_oauth_factory=cancellation_suppressing_factory,
             )
         )
@@ -571,6 +623,7 @@ def test_async_metadata_observer_cancellation_consumes_attempt_and_cleans_sessio
                 attempt_id="6" * 32,
                 expected_source_head=_HEAD,
                 expected_source_tree=_TREE,
+                source_certification_run_id=_SOURCE_RUN_ID,
                 oauth_factory=lambda: object(),
             )
         )
@@ -593,6 +646,7 @@ def test_async_metadata_observer_cancellation_consumes_attempt_and_cleans_sessio
         attempt_id="6" * 32,
         expected_source_head=_HEAD,
         expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
     )
     assert (
         prepared_again.status
@@ -614,6 +668,7 @@ def test_metadata_observer_sanitizes_session_cleanup_failure(
         attempt_id="7" * 32,
         expected_source_head=_HEAD,
         expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
         oauth_factory=lambda: object(),
     )
 
@@ -647,6 +702,7 @@ def test_metadata_observer_records_source_drift_during_attempt(
         attempt_id="8" * 32,
         expected_source_head=_HEAD,
         expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
         oauth_factory=lambda: object(),
     )
 
@@ -681,6 +737,7 @@ def test_metadata_observer_reports_evidence_write_failure_without_dispatch(
         attempt_id="9" * 32,
         expected_source_head=_HEAD,
         expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
         oauth_factory=lambda: object(),
     )
 
@@ -697,7 +754,7 @@ def test_source_mismatch_stops_before_session_or_oauth(
     monkeypatch.setattr(
         custody,
         "_capture_source_identity",
-        lambda _profile: _source(),
+        lambda _profile, **_kwargs: _source(),
     )
     oauth_calls: list[int] = []
 
@@ -705,6 +762,7 @@ def test_source_mismatch_stops_before_session_or_oauth(
         attempt_id="4" * 32,
         expected_source_head="e" * 40,
         expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
         oauth_factory=lambda: oauth_calls.append(1) or object(),
     )
 
@@ -722,6 +780,7 @@ def test_replaced_reservation_stops_before_provider_and_keeps_preprovider_status
         attempt_id=_ATTEMPT_ID,
         expected_source_head=_HEAD,
         expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
     )
     reservation = prepared.reservation
     assert reservation is not None
@@ -743,6 +802,7 @@ def test_replaced_reservation_stops_before_provider_and_keeps_preprovider_status
         attempt_id=_ATTEMPT_ID,
         expected_source_head=_HEAD,
         expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
         oauth_factory=lambda: oauth_calls.append(1) or object(),
     )
 

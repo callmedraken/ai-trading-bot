@@ -181,6 +181,7 @@ def run_pm2a_metadata_observation(
     attempt_id: str,
     expected_source_head: str,
     expected_source_tree: str,
+    source_certification_run_id: int,
     oauth_factory: Callable[[], object],
 ) -> MetadataObservationResult:
     """Run the bounded metadata observation from a synchronous caller.
@@ -188,7 +189,8 @@ def run_pm2a_metadata_observation(
     The provider phase is implemented by
     :func:`run_pm2a_metadata_observation_async`. This wrapper deliberately
     rejects an active event loop so callers that need cancellation can await
-    the async entry point directly.
+    the async entry point directly. ``source_certification_run_id`` must name
+    the exact hosted FULL source run for the reviewed current executable.
     """
     if not callable(oauth_factory):
         raise TypeError("oauth_factory must be callable")
@@ -209,6 +211,7 @@ def run_pm2a_metadata_observation(
             attempt_id=attempt_id,
             expected_source_head=expected_source_head,
             expected_source_tree=expected_source_tree,
+            source_certification_run_id=source_certification_run_id,
             oauth_factory=oauth_factory,
         )
     )
@@ -219,6 +222,7 @@ async def run_pm2a_metadata_observation_async(
     attempt_id: str,
     expected_source_head: str,
     expected_source_tree: str,
+    source_certification_run_id: int,
     oauth_factory: Callable[[], object] | None = None,
     async_oauth_factory: Callable[[], Awaitable[object]] | None = None,
 ) -> MetadataObservationResult:
@@ -234,7 +238,8 @@ async def run_pm2a_metadata_observation_async(
     consumed, an ambiguous evidence record is attempted, and no retry is
     performed. A synchronous OAuth factory cannot be forcibly preempted, and
     an awaitable factory can suppress cancellation; the deadline/cancellation
-    guard only prevents a late result from opening a session.
+    guard only prevents a late result from opening a session. The required
+    ``source_certification_run_id`` binds custody to one exact hosted FULL run.
     """
     if (oauth_factory is None) == (async_oauth_factory is None):
         raise TypeError("provide exactly one OAuth factory")
@@ -247,6 +252,7 @@ async def run_pm2a_metadata_observation_async(
         attempt_id=attempt_id,
         expected_source_head=expected_source_head,
         expected_source_tree=expected_source_tree,
+        source_certification_run_id=source_certification_run_id,
     )
     if prepared.reservation is None:
         return _preparation_result(prepared)

@@ -124,6 +124,29 @@ class _SourceIdentity:
     remote_develop_head: str
     feature_authority: str
     prospective_develop_authority: str
+    source_certification_run_id: int | None = None
+    retained_source_proof_json: str | None = None
+
+
+def _source_record(
+    source: _SourceIdentity, *, include_metadata_proof: bool = False
+) -> dict[str, object]:
+    """Serialize the frozen PM2A read schema or the extended metadata schema."""
+    material: dict[str, object] = {
+        "repository": source.repository,
+        "branch": source.branch,
+        "head": source.head,
+        "tree": source.tree,
+        "origin": source.origin,
+        "remote_feature_head": source.remote_feature_head,
+        "remote_develop_head": source.remote_develop_head,
+        "feature_authority": source.feature_authority,
+        "prospective_develop_authority": source.prospective_develop_authority,
+    }
+    if include_metadata_proof:
+        material["source_certification_run_id"] = source.source_certification_run_id
+        material["retained_source_proof_json"] = source.retained_source_proof_json
+    return material
 
 
 class _AttemptProfileName(StrEnum):
@@ -516,6 +539,8 @@ class _SourceChanged(RuntimeError):
 
 def _capture_source_identity(
     profile: _AttemptProfile = _PM2A_READ_PROFILE,
+    *,
+    source_certification_run_id: int | None = None,
 ) -> _SourceIdentity:
     root = Path(_git_text(_REPO_ROOT, "rev-parse", "--show-toplevel")).resolve(
         strict=True
@@ -563,14 +588,38 @@ def _capture_source_identity(
 
     from scripts import current_source_authority
 
+    retained_source_proof_json = None
+    if profile.name is _AttemptProfileName.PM2A_METADATA:
+        retained_source_proof_json = _retained_pm_metadata_source_proof(
+            root,
+            current_head=head,
+            current_tree=tree,
+            source_certification_run_id=source_certification_run_id,
+        )
+
     if Path(current_source_authority.__file__).resolve().parents[1] != root:
         raise _SourceChanged
-    feature = current_source_authority.evaluate_source_authority(
-        _REPO_ROOT,
-        publication_context=current_source_authority.PublicationContext.FEATURE,
-    )
+    if retained_source_proof_json is None:
+        feature = current_source_authority.evaluate_source_authority(
+            _REPO_ROOT,
+            publication_context=current_source_authority.PublicationContext.FEATURE,
+        )
+    else:
+        from scripts import checkpoint_runner as runner
+
+        specs = runner._checkpoint_specs()
+        required_feature_checkpoints = (
+            runner.ARCH152_PM1_NAME,
+            runner.ARCH152_PM2D_B1_NAME,
+            runner.ARCH152_PM_PAR2_NAME,
+        )
+        feature = current_source_authority.evaluate_source_authority(
+            root,
+            publication_context=current_source_authority.PublicationContext.FEATURE,
+            checkpoints=tuple(specs[name] for name in required_feature_checkpoints),
+        )
     prospective = current_source_authority.evaluate_source_authority(
-        _REPO_ROOT,
+        root,
         publication_context=current_source_authority.PublicationContext.PROSPECTIVE_DEVELOP,
     )
     if (
@@ -580,6 +629,25 @@ def _capture_source_identity(
         or feature.tree != tree
         or prospective.head != head
         or prospective.tree != tree
+    ):
+        raise _SourceChanged
+    if profile.name is _AttemptProfileName.PM2A_METADATA:
+        refs_after = _git_text(
+            root,
+            "ls-remote",
+            "--refs",
+            "origin",
+            profile.feature_ref,
+            _DEVELOP_REF,
+        )
+        if refs_after != remote:
+            raise _SourceChanged
+    final_state = _git_text(root, "status", "--porcelain=v1", "--untracked-files=all")
+    if (
+        _git_text(root, "rev-parse", "--verify", "HEAD").lower() != head
+        or _git_text(root, "show", "-s", "--format=%T", "HEAD").lower() != tree
+        or final_state
+        or _git_text(root, "remote", "get-url", "origin") != origin
     ):
         raise _SourceChanged
     return _SourceIdentity(
@@ -592,7 +660,119 @@ def _capture_source_identity(
         develop_head,
         "PASS",
         "PASS",
+        source_certification_run_id,
+        retained_source_proof_json,
     )
+
+
+def _retained_pm_metadata_source_proof(
+    root: Path,
+    *,
+    current_head: str,
+    current_tree: str,
+    source_certification_run_id: int | None,
+) -> str:
+    """Bind current FEATURE authority to one exact hosted FULL source range."""
+    if type(source_certification_run_id) is not int or source_certification_run_id <= 0:
+        raise _SourceChanged
+    from scripts import checkpoint_runner as runner
+    from scripts import develop_reuse_successor as reuse
+
+    route_proof = reuse.verify_exact_feature_full_run(
+        runner._github_ci_source_static_lookup,
+        repo_root=root,
+        repository=runner.SOURCE_REPOSITORY,
+        run_id=source_certification_run_id,
+        expected_branch=runner.ARCH152_PM2D_B1_BRANCH,
+        runner=runner,
+    )
+    route = route_proof.get("publication_route")
+    if (
+        type(route) is not dict
+        or route.get("checkpoint") != runner.ARCH152_PM_PAR2_NAME
+        or route.get("profile") != "full"
+        or type(route.get("range")) is not dict
+    ):
+        raise _SourceChanged
+    publication_range = runner.range_from_git_objects(root, route["range"])
+    if (
+        publication_range.head != route_proof.get("head")
+        or publication_range.tree != route_proof.get("tree")
+        or publication_range.branch != runner.ARCH152_PM2D_B1_BRANCH
+        or publication_range.source != "GITHUB_PUSH"
+        or not publication_range.changed_paths
+    ):
+        raise _SourceChanged
+    if (
+        current_head == publication_range.head
+        and current_tree != publication_range.tree
+    ):
+        raise _SourceChanged
+
+    suffix: list[dict[str, object]] = []
+    if current_head != publication_range.head:
+        if (
+            _git_status(
+                root,
+                "merge-base",
+                "--is-ancestor",
+                publication_range.head,
+                current_head,
+            )
+            != 0
+        ):
+            raise _SourceChanged
+        suffix_commits = _git_text(
+            root,
+            "rev-list",
+            "--ancestry-path",
+            "--max-count=33",
+            f"{publication_range.head}..{current_head}",
+        ).splitlines()
+        if not suffix_commits or len(suffix_commits) > 32:
+            raise _SourceChanged
+        suffix, suffix_digest = reuse._docs_suffix(
+            root,
+            runner,
+            candidate=publication_range.head,
+            head=current_head,
+        )
+        if (
+            not suffix
+            or len(suffix) > 32
+            or {item.get("commit") for item in suffix} != set(suffix_commits)
+        ):
+            raise _SourceChanged
+    else:
+        suffix_digest = hashlib.sha256(b"[]").hexdigest()
+
+    state = runner._git_state(root)
+    if state.get("head") != current_head or state.get("tree") != current_tree:
+        raise _SourceChanged
+    proof_record = {
+        "schema": "arch152-pm-par7-retained-source-proof/v1",
+        "repository": route_proof["repository"],
+        "repository_id": route_proof["repository_id"],
+        "branch": route_proof["branch"],
+        "run_id": route_proof["run_id"],
+        "run_attempt": route_proof["run_attempt"],
+        "artifact_id": route_proof["artifact_id"],
+        "checkpoint": route_proof["checkpoint"],
+        "profile": route_proof["profile"],
+        "certified_head": publication_range.head,
+        "certified_tree": publication_range.tree,
+        "publication_range": publication_range.to_record(),
+        "current_head": current_head,
+        "current_tree": current_tree,
+        "docs_only_descendants": suffix,
+        "docs_only_path_digest": suffix_digest,
+    }
+    encoded = json.dumps(
+        proof_record, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    )
+    if len(encoded.encode("ascii")) > 12_000:
+        raise _SourceChanged
+    return encoded
 
 
 def _reserve_attempt(
@@ -640,7 +820,10 @@ def _reserve_profile_attempt(
         "expected_source_head": expected_source_head,
         "expected_source_tree": expected_source_tree,
         "consumption": "CONSUMED_ON_RESERVATION",
-        "source": asdict(source),
+        "source": _source_record(
+            source,
+            include_metadata_proof=profile.name is _AttemptProfileName.PM2A_METADATA,
+        ),
         "reserved_at_utc": datetime.now(UTC).isoformat(),
     }
     if selected_account_fingerprint is not None:
@@ -650,13 +833,18 @@ def _reserve_profile_attempt(
 
 
 def prepare_pm2a_metadata_attempt(
-    *, attempt_id: str, expected_source_head: str, expected_source_tree: str
+    *,
+    attempt_id: str,
+    expected_source_head: str,
+    expected_source_tree: str,
+    source_certification_run_id: int,
 ) -> PM2AMetadataAttemptPreparation:
     """Admit and reserve one metadata-only attempt under its closed profile.
 
     The profile fixes the canonical portfolio-manager worktree, feature ref,
     origin, and metadata-specific custody namespace. It never accepts an
-    account identifier or caller-supplied trust path.
+    account identifier or caller-supplied trust path. The required run ID
+    selects one exact hosted FULL source proof; it does not search history.
     """
     if not isinstance(attempt_id, str) or _ATTEMPT_ID.fullmatch(attempt_id) is None:
         raise ValueError("attempt_id must be 32 lowercase hexadecimal characters")
@@ -667,9 +855,14 @@ def prepare_pm2a_metadata_attempt(
         or _OBJECT_ID.fullmatch(expected_source_tree) is None
     ):
         raise ValueError("expected source HEAD and tree must be lowercase Git IDs")
+    if type(source_certification_run_id) is not int or source_certification_run_id <= 0:
+        raise ValueError("source_certification_run_id must be a positive integer")
 
     try:
-        source = _capture_source_identity(_PM2A_METADATA_PROFILE)
+        source = _capture_source_identity(
+            _PM2A_METADATA_PROFILE,
+            source_certification_run_id=source_certification_run_id,
+        )
     except Exception:
         return PM2AMetadataAttemptPreparation(
             PM2AMetadataPreparationStatus.SOURCE_AUTHORITY_BLOCKED,
@@ -722,7 +915,10 @@ def pm2a_metadata_source_is_current(
     if not _valid_metadata_reservation(reservation):
         return False
     try:
-        current = _capture_source_identity(_PM2A_METADATA_PROFILE)
+        current = _capture_source_identity(
+            _PM2A_METADATA_PROFILE,
+            source_certification_run_id=reservation.source.source_certification_run_id,
+        )
     except Exception:
         return False
     return (
@@ -829,7 +1025,7 @@ def write_pm2a_metadata_evidence(
         "attempt_id": reservation.attempt_id,
         "expected_source_head": reservation.expected_source_head,
         "expected_source_tree": reservation.expected_source_tree,
-        "source": asdict(reservation.source),
+        "source": _source_record(reservation.source, include_metadata_proof=True),
         "source_stable_after_attempt": outcome.source_stable,
         "attempt_record_sha256": reservation.attempt_record_sha256,
         "status": outcome.status,
@@ -945,6 +1141,7 @@ def _valid_metadata_reservation(
         or not isinstance(reservation.attempt_record_sha256, str)
         or _SHA256.fullmatch(reservation.attempt_record_sha256) is None
         or not isinstance(reservation.source, _SourceIdentity)
+        or not _valid_retained_source_proof(reservation.source)
     ):
         return False
     try:
@@ -993,10 +1190,62 @@ def _valid_metadata_reservation(
             == reservation.expected_source_tree
             and record_material.get("consumption") == "CONSUMED_ON_RESERVATION"
             and "selected_account_fingerprint" not in record_material
-            and record_material.get("source") == asdict(reservation.source)
+            and record_material.get("source")
+            == _source_record(reservation.source, include_metadata_proof=True)
         )
     except (AttributeError, OSError, TypeError, ValueError):
         return False
+
+
+def _valid_retained_source_proof(source: _SourceIdentity) -> bool:
+    if (
+        type(source.source_certification_run_id) is not int
+        or source.source_certification_run_id <= 0
+        or type(source.retained_source_proof_json) is not str
+    ):
+        return False
+    try:
+        proof = json.loads(source.retained_source_proof_json)
+    except (TypeError, ValueError):
+        return False
+    if type(proof) is not dict:
+        return False
+    publication_range = proof.get("publication_range")
+    docs_suffix = proof.get("docs_only_descendants")
+    return (
+        json.dumps(proof, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        == source.retained_source_proof_json
+        and proof.get("schema") == "arch152-pm-par7-retained-source-proof/v1"
+        and proof.get("repository") == "callmedraken/ai-trading-bot"
+        and type(proof.get("repository_id")) is int
+        and proof["repository_id"] > 0
+        and type(proof.get("artifact_id")) is int
+        and proof["artifact_id"] > 0
+        and proof.get("branch") == _EXPECTED_BRANCH
+        and proof.get("run_id") == source.source_certification_run_id
+        and proof.get("run_attempt") == 1
+        and proof.get("checkpoint")
+        == "arch152-pm-parallel-portfolio-manager-completion"
+        and proof.get("profile") == "full"
+        and proof.get("current_head") == source.head
+        and proof.get("current_tree") == source.tree
+        and type(proof.get("certified_head")) is str
+        and _OBJECT_ID.fullmatch(proof["certified_head"]) is not None
+        and type(proof.get("certified_tree")) is str
+        and _OBJECT_ID.fullmatch(proof["certified_tree"]) is not None
+        and type(publication_range) is dict
+        and publication_range.get("base") != publication_range.get("head")
+        and publication_range.get("head") == proof.get("certified_head")
+        and publication_range.get("tree") == proof.get("certified_tree")
+        and publication_range.get("branch") == _EXPECTED_BRANCH
+        and publication_range.get("source") == "GITHUB_PUSH"
+        and type(publication_range.get("changed_paths")) is list
+        and bool(publication_range["changed_paths"])
+        and type(docs_suffix) is list
+        and len(docs_suffix) <= 32
+        and type(proof.get("docs_only_path_digest")) is str
+        and _SHA256.fullmatch(proof["docs_only_path_digest"]) is not None
+    )
 
 
 def _is_reparse_point(info: os.stat_result) -> bool:
@@ -1101,7 +1350,7 @@ def _evidence_material(
         "attempt_id": attempt_id,
         "expected_source_head": expected_source_head,
         "expected_source_tree": expected_source_tree,
-        "source": asdict(source),
+        "source": _source_record(source),
         "attempt_record_sha256": attempt_record_sha256,
         "source_stable_after_attempt": source_stable,
         "status": status.value,

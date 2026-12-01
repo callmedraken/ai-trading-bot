@@ -979,9 +979,9 @@ def ownership_failures(repo_root: Path) -> tuple[str, ...]:
     immutable source; new mutable-path literals are rejected everywhere in the
     source-owned authority implementation. Current owners use semantic checks.
     """
-    current = ast.parse(
-        (repo_root / "scripts/checkpoint_runner.py").read_text(encoding="utf-8")
-    )
+    checkpoint_runner_path = repo_root / "scripts/checkpoint_runner.py"
+    checkpoint_runner_source = checkpoint_runner_path.read_text(encoding="utf-8")
+    current = ast.parse(checkpoint_runner_source)
     accepted = historical_tree(_ARCHIVE_ROOT)
     failures = []
 
@@ -1036,7 +1036,18 @@ def ownership_failures(repo_root: Path) -> tuple[str, ...]:
         "scripts/source_authority.py",
         "scripts/current_source_authority.py",
     ):
-        tree = ast.parse((repo_root / relative).read_text(encoding="utf-8"))
+        source = (repo_root / relative).read_text(encoding="utf-8")
+        if (
+            relative == "scripts/checkpoint_runner.py"
+            and source == checkpoint_runner_source
+        ):
+            tree = current
+        else:
+            if relative == "scripts/checkpoint_runner.py":
+                failures.append(
+                    "checkpoint_runner.py changed during ownership evaluation"
+                )
+            tree = ast.parse(source)
         if claims(tree) - literals:
             failures.append(
                 "historical exact dependency on CURRENT_MUTABLE: " + relative

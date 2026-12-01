@@ -1,6 +1,57 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-PAR5-C2 accepted and integrated; PM-PAR6 next
+## Current milestone — PM-PAR6 integrated; A149-first MVP completion
+
+Accepted executable HEAD `1318f120ec6fc8d130e1f3b77c189e734a53e220` / tree
+`debe185eb7b53e4035a7e8bcd0cd17e2d26af306` passed feature FULL 46582202505 and develop
+46597620111, both terminal SUCCESS attempt 1. Develop used exact feature
+certification reuse, stable identity and overall PASS; redundant tests
+skipped. Independent review verified the 17-path union, ordered consolidation,
+one-file formatting child, mapped FULL (19,240 passed, 10 skipped, zero
+failures/errors; maximum wall 280.841 s), and exact remote identities.
+Operator reported fast-forward integration, local synchronization and 17/17
+unchanged canonical artifact fingerprints. Evidence:
+`F:\AI\temp\pm-par6-integration-83979be4e3274eada7c9c4fa5545a0d0`.
+
+PAR6 SEC source optimization accepted; instrumented median first fresh
+post-intent pair 73.637 -> 71.723 s, zero fake dispatch in all valid samples.
+This is comparative diagnostic evidence, not production latency qualification.
+SEC remains NO-GO under 30/10/10; defer further work from the ETF MVP.
+Brokerage async metadata seam accepted fake-only; retained publication-range
+binding and bounded Windows OAuth/session termination remain unresolved.
+Provider order scope remains unqualified. Daily research composed 32,192 fake
+bars with 16 injected calls and zero retries; manifest synthetic-only.
+G1 63-session equal-active long/flat binding proved shared-account integration
+(two executed synthetic frames), not historical profitability. No historical
+candidates evaluated. PAR6 protected effects zero (implementer-reported).
+
+Owner direction: this pivot was intended as a quick completion of the existing
+desktop and research platform, inspired by the profitable A149 exploratory
+strategy, not a new open-ended research or infrastructure program. Prioritize
+the existing A149 evaluator and PM adapter over further discovery. Frozen
+MONTHLY_CROSS_ASSET_DEFENSIVE_ROTATION_V1 recorded STRESS 2017–2023 net return
++82.59%, CAGR 8.98%, maximum drawdown 28.15%, six of seven positive years.
+Report 8a3d7c3a-d2f9-5f10-91e6-ba06c3935d84 / SHA256
+69f941721aaba736cef45b80543f7a238a30dcdb74f03c046c3fc01aabb5dbcf.
+Classification remains EXPLORATORY_CANDIDATE_ONLY, not confirmed or canonical
+SPTR outperformance. The exploratory replay is consumed. The frozen
+2024–2026 confirmation remains unopened until its exact contract permits it;
+no early peek, rerun, rule change or operational backdoor.
+
+Remaining product milestones: PAR7 existing A149-first desktop/strategy
+composition and bounded brokerage readiness; PAR8 actual admitted inputs,
+separately reviewed read-only account connection and complete order preview;
+PAR9 supervised small-money execution and reconciliation, only after the
+applicable strategy, data, account, provider and risk qualification gates.
+These are product milestones, not guaranteed commit counts or live dates.
+Complete the usable disarmed application while confirmation remains sealed.
+Official SPTR comparison remains canonical; separately reviewed lawful
+dividend-reinvested SPY exploratory comparison is optional, not a live gate
+or a claim of canonical outperformance. Defer SEC, Sharadar, broad new
+strategy search, advanced AI, and certification redesign. No protected
+operation authorized by this closeout.
+
+## Historical transition — PM-PAR5-C2 accepted and integrated; PM-PAR6 next
 
 Accepted executable HEAD `b80fb61c8fd8d693a0d28f86a99bf4f3f8910f61` / tree
 `8d21dde762c55c8f662edcac399bb7c01d926e46` passed feature FULL run 46557840079 and

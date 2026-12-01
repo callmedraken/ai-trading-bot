@@ -1,6 +1,126 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-PAR6 practical product enablement
+## Current transition — PM-PAR7 A149-first MVP completion
+
+Accepted executable HEAD `1318f120ec6fc8d130e1f3b77c189e734a53e220` / tree
+`debe185eb7b53e4035a7e8bcd0cd17e2d26af306` is integrated. Feature FULL 46582202505
+and develop 46597620111 terminal SUCCESS attempt 1; exact-feature reuse,
+no duplicate FULL. PAR6's 17-path union, ordered consolidation and one-file
+formatting child independently accepted. Preserve previous red history and
+the current seven-lane FULL calibration/strict 300-second budget, closed PM
+route ownership and C2 exact admission proof. No new certification project.
+
+The owner explicitly wants the quick pivot originally motivated by A149
+and the already working GUI/research infrastructure completed within a few
+product steps. Use the existing application, store, reconciliation,
+planning, risk, research and broker components; do not recreate them.
+PAR6 source-only/fake-only results are in its existing validation records.
+
+Before implementation verify terminal closeout certification and integration,
+both exact local/live refs, canonical origins, clean tracked/index state and
+17 canonical untracked SHA-256 fingerprints. Operator predecessor manifest:
+`F:\AI\temp\pm-par6-integration-83979be4e3274eada7c9c4fa5545a0d0\untracked-after.txt`.
+Use newest accepted closeout manifest once available. Preserve
+`F:\AI\ai-trading-bot` and
+`F:\AI\worktrees\ai-trading-bot-portfolio-manager-current`.
+
+### PAR7 — finish the existing disarmed application, not another research platform
+
+Two focused implementation tracks, coordinated by Sol High only if useful;
+Luna Extra High implements. Preserve existing components and exact public
+implementation review requirement. No broad research inventory or generic
+strategy discovery campaign. Freeze path ownership and route eligibility;
+one combined publication, focused tests, canonical FEATURE and
+PROSPECTIVE_DEVELOP admission, exact ACTIVE / PM composite / full route,
+same implementing Luna owns terminal mapped CI. No local FULL or develop
+integration by Codex.
+
+- A — A149-first application. Read the exact accepted A149 architecture,
+  exploratory validation, confirmation contract, existing
+  arch149_monthly_defensive_rotation implementation and PM arch149_adapter,
+  plus application_service, decision, planning, risk, store and window.
+  Use frozen MONTHLY_CROSS_ASSET_DEFENSIVE_ROTATION_V1, eight symbols,
+  21/252-session score, month-end target, positive top ETF or CASH, 95%
+  whole-share allocation, next qualified OPEN, sell before buy and no fill
+  for unchanged target. Preserve its cost cases and exact rules; the PAR6
+  63-session equal-active synthetic policy is not A149. Display only
+  already accepted exploratory summary facts with explicit classification;
+  do not reopen exploratory data/replay, outcomes beyond admitted summary
+  evidence, or 2024+ holdout inputs. Existing adapter deliberately exposes
+  UNADMITTED research signals and no order authority; do not promote that
+  evidence or bypass decision/risk interlocks. Wire a complete disarmed GUI
+  path with synthetic inputs: strategy selection, completed-session signal
+  date, target/cash, account snapshot, buy/sell/hold rationale, rebalance
+  preview, stale/unknown/missing-data blocks, persistent history and
+  reconciliation. Reuse the existing desktop and application services.
+  Prove a synthetic end-to-end workflow including no-change, cash, switch,
+  risk rejection and restart/recovery. Make the GUI runnable by the owner
+  using exact source-owned commands, no real effects. If already implemented,
+  use existing code and verify rather than rewrite. Prepare the smallest
+  source-owned actual input admission and A149 confirmation support only as
+  needed, without reading sealed rows or changing the frozen contract.
+  No mandate for a new broad historical strategy campaign. Owner documentary
+  rights/retention and data custody still required; exact authenticated A147
+  pre-2024 history is missing from PAR5 search and must not be silently
+  replaced in the frozen A149 confirmation. If unavailable, report a precise
+  separate design decision before opening any data. PAR6 daily composition
+  may support separately reviewed future research; raw fills/actions/costs
+  and provenance need qualification before real replay. Optional SPY
+  dividend-reinvested exploratory policy, with same scored dates and costs,
+  is not canonical SPTR outperformance or a prerequisite to disarmed GUI.
+
+- B — Brokerage. Resolve exactly the two PAR6 blockers: bind a retained
+  verified nonempty publication range to current exact source using the
+  existing authenticated route/certification evidence mechanism and exact
+  docs-descendant rules; and qualify an actually bounded Windows OAuth/MCP
+  metadata lifecycle. PAR6 hosted static artifact 15455437586, run
+  46582202505 attempt 1, is a reviewed example, not arbitrary authority for
+  successor code. Reuse current source authority, official SDK, existing
+  Windows factory and reviewed public implementations. Do not add generic
+  connection frameworks, fake CI evidence, credential workarounds or claim
+  a timeout terminates arbitrary synchronous work. Prefer existing bounded
+  lifecycle or specifically justified isolation with proven cleanup and
+  consumed attempt semantics. Fake-only tests. Preserve one session, 20
+  list calls, 60-second total provider budget, 10-second per-list cap,
+  zero retries, metadata-only dispatch and sanitized evidence. Return an
+  exact separately reviewable one-shot invocation if ready; otherwise
+  name the irreducible remaining blocker and alternative brokerage decision
+  point. Do not spend indefinite checkpoints on the same connection issue.
+  Real metadata, account reads and brokerage operations remain unauthorized.
+
+### Remaining product sequence
+
+PAR8: separately reviewed lawful data/input admission, actual read-only
+brokerage account/positions/order scope and reconciliation, then complete
+real-input recommendation/preview when an eligible strategy is admitted.
+A149 exploratory evidence is not live authority. Its frozen confirmation
+is [2024-01-01, 2027-01-01), requires full 2026 and exact pre-2024 history,
+and cannot be opened early. Prepare source and GUI now; no early observation,
+rule tuning or use of live signals from the sealed interval. A confirmation
+pass itself is candidate-only; retain applicable post-confirmation
+robustness/shadow and execution review. If owner wants a different strategy
+or research protocol, separate pre-data design review; never silently change
+A149. Manual portfolio/account inputs may support a disarmed preview where
+properly scoped and not a holdout backdoor. Official SPTR remains canonical
+comparison; exploratory SPY is optional. No claim of benchmark outperformance
+from the retained A149 summary alone.
+
+PAR9: supervised small-money pilot after applicable strategy, data, risk,
+provider order-scope and real read-only reconciliation prerequisites pass.
+One exact separately reviewed order lifecycle and recovery/reconciliation;
+no unattended or blanket order authority. Automatic operation is a later
+bounded expansion. If no eligible strategy or provider path, report blocker
+rather than promote an unqualified result.
+
+Defer SEC performance, Sharadar, company fundamentals, new AI-provider
+integration, new broad strategy discovery, advanced optimizer work and CI
+redesign from MVP critical path. No provider request, credential/OAuth,
+account/order/broker, AI, scheduler, production, SEC reservation, PM1 arming,
+Arch149 replay/holdout or retired campaign effects in PAR7. Reuse PAR5/PAR6
+public references; only new substantial problems need new exact source/test/
+license review. Product completion, not checkpoint count, is success.
+
+## Historical transition — PM-PAR6 practical product enablement
 
 Accepted executable source `b80fb61c8fd8d693a0d28f86a99bf4f3f8910f61` / tree
 `8d21dde762c55c8f662edcac399bb7c01d926e46` is integrated. Feature FULL 46557840079

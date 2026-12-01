@@ -174,8 +174,15 @@ The focused test command passed:
 
 `F:\AI\ai-trading-bot\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/portfolio_manager/test_sec_authority_comparative.py`
 
-Result: 3 passed. Ruff passed for both changed Python files. No full suite,
-protected effect, external source execution, or real SEC request was run.
+The final GUID-scoped diagnostic evidence is
+`F:\AI\temp\pm-par6-diagnostic-fada9bc5d29b45029b0b93fd57d3223e\diagnostic.xml`:
+3 passed with `--basetemp` under that same root and `--import-mode=importlib`.
+The full focused source-authority consumer file passed 79 tests with JUnit at
+`F:\AI\temp\pm-par6-focused-b039782ca0bb47bdbca9a81032b9df07\source-authority.xml`.
+The selected SEC/ref/authorization consumers passed 17 tests with JUnit at
+`F:\AI\temp\pm-par6-sec-consumers-f83fa99ff354471b9243eb22e4ca9659\sec-consumers.xml`.
+Ruff passed for all changed Python files. No full suite, protected effect,
+external source execution, or real SEC request was run.
 
 Additional focused consumer/authority evidence passed:
 

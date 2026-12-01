@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Lock
+from types import SimpleNamespace
 
 import pytest
 
@@ -38,6 +39,192 @@ def _source() -> attempt._SourceIdentity:
         feature_authority="PASS",
         prospective_develop_authority="PASS",
     )
+
+
+def test_metadata_source_capture_uses_retained_union_without_changing_read_path(
+    monkeypatch,
+) -> None:
+    from scripts import checkpoint_runner as runner
+    from scripts import current_source_authority
+
+    root = Path(attempt.__file__).resolve().parents[3]
+    head = "a" * 40
+    tree = "b" * 40
+    develop = "c" * 40
+    branch = attempt._EXPECTED_BRANCH
+    feature_ref = attempt._FEATURE_REF
+    develop_ref = attempt._DEVELOP_REF
+    remote = f"{head}\t{feature_ref}\n{develop}\t{develop_ref}\n"
+    profile = replace(attempt._PM2A_METADATA_PROFILE, expected_worktree=root)
+    ls_remote_calls: list[int] = []
+
+    def git_text(_root, *args):
+        if args == ("rev-parse", "--show-toplevel"):
+            return str(root)
+        if args == ("branch", "--show-current"):
+            return branch
+        if args == ("rev-parse", "--verify", "HEAD"):
+            return head
+        if args == ("show", "-s", "--format=%T", "HEAD"):
+            return tree
+        if args == ("status", "--porcelain=v1", "--untracked-files=all"):
+            return ""
+        if args == ("remote", "get-url", "origin"):
+            return attempt._EXPECTED_ORIGIN
+        if args == (
+            "ls-remote",
+            "--refs",
+            "origin",
+            feature_ref,
+            develop_ref,
+        ):
+            ls_remote_calls.append(1)
+            return remote
+        pytest.fail(f"unexpected git read: {args!r}")
+
+    monkeypatch.setattr(attempt, "_git_text", git_text)
+    monkeypatch.setattr(attempt, "_git_status", lambda *_args: 0)
+    retained_calls = []
+
+    def retained_proof(
+        proof_root, *, current_head, current_tree, source_certification_run_id
+    ):
+        retained_calls.append(
+            (proof_root, current_head, current_tree, source_certification_run_id)
+        )
+        return "{}"
+
+    monkeypatch.setattr(attempt, "_retained_pm_metadata_source_proof", retained_proof)
+    authority_calls = []
+
+    def evaluate(repo_root, *, publication_context, **kwargs):
+        authority_calls.append((repo_root, publication_context, kwargs))
+        checkpoints = tuple(item.name for item in kwargs.get("checkpoints", ()))
+        return current_source_authority.AuthorityResult(
+            publication_context, head, tree, checkpoints, ()
+        )
+
+    monkeypatch.setattr(current_source_authority, "evaluate_source_authority", evaluate)
+    metadata_source = attempt._capture_source_identity(
+        profile,
+        source_certification_run_id=46582202505,
+    )
+
+    expected_names = (
+        runner.ARCH152_PM1_NAME,
+        runner.ARCH152_PM2D_B1_NAME,
+        runner.ARCH152_PM_PAR2_NAME,
+    )
+    expected_specs = tuple(runner._checkpoint_specs()[name] for name in expected_names)
+    assert retained_calls == [(root, head, tree, 46582202505)]
+    assert metadata_source.source_certification_run_id == 46582202505
+    assert [call[1] for call in authority_calls] == [
+        current_source_authority.PublicationContext.FEATURE,
+        current_source_authority.PublicationContext.PROSPECTIVE_DEVELOP,
+    ]
+    assert authority_calls[0][2] == {"checkpoints": expected_specs}
+    assert authority_calls[1][2] == {}
+    assert len(ls_remote_calls) == 2
+
+    authority_calls.clear()
+    source_proof_calls = len(retained_calls)
+    ls_remote_calls.clear()
+    read_source = attempt._capture_source_identity(
+        replace(attempt._PM2A_READ_PROFILE, expected_worktree=root)
+    )
+    assert len(retained_calls) == source_proof_calls
+    assert read_source.source_certification_run_id is None
+    assert read_source.retained_source_proof_json is None
+    assert len(ls_remote_calls) == 1
+    assert [call[1] for call in authority_calls] == [
+        current_source_authority.PublicationContext.FEATURE,
+        current_source_authority.PublicationContext.PROSPECTIVE_DEVELOP,
+    ]
+    assert authority_calls[0][2] == {}
+    assert authority_calls[1][2] == {}
+    assert set(attempt._source_record(read_source)) == {
+        "repository",
+        "branch",
+        "head",
+        "tree",
+        "origin",
+        "remote_feature_head",
+        "remote_develop_head",
+        "feature_authority",
+        "prospective_develop_authority",
+    }
+
+
+def test_retained_proof_bounds_docs_suffix_before_full_walk(monkeypatch, tmp_path):
+    from scripts import checkpoint_runner as runner
+    from scripts import develop_reuse_successor as reuse
+
+    certified_head = "a" * 40
+    certified_tree = "b" * 40
+    current_head = "d" * 40
+    current_tree = "e" * 40
+    range_record = {
+        "base": "c" * 40,
+        "head": certified_head,
+        "tree": certified_tree,
+        "branch": runner.ARCH152_PM2D_B1_BRANCH,
+        "source": "GITHUB_PUSH",
+        "changed_paths": ["src/example.py"],
+    }
+    publication_range = SimpleNamespace(
+        head=certified_head,
+        tree=certified_tree,
+        branch=runner.ARCH152_PM2D_B1_BRANCH,
+        source="GITHUB_PUSH",
+        changed_paths=("src/example.py",),
+        to_record=lambda: range_record,
+    )
+    route_proof = {
+        "repository": runner.SOURCE_REPOSITORY,
+        "repository_id": 123,
+        "branch": runner.ARCH152_PM2D_B1_BRANCH,
+        "run_id": 46582202505,
+        "run_attempt": 1,
+        "artifact_id": 15455437586,
+        "checkpoint": runner.ARCH152_PM_PAR2_NAME,
+        "profile": "full",
+        "head": certified_head,
+        "tree": certified_tree,
+        "publication_route": {
+            "checkpoint": runner.ARCH152_PM_PAR2_NAME,
+            "profile": "full",
+            "range": range_record,
+        },
+    }
+    monkeypatch.setattr(
+        reuse, "verify_exact_feature_full_run", lambda *_args, **_kwargs: route_proof
+    )
+    monkeypatch.setattr(
+        runner, "range_from_git_objects", lambda *_args: publication_range
+    )
+    monkeypatch.setattr(attempt, "_git_status", lambda *_args: 0)
+    calls = []
+
+    def git_text(_root, *args):
+        calls.append(args)
+        assert args[:3] == ("rev-list", "--ancestry-path", "--max-count=33")
+        return "\n".join(f"{value:040x}" for value in range(33))
+
+    monkeypatch.setattr(attempt, "_git_text", git_text)
+    monkeypatch.setattr(
+        reuse,
+        "_docs_suffix",
+        lambda *_args, **_kwargs: pytest.fail("over-cap suffix reached full walk"),
+    )
+
+    with pytest.raises(attempt._SourceChanged):
+        attempt._retained_pm_metadata_source_proof(
+            tmp_path,
+            current_head=current_head,
+            current_tree=current_tree,
+            source_certification_run_id=46582202505,
+        )
+    assert len(calls) == 1
 
 
 def _schema_result(*, status=SchemaQualificationStatus.COMPLETE):
@@ -315,6 +502,19 @@ def test_schema_incomplete_reserves_before_provider_and_stops_before_reads(
     assert reservation["expected_source_tree"] == "b" * 40
     assert reservation["selected_account_fingerprint"] == _ACCOUNT_FINGERPRINT
     assert reservation["consumption"] == "CONSUMED_ON_RESERVATION"
+    frozen_read_source_fields = {
+        "repository",
+        "branch",
+        "head",
+        "tree",
+        "origin",
+        "remote_feature_head",
+        "remote_develop_head",
+        "feature_authority",
+        "prospective_develop_authority",
+    }
+    assert set(reservation["source"]) == frozen_read_source_fields
+    assert set(evidence["source"]) == frozen_read_source_fields
     assert evidence["effect_attempts"] == {
         "review": 0,
         "placement": 0,

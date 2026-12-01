@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, date, datetime, time
-from decimal import Decimal
+from decimal import ROUND_FLOOR, Decimal, localcontext
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -12,7 +13,11 @@ from trading_bot.experiments.arch149_monthly_defensive_rotation import (
     replay_monthly_defensive_rotation,
     verify_rotation_replay_identity,
 )
-from trading_bot.experiments.filtered_trend_campaign import BASE_COSTS
+from trading_bot.experiments.filtered_trend_campaign import (
+    ALLOCATION,
+    BASE_COSTS,
+    STRESS_COSTS,
+)
 from trading_bot.experiments.filtered_trend_data import (
     UNIVERSE,
     MultiAssetDataset,
@@ -27,6 +32,15 @@ from trading_bot.portfolio_manager.arch149_adapter import (
     Arch149EvidenceStatus,
     adapt_arch149_replay,
 )
+from trading_bot.portfolio_manager.arch149_demo import (
+    Arch149DemoObservationSource,
+    Arch149DemoPipeline,
+    Arch149DemoScenario,
+    build_arch149_demo_inputs,
+    build_arch149_preview,
+)
+from trading_bot.portfolio_manager.models import canonical_decimal
+from trading_bot.portfolio_manager.synthetic_demo import synthetic_account_binding
 
 _NEW_YORK = ZoneInfo("America/New_York")
 
@@ -100,3 +114,165 @@ def test_synthetic_arch149_targets_adapt_as_unadmitted_research_only_signals() -
 def test_arch149_adapter_rejects_untyped_replay_input() -> None:
     with pytest.raises(TypeError, match="exact RotationReplay"):
         adapt_arch149_replay(object())  # type: ignore[arg-type]
+
+
+@pytest.fixture(scope="module")
+def _switch_inputs():  # type: ignore[no-untyped-def]
+    return build_arch149_demo_inputs(Arch149DemoScenario.SWITCH)
+
+
+def test_arch149_demo_targets_and_uncertainty_are_diagnostic_only(_switch_inputs):
+    inputs = _switch_inputs
+    observation = Arch149DemoObservationSource(inputs).observe()
+    evaluation = Arch149DemoPipeline(
+        inputs, account_binding=synthetic_account_binding()
+    )(observation, decision_at=datetime(2026, 12, 1, tzinfo=UTC))
+    preview = evaluation.presentation.arch149_preview
+
+    assert preview is not None
+    assert preview.selected_target == "SPY"
+    assert preview.signal_date is not None and preview.next_session is not None
+    assert preview.evidence_status == "UNADMITTED"
+    assert preview.risk_status == "BLOCKED_BY_CURRENT_PM_POSITION_LIMIT"
+    assert evaluation.presentation.decisions == ()
+    assert evaluation.presentation.preview_legs == ()
+    assert set(evaluation.audit_payload) == {"arch149_synthetic_demo"}
+    assert evaluation.reconciliation_request is None
+    assert preview.order_authority is False
+    assert preview.performance_evidence_available is False
+
+    hold = build_arch149_preview(
+        replace(inputs, scenario=Arch149DemoScenario.HOLD),
+        Arch149DemoObservationSource(
+            replace(inputs, scenario=Arch149DemoScenario.HOLD)
+        ).observe(),
+    )
+    assert hold.status == "UNCHANGED_TARGET"
+    assert hold.legs == ()
+
+    cash_inputs = build_arch149_demo_inputs(Arch149DemoScenario.CASH)
+    cash_preview = build_arch149_preview(
+        cash_inputs, Arch149DemoObservationSource(cash_inputs).observe()
+    )
+    assert cash_preview.selected_target == "CASH"
+    assert tuple(leg.side for leg in cash_preview.legs) == ("SELL",)
+
+    missing_inputs = build_arch149_demo_inputs(Arch149DemoScenario.MISSING_INPUT)
+    missing = build_arch149_preview(
+        missing_inputs, Arch149DemoObservationSource(missing_inputs).observe()
+    )
+    assert missing.status == "UNAVAILABLE"
+    assert missing.legs == ()
+    assert missing.reasons
+
+    stale_inputs = replace(
+        inputs,
+        scenario=Arch149DemoScenario.STALE_INPUT,
+        input_status="STALE",
+        input_reason="test stale input",
+    )
+    stale = build_arch149_preview(
+        stale_inputs, Arch149DemoObservationSource(stale_inputs).observe()
+    )
+    assert stale.status == "BLOCKED_STALE_INPUT"
+    assert stale.legs == ()
+    assert "test stale input" in stale.reasons
+
+    for scenario, expected in (
+        (Arch149DemoScenario.UNKNOWN_ACCOUNT, "BLOCKED_ACCOUNT_UNCERTAINTY"),
+        (
+            Arch149DemoScenario.UNRESOLVED_ORDER,
+            "BLOCKED_RECONCILIATION_UNCERTAINTY",
+        ),
+    ):
+        uncertain_inputs = replace(inputs, scenario=scenario)
+        uncertain = build_arch149_preview(
+            uncertain_inputs,
+            Arch149DemoObservationSource(uncertain_inputs).observe(),
+        )
+        assert uncertain.status == expected
+        assert uncertain.legs == ()
+        assert uncertain.reasons
+
+
+def test_arch149_cost_aware_whole_share_boundary_preserves_completed_sell(
+    _switch_inputs,
+):
+    inputs = _switch_inputs
+    base_prices = tuple((symbol, Decimal("100")) for symbol in UNIVERSE)
+    inputs = replace(inputs, next_open_prices=base_prices)
+    observation = Arch149DemoObservationSource(inputs).observe()
+    generated_observation = observation
+    old = observation.positions[0]
+    observation = replace(
+        observation,
+        positions=(
+            replace(
+                old,
+                quantity=Decimal(2),
+                available_to_sell=Decimal(2),
+                average_cost=Decimal(100),
+                current_price=Decimal(100),
+            ),
+        ),
+        cash=Decimal("11.5"),
+        buying_power=Decimal("11.5"),
+        unleveraged_buying_power=Decimal("11.5"),
+        broker_reported_equity=Decimal("211.5"),
+        broker_reported_position_value=Decimal(200),
+    )
+
+    base_preview = build_arch149_preview(inputs, observation)
+    assert tuple(leg.side for leg in base_preview.legs) == ("SELL", "BUY")
+    sell, buy = base_preview.legs
+    assert Decimal(sell.reference_price) == Decimal(100)
+    assert Decimal(sell.estimated_fill_price) == Decimal("99.95")
+    assert Decimal(buy.reference_price) == Decimal(100)
+    assert Decimal(buy.estimated_fill_price) == Decimal("100.05")
+    assert buy.estimated_commission == canonical_decimal(BASE_COSTS.commission)
+    assert buy.cost_case == "BASE"
+    assert Decimal(buy.quantity) == Decimal(1)
+
+    with localcontext() as decimal_context:
+        decimal_context.prec = 4
+        constrained_observation = Arch149DemoObservationSource(inputs).observe()
+        constrained_preview = build_arch149_preview(inputs, observation)
+    assert constrained_observation.cash == generated_observation.cash
+    assert (
+        constrained_observation.broker_reported_equity
+        == generated_observation.broker_reported_equity
+    )
+    assert constrained_preview.legs == base_preview.legs
+    gross_equity_quantity = int(
+        (Decimal("211.5") * ALLOCATION / Decimal(100)).to_integral_value(
+            rounding=ROUND_FLOOR
+        )
+    )
+    assert gross_equity_quantity == 2
+
+    stress_inputs = replace(inputs, costs=STRESS_COSTS, cost_case="STRESS")
+    stress = build_arch149_preview(stress_inputs, observation)
+    stress_sell, stress_buy = stress.legs
+    assert Decimal(stress_sell.estimated_fill_price) == Decimal("99.9")
+    assert Decimal(stress_buy.estimated_fill_price) == Decimal("100.1")
+    assert stress_buy.cost_case == "STRESS"
+    assert Decimal(stress_buy.quantity) == Decimal(1)
+
+    one_share = replace(
+        observation.positions[0],
+        quantity=Decimal(1),
+        available_to_sell=Decimal(1),
+    )
+    low_cash = replace(
+        observation,
+        positions=(one_share,),
+        cash=Decimal(0),
+        buying_power=Decimal(0),
+        unleveraged_buying_power=Decimal(0),
+        broker_reported_equity=Decimal(100),
+        broker_reported_position_value=Decimal(100),
+    )
+    sell_only = build_arch149_preview(inputs, low_cash)
+    assert sell_only.status == "SELL_ONLY_INSUFFICIENT_TARGET_SHARES"
+    assert tuple(leg.side for leg in sell_only.legs) == ("SELL",)
+    assert Decimal(sell_only.legs[0].quantity) == Decimal(1)

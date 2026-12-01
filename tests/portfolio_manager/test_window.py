@@ -13,7 +13,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QTableWidget
 
 from trading_bot.portfolio_manager.application_service import (
@@ -82,7 +82,12 @@ def test_window_renders_cached_synthetic_portfolio_and_preview(tmp_path):
         assert "Research view:" in research_view.text()
         assert "Allocation" in allocation.text()
         tables = window.findChildren(QTableWidget)
-        assert len(tables) == 4
+        assert window._holdings in tables
+        assert window._recommendations in tables
+        assert window._previews in tables
+        assert window._history in tables
+        assert window._arch149_table in tables
+        assert not window._arch149_table.isVisible()
         assert any(
             item.text() == "3.25"
             for table in tables
@@ -157,3 +162,192 @@ def test_close_waits_asynchronously_for_slow_observation_worker(tmp_path):
         if window.isVisible():
             window.close()
             application.processEvents()
+
+
+def test_actual_a149_entrypoint_starts_renders_and_shuts_down(tmp_path):
+    from trading_bot.portfolio_manager.application import main as application_main
+
+    application = _application()
+    image_path = tmp_path / "a149-dashboard.png"
+    state_root = tmp_path / "a149-app-state"
+    errors: list[str] = []
+    state: dict[str, object] = {}
+    deadline = monotonic() + 12
+
+    def close_after_shutdown() -> None:
+        window = state.get("window")
+        if window is None:
+            application.quit()
+            return
+        service = window._service  # type: ignore[attr-defined]
+        if service.shutdown_complete():
+            window.close()  # type: ignore[attr-defined]
+        elif monotonic() < deadline:
+            QTimer.singleShot(10, close_after_shutdown)
+        else:
+            errors.append(
+                "application workers did not stop within the bounded test wait"
+            )
+            application.quit()
+
+    def inspect_when_ready() -> None:
+        window = state.get("window")
+        if window is None:
+            active = application.activeWindow()
+            if active is None:
+                if monotonic() < deadline:
+                    QTimer.singleShot(10, inspect_when_ready)
+                else:
+                    errors.append("actual application window did not appear")
+                    application.quit()
+                return
+            state["window"] = active
+            window = active
+            if "A149 Synthetic Preview" not in window.windowTitle():
+                errors.append("A149 mode is not visible before workers start")
+            if not window._arch149_summary.isVisible():
+                errors.append("A149 pre-start explanation is not visible")
+            if not window._arch149_details.isVisible():
+                errors.append("A149 detail area is not reserved before Start")
+            if "will appear after Start" not in window._arch149_details.text():
+                errors.append("A149 pre-start details guidance is missing")
+            if window._recommendations.isVisible() or window._previews.isVisible():
+                errors.append("PM1 panels appear before starting the A149 demo")
+            if any(
+                summary.isVisible()
+                for summary in (
+                    window._research_summary,
+                    window._allocation_summary,
+                    window._risk_summary,
+                    window._performance_summary,
+                )
+            ):
+                errors.append("generic PM1 summaries appear before starting A149")
+            if "press Start" not in window._arch149_summary.text():
+                errors.append("A149 pre-start guidance is missing")
+            if (
+                "no A149 order or broker reconciliation exists"
+                not in window._reconciliation_summary.text()
+            ):
+                errors.append("A149 pre-start reconciliation boundary is missing")
+            start = window.findChild(QPushButton, "portfolioManagerStart")
+            if start is None:
+                errors.append("actual application Start control is missing")
+                close_after_shutdown()
+                return
+            start.click()
+
+        service = window._service  # type: ignore[attr-defined]
+        snapshot = service.snapshot()
+        if snapshot.latest is None:
+            if monotonic() < deadline:
+                QTimer.singleShot(10, inspect_when_ready)
+            else:
+                errors.append("A149 application did not publish its first diagnostic")
+                service.stop()
+                QTimer.singleShot(10, close_after_shutdown)
+            return
+
+        try:
+            preview = snapshot.latest.arch149_preview
+            if preview is None or preview.selected_target != "SPY":
+                errors.append("A149 target was not rendered from the selected demo")
+            if snapshot.latest.decisions or snapshot.latest.preview_legs:
+                errors.append("A149 output leaked normal recommendation or plan legs")
+            window._refresh()  # type: ignore[attr-defined]
+            if window._arch149_table.rowCount() < 10:  # type: ignore[attr-defined]
+                errors.append("A149 ranked signals or hypothetical legs are missing")
+            if window._arch149_table.minimumHeight() < 300:  # type: ignore[attr-defined]
+                errors.append(
+                    "A149 diagnostics table is too short for default-size use"
+                )
+            if window._recommendations.rowCount() != 0:  # type: ignore[attr-defined]
+                errors.append("normal PM recommendations escaped into the A149 demo")
+            if window._recommendations.isVisible() or window._previews.isVisible():  # type: ignore[attr-defined]
+                errors.append(
+                    "unrelated PM1 tables consume space in the A149 dashboard"
+                )
+            if "EXPLORATORY_CANDIDATE_ONLY" not in window._arch149_summary.text():  # type: ignore[attr-defined]
+                errors.append("A149 classification and authority summary is missing")
+            for summary_item in (
+                "Signal ",
+                "Account ",
+                "Data checks:",
+                "Historical exploratory evidence:",
+                "Rationale:",
+            ):
+                if summary_item not in window._arch149_details.text():  # type: ignore[attr-defined]
+                    errors.append(
+                        f"A149 wrapped summary field is missing: {summary_item}"
+                    )
+            for formatted_summary in (
+                "Account $2019.92",
+                "Current QQQ 50%; CASH 50%",
+                "Target 95% allocation",
+            ):
+                if formatted_summary not in window._arch149_details.text():  # type: ignore[attr-defined]
+                    errors.append(
+                        f"A149 amount formatting is missing: {formatted_summary}"
+                    )
+            top_score = window._arch149_table.item(0, 2)  # type: ignore[attr-defined]
+            if top_score is None or top_score.toolTip() == "":
+                errors.append("A149 compact score lacks its full canonical tooltip")
+            else:
+                if preview is not None and preview.ranked_scores:
+                    expected_tooltip = (
+                        "Canonical research score: " + preview.ranked_scores[0][1]
+                    )
+                    if top_score.toolTip() != expected_tooltip:
+                        errors.append("A149 score tooltip changed the canonical value")
+                if "e" in top_score.text().casefold():
+                    errors.append("A149 score is still shown in exponential notation")
+                if not top_score.text().endswith("%"):
+                    errors.append("A149 ranked score is missing its percentage unit")
+            if window._arch149_details.minimumHeight() < 200:  # type: ignore[attr-defined]
+                errors.append(
+                    "A149 detailed summary is too short to display its fields"
+                )
+            if (
+                window._arch149_details.geometry().bottom()
+                >= window._lifecycle.geometry().top()
+            ):
+                errors.append("A149 details overlap the worker controls")
+            if "maximum position weight of 25%" not in window._arch149_details.text():  # type: ignore[attr-defined]
+                errors.append("A149 current risk rejection rationale is not visible")
+            if (
+                "no A149 order or broker reconciliation exists"
+                not in window._reconciliation_summary.text()
+            ):  # type: ignore[attr-defined]
+                errors.append("A149 synthetic reconciliation boundary is not visible")
+            if not window.grab().save(str(image_path)):  # type: ignore[attr-defined]
+                errors.append("offscreen dashboard screenshot could not be saved")
+            stop = window.findChild(QPushButton, "portfolioManagerStop")  # type: ignore[attr-defined]
+            if stop is None or not stop.isEnabled():
+                errors.append("actual application Stop control was not enabled")
+            else:
+                stop.click()
+            QTimer.singleShot(10, close_after_shutdown)
+        except Exception as error:
+            errors.append(f"actual A149 GUI inspection failed: {error!r}")
+            service.stop()
+            QTimer.singleShot(10, close_after_shutdown)
+
+    QTimer.singleShot(0, inspect_when_ready)
+    result = application_main(
+        [
+            "--demo",
+            "a149",
+            "--a149-scenario",
+            "switch",
+            "--a149-cost-case",
+            "base",
+            "--state-root",
+            str(state_root),
+        ]
+    )
+
+    assert result == 0
+    assert not errors, "; ".join(errors)
+    assert image_path.is_file()
+    window = state["window"]
+    assert window._service.shutdown_complete()  # type: ignore[attr-defined]

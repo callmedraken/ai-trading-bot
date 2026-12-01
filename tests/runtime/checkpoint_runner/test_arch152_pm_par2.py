@@ -608,6 +608,63 @@ def test_par3_route_requires_a_verified_descendant_range_and_uses_par2(
     )
 
 
+def test_par3_route_owns_exact_reuse_helper_without_allowing_generic_scripts(
+    monkeypatch, tmp_path: Path
+):
+    paths = (
+        "scripts/develop_reuse_successor.py",
+        "src/trading_bot/portfolio_manager/qualification_attempt.py",
+        "tests/portfolio_manager/test_metadata_observation.py",
+    )
+    route = _par3_range(tmp_path, paths)
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", route.base)
+
+    assert "scripts/develop_reuse_successor.py" in runner.ARCH152_PM_PAR3_ROUTE_PATHS
+    assert (
+        runner.resolve_ci_checkpoint(
+            runner._checkpoint_specs(),
+            runner.ARCH152_PM_PAR2_BRANCH,
+            "push",
+            changed_paths=route.changed_paths,
+            publication_range=route,
+            repo_root=tmp_path,
+        )
+        == runner.ARCH152_PM_PAR2_NAME
+    )
+
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    generic_route = _par3_range(unrelated, ("scripts/unrelated_helper.py",))
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", generic_route.base)
+    assert (
+        runner.resolve_ci_checkpoint(
+            runner._checkpoint_specs(),
+            runner.ARCH152_PM_PAR2_BRANCH,
+            "push",
+            changed_paths=generic_route.changed_paths,
+            publication_range=generic_route,
+            repo_root=unrelated,
+        )
+        is None
+    )
+
+    combined = tmp_path / "combined"
+    combined.mkdir()
+    combined_route = _par3_range(combined, (*paths, "scripts/unrelated_helper.py"))
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", combined_route.base)
+    assert (
+        runner.resolve_ci_checkpoint(
+            runner._checkpoint_specs(),
+            runner.ARCH152_PM_PAR2_BRANCH,
+            "push",
+            changed_paths=combined_route.changed_paths,
+            publication_range=combined_route,
+            repo_root=combined,
+        )
+        is None
+    )
+
+
 def test_pm_docs_only_range_bypasses_unknown_narrow_source_routing(
     monkeypatch, tmp_path: Path
 ):

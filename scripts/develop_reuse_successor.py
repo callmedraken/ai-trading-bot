@@ -134,11 +134,19 @@ def _prove_feature_full(
     tree: str,
     branch: str,
     run: Mapping[str, Any],
-    current_run_id: int,
+    current_run_id: int | None,
     runner: Any,
+    repo_root: Path | None = None,
 ) -> dict[str, Any] | None:
     run_id = run.get("id")
-    if type(run_id) is not int or not 0 < run_id < current_run_id:
+    if (
+        type(run_id) is not int
+        or run_id <= 0
+        or (
+            current_run_id is not None
+            and (type(current_run_id) is not int or not 0 < run_id < current_run_id)
+        )
+    ):
         return None
     _run_identity(
         run,
@@ -165,7 +173,11 @@ def _prove_feature_full(
         try:
             publication_route = runner.verify_source_static_publication_route(
                 lookup,
-                repo_root=Path(runner.__file__).resolve().parents[1],
+                repo_root=(
+                    repo_root
+                    if repo_root is not None
+                    else Path(runner.__file__).resolve().parents[1]
+                ),
                 repository=repository,
                 repository_id=repository_id,
                 run=detail,
@@ -254,6 +266,104 @@ def _prove_feature_full(
     if publication_route is not None:
         proof["publication_route"] = publication_route
     return proof
+
+
+def verify_exact_feature_full_run(
+    lookup: Callable[[str], object],
+    *,
+    repo_root: Path,
+    repository: str,
+    run_id: int,
+    expected_branch: str,
+    runner: Any,
+) -> dict[str, Any]:
+    """Verify one explicitly selected feature FULL run and its hosted range.
+
+    The caller supplies the run identity rather than allowing this helper to
+    choose among historical runs.  The source-static artifact proves the
+    original nonempty push range, and the FULL jobs prove the matching
+    certification.  A docs-only descendant is a separate caller proof.
+    """
+    prefix = f"repos/{repository}"
+    try:
+        _require(
+            type(repository) is str
+            and repository == runner.SOURCE_REPOSITORY
+            and type(run_id) is int
+            and run_id > 0
+            and type(expected_branch) is str
+            and expected_branch == runner.ARCH152_PM2D_B1_BRANCH
+        )
+        repository_detail = lookup(prefix)
+        _require(
+            type(repository_detail) is dict
+            and repository_detail.get("full_name") == repository
+            and type(repository_detail.get("id")) is int
+            and repository_detail["id"] > 0
+        )
+        repository_id = repository_detail["id"]
+        workflow = lookup(f"{prefix}/actions/workflows/checkpoint-source-gates.yml")
+        _require(
+            type(workflow) is dict
+            and type(workflow.get("id")) is int
+            and workflow["id"] > 0
+            and workflow.get("name") == "Checkpoint Source Gates"
+            and workflow.get("path") == WORKFLOW_PATH
+            and workflow.get("state") == "active"
+        )
+        run = lookup(f"{prefix}/actions/runs/{run_id}")
+        _require(type(run) is dict)
+        head = run.get("head_sha")
+        head_commit = run.get("head_commit")
+        tree = head_commit.get("tree_id") if type(head_commit) is dict else None
+        _run_identity(
+            run,
+            repository=repository,
+            repository_id=repository_id,
+            workflow=workflow,
+            head=head,
+            branch=expected_branch,
+            run_id=run_id,
+        )
+        _require(
+            type(head) is str
+            and re.fullmatch(r"[0-9a-f]{40}", head)
+            and type(tree) is str
+            and re.fullmatch(r"[0-9a-f]{40}", tree)
+            and head_commit.get("id") == head
+        )
+        proof = _prove_feature_full(
+            lookup,
+            prefix=prefix,
+            workflow=workflow,
+            repository=repository,
+            repository_id=repository_id,
+            specs=runner._checkpoint_specs(),
+            head=head,
+            tree=tree,
+            branch=expected_branch,
+            run=run,
+            current_run_id=None,
+            runner=runner,
+            repo_root=repo_root,
+        )
+        _require(type(proof) is dict)
+        route = proof.get("publication_route")
+        _require(
+            type(route) is dict
+            and route.get("checkpoint") == runner.ARCH152_PM_PAR2_NAME
+            and route.get("profile") == "full"
+            and type(route.get("range")) is dict
+            and route["range"].get("head") == head
+            and route["range"].get("tree") == tree
+            and route["range"].get("branch") == expected_branch
+        )
+        proof["tree"] = tree
+        proof["repository"] = repository
+        proof["repository_id"] = repository_id
+        return proof
+    except Exception:
+        raise ValueError("exact feature FULL source evidence unavailable") from None
 
 
 def _prove_docs_gate(

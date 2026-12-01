@@ -52,8 +52,40 @@ def _parser() -> argparse.ArgumentParser:
         prog="portfolio-manager-pm1",
         description=(
             "Synthetic, disarmed Portfolio Manager demo. Start and Stop control "
-            "local workers only; order dispatch and live provider access are absent."
+            "local workers only; provider and order dispatch are absent."
         ),
+    )
+    parser.add_argument(
+        "--demo",
+        choices=("pm1", "a149"),
+        default="pm1",
+        help="synthetic demo composition; PM1 remains the default",
+    )
+    parser.add_argument(
+        "--state-root",
+        type=Path,
+        help="absolute F: state directory; required for the A149 demo",
+    )
+    parser.add_argument(
+        "--a149-scenario",
+        choices=(
+            "hold",
+            "switch",
+            "cash",
+            "missing-input",
+            "stale-input",
+            "unknown-account",
+            "unresolved-order",
+            "risk-rejected",
+        ),
+        default="switch",
+        help="fake A149 diagnostic scenario; only used with --demo a149",
+    )
+    parser.add_argument(
+        "--a149-cost-case",
+        choices=("base", "stress"),
+        default="base",
+        help="frozen A149 synthetic preview costs; only used with --demo a149",
     )
     parser.add_argument(
         "--research-interval",
@@ -67,9 +99,25 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     arguments = parser.parse_args(argv)
-    if PM1_STATE_ROOT.drive.casefold() != "f:":
-        print("Portfolio Manager state must remain on F:", file=sys.stderr)
+    if arguments.demo == "a149" and arguments.state_root is None:
+        parser.error("--state-root is required when --demo a149 is selected")
+    state_root = arguments.state_root or PM1_STATE_ROOT
+    if not state_root.is_absolute() or state_root.drive.casefold() != "f:":
+        print("Portfolio Manager state must be an absolute path on F:", file=sys.stderr)
         return 2
+    if arguments.demo == "a149":
+        temp_root = Path(r"F:\AI\temp").resolve()
+        resolved_state_root = state_root.resolve()
+        if (
+            resolved_state_root == temp_root
+            or temp_root not in resolved_state_root.parents
+        ):
+            print(
+                "A149 demo state must be a child of F:\\AI\\temp",
+                file=sys.stderr,
+            )
+            return 2
+        state_root = resolved_state_root
     try:
         from PySide6.QtWidgets import QApplication
 
@@ -81,13 +129,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     try:
-        service = build_synthetic_service(research_interval=arguments.research_interval)
+        if arguments.demo == "a149":
+            from trading_bot.experiments.filtered_trend_campaign import (
+                BASE_COSTS,
+                STRESS_COSTS,
+            )
+            from trading_bot.portfolio_manager.arch149_demo import (
+                build_arch149_demo_service,
+            )
+
+            service = build_arch149_demo_service(
+                state_root=state_root,
+                scenario=arguments.a149_scenario,
+                costs=(
+                    BASE_COSTS if arguments.a149_cost_case == "base" else STRESS_COSTS
+                ),
+                research_interval=arguments.research_interval,
+            )
+        else:
+            service = build_synthetic_service(
+                state_root=state_root,
+                research_interval=arguments.research_interval,
+            )
     except ValueError as error:
         print(str(error), file=sys.stderr)
         return 2
     application = QApplication.instance() or QApplication([])
     application.setApplicationName("AI Trading Bot Portfolio Manager")
-    window = PortfolioManagerWindow(service)
+    window = PortfolioManagerWindow(service, demo_mode=arguments.demo)
     window.show()
     return application.exec()
 

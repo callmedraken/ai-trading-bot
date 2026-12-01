@@ -691,6 +691,7 @@ ARCH152_PM_PAR3_ROUTE_PATHS: Final = (
     "docs/validation/152-pm-par3-strategy-evaluation-plan.md",
     "scripts/checkpoint_runner.py",
     "scripts/current_source_authority.py",
+    "scripts/develop_reuse_successor.py",
     "scripts/distributed_full.py",
     "scripts/run_test_certification.py",
     "scripts/source_authority.py",

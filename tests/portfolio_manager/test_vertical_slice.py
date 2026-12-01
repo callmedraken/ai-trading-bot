@@ -7,6 +7,7 @@ from time import monotonic, sleep
 from trading_bot.portfolio_manager.application_service import (
     PortfolioManagerApplicationService,
 )
+from trading_bot.portfolio_manager.arch149_demo import build_arch149_demo_service
 from trading_bot.portfolio_manager.models import AccountBinding, OrderCoverage
 from trading_bot.portfolio_manager.synthetic_demo import (
     FakeRobinhoodObservationSource,
@@ -149,3 +150,74 @@ def test_vertical_slice_preview_and_bounded_fake_transport(tmp_path):
         bounded.stop()
         assert _wait_for(synthetic.shutdown_complete)
         assert _wait_for(bounded.shutdown_complete)
+
+
+def test_a149_demo_workers_persist_only_the_unadmitted_diagnostic(tmp_path):
+    state_root = tmp_path / "a149-state"
+    service = build_arch149_demo_service(
+        state_root=state_root,
+        scenario="switch",
+        research_interval=3600,
+    )
+    restored_service = None
+    assert not hasattr(service, "place_order")
+    assert not hasattr(service, "submit_order")
+    assert not hasattr(service, "cancel_order")
+
+    try:
+        assert service.start()
+        assert _wait_for(lambda: service.snapshot().latest is not None)
+        first = service.snapshot()
+        assert first.observation is not None
+        assert first.latest is not None
+        assert first.latest.decisions == ()
+        assert first.latest.preview_legs == ()
+        assert first.latest.arch149_preview is not None
+        assert first.latest.arch149_preview.selected_target == "SPY"
+        assert first.reconciliation is None
+        assert first.history
+
+        payload = json.loads(first.history[-1].stored.payload_json)
+        assert set(payload["audit"]) == {"arch149_synthetic_demo"}
+        assert payload["presentation"]["decisions"] == []
+        assert payload["presentation"]["preview_legs"] == []
+        assert payload["presentation"]["arch149_preview"]["evidence_status"] == (
+            "UNADMITTED"
+        )
+        serialized = json.dumps(payload).casefold()
+        assert '"performance"' not in serialized
+        assert "equal_active" not in serialized
+        assert "campaign" not in serialized
+        assert payload["audit"]["arch149_synthetic_demo"]["order_authority"] is False
+
+        service.stop()
+        assert _wait_for(service.shutdown_complete)
+        assert service.snapshot().history
+
+        assert service.start()
+        assert _wait_for(lambda: service.snapshot().latest is not None)
+        assert _wait_for(lambda: bool(service.snapshot().history))
+        restored = service.snapshot()
+        assert restored.latest is not None
+        assert restored.latest.arch149_preview is not None
+        assert restored.history
+        assert restored.history[0].presentation.arch149_preview is not None
+
+        service.stop()
+        assert _wait_for(service.shutdown_complete)
+        restored_service = build_arch149_demo_service(
+            state_root=state_root,
+            scenario="switch",
+            research_interval=3600,
+        )
+        assert restored_service.start()
+        assert _wait_for(lambda: restored_service.snapshot().latest is not None)
+        assert _wait_for(lambda: bool(restored_service.snapshot().history))
+        recovered = restored_service.snapshot()
+        assert recovered.history[0].presentation.arch149_preview is not None
+    finally:
+        service.stop()
+        assert _wait_for(service.shutdown_complete)
+        if restored_service is not None:
+            restored_service.stop()
+            assert _wait_for(restored_service.shutdown_complete)

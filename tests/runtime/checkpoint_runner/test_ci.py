@@ -631,6 +631,122 @@ def test_develop_exact_reuse_selects_par2_from_verified_source_static_artifact(
     assert result["publication_route"]["range"] == route_range.to_record()
 
 
+def _exact_pm_full_run_fixture(tmp_path, monkeypatch):
+    from scripts import develop_reuse_successor
+
+    repo, _base, head, route_range, source_state = _par2_octopus_repo(tmp_path)
+    _args, responses, run, jobs, _runs_path, _jobs_path = _distributed_reuse_fixture()
+    prefix = f"repos/{runner.SOURCE_REPOSITORY}"
+    branch = runner.ARCH152_PM2D_B1_BRANCH
+    run_id = run["id"]
+    for value in (run, responses[f"{prefix}/actions/runs/{run_id}"]):
+        value["head_sha"] = head
+        value["head_branch"] = branch
+        value["head_commit"] = {"id": head, "tree_id": route_range.tree}
+    for job in jobs:
+        job["head_sha"] = head
+        job["run_id"] = run_id
+    next(job for job in jobs if job["name"].startswith("certification-tests"))[
+        "name"
+    ] = runner.REVIEWED_SKIPPED_CERTIFICATION_JOB
+    responses[prefix] = {
+        "full_name": runner.SOURCE_REPOSITORY,
+        "id": 123,
+    }
+    archive = _par2_source_static_archive(
+        route_range, source_state, run_id=run_id, run_attempt=1, repository_id=123
+    )
+    responses[f"{prefix}/actions/runs/{run_id}/artifacts?per_page=100"] = {
+        "total_count": 1,
+        "artifacts": [
+            {
+                "id": 7003,
+                "name": "checkpoint-source-gate-static",
+                "expired": False,
+                "workflow_run": {
+                    "id": run_id,
+                    "repository_id": 123,
+                    "head_repository_id": 123,
+                    "head_sha": head,
+                    "head_branch": branch,
+                },
+            }
+        ],
+    }
+    responses[f"{prefix}/actions/artifacts/7003/zip"] = archive
+    original_verify = runner.verify_source_static_publication_route
+
+    def verify_in_temp_repo(lookup, **kwargs):
+        kwargs["repo_root"] = repo
+        return original_verify(lookup, **kwargs)
+
+    monkeypatch.setattr(
+        runner, "verify_source_static_publication_route", verify_in_temp_repo
+    )
+    return repo, responses, route_range, run, jobs, develop_reuse_successor
+
+
+def test_exact_feature_full_run_binds_source_range_full_jobs_and_identity(
+    tmp_path, monkeypatch
+):
+    repo, responses, route_range, run, _jobs, reuse = _exact_pm_full_run_fixture(
+        tmp_path, monkeypatch
+    )
+
+    proof = reuse.verify_exact_feature_full_run(
+        responses.__getitem__,
+        repo_root=repo,
+        repository=runner.SOURCE_REPOSITORY,
+        run_id=run["id"],
+        expected_branch=runner.ARCH152_PM2D_B1_BRANCH,
+        runner=runner,
+    )
+
+    assert proof["run_id"] == run["id"]
+    assert proof["run_attempt"] == 1
+    assert proof["head"] == route_range.head
+    assert proof["tree"] == route_range.tree
+    assert proof["branch"] == runner.ARCH152_PM2D_B1_BRANCH
+    assert proof["checkpoint"] == runner.ARCH152_PM_PAR2_NAME
+    assert proof["profile"] == "full"
+    assert proof["publication_route"]["artifact_id"] == 7003
+    assert proof["publication_route"]["range"] == route_range.to_record()
+
+
+@pytest.mark.parametrize(
+    "mutation", ["wrong_head", "wrong_branch", "attempt_two", "lane_red"]
+)
+def test_exact_feature_full_run_rejects_mismatched_or_failed_evidence(
+    tmp_path, monkeypatch, mutation
+):
+    repo, responses, route_range, run, jobs, reuse = _exact_pm_full_run_fixture(
+        tmp_path, monkeypatch
+    )
+    prefix = f"repos/{runner.SOURCE_REPOSITORY}"
+    detail = responses[f"{prefix}/actions/runs/{run['id']}"]
+    if mutation == "wrong_head":
+        detail["head_sha"] = "f" * 40
+    elif mutation == "wrong_branch":
+        detail["head_branch"] = "feature/research-unrelated"
+    elif mutation == "attempt_two":
+        detail["run_attempt"] = 2
+    else:
+        lane = next(job for job in jobs if job["name"] == FULL_JOB_NAMES[0])
+        lane["conclusion"] = "failure"
+
+    with pytest.raises(
+        ValueError, match="exact feature FULL source evidence unavailable"
+    ):
+        reuse.verify_exact_feature_full_run(
+            responses.__getitem__,
+            repo_root=repo,
+            repository=runner.SOURCE_REPOSITORY,
+            run_id=run["id"],
+            expected_branch=runner.ARCH152_PM2D_B1_BRANCH,
+            runner=runner,
+        )
+
+
 @pytest.mark.parametrize(
     "mutation",
     [

@@ -115,6 +115,8 @@ def _install_fake_session(
     page_tools: dict[str | None, list[object]] | None = None,
     received_cursors: list[str | None] | None = None,
     dispatches: list[int] | None = None,
+    open_attempts: list[int] | None = None,
+    received_oauth: list[object] | None = None,
     cleanup_failure: str | None = None,
 ) -> None:
     delays = delays or {}
@@ -139,7 +141,11 @@ def _install_fake_session(
 
     @asynccontextmanager
     async def open_fake(oauth_factory):
-        oauth_factory()
+        if open_attempts is not None:
+            open_attempts.append(1)
+        oauth = oauth_factory()
+        if received_oauth is not None:
+            received_oauth.append(oauth)
         try:
             yield FakeClient()
         finally:
@@ -443,6 +449,90 @@ def test_async_oauth_factory_timeout_does_not_open_session_or_reach_tools_list(
     assert evidence["provider_attempts"]["session_contexts_opened"] == 0
     assert evidence["provider_attempts"]["tools_list_call_attempts"] == 0
     assert evidence["automatic_retry"] == "FORBIDDEN"
+
+
+def test_async_oauth_factory_builds_auth_before_existing_session(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fake_custody(tmp_path, monkeypatch)
+    received_oauth: list[object] = []
+    _install_fake_session(
+        monkeypatch,
+        [_tool(name) for name in READ_TOOLS],
+        received_oauth=received_oauth,
+    )
+    expected_oauth = object()
+
+    async def build_oauth() -> object:
+        await asyncio.sleep(0)
+        return expected_oauth
+
+    result = asyncio.run(
+        metadata.run_pm2a_metadata_observation_async(
+            attempt_id="b" * 32,
+            expected_source_head=_HEAD,
+            expected_source_tree=_TREE,
+            async_oauth_factory=build_oauth,
+        )
+    )
+
+    assert result.status is metadata.MetadataObservationStatus.CAPTURED_FOR_REVIEW
+    assert received_oauth == [expected_oauth]
+    evidence = json.loads(result.evidence_file.read_text(encoding="ascii"))
+    assert evidence["provider_attempts"]["oauth_factory_invocation_attempts"] == 1
+    assert evidence["provider_attempts"]["session_context_attempts"] == 1
+    assert evidence["provider_attempts"]["session_contexts_opened"] == 1
+    assert evidence["provider_attempts"]["tools_list_call_attempts"] == 1
+
+
+def test_async_oauth_factory_cannot_open_session_after_suppressed_timeout_cancel(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fake_custody(tmp_path, monkeypatch)
+    monkeypatch.setattr(metadata, "METADATA_TOTAL_DEADLINE_SECONDS", 0.02)
+    monkeypatch.setattr(metadata, "METADATA_REQUEST_DEADLINE_SECONDS", 0.01)
+    open_attempts: list[int] = []
+    dispatches: list[int] = []
+    _install_fake_session(
+        monkeypatch,
+        [_tool(name) for name in READ_TOOLS],
+        open_attempts=open_attempts,
+        dispatches=dispatches,
+    )
+    started = asyncio.Event()
+
+    async def cancellation_suppressing_factory() -> object:
+        started.set()
+        try:
+            await asyncio.sleep(0.2)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.05)
+            return object()
+        raise AssertionError("factory should have reached the total deadline")
+
+    async def invoke() -> metadata.MetadataObservationResult:
+        task = asyncio.create_task(
+            metadata.run_pm2a_metadata_observation_async(
+                attempt_id="d" * 32,
+                expected_source_head=_HEAD,
+                expected_source_tree=_TREE,
+                async_oauth_factory=cancellation_suppressing_factory,
+            )
+        )
+        await started.wait()
+        return await task
+
+    result = asyncio.run(invoke())
+
+    assert result.status is metadata.MetadataObservationStatus.AMBIGUOUS
+    assert result.reason == "TOTAL_DEADLINE_EXCEEDED"
+    assert open_attempts == []
+    assert dispatches == []
+    evidence = json.loads(result.evidence_file.read_text(encoding="ascii"))
+    assert evidence["provider_attempts"]["oauth_factory_invocation_attempts"] == 1
+    assert evidence["provider_attempts"]["session_context_attempts"] == 1
+    assert evidence["provider_attempts"]["session_contexts_opened"] == 0
+    assert evidence["provider_attempts"]["tools_list_call_attempts"] == 0
 
 
 def test_async_metadata_observer_cancellation_consumes_attempt_and_cleans_session(

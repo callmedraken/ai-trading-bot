@@ -78,6 +78,12 @@ The provider phase has these fixed bounds:
   or automatic retry;
 - sanitized schema shape/classification evidence only.
 
+`session_context_attempts` increments before cooperative authentication
+resolution and therefore records one reserved provider lifecycle attempt even
+when the opener is never entered. `session_contexts_opened` increments only
+after `open_robinhood_client` successfully enters; it is a factual count of
+opened contexts and remains zero for a factory timeout or late return.
+
 External cancellation is terminal. The session context is allowed to run its
 normal async cleanup, an `AMBIGUOUS` / `OBSERVATION_CANCELLED` evidence write is
 attempted, and `CancelledError` is re-raised to the caller. Cleanup failures
@@ -86,11 +92,31 @@ exception text is never persisted.
 
 ## SDK and Windows boundary
 
-The implementation reuses `open_robinhood_client` and the pinned current MCP
-SDK lifecycle reviewed at `77001c96f9507be0f4d009b83210a384a5e08bda`: an async
-HTTP client with its existing 60-second transport timeout, the streamable HTTP
-MCP client context, and normal session-close/termination cleanup. The public
-Robinhood-for-Agents comparison was reviewed at
+The implementation reuses `open_robinhood_client` and the pinned current
+official MCP Python SDK lifecycle reviewed at
+`77001c96f9507be0f4d009b83210a384a5e08bda`: an async HTTP client with its
+existing 60-second transport timeout, the streamable HTTP MCP client context,
+and normal session-close/termination cleanup. The production optional runtime
+is the SDK's `mcp` client plus `httpx2`; it uses `mcp.Client` and
+`mcp.client.streamable_http.streamable_http_client`, not the SDK's `FastMCP`
+server API.
+
+The exact pinned source and test material reviewed for timeout, authentication,
+session, and cursor behavior is public and MIT-licensed:
+
+- [`streamable_http.py`](https://github.com/modelcontextprotocol/python-sdk/blob/77001c96f9507be0f4d009b83210a384a5e08bda/src/mcp/client/streamable_http.py),
+  [`session.py`](https://github.com/modelcontextprotocol/python-sdk/blob/77001c96f9507be0f4d009b83210a384a5e08bda/src/mcp/client/session.py),
+  and [`auth/oauth2.py`](https://github.com/modelcontextprotocol/python-sdk/blob/77001c96f9507be0f4d009b83210a384a5e08bda/src/mcp/client/auth/oauth2.py)
+  are the client transport, session, and OAuth provider sources.
+- [`test_streamable_http.py`](https://github.com/modelcontextprotocol/python-sdk/blob/77001c96f9507be0f4d009b83210a384a5e08bda/tests/shared/test_streamable_http.py),
+  [`test_client.py`](https://github.com/modelcontextprotocol/python-sdk/blob/77001c96f9507be0f4d009b83210a384a5e08bda/tests/client/test_client.py),
+  and [`test_list_methods_cursor.py`](https://github.com/modelcontextprotocol/python-sdk/blob/77001c96f9507be0f4d009b83210a384a5e08bda/tests/client/test_list_methods_cursor.py)
+  are the transport lifecycle, client context, and cursor/list regression
+  tests reviewed.
+- The pinned SDK [MIT license](https://github.com/modelcontextprotocol/python-sdk/blob/77001c96f9507be0f4d009b83210a384a5e08bda/LICENSE)
+  is blob `3d48435454b105021b4f777c11b6b07d8d2ffea`.
+
+The public Robinhood-for-Agents comparison was reviewed at
 `16b3d800e7f29e9d450f45663d054a7b5adcd4b3`; it is not executed or vendored.
 
 The Windows OAuth factory remains outside the bounded cooperative claim.

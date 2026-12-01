@@ -23,7 +23,10 @@ unallowlisted tool names.
 - the 20-page ceiling and repeated-cursor rejection;
 - per-request and total deadline ambiguity;
 - synchronous late-factory return with no session opening;
+- cooperative awaitable-factory success through the existing opener;
 - cooperative awaitable-factory timeout with no session opening;
+- a cooperative factory that suppresses timeout cancellation and returns late,
+  still with no session opening or dispatch;
 - external cancellation, normal session cleanup, consumed attempt custody, and
   no automatic retry;
 - sanitized cleanup failure evidence;
@@ -36,22 +39,41 @@ an account, order, review, placement, cancellation, or other provider tool.
 The existing custody tests remain unchanged and continue to cover the
 create-once reservation and source-bound evidence contract.
 
+`session_context_attempts=1` means the reserved provider lifecycle reached its
+factory-resolution phase; it is recorded before the cooperative factory is
+awaited. `session_contexts_opened=1` is emitted only after the existing opener
+enters successfully. Thus the timeout/late-return cases intentionally report
+one lifecycle attempt and zero opened sessions.
+
 The focused command uses the canonical interpreter, disables pytest's cache,
 and requires a fresh external root under `F:\AI\temp` for every run:
 
+The combined focused run completed with 34 passed tests using this durable
+fresh evidence root:
+`F:\AI\temp\pm-par6-brokerage-test-e7a4c91d`.
+
+For a later local rerun, restore the caller's `PYTHONPATH` after the command:
+
 ```powershell
-$guid = [Guid]::NewGuid().ToString('N')
-$testRoot = "F:\AI\temp\pmpar6-brokerage-focused-$guid"
-$env:PYTHONPATH = 'F:\AI\worktrees\ai-trading-bot-pm-par6-brokerage-metadata\src'
-& 'F:\AI\ai-trading-bot\.venv\Scripts\python.exe' -B -u -m pytest `
-  -p no:cacheprovider --basetemp $testRoot `
-  tests/portfolio_manager/test_metadata_observation.py `
-  tests/portfolio_manager/test_qualification_attempt.py -q
+$previousPythonPath = $env:PYTHONPATH
+$testRoot = "F:\AI\temp\pmpar6-brokerage-focused-$([Guid]::NewGuid().ToString('N'))"
+try {
+  $env:PYTHONPATH = 'F:\AI\worktrees\ai-trading-bot-pm-par6-brokerage-metadata\src'
+  & 'F:\AI\ai-trading-bot\.venv\Scripts\python.exe' -B -u -m pytest `
+    -p no:cacheprovider --basetemp $testRoot `
+    tests/portfolio_manager/test_metadata_observation.py `
+    tests/portfolio_manager/test_qualification_attempt.py -q
+}
+finally {
+  if ($null -eq $previousPythonPath) {
+    Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+  } else {
+    $env:PYTHONPATH = $previousPythonPath
+  }
+}
 ```
 
-The metadata module focused run completed with 14 passed tests. The combined
-custody-plus-metadata command remains the final focused check for this local
-checkpoint; full certification is not run by Codex.
+Full certification is not run by Codex.
 
 ## Residuals and stop conditions
 

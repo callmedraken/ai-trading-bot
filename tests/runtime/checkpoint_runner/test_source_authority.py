@@ -499,6 +499,54 @@ def test_historical_map_declarations_and_catalog_preserve_accepted_source():
         assert ownership.ast_matches(ROOT, name, ast.Pass(), digest)
 
 
+def test_ownership_reuses_identical_runner_ast_after_second_fresh_read(monkeypatch):
+    runner_path = (ROOT / "scripts/checkpoint_runner.py").resolve()
+    original_read_text = Path.read_text
+    runner_source = original_read_text(runner_path, encoding="utf-8")
+    reads = []
+    parse_count = 0
+
+    def read_text(path, *args, **kwargs):
+        value = original_read_text(path, *args, **kwargs)
+        if path.resolve() == runner_path:
+            reads.append(value)
+        return value
+
+    original_parse = ownership.ast.parse
+
+    def parse(source, *args, **kwargs):
+        nonlocal parse_count
+        if source == runner_source:
+            parse_count += 1
+        return original_parse(source, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(ownership.ast, "parse", parse)
+    assert ownership.ownership_failures(ROOT) == ()
+    assert len(reads) == 2
+    assert reads[0] == reads[1]
+    assert parse_count == 1
+
+
+def test_ownership_reports_runner_source_drift_between_fresh_reads(monkeypatch):
+    runner_path = (ROOT / "scripts/checkpoint_runner.py").resolve()
+    original_read_text = Path.read_text
+    reads = []
+
+    def read_text(path, *args, **kwargs):
+        value = original_read_text(path, *args, **kwargs)
+        if path.resolve() == runner_path:
+            reads.append(value)
+            if len(reads) == 2:
+                return value + "\n"
+        return value
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    failures = ownership.ownership_failures(ROOT)
+    assert "checkpoint_runner.py changed during ownership evaluation" in failures
+    assert len(reads) == 2
+
+
 @pytest.mark.parametrize("relative_dir", ["tests/review_paper", "tests/experiments"])
 def test_historical_test_cannot_hash_current_mutable_runner_symbol(
     tmp_path, relative_dir

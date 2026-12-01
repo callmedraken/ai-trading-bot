@@ -60,21 +60,27 @@ distribution-aware NAV, and benchmark rights.  Until those facts are accepted,
 the only valid state is synthetic-only and blocked for real historical
 evaluation.
 
-The separate corporate-action follow-up is documentary-only in this
+The proposed corporate-action follow-up scope is documentary-only in this
 checkpoint: it replaces the retired SPY-only shape with the eight-symbol
 `SPY, QQQ, IWM, EFA, EEM, TLT, GLD, PDBC` scope and `[2016-01-01,
 2024-01-01)` bounds, one page per symbol, 4 MiB per-page/32 MiB total ceilings,
 `OPEN_UNQUALIFIED` rights, explicit owner terms/version, and complete
 all-symbol/all-page custody.  It performs no action request and does not
-qualify distributions or total return.
+qualify distributions or total return; no executable action-plan contract is
+introduced in PM-PAR6.
 
 ## Focused verification
 
-The focused gate completed `24 passed`: 23 PM-PAR6 tests across the three PM
+The focused gate completed `23 passed`: 22 PM-PAR6 tests across the three PM
 test modules plus the existing bounded stdlib Alpaca transport
 fake-connection test.  It used the canonical repository interpreter, disabled
 pytest cache, and a fresh external root
-`F:\AI\temp\pm-par6-c-441dc48e46`; JUnit evidence is
-`focused.xml` and import proof is `imports.txt` in that root.  Ruff check and
-`git diff --check` passed for the six owned source/test/documentation files.
-No provider request or credential lookup is part of this evidence.
+`F:\AI\temp\pm-par6-c-27a44285-4c1c-4d20-a8c2-0d9eb58c289f`, with the new
+child basetemp
+`pytest-25d96688-4f79-4398-883b-6d0ff0a3139c`; JUnit evidence is
+`focused.xml` and import proof is `imports.txt` in that root.  The import
+proof records the actual paths for `historical_research.py`,
+`historical_research_custody.py`, `historical_signal_binding.py`, and the
+bounded `alpaca_http.py`.  Ruff check, Ruff format check, and
+`git diff --check` passed.  No provider request or credential lookup is part
+of this evidence.

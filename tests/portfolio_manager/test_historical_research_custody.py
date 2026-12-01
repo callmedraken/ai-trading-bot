@@ -5,7 +5,6 @@ from tests.portfolio_manager.test_historical_research import _FakeTransport
 
 from trading_bot.portfolio_manager.historical_research import compose_historical_bundle
 from trading_bot.portfolio_manager.historical_research_custody import (
-    CorporateActionFollowUpContract,
     HistoricalResearchCustodyError,
     HistoricalResearchManifest,
     write_manifest,
@@ -95,35 +94,3 @@ def test_manifest_rejects_exact_scope_or_source_version_drift(
     bundle = compose_historical_bundle(_FakeTransport())
     with pytest.raises(HistoricalResearchCustodyError, match=message):
         _manifest(bundle, **{field: value})
-
-
-def test_corporate_action_follow_up_is_explicit_open_bounded_and_unqualified() -> None:
-    contract = CorporateActionFollowUpContract()
-    assert contract.symbols == (
-        "SPY",
-        "QQQ",
-        "IWM",
-        "EFA",
-        "EEM",
-        "TLT",
-        "GLD",
-        "PDBC",
-    )
-    assert contract.start == "2016-01-01"
-    assert contract.end_exclusive == "2024-01-01"
-    assert contract.source_version == "PM-PAR6-HISTORICAL-RESEARCH-V1"
-    assert contract.max_requests == 8
-    assert contract.max_pages_per_symbol == 1
-    assert contract.max_page_bytes == 4 * 1024 * 1024
-    assert contract.max_total_bytes == 32 * 1024 * 1024
-    assert contract.rights_status == "OPEN_UNQUALIFIED"
-    assert contract.terms_version == "OWNER_DOCUMENTARY_REQUIRED"
-    assert contract.completeness == "ALL_SYMBOLS_ALL_PAGES_REQUIRED"
-    assert contract.to_dict()["symbols"] == list(contract.symbols)
-
-    with pytest.raises(HistoricalResearchCustodyError, match="symbols"):
-        CorporateActionFollowUpContract(symbols=("SPY",))
-    with pytest.raises(HistoricalResearchCustodyError, match="source_version"):
-        CorporateActionFollowUpContract(source_version="OTHER-SOURCE-V1")
-    with pytest.raises(HistoricalResearchCustodyError, match="rights_status"):
-        CorporateActionFollowUpContract(rights_status="QUALIFIED_OPEN")

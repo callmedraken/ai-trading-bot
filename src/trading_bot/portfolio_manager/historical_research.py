@@ -59,9 +59,7 @@ SIGNAL_ADJUSTMENT = "all"
 EXECUTION_ADJUSTMENT = "raw"
 SIGNAL_BASIS = "ALPACA_ALL_ADJUSTED_PRICE_V1"
 EXECUTION_BASIS = "ALPACA_RAW_PRICE_V1"
-SIGNAL_ADJUSTMENT_SEMANTICS = (
-    "SPLIT_PRICE_VOLUME|CASH_DIVIDEND_PRICE|SPIN_OFF_PRICE"
-)
+SIGNAL_ADJUSTMENT_SEMANTICS = "SPLIT_PRICE_VOLUME|CASH_DIVIDEND_PRICE|SPIN_OFF_PRICE"
 EXECUTION_ADJUSTMENT_SEMANTICS = "UNADJUSTED_RAW_OHLCV"
 UNIVERSE: tuple[str, ...] = (
     "SPY",
@@ -75,9 +73,7 @@ UNIVERSE: tuple[str, ...] = (
 )
 DATA_START = datetime(2016, 1, 1, tzinfo=UTC)
 DATA_END_EXCLUSIVE = datetime(2024, 1, 1, tzinfo=UTC)
-ALPACA_END_INCLUSIVE = datetime(
-    2023, 12, 31, 23, 59, 59, 999999, tzinfo=UTC
-)
+ALPACA_END_INCLUSIVE = datetime(2023, 12, 31, 23, 59, 59, 999999, tzinfo=UTC)
 SESSION_COUNT = 2012
 BAR_COUNT = SESSION_COUNT * len(UNIVERSE)
 REQUEST_COUNT = BAR_COUNT // SESSION_COUNT * 2
@@ -130,8 +126,8 @@ def _canonical_decimal(value: Decimal) -> str:
 
 
 def _timestamp_text(value: datetime) -> str:
-    return value.astimezone(UTC).isoformat(timespec="microseconds").replace(
-        "+00:00", "Z"
+    return (
+        value.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
     )
 
 
@@ -451,9 +447,8 @@ class HistoricalBarsBundle:
 
 
 def compose_historical_bundle(
-    transport: HistoricalResponseTransport | Callable[
-        [AlpacaHistoricalBarsRequest], AlpacaHttpResponse
-    ],
+    transport: HistoricalResponseTransport
+    | Callable[[AlpacaHistoricalBarsRequest], AlpacaHttpResponse],
 ) -> HistoricalBarsBundle:
     """Compose the fixed synthetic bundle through exactly 16 injected calls."""
 

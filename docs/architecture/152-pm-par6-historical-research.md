@@ -41,14 +41,15 @@ every PM-PAR6 C1 manifest is `SYNTHETIC_ONLY`.  Manifest creation is
 create-only and readback-verified; it does not make any owner-gated fact or
 total-return eligibility true.
 
-No corporate-action stream is admitted by this contract.  A separate,
-documentary-only `CorporateActionFollowUpContract` reserves the explicit
-eight-symbol universe and the same `[2016-01-01, 2024-01-01)` bounds, with one
-page per symbol, 4 MiB per-page and 32 MiB total ceilings, `OPEN_UNQUALIFIED`
-rights, an owner terms/version witness, and an all-symbol/all-page
-completeness requirement.  It makes no request and admits no action page; a
-future owner gate may reuse the existing strict action parser only after it is
-shown compatible with this scope and its complete action custody is accepted.
+No corporate-action stream is admitted by this contract.  The proposed,
+documentary-only follow-up scope reserves the explicit eight-symbol universe
+and the same `[2016-01-01, 2024-01-01)` bounds, with one page per symbol, 4
+MiB per-page and 32 MiB total ceilings, `OPEN_UNQUALIFIED` rights, an owner
+terms/version witness, and an all-symbol/all-page completeness requirement.
+It makes no request and admits no action page; a future owner gate may reuse
+the existing strict action parser only after it is shown compatible with this
+scope and its complete action custody is accepted.  This scope is proposed
+documentation, not executable infrastructure in PM-PAR6.
 Bars alone cannot establish a dividend-reinvested portfolio NAV or canonical
 total return.
 

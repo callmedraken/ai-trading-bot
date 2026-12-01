@@ -232,9 +232,7 @@ def build_long_only_target(trace: SignalTrace) -> TargetPortfolio:
     active = sum(item is SyntheticSignal.BUY for item in trace.signals)
     with localcontext(Context(prec=28, rounding=ROUND_DOWN)):
         active_budget = _ONE - SYNTHETIC_MINIMUM_CASH_WEIGHT
-        active_weight = (
-            _ZERO if active == 0 else active_budget / Decimal(active)
-        )
+        active_weight = _ZERO if active == 0 else active_budget / Decimal(active)
         cash_weight = _ONE - active_weight * Decimal(active)
         allocations = tuple(
             TargetAllocation(

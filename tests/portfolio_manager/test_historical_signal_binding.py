@@ -78,10 +78,7 @@ def test_binding_freezes_g1_long_only_targets_and_next_raw_close_frames() -> Non
     assert first.frame.as_of == first.trace.session
     assert first.frame.filled_at.astimezone(_NEW_YORK).date() == first.execution_session
     assert first.frame.filled_at.astimezone(_NEW_YORK).time() == time(16)
-    assert (
-        first.frame.prices[0].risk_price
-        == raw.series[0].bars[WARMUP_SESSIONS].close
-    )
+    assert first.frame.prices[0].risk_price == raw.series[0].bars[WARMUP_SESSIONS].close
     assert (
         first.frame.prices[0].risk_price
         != adjusted.series[0].bars[WARMUP_SESSIONS].close
@@ -94,11 +91,9 @@ def test_binding_freezes_g1_long_only_targets_and_next_raw_close_frames() -> Non
     assert first.frame.portfolio_constraints is not None
     assert first.frame.portfolio_constraints.long_only is True
     assert first.frame.portfolio_constraints.allow_leverage is False
-    assert (
-        sum((item.weight for item in first.target.allocations), Decimal("0"))
-        + first.target.cash_weight
-        == Decimal("1")
-    )
+    assert sum(
+        (item.weight for item in first.target.allocations), Decimal("0")
+    ) + first.target.cash_weight == Decimal("1")
     assert all(isinstance(signal, SyntheticSignal) for signal in first.trace.signals)
     assert replay.signal_policy == SIGNAL_POLICY
     assert replay.target_policy == TARGET_POLICY
@@ -122,8 +117,7 @@ def test_bound_frames_run_through_one_shared_paper_account() -> None:
     assert result.applied_cycle_count == 2
     assert result.no_action_cycle_count == 0
     assert all(
-        item.cycle_result.status.value == "APPLIED"
-        for item in result.evaluations
+        item.cycle_result.status.value == "APPLIED" for item in result.evaluations
     )
     assert len(first.cycle_result.fill_result.fills) > 0
     assert len(second.cycle_result.fill_result.fills) > 0
@@ -153,11 +147,9 @@ def test_target_weights_use_fixed_context_for_nonterminating_split() -> None:
 
     assert low_precision == high_precision
     assert low_precision.cash_weight >= Decimal("0")
-    assert (
-        sum((item.weight for item in low_precision.allocations), Decimal("0"))
-        + low_precision.cash_weight
-        == Decimal("1")
-    )
+    assert sum(
+        (item.weight for item in low_precision.allocations), Decimal("0")
+    ) + low_precision.cash_weight == Decimal("1")
     assert low_precision.allocations[0].weight == low_precision.allocations[1].weight
     assert low_precision.allocations[1].weight == low_precision.allocations[2].weight
 

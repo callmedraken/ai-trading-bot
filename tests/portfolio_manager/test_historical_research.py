@@ -165,9 +165,7 @@ def _malformed_price(value: dict[str, object]) -> None:
 
 def test_request_contract_has_exact_all_and_raw_one_page_queries() -> None:
     adjusted = build_alpaca_request(
-        HistoricalBarsRequest(
-            Symbol("SPY"), HistoricalPriceBasis.SIGNAL_ADJUSTED_ALL
-        )
+        HistoricalBarsRequest(Symbol("SPY"), HistoricalPriceBasis.SIGNAL_ADJUSTED_ALL)
     )
     raw = build_alpaca_request(
         HistoricalBarsRequest(Symbol("SPY"), HistoricalPriceBasis.EXECUTION_RAW)
@@ -203,8 +201,7 @@ def test_compose_fixed_bundle_is_ordered_complete_and_deterministic() -> None:
     assert all(len(item.bars) == 2012 for item in first.signal.series)
     assert all(len(item.bars) == 2012 for item in first.execution.series)
     assert (
-        first.signal.series[0].bars[0].close
-        != first.execution.series[0].bars[0].close
+        first.signal.series[0].bars[0].close != first.execution.series[0].bars[0].close
     )
     assert first.signal.to_dict()["price_basis"] == SIGNAL_BASIS
     assert first.execution.to_dict()["price_basis"] == EXECUTION_BASIS

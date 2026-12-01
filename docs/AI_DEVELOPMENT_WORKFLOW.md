@@ -358,6 +358,28 @@ evidence. No external host/Administrator pre-screen may consume or conceal an
 attempt before registered evidence capture. A successful read-only preflight
 never grants protected execution authority.
 
+### Worktree cleanup and artifact preservation gate
+
+Worktree cleanup is a separate local effect. Begin with a read-only registry and
+filesystem inventory: record `git worktree list --porcelain`, the exact path,
+branch, HEAD/tree and tracked/index/untracked/ignored state for each candidate,
+plus lock/prunable markers and any owner or active-session indication. Compare
+each candidate with its exact artifact manifest. Preserve active, dirty,
+unmerged, locked, ambiguous, unique, ignored or otherwise unclassified contents;
+never infer that a worktree is disposable from age, branch name, merge status or
+the absence of tracked changes. Preserve external evidence directories and
+remote branches.
+
+After terminal independent develop acceptance, review the exact cleanup manifest
+and revalidate every listed path, branch, HEAD/tree, state and artifact hash
+immediately before any removal. Only ordinary non-force worktree removal and
+deletion of a local branch already merged into its intended base may occur, and
+only under separate explicit authorization for those exact paths and refs. Do
+not use `git worktree remove --force`, `git worktree prune`, `git clean`, recursive
+deletion, or remote-branch deletion as cleanup shortcuts. Record the before and
+after registry/inventory and every retained item with its reason; any identity
+or contents change is STOP.
+
 ## Current canonical retry and inventory policy — pre-B2 correction
 
 The [current certification policy](architecture/132-tiered-certification-profiles.md#current-canonical-retry-and-inventory-policy--pre-b2-correction)

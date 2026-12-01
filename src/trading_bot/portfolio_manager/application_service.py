@@ -338,6 +338,123 @@ class PreviewLegDisplay:
 
 
 @dataclass(frozen=True, slots=True)
+class Arch149DiagnosticLegDisplay:
+    """A hypothetical A149 step, kept outside Recommendation and OrderPlan."""
+
+    symbol: str
+    side: str
+    quantity: str
+    reference_price: str
+    estimated_fill_price: str
+    estimated_commission: str
+    cost_case: str
+    status: str
+    rationale: str
+
+    def __post_init__(self) -> None:
+        for name in (
+            "symbol",
+            "side",
+            "quantity",
+            "reference_price",
+            "estimated_fill_price",
+            "estimated_commission",
+            "cost_case",
+            "status",
+            "rationale",
+        ):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} must be nonblank")
+        if self.side not in {"BUY", "SELL"}:
+            raise ValueError("side must be BUY or SELL")
+
+
+@dataclass(frozen=True, slots=True)
+class Arch149PreviewDisplay:
+    """Persisted research-only target facts and hypothetical rebalance notes."""
+
+    strategy_id: str
+    classification: str
+    evidence_status: str
+    authority_status: str
+    source_replay_id: str
+    historical_evidence_summary: str
+    input_source: str
+    input_status: str
+    input_as_of: str | None
+    signal_date: str | None
+    next_session: str | None
+    selected_target: str | None
+    ranked_scores: tuple[tuple[str, str], ...]
+    account_value: str | None
+    current_allocation: str
+    target_allocation: str
+    status: str
+    reasons: tuple[str, ...]
+    data_checks: tuple[str, ...]
+    risk_status: str
+    risk_reasons: tuple[str, ...]
+    legs: tuple[Arch149DiagnosticLegDisplay, ...] = ()
+
+    def __post_init__(self) -> None:
+        for name in (
+            "strategy_id",
+            "classification",
+            "evidence_status",
+            "authority_status",
+            "source_replay_id",
+            "historical_evidence_summary",
+            "input_source",
+            "input_status",
+            "current_allocation",
+            "target_allocation",
+            "status",
+            "risk_status",
+        ):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} must be nonblank")
+        for name in (
+            "input_as_of",
+            "signal_date",
+            "next_session",
+            "selected_target",
+            "account_value",
+        ):
+            value = getattr(self, name)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(f"{name} must be nonblank text or None")
+        scores = tuple(tuple(item) for item in self.ranked_scores)
+        if any(
+            len(item) != 2
+            or any(not isinstance(value, str) or not value.strip() for value in item)
+            for item in scores
+        ):
+            raise ValueError("ranked_scores must contain symbol and score text")
+        if len({symbol for symbol, _ in scores}) != len(scores):
+            raise ValueError("ranked score symbols must be unique")
+        object.__setattr__(self, "ranked_scores", scores)
+        for name in ("reasons", "data_checks", "risk_reasons"):
+            values = tuple(getattr(self, name))
+            if any(not isinstance(value, str) or not value.strip() for value in values):
+                raise ValueError(f"{name} must contain nonblank strings")
+            object.__setattr__(self, name, values)
+        legs = tuple(self.legs)
+        if any(not isinstance(item, Arch149DiagnosticLegDisplay) for item in legs):
+            raise TypeError("legs must contain Arch149DiagnosticLegDisplay values")
+        object.__setattr__(self, "legs", legs)
+
+    @property
+    def order_authority(self) -> bool:
+        return False
+
+    @property
+    def performance_evidence_available(self) -> bool:
+        return False
+
+
+@dataclass(frozen=True, slots=True)
 class OutcomePresentation:
     portfolio_snapshot_id: UUID
     research_input_id: UUID
@@ -348,6 +465,7 @@ class OutcomePresentation:
     decisions: tuple[DecisionDisplay, ...]
     preview_legs: tuple[PreviewLegDisplay, ...]
     diagnostics: tuple[str, ...] = ()
+    arch149_preview: Arch149PreviewDisplay | None = None
 
     def __post_init__(self) -> None:
         for name in (
@@ -375,6 +493,10 @@ class OutcomePresentation:
             raise TypeError("preview_legs must contain PreviewLegDisplay values")
         if any(not isinstance(item, str) or not item.strip() for item in diagnostics):
             raise TypeError("diagnostics must contain nonblank strings")
+        if self.arch149_preview is not None and not isinstance(
+            self.arch149_preview, Arch149PreviewDisplay
+        ):
+            raise TypeError("arch149_preview must be Arch149PreviewDisplay or None")
         object.__setattr__(self, "decisions", decisions)
         object.__setattr__(self, "preview_legs", preview_legs)
         object.__setattr__(self, "diagnostics", diagnostics)
@@ -1585,6 +1707,15 @@ def _semantic_digest(presentation: OutcomePresentation) -> str:
                 for item in presentation.preview_legs
             ],
             "diagnostics": list(presentation.diagnostics),
+            **(
+                {
+                    "arch149_preview": _arch149_preview_record(
+                        presentation.arch149_preview
+                    )
+                }
+                if presentation.arch149_preview is not None
+                else {}
+            ),
         }
     )
 
@@ -1662,6 +1793,94 @@ def _observation_record(observation: PortfolioObservation) -> dict[str, object]:
     }
 
 
+def _arch149_preview_record(
+    preview: Arch149PreviewDisplay | None,
+) -> dict[str, object] | None:
+    if preview is None:
+        return None
+    return {
+        "strategy_id": preview.strategy_id,
+        "classification": preview.classification,
+        "evidence_status": preview.evidence_status,
+        "authority_status": preview.authority_status,
+        "source_replay_id": preview.source_replay_id,
+        "historical_evidence_summary": preview.historical_evidence_summary,
+        "input_source": preview.input_source,
+        "input_status": preview.input_status,
+        "input_as_of": preview.input_as_of,
+        "signal_date": preview.signal_date,
+        "next_session": preview.next_session,
+        "selected_target": preview.selected_target,
+        "ranked_scores": [list(item) for item in preview.ranked_scores],
+        "account_value": preview.account_value,
+        "current_allocation": preview.current_allocation,
+        "target_allocation": preview.target_allocation,
+        "status": preview.status,
+        "reasons": list(preview.reasons),
+        "data_checks": list(preview.data_checks),
+        "risk_status": preview.risk_status,
+        "risk_reasons": list(preview.risk_reasons),
+        "legs": [
+            {
+                "symbol": item.symbol,
+                "side": item.side,
+                "quantity": item.quantity,
+                "reference_price": item.reference_price,
+                "estimated_fill_price": item.estimated_fill_price,
+                "estimated_commission": item.estimated_commission,
+                "cost_case": item.cost_case,
+                "status": item.status,
+                "rationale": item.rationale,
+            }
+            for item in preview.legs
+        ],
+    }
+
+
+def _arch149_preview_from_record(value: object) -> Arch149PreviewDisplay | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("stored A149 preview is malformed")
+    return Arch149PreviewDisplay(
+        strategy_id=value["strategy_id"],
+        classification=value["classification"],
+        evidence_status=value["evidence_status"],
+        authority_status=value["authority_status"],
+        source_replay_id=value["source_replay_id"],
+        historical_evidence_summary=value["historical_evidence_summary"],
+        input_source=value["input_source"],
+        input_status=value["input_status"],
+        input_as_of=value["input_as_of"],
+        signal_date=value["signal_date"],
+        next_session=value["next_session"],
+        selected_target=value["selected_target"],
+        ranked_scores=tuple(tuple(item) for item in value["ranked_scores"]),
+        account_value=value["account_value"],
+        current_allocation=value["current_allocation"],
+        target_allocation=value["target_allocation"],
+        status=value["status"],
+        reasons=tuple(value["reasons"]),
+        data_checks=tuple(value["data_checks"]),
+        risk_status=value["risk_status"],
+        risk_reasons=tuple(value["risk_reasons"]),
+        legs=tuple(
+            Arch149DiagnosticLegDisplay(
+                symbol=item["symbol"],
+                side=item["side"],
+                quantity=item["quantity"],
+                reference_price=item["reference_price"],
+                estimated_fill_price=item["estimated_fill_price"],
+                estimated_commission=item["estimated_commission"],
+                cost_case=item["cost_case"],
+                status=item["status"],
+                rationale=item["rationale"],
+            )
+            for item in value["legs"]
+        ),
+    )
+
+
 def _presentation_record(presentation: OutcomePresentation) -> dict[str, object]:
     return {
         "portfolio_snapshot_id": str(presentation.portfolio_snapshot_id),
@@ -1696,6 +1915,11 @@ def _presentation_record(presentation: OutcomePresentation) -> dict[str, object]
             for item in presentation.preview_legs
         ],
         "diagnostics": list(presentation.diagnostics),
+        **(
+            {"arch149_preview": _arch149_preview_record(presentation.arch149_preview)}
+            if presentation.arch149_preview is not None
+            else {}
+        ),
     }
 
 
@@ -1736,6 +1960,7 @@ def _presentation_from_stored(stored: StoredOutcome) -> OutcomePresentation:
                 for item in value["preview_legs"]
             ),
             diagnostics=tuple(value["diagnostics"]),
+            arch149_preview=_arch149_preview_from_record(value.get("arch149_preview")),
         )
     except Exception:
         raise ValueError("stored presentation is malformed") from None

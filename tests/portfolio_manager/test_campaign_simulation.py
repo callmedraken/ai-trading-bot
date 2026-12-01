@@ -608,7 +608,8 @@ def test_build_synthetic_service_desktop_smoke_renders_campaign_values(tmp_path)
             )
         )
         assert service.snapshot().latest is not None
-        previews = window.findChildren(QTableWidget)[2]
+        previews = window.findChild(QTableWidget, "portfolioManagerPlanPreview")
+        assert previews is not None
         assert previews.rowCount() > 0
         assert any(
             item.text() == "PREVIEW_ONLY"

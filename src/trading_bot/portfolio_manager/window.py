@@ -8,11 +8,13 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QDoubleSpinBox,
+    QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QMainWindow,
     QPushButton,
+    QScrollArea,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -20,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from trading_bot.portfolio_manager.application_service import (
+    Arch149PreviewDisplay,
     HistoryEntry,
     OutcomePresentation,
     PortfolioManagerApplicationService,
@@ -32,14 +35,21 @@ class PortfolioManagerWindow(QMainWindow):
     """Start/Stop dashboard with no provider or execution controls."""
 
     def __init__(
-        self, service: PortfolioManagerApplicationService, *, refresh_ms: int = 250
+        self,
+        service: PortfolioManagerApplicationService,
+        *,
+        refresh_ms: int = 250,
+        demo_mode: str = "pm1",
     ) -> None:
         super().__init__()
         if not isinstance(service, PortfolioManagerApplicationService):
             raise TypeError("PortfolioManagerApplicationService required")
         if type(refresh_ms) is not int or refresh_ms < 50:
             raise ValueError("refresh_ms must be at least 50 milliseconds")
+        if demo_mode not in {"pm1", "a149"}:
+            raise ValueError("demo_mode must be 'pm1' or 'a149'")
         self._service = service
+        self._demo_mode = demo_mode
         self._closing = False
         self.setWindowTitle("Portfolio Manager — Synthetic Preview")
         self.resize(1280, 850)
@@ -52,6 +62,11 @@ class PortfolioManagerWindow(QMainWindow):
         self._safety.setTextFormat(Qt.TextFormat.PlainText)
         self._safety.setWordWrap(True)
         layout.addWidget(self._safety)
+        self._arch149_summary = QLabel(central)
+        self._arch149_summary.setObjectName("portfolioManagerArch149Summary")
+        self._arch149_summary.setWordWrap(True)
+        self._arch149_summary.hide()
+        layout.addWidget(self._arch149_summary)
 
         controls = QHBoxLayout()
         self._lifecycle = QLabel(central)
@@ -121,6 +136,7 @@ class PortfolioManagerWindow(QMainWindow):
             ),
             central,
         )
+        self._holdings.setObjectName("portfolioManagerHoldings")
         self._recommendations = _table(
             (
                 "Symbol",
@@ -133,10 +149,25 @@ class PortfolioManagerWindow(QMainWindow):
             ),
             central,
         )
+        self._recommendations.setObjectName("portfolioManagerRecommendations")
+        self._arch149_table = _table(
+            (
+                "Row",
+                "Rank / ETF",
+                "Score / Side",
+                "Quantity / OPEN",
+                "Status / explanation",
+            ),
+            central,
+        )
+        self._arch149_table.setObjectName("portfolioManagerArch149Diagnostics")
+        self._arch149_table.setMinimumHeight(350)
+        self._arch149_table.hide()
         self._previews = _table(
             ("Symbol", "Side", "Quantity", "Reference price", "Plan status", "Reasons"),
             central,
         )
+        self._previews.setObjectName("portfolioManagerPlanPreview")
         self._history = _table(
             (
                 "Decision time",
@@ -144,19 +175,36 @@ class PortfolioManagerWindow(QMainWindow):
                 "Snapshot",
                 "Recommendations",
                 "Preview legs",
+                "A149 target @ signal",
             ),
             central,
         )
+        self._history.setObjectName("portfolioManagerHistory")
         summary_layout.addWidget(QLabel("Adopted holdings", central), 0, 0)
         summary_layout.addWidget(self._holdings, 1, 0)
-        summary_layout.addWidget(QLabel("Recommendations and risk", central), 2, 0)
-        summary_layout.addWidget(self._recommendations, 3, 0)
-        summary_layout.addWidget(QLabel("Preview only — no dispatch", central), 4, 0)
-        summary_layout.addWidget(self._previews, 5, 0)
-        summary_layout.addWidget(QLabel("Durable decision history", central), 6, 0)
-        summary_layout.addWidget(self._history, 7, 0)
+        self._arch149_heading = QLabel(
+            "A149 ranked signals and hypothetical legs — research diagnostic only",
+            central,
+        )
+        self._arch149_heading.setObjectName("portfolioManagerArch149Heading")
+        self._arch149_heading.hide()
+        summary_layout.addWidget(self._arch149_heading, 2, 0)
+        summary_layout.addWidget(self._arch149_table, 3, 0)
+        self._recommendations_heading = QLabel("Recommendations and risk", central)
+        summary_layout.addWidget(self._recommendations_heading, 4, 0)
+        summary_layout.addWidget(self._recommendations, 5, 0)
+        self._previews_heading = QLabel("Preview only — no dispatch", central)
+        summary_layout.addWidget(self._previews_heading, 6, 0)
+        summary_layout.addWidget(self._previews, 7, 0)
+        summary_layout.addWidget(QLabel("Durable decision history", central), 8, 0)
+        summary_layout.addWidget(self._history, 9, 0)
         layout.addLayout(summary_layout, 1)
-        self.setCentralWidget(central)
+        scroll_area = QScrollArea(self)
+        scroll_area.setWidgetResizable(True)
+        scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll_area.setWidget(central)
+        self.setCentralWidget(scroll_area)
 
         self._timer = QTimer(self)
         self._timer.setInterval(refresh_ms)
@@ -185,10 +233,28 @@ class PortfolioManagerWindow(QMainWindow):
         self._account.setText(
             "Synthetic account binding: " + snapshot.account_fingerprint[:12] + "…"
         )
-        self._safety.setText(
-            "SYNTHETIC / DISARMED — preview plans are informational; "
-            "order dispatch, live placement, and provider credentials are unavailable."
+        a149_preview = (
+            None if snapshot.latest is None else snapshot.latest.arch149_preview
         )
+        a149_mode = self._demo_mode == "a149" or a149_preview is not None
+        if not a149_mode:
+            self.setWindowTitle("Portfolio Manager — Synthetic Preview")
+            self._safety.setText(
+                "SYNTHETIC / DISARMED — preview plans are informational; "
+                "order dispatch, live placement, and provider credentials "
+                "are unavailable."
+            )
+            self._recommendations_heading.setText("Recommendations and risk")
+        else:
+            self.setWindowTitle("Portfolio Manager — A149 Synthetic Preview")
+            self._safety.setText(
+                "SYNTHETIC / DISARMED — A149 evidence is unadmitted and its "
+                "hypothetical legs are non-executable diagnostics. Provider access, "
+                "credentials, order dispatch, and live effects are unavailable."
+            )
+            self._recommendations_heading.setText(
+                "Synthetic PM reference recommendations and risk (not A149)"
+            )
         self._worker_health.setText(
             f"Monitoring: {snapshot.monitor_health.value} | "
             f"Research: {snapshot.research_health.value} | "
@@ -253,8 +319,13 @@ class PortfolioManagerWindow(QMainWindow):
             )
         if snapshot.reconciliation is None:
             self._reconciliation_summary.setText(
-                "Synthetic reconciliation: unavailable; account-wide order visibility "
-                "is not established."
+                "A149 reconciliation: no A149 order or broker reconciliation exists; "
+                "the displayed account and order scope are synthetic only."
+                if a149_mode
+                else (
+                    "Synthetic reconciliation: unavailable; account-wide "
+                    "order visibility is not established."
+                )
             )
         else:
             reconciliation = snapshot.reconciliation
@@ -274,6 +345,7 @@ class PortfolioManagerWindow(QMainWindow):
         self._research_interval.setEnabled(not self._closing)
         self._render_portfolio(snapshot)
         self._render_presentation(snapshot.latest, snapshot.observation)
+        self._render_arch149(a149_preview, active=a149_mode)
         self._render_history(snapshot.history)
         if self._closing and self._service.shutdown_complete():
             self._timer.stop()
@@ -403,10 +475,87 @@ class PortfolioManagerWindow(QMainWindow):
                     str(entry.stored.snapshot_id)[:12] + "…",
                     str(len(entry.presentation.decisions)),
                     str(len(entry.presentation.preview_legs)),
+                    _history_a149_target(entry.presentation.arch149_preview),
                 )
                 for entry in reversed(history)
             ],
         )
+
+    def _render_arch149(self, preview, *, active: bool) -> None:  # type: ignore[no-untyped-def]
+        self._arch149_summary.setVisible(active)
+        self._arch149_heading.setVisible(active)
+        self._arch149_table.setVisible(active)
+        self._recommendations_heading.setVisible(not active)
+        self._recommendations.setVisible(not active)
+        self._previews_heading.setVisible(not active)
+        self._previews.setVisible(not active)
+        if preview is None:
+            self._arch149_table.setRowCount(0)
+            if active:
+                self._arch149_summary.setText(
+                    "A149 synthetic diagnostic selected — press Start to "
+                    "observe its unadmitted target and hypothetical legs."
+                )
+            return
+        evidence = preview.historical_evidence_summary
+        checks = " | ".join(preview.data_checks)
+        risk_reasons = " | ".join(preview.risk_reasons) or "NONE"
+        reasons = " | ".join(preview.reasons)
+        self._arch149_summary.setText(
+            f"{preview.strategy_id} | {preview.classification} | "
+            f"Evidence {preview.evidence_status} | "
+            f"Authority {preview.authority_status}\n"
+            f"Signal {preview.signal_date or 'UNAVAILABLE'} → next session "
+            f"{preview.next_session or 'UNAVAILABLE'} | "
+            f"Input {preview.input_status} | Target "
+            f"{preview.selected_target or 'UNAVAILABLE'}\n"
+            f"Account {preview.account_value or 'UNKNOWN'} | "
+            f"Current {preview.current_allocation} | "
+            f"Target {preview.target_allocation}\n"
+            f"Preview {preview.status} | Risk {preview.risk_status}: {risk_reasons}\n"
+            f"Data checks: {checks}\n"
+            f"Historical exploratory evidence: {evidence}"
+            + (f"\nRationale: {reasons}" if reasons else "")
+        )
+        rows = [
+            (
+                "RANK",
+                f"{rank} / {symbol}",
+                score,
+                "—",
+                "SELECTED TARGET"
+                if symbol == preview.selected_target
+                else "SYNTHETIC SCORE",
+            )
+            for rank, (symbol, score) in enumerate(preview.ranked_scores, start=1)
+        ]
+        rows.extend(
+            (
+                "HYPOTHETICAL LEG",
+                item.symbol,
+                item.side,
+                (
+                    f"{item.quantity} @ OPEN {item.reference_price} / "
+                    f"est. fill {item.estimated_fill_price}"
+                ),
+                f"{item.cost_case} commission {item.estimated_commission}; "
+                f"{item.status}: {item.rationale}",
+            )
+            for item in preview.legs
+        )
+        if not preview.legs:
+            rows.append(
+                (
+                    "PLAN",
+                    preview.selected_target or "UNAVAILABLE",
+                    "NONE",
+                    "—",
+                    preview.status
+                    + ": "
+                    + ("; ".join(preview.risk_reasons) or "No rebalance leg"),
+                )
+            )
+        _set_rows(self._arch149_table, rows)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if not self._closing:
@@ -418,6 +567,15 @@ class PortfolioManagerWindow(QMainWindow):
         else:
             self._lifecycle.setText("Lifecycle: STOPPING — waiting for worker shutdown")
             event.ignore()
+
+
+def _history_a149_target(preview: Arch149PreviewDisplay | None) -> str:
+    if preview is None:
+        return "—"
+    return (
+        f"{preview.selected_target or 'UNAVAILABLE'} @ "
+        f"{preview.signal_date or 'NO SIGNAL'}"
+    )
 
 
 def _table(headers: tuple[str, ...], parent: QWidget) -> QTableWidget:

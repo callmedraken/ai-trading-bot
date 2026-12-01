@@ -14,6 +14,13 @@ import pytest
 from trading_bot.portfolio_manager.account_reconciliation import (
     DurableFakeReconciliationBook,
 )
+from trading_bot.portfolio_manager.application import (
+    PM1_STATE_ROOT,
+    build_synthetic_service,
+)
+from trading_bot.portfolio_manager.application import (
+    main as application_main,
+)
 from trading_bot.portfolio_manager.application_service import (
     PipelineEvaluation,
     PortfolioManagerApplicationService,
@@ -82,6 +89,27 @@ def _service(state_root, *, clock=None, source=None, pipeline=None, interval=0.0
         monitoring_interval=interval,
         clock=clock,
     )
+
+
+def test_default_application_builder_remains_the_pm1_campaign():
+    service = build_synthetic_service(research_interval=3600)
+
+    assert isinstance(service._pipeline, CampaignPipeline)
+    assert service.state_path.is_relative_to(PM1_STATE_ROOT)
+    assert not hasattr(service, "place_order")
+    assert not hasattr(service, "submit_order")
+    assert not hasattr(service, "cancel_order")
+    decision_at = datetime(2026, 11, 26, 20, 0, tzinfo=UTC)
+    observation = CampaignObservationSource(clock=lambda: decision_at).observe()
+    presentation = service._pipeline(observation, decision_at=decision_at).presentation
+    assert "arch149_preview" not in _presentation_record(presentation)
+
+
+def test_a149_cli_rejects_state_outside_f_temp_before_starting(capsys):
+    result = application_main(["--demo", "a149", "--state-root", str(PM1_STATE_ROOT)])
+
+    assert result == 2
+    assert "must be a child of F:\\AI\\temp" in capsys.readouterr().err
 
 
 def test_start_stop_uses_independent_cached_workers_and_preserves_holdings(tmp_path):

@@ -19,9 +19,12 @@ end is represented as `2023-12-31T23:59:59.999999Z`.  The published XNYS
 authority contributes 2,012 sessions per symbol and basis, for 16 requests and
 32,192 bars total.  Every request is one page with a `10000` limit.  Any
 non-null continuation token, incomplete coverage, unexpected symbol, date,
-currency, version, response schema, correction scope or listing scope fails
-closed immediately; retries, pagination, fallback sources and widening the
-range are prohibited.
+currency, malformed price, or response-schema failure fails closed
+immediately; retries, pagination, fallback sources and widening the range are
+prohibited.  The wire parser does not verify provider terms, documentary
+source version, listing entitlement, correction lineage or retention.  Those
+facts remain an owner-gated manifest requirement, with the frozen source
+version and fixed correction/listing/action scopes checked by custody.
 
 The adjusted panel is strictly a signal view under Alpaca `adjustment=all`.
 It does not include a dividend-reinvestment calculation.  The raw panel is
@@ -56,3 +59,22 @@ retention, listing/correction scope, complete corporate-action custody for any
 distribution-aware NAV, and benchmark rights.  Until those facts are accepted,
 the only valid state is synthetic-only and blocked for real historical
 evaluation.
+
+The separate corporate-action follow-up is documentary-only in this
+checkpoint: it replaces the retired SPY-only shape with the eight-symbol
+`SPY, QQQ, IWM, EFA, EEM, TLT, GLD, PDBC` scope and `[2016-01-01,
+2024-01-01)` bounds, one page per symbol, 4 MiB per-page/32 MiB total ceilings,
+`OPEN_UNQUALIFIED` rights, explicit owner terms/version, and complete
+all-symbol/all-page custody.  It performs no action request and does not
+qualify distributions or total return.
+
+## Focused verification
+
+The focused gate completed `24 passed`: 23 PM-PAR6 tests across the three PM
+test modules plus the existing bounded stdlib Alpaca transport
+fake-connection test.  It used the canonical repository interpreter, disabled
+pytest cache, and a fresh external root
+`F:\AI\temp\pm-par6-c-441dc48e46`; JUnit evidence is
+`focused.xml` and import proof is `imports.txt` in that root.  Ruff check and
+`git diff --check` passed for the six owned source/test/documentation files.
+No provider request or credential lookup is part of this evidence.

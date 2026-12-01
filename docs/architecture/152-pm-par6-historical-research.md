@@ -28,17 +28,29 @@ provider response bytes.
 
 ## Custody boundary
 
-`HistoricalResearchManifest` binds the exact source HEAD/tree, provider
-descriptor/version, endpoint parameters, calendar identity/digest, ordered
-universe, per-basis counts, response IDs and body digests, and explicit
-rights, retention, correction and listing scope.  The only representable
-rights disposition is `OPEN_UNQUALIFIED`, and every PM-PAR6 C1 manifest is
-`SYNTHETIC_ONLY`.  Manifest creation is create-only and readback-verified;
-the manifest does not make source rights, availability, correction lineage,
-corporate-action completeness or total-return eligibility true.
+`HistoricalResearchManifest` binds the exact source HEAD/tree, frozen PM-PAR6
+source version, provider request descriptor/version, endpoint parameters,
+calendar identity/digest, ordered universe, per-basis counts, response IDs and
+body digests, and explicit rights, retention, correction and listing scope.
+The PAR5 wire parser validates only response schema, currency, symbol,
+timestamps, OHLCV values, and order; it does not verify provider terms,
+documentary source version, listing entitlement, correction lineage,
+retention, or corporate-action completeness.  Those are owner-gated manifest
+facts.  The only representable rights disposition is `OPEN_UNQUALIFIED`, and
+every PM-PAR6 C1 manifest is `SYNTHETIC_ONLY`.  Manifest creation is
+create-only and readback-verified; it does not make any owner-gated fact or
+total-return eligibility true.
 
-No corporate-action stream is admitted by this contract.  Therefore bars alone
-cannot establish a dividend-reinvested portfolio NAV or canonical total return.
+No corporate-action stream is admitted by this contract.  A separate,
+documentary-only `CorporateActionFollowUpContract` reserves the explicit
+eight-symbol universe and the same `[2016-01-01, 2024-01-01)` bounds, with one
+page per symbol, 4 MiB per-page and 32 MiB total ceilings, `OPEN_UNQUALIFIED`
+rights, an owner terms/version witness, and an all-symbol/all-page
+completeness requirement.  It makes no request and admits no action page; a
+future owner gate may reuse the existing strict action parser only after it is
+shown compatible with this scope and its complete action custody is accepted.
+Bars alone cannot establish a dividend-reinvested portfolio NAV or canonical
+total return.
 
 ## Synthetic signal binding
 

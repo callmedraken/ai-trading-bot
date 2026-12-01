@@ -3,6 +3,8 @@ from decimal import Context, Decimal, localcontext
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from trading_bot.domain import Bar, Symbol
 from trading_bot.execution import OrderEngine
 from trading_bot.ledger import PaperLedger
@@ -19,6 +21,7 @@ from trading_bot.portfolio_manager.historical_signal_binding import (
     SIGNAL_POLICY,
     TARGET_POLICY,
     WARMUP_SESSIONS,
+    HistoricalSignalBindingError,
     SignalTrace,
     SyntheticSignal,
     bind_historical_signal_replay,
@@ -111,11 +114,31 @@ def test_bound_frames_run_through_one_shared_paper_account() -> None:
         tuple(item.frame for item in replay.frames[:2]),
         (MetadataEntry("test", "pm-par6"),),
     )
-    result = PaperPortfolioSimulator(
-        PaperPortfolioRuntime(OrderEngine(), PaperLedger(Decimal("1000000")))
-    ).run(request)
+    runtime = PaperPortfolioRuntime(OrderEngine(), PaperLedger(Decimal("1000000")))
+    result = PaperPortfolioSimulator(runtime).run(request)
+    first, second = result.evaluations
     assert len(result.evaluations) == 2
     assert result.request.frames[0].filled_at < result.request.frames[1].as_of
+    assert result.applied_cycle_count == 2
+    assert result.no_action_cycle_count == 0
+    assert all(
+        item.cycle_result.status.value == "APPLIED"
+        for item in result.evaluations
+    )
+    assert len(first.cycle_result.fill_result.fills) > 0
+    assert len(second.cycle_result.fill_result.fills) > 0
+    assert first.post_ledger_state_id == second.pre_ledger_state_id
+    assert first.post_engine_state_id == second.pre_engine_state_id
+    assert any(item.quantity > Decimal("0") for item in second.derived_state.positions)
+    for evaluation in result.evaluations:
+        state = evaluation.derived_state
+        assert state.equity == state.cash + sum(
+            (item.market_value for item in state.positions), Decimal("0")
+        )
+    assert len(runtime.ledger.fills) == len(first.cycle_result.fill_result.fills) + len(
+        second.cycle_result.fill_result.fills
+    )
+    assert result.final_ledger_state_id == second.post_ledger_state_id
 
 
 def test_target_weights_use_fixed_context_for_nonterminating_split() -> None:
@@ -137,3 +160,35 @@ def test_target_weights_use_fixed_context_for_nonterminating_split() -> None:
     )
     assert low_precision.allocations[0].weight == low_precision.allocations[1].weight
     assert low_precision.allocations[1].weight == low_precision.allocations[2].weight
+
+
+@pytest.mark.parametrize(
+    ("adjusted_basis", "raw_basis", "message"),
+    [
+        (
+            HistoricalPriceBasis.EXECUTION_RAW,
+            HistoricalPriceBasis.EXECUTION_RAW,
+            "adjusted dataset basis",
+        ),
+        (
+            HistoricalPriceBasis.SIGNAL_ADJUSTED_ALL,
+            HistoricalPriceBasis.SIGNAL_ADJUSTED_ALL,
+            "raw dataset basis",
+        ),
+    ],
+)
+def test_binding_rejects_incompatible_signal_and_raw_bases(
+    adjusted_basis: HistoricalPriceBasis,
+    raw_basis: HistoricalPriceBasis,
+    message: str,
+) -> None:
+    adjusted = _dataset(adjusted_basis, 500)
+    raw = _dataset(raw_basis, 700)
+    with pytest.raises(HistoricalSignalBindingError, match=message):
+        bind_historical_signal_replay(adjusted, raw)
+
+
+def test_dataset_rejects_reordered_symbol_scope_before_binding() -> None:
+    adjusted = _dataset(HistoricalPriceBasis.SIGNAL_ADJUSTED_ALL, 500)
+    with pytest.raises(ValueError, match="universe/order"):
+        HistoricalBarsDataset(adjusted.basis, tuple(reversed(adjusted.series)))

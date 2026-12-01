@@ -197,6 +197,15 @@ implementation instructions with exactly:
 ChatGPT's exact-diff review must verify that behavioral removals/replacements
 did not leave stale current-product tests or documentation behind.
 
+### Local Git compatibility
+
+Windows operator commands must support the installed Git
+2.22.0.windows.1. Do not use
+`git rev-parse --path-format=absolute --git-path ...`. Run
+`git rev-parse --git-path ...`, validate the native exit code and require
+exactly one nonempty output path. Resolve a relative result against the
+queried checkout.
+
 ### Current mutable test/inventory topology
 
 Test invariants and behavior, not present-day filenames or counts. Legitimate

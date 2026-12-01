@@ -36,10 +36,12 @@ from trading_bot.portfolio_manager.arch149_demo import (
     Arch149DemoObservationSource,
     Arch149DemoPipeline,
     Arch149DemoScenario,
+    _a149_diagnostic_risk_policy,
     build_arch149_demo_inputs,
     build_arch149_preview,
 )
 from trading_bot.portfolio_manager.models import canonical_decimal
+from trading_bot.portfolio_manager.risk import RiskPolicy
 from trading_bot.portfolio_manager.synthetic_demo import synthetic_account_binding
 
 _NEW_YORK = ZoneInfo("America/New_York")
@@ -133,13 +135,24 @@ def test_arch149_demo_targets_and_uncertainty_are_diagnostic_only(_switch_inputs
     assert preview.selected_target == "SPY"
     assert preview.signal_date is not None and preview.next_session is not None
     assert preview.evidence_status == "UNADMITTED"
-    assert preview.risk_status == "BLOCKED_BY_CURRENT_PM_POSITION_LIMIT"
+    assert preview.risk_status == "A149_SYNTHETIC_DIAGNOSTIC_ONLY"
+    assert any("95%" in check for check in preview.data_checks)
+    assert any(
+        "Projected post-trade position and total exposure" in reason
+        for reason in preview.risk_reasons
+    )
     assert evaluation.presentation.decisions == ()
     assert evaluation.presentation.preview_legs == ()
     assert set(evaluation.audit_payload) == {"arch149_synthetic_demo"}
     assert evaluation.reconciliation_request is None
     assert preview.order_authority is False
     assert preview.performance_evidence_available is False
+    assert RiskPolicy().maximum_position_weight == Decimal("0.25")
+    assert RiskPolicy().maximum_total_exposure_weight == Decimal("0.75")
+    a149_policy = _a149_diagnostic_risk_policy(inputs)
+    assert a149_policy.maximum_position_weight == ALLOCATION
+    assert a149_policy.maximum_total_exposure_weight == ALLOCATION
+    assert a149_policy.minimum_cash_reserve_weight == Decimal("0.05")
 
     hold = build_arch149_preview(
         replace(inputs, scenario=Arch149DemoScenario.HOLD),
@@ -193,6 +206,58 @@ def test_arch149_demo_targets_and_uncertainty_are_diagnostic_only(_switch_inputs
         assert uncertain.status == expected
         assert uncertain.legs == ()
         assert uncertain.reasons
+
+
+def test_arch149_preview_blocks_insufficient_unleveraged_buying_power(
+    _switch_inputs,
+):
+    inputs = _switch_inputs
+    observation = Arch149DemoObservationSource(inputs).observe()
+    constrained = replace(observation, unleveraged_buying_power=Decimal(0))
+
+    preview = build_arch149_preview(inputs, constrained)
+
+    assert preview.status == "RISK_BLOCKED_DIAGNOSTIC"
+    assert preview.risk_status == "BLOCKED_INSUFFICIENT_BUYING_POWER"
+    assert tuple(leg.side for leg in preview.legs) == ("SELL", "BUY")
+    assert all("PM_RISK_BLOCKED" in leg.status for leg in preview.legs)
+    assert any(
+        "above projected unleveraged buying power" in reason
+        for reason in preview.risk_reasons
+    )
+    assert preview.order_authority is False
+
+
+def test_arch149_preview_reports_exposure_conflict_without_resizing(
+    _switch_inputs, monkeypatch
+):
+    import trading_bot.portfolio_manager.arch149_demo as arch149_demo
+
+    inputs = _switch_inputs
+    observation = Arch149DemoObservationSource(inputs).observe()
+    baseline = build_arch149_preview(inputs, observation)
+    monkeypatch.setattr(
+        arch149_demo,
+        "_a149_diagnostic_risk_policy",
+        lambda _inputs: RiskPolicy(
+            maximum_position_weight=Decimal("0.50"),
+            maximum_total_exposure_weight=Decimal("0.50"),
+            minimum_cash_reserve_weight=Decimal("0.05"),
+            estimated_commission=BASE_COSTS.commission,
+            slippage_bps=BASE_COSTS.slippage_bps,
+        ),
+    )
+
+    preview = build_arch149_preview(inputs, observation)
+
+    assert preview.status == "RISK_BLOCKED_DIAGNOSTIC"
+    assert preview.risk_status == "BLOCKED_A149_PROJECTED_EXPOSURE_LIMIT"
+    assert tuple(leg.quantity for leg in preview.legs) == tuple(
+        leg.quantity for leg in baseline.legs
+    )
+    assert all("PM_RISK_BLOCKED" in leg.status for leg in preview.legs)
+    assert any("quantity is unchanged" in reason for reason in preview.risk_reasons)
+    assert preview.order_authority is False
 
 
 def test_arch149_cost_aware_whole_share_boundary_preserves_completed_sell(

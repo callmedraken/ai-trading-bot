@@ -503,6 +503,15 @@ def build_arch149_preview(
         "Synthetic-only source; no market-data provider or credentials.",
         "A149 target was generated from the fixed month-end 21/252 ranking rule.",
         "The December 2023 terminal target is excluded; next-session OPEN is in-range.",
+        (
+            "A149 synthetic diagnostic profile uses a 95% maximum position and "
+            "total exposure with a 5% projected cash reserve; generic PM1 limits "
+            "remain unchanged."
+        ),
+        (
+            "Synthetic account identity, complete holdings, quote freshness, "
+            "buying power, and order visibility are required."
+        ),
         "No A149 recommendation, OrderPlan, provider call, or broker "
         "reconciliation is created.",
     ]
@@ -510,6 +519,8 @@ def build_arch149_preview(
     legs: tuple[Arch149DiagnosticLegDisplay, ...] = ()
     status = "HYPOTHETICAL_ONLY"
     risk_status = "RESEARCH_ONLY_NOT_ADMITTED"
+    risk_reasons: tuple[str, ...] = ()
+    risk_policy = _a149_diagnostic_risk_policy(inputs)
 
     if inputs.input_status == "MISSING" or batch is None or target is None:
         status = "UNAVAILABLE"
@@ -595,6 +606,9 @@ def build_arch149_preview(
         else:
             built: list[Arch149DiagnosticLegDisplay] = []
             cash_after_sells = observation.cash or Decimal(0)
+            buying_power_after_sells = observation.unleveraged_buying_power or Decimal(
+                0
+            )
             for position in held:
                 price = inputs.price_for(str(position.symbol))
                 if price is None:
@@ -606,12 +620,12 @@ def build_arch149_preview(
                     built = []
                     break
                 with localcontext(CONTEXT):
-                    sell_fill = price * (
-                        Decimal(1) - inputs.costs.slippage_bps / Decimal(10000)
+                    sell_fill = price * (Decimal(1) - risk_policy.slippage_rate)
+                    net_sale_proceeds = (
+                        position.quantity * sell_fill - risk_policy.estimated_commission
                     )
-                    cash_after_sells += (
-                        position.quantity * sell_fill - inputs.costs.commission
-                    )
+                    cash_after_sells += net_sale_proceeds
+                    buying_power_after_sells += net_sale_proceeds
                 built.append(
                     Arch149DiagnosticLegDisplay(
                         symbol=str(position.symbol),
@@ -619,7 +633,9 @@ def build_arch149_preview(
                         quantity=canonical_decimal(position.quantity),
                         reference_price=canonical_decimal(price),
                         estimated_fill_price=canonical_decimal(sell_fill),
-                        estimated_commission=canonical_decimal(inputs.costs.commission),
+                        estimated_commission=canonical_decimal(
+                            risk_policy.estimated_commission
+                        ),
                         cost_case=inputs.cost_case,
                         status="HYPOTHETICAL_ONLY",
                         rationale=(
@@ -632,9 +648,7 @@ def build_arch149_preview(
                 target_open = inputs.price_for(target.target)
                 assert target_open is not None and account_value is not None
                 with localcontext(CONTEXT):
-                    buy_fill = target_open * (
-                        Decimal(1) + inputs.costs.slippage_bps / Decimal(10000)
-                    )
+                    buy_fill = target_open * (Decimal(1) + risk_policy.slippage_rate)
                     allocated_cash = (
                         cash_after_sells * ALLOCATION - inputs.costs.commission
                     )
@@ -642,6 +656,9 @@ def build_arch149_preview(
                         Decimal(0), allocated_cash / buy_fill
                     ).to_integral_value(rounding=ROUND_FLOOR)
                 if quantity > 0:
+                    estimated_buy_cost = (
+                        quantity * buy_fill + risk_policy.estimated_commission
+                    )
                     built.append(
                         Arch149DiagnosticLegDisplay(
                             symbol=target.target,
@@ -650,7 +667,7 @@ def build_arch149_preview(
                             reference_price=canonical_decimal(target_open),
                             estimated_fill_price=canonical_decimal(buy_fill),
                             estimated_commission=canonical_decimal(
-                                inputs.costs.commission
+                                risk_policy.estimated_commission
                             ),
                             cost_case=inputs.cost_case,
                             status="HYPOTHETICAL_ONLY",
@@ -663,48 +680,130 @@ def build_arch149_preview(
                             ),
                         )
                     )
+                    if estimated_buy_cost > buying_power_after_sells:
+                        status = "BLOCKED_INSUFFICIENT_BUYING_POWER"
+                        reasons.append(
+                            "The hypothetical BUY costs "
+                            f"{canonical_decimal(estimated_buy_cost)}, above "
+                            "projected unleveraged buying power after the "
+                            "estimated SELL of "
+                            f"{canonical_decimal(buying_power_after_sells)}."
+                        )
                 else:
                     status = "SELL_ONLY_INSUFFICIENT_TARGET_SHARES"
                     reasons.append(
                         "The target rounds to zero after frozen costs; completed "
                         "SELL diagnostics are retained and no BUY is estimated."
                     )
-            if status in {"HYPOTHETICAL_ONLY", "SELL_ONLY_INSUFFICIENT_TARGET_SHARES"}:
+            if status in {
+                "HYPOTHETICAL_ONLY",
+                "SELL_ONLY_INSUFFICIENT_TARGET_SHARES",
+                "BLOCKED_INSUFFICIENT_BUYING_POWER",
+            }:
                 legs = tuple(built)
                 reasons.append(
                     "Hypothetical sequence is sell-before-buy; this is not "
                     "a PM order plan."
                 )
 
-    default_policy = RiskPolicy()
     if target is not None and target.target not in (None, CASH):
-        if ALLOCATION > default_policy.maximum_position_weight:
-            risk_status = "BLOCKED_BY_CURRENT_PM_POSITION_LIMIT"
+        buy_leg = next((leg for leg in legs if leg.side == "BUY"), None)
+        if buy_leg is None:
+            risk_status = status
             risk_reasons = (
-                "A149's 95% target exceeds the current PM maximum position "
-                "weight of 25%; no A149 recommendation or order is admitted.",
+                "A149 profile selected for synthetic diagnostics only. The "
+                "95% strategy target, cost-aware whole-share sizing, and "
+                "unleveraged buying-power checks do not grant strategy or "
+                "execution authority.",
             )
-        elif ALLOCATION > default_policy.maximum_total_exposure_weight:
-            risk_status = "BLOCKED_BY_CURRENT_PM_EXPOSURE_LIMIT"
-            risk_reasons = (
-                "A149's 95% target exceeds the current PM maximum total "
-                "exposure of 75%; no A149 recommendation or order is admitted.",
-            )
+        elif status == "BLOCKED_INSUFFICIENT_BUYING_POWER":
+            risk_status = status
+            risk_reasons = tuple(reasons)
         else:
-            risk_reasons = ()
+            projected_position_value = Decimal(buy_leg.quantity) * Decimal(
+                buy_leg.estimated_fill_price
+            )
+            projected_equity = cash_after_sells
+            projected_cash = (
+                projected_equity
+                - projected_position_value
+                - risk_policy.estimated_commission
+            )
+            with localcontext(CONTEXT):
+                projected_position_weight = (
+                    projected_position_value / projected_equity
+                    if projected_equity > 0
+                    else Decimal(1)
+                )
+                projected_total_exposure = projected_position_weight
+                minimum_reserve = (
+                    projected_equity * risk_policy.minimum_cash_reserve_weight
+                )
+            risk_reasons = (
+                "A149 diagnostic profile: maximum single-position and total "
+                "exposure "
+                f"{_risk_percentage_text(risk_policy.maximum_position_weight)}; "
+                f"minimum cash reserve {_risk_amount_text(minimum_reserve)}.",
+                (
+                    "Projected post-trade position and total exposure are "
+                    f"{_risk_percentage_text(projected_position_weight)} and "
+                    f"{_risk_percentage_text(projected_total_exposure)} of "
+                    f"{_risk_amount_text(projected_equity)} equity. Estimated "
+                    f"cash after costs is {_risk_amount_text(projected_cash)}."
+                ),
+                (
+                    "Sizing includes the synthetic next-session OPEN, frozen "
+                    f"{inputs.cost_case} slippage and commission, whole-share "
+                    "rounding, and projected unleveraged buying power after "
+                    "sell-before-buy sequencing."
+                ),
+                (
+                    "This synthetic risk diagnostic does not admit the A149 "
+                    "strategy or authorize an executable order plan."
+                ),
+            )
+            if (
+                projected_position_weight > risk_policy.maximum_position_weight
+                or projected_total_exposure > risk_policy.maximum_total_exposure_weight
+            ):
+                risk_status = "BLOCKED_A149_PROJECTED_EXPOSURE_LIMIT"
+                status = "RISK_BLOCKED_DIAGNOSTIC"
+                risk_reasons = (
+                    *risk_reasons,
+                    (
+                        "The computed rebalance exceeds the proposed 95% "
+                        "exposure ceiling. The displayed hypothetical quantity "
+                        "is unchanged and remains blocked."
+                    ),
+                )
+            elif projected_cash < minimum_reserve:
+                risk_status = "BLOCKED_A149_CASH_RESERVE"
+                status = "RISK_BLOCKED_DIAGNOSTIC"
+                risk_reasons = (
+                    *risk_reasons,
+                    (
+                        "The computed rebalance leaves less than the proposed "
+                        "5% cash reserve. The displayed hypothetical quantity "
+                        "is unchanged and remains blocked."
+                    ),
+                )
+            else:
+                risk_status = "A149_SYNTHETIC_DIAGNOSTIC_ONLY"
     else:
         risk_status = "NO_BUY_TARGET / RESEARCH_ONLY"
-        risk_reasons = ()
-    if legs and risk_reasons:
+    if legs and risk_status.startswith("BLOCKED_"):
         legs = tuple(
             replace(
                 leg,
                 status="HYPOTHETICAL_ONLY / PM_RISK_BLOCKED",
-                rationale=leg.rationale + " " + risk_reasons[0],
+                rationale=leg.rationale + " " + "; ".join(risk_reasons),
             )
             for leg in legs
         )
-        if status == "HYPOTHETICAL_ONLY":
+        if status in {
+            "HYPOTHETICAL_ONLY",
+            "BLOCKED_INSUFFICIENT_BUYING_POWER",
+        }:
             status = "RISK_BLOCKED_DIAGNOSTIC"
 
     return Arch149PreviewDisplay(
@@ -760,6 +859,29 @@ def _current_allocation(observation: PortfolioObservation) -> str:
         ]
         parts.append(f"CASH {canonical_decimal(observation.cash / equity)}")
     return "; ".join(parts)
+
+
+def _a149_diagnostic_risk_policy(inputs: Arch149DemoInputs) -> RiskPolicy:
+    """Return limits used only for the synthetic A149 diagnostic display."""
+    return RiskPolicy(
+        maximum_position_weight=ALLOCATION,
+        maximum_total_exposure_weight=ALLOCATION,
+        minimum_cash_reserve_weight=Decimal("0.05"),
+        estimated_commission=inputs.costs.commission,
+        slippage_bps=inputs.costs.slippage_bps,
+    )
+
+
+def _risk_percentage_text(value: Decimal) -> str:
+    return _risk_decimal_text(value * Decimal(100)) + "%"
+
+
+def _risk_amount_text(value: Decimal) -> str:
+    return "$" + _risk_decimal_text(value)
+
+
+def _risk_decimal_text(value: Decimal) -> str:
+    return format(value, ".4f").rstrip("0").rstrip(".")
 
 
 def _preview_audit_record(preview: Arch149PreviewDisplay) -> dict[str, object]:

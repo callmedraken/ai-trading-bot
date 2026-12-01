@@ -48,19 +48,37 @@ one lifecycle attempt and zero opened sessions.
 The focused command uses the canonical interpreter, disables pytest's cache,
 and requires a fresh external root under `F:\AI\temp` for every run:
 
-The combined focused run completed with 34 passed tests using this durable
-fresh evidence root:
-`F:\AI\temp\pm-par6-brokerage-test-e7a4c91d`.
+The required combined focused run completed with 34 passed tests in 1.17
+seconds using this fresh GUID-based evidence parent:
+`F:\AI\temp\pm-par6-brokerage-focused-4aa9b7e62b1d4190bcef624626805f97`.
+Its separate artifacts were:
+
+- pytest base directory:
+  `F:\AI\temp\pm-par6-brokerage-focused-4aa9b7e62b1d4190bcef624626805f97\pytest`;
+- JUnit evidence:
+  `F:\AI\temp\pm-par6-brokerage-focused-4aa9b7e62b1d4190bcef624626805f97\junit.xml`;
+- import proof:
+  `F:\AI\temp\pm-par6-brokerage-focused-4aa9b7e62b1d4190bcef624626805f97\import-proof.txt`.
+
+The import proof resolved both PM modules from this worktree's `src` tree;
+the pytest base, JUnit, and proof paths were readable after the process ended.
 
 For a later local rerun, restore the caller's `PYTHONPATH` after the command:
 
 ```powershell
 $previousPythonPath = $env:PYTHONPATH
-$testRoot = "F:\AI\temp\pmpar6-brokerage-focused-$([Guid]::NewGuid().ToString('N'))"
+$evidenceRoot = "F:\AI\temp\pmpar6-brokerage-focused-$([Guid]::NewGuid().ToString('N'))"
+$pytestRoot = Join-Path $evidenceRoot 'pytest'
+$junitPath = Join-Path $evidenceRoot 'junit.xml'
+$importProofPath = Join-Path $evidenceRoot 'import-proof.txt'
+New-Item -ItemType Directory -Path $evidenceRoot | Out-Null
 try {
   $env:PYTHONPATH = 'F:\AI\worktrees\ai-trading-bot-pm-par6-brokerage-metadata\src'
+  & 'F:\AI\ai-trading-bot\.venv\Scripts\python.exe' -B -u -c `
+    'import pathlib, sys; module = __import__("trading_bot.portfolio_manager.metadata_observation", fromlist=["*"]); path = pathlib.Path(module.__file__).resolve(); pathlib.Path(sys.argv[1]).write_text(str(path) + "\\n", encoding="ascii"); print(path)' `
+    $importProofPath
   & 'F:\AI\ai-trading-bot\.venv\Scripts\python.exe' -B -u -m pytest `
-    -p no:cacheprovider --basetemp $testRoot `
+    -p no:cacheprovider --basetemp $pytestRoot --junitxml $junitPath `
     tests/portfolio_manager/test_metadata_observation.py `
     tests/portfolio_manager/test_qualification_attempt.py -q
 }

@@ -199,9 +199,7 @@ def _assert_frozen_source(
     return identity
 
 
-def _instrument(
-    current: Any, runner: Any
-) -> tuple[dict[str, Any], Callable[[], None]]:
+def _instrument(current: Any, runner: Any) -> tuple[dict[str, Any], Callable[[], None]]:
     """Instrument calls without replacing identity-sensitive authority inputs."""
 
     metrics: dict[str, Any] = {
@@ -335,12 +333,15 @@ def _evaluate_pair(
                 "failures": list(result.failures),
             }
         )
-    return {"rows": rows, "session_cache_sizes": {
-        "current_failures": int(session._current_failures is not None),
-        "checkpoint_failures": len(session._checkpoint_failures),
-        "ast_matches": len(session._ast_match_cache),
-        "invalid_reason": session._invalid_reason,
-    }}
+    return {
+        "rows": rows,
+        "session_cache_sizes": {
+            "current_failures": int(session._current_failures is not None),
+            "checkpoint_failures": len(session._checkpoint_failures),
+            "ast_matches": len(session._ast_match_cache),
+            "invalid_reason": session._invalid_reason,
+        },
+    }
 
 
 def _instance_bytes() -> bytes:
@@ -365,12 +366,12 @@ def _index_bytes(plan: Any) -> bytes:
         f"{plan.issuer_cik} (see all company filings)</a></span>"
         '<table class="tableFile" summary="Document Format Files">'
         "<tr><th>Seq</th><th>Description</th><th>Document</th><th>Type</th><th>Size</th></tr>"
-        f"<tr><td>1</td><td>10-K</td><td><a href=\"{viewer}\">"
+        f'<tr><td>1</td><td>10-K</td><td><a href="{viewer}">'
         f"{plan.original_document_name}</a></td><td>10-K</td><td>100</td></tr></table>"
         '<table class="tableFile" summary="Data Files">'
         "<tr><th>Seq</th><th>Description</th><th>Document</th><th>Type</th><th>Size</th></tr>"
         f"<tr><td>2</td><td>EXTRACTED XBRL INSTANCE DOCUMENT</td><td>"
-        f"<a href=\"{plan.instance_document_url}\">{plan.instance_document_name}</a>"
+        f'<a href="{plan.instance_document_url}">{plan.instance_document_name}</a>'
         f"</td><td>XML</td><td>{plan.instance_document_size_bytes}</td></tr>"
         "</table></body></html>"
     ).encode()

@@ -378,7 +378,7 @@ def _index_bytes(plan: Any) -> bytes:
 
 def _make_binding(
     root: Path, acquisition: Any, native: Any, current: Any
-) -> tuple[Any, Any, Any]:
+) -> tuple[Any, Any, Any, Any]:
     state = _identity(root)
     head, tree = state["head"], state["tree"]
     prefix = "https://www.sec.gov/Archives/edgar/data/1/000000000126000001/"
@@ -409,9 +409,10 @@ def _make_binding(
         "base": _git(root, "show", "-s", "--format=%P", head).split()[0],
         "head": head,
         "tree": tree,
-        "branch": state["branch"],
-        # The diagnostic label is carried separately; the parser only accepts
-        # the same immutable Git range provenance used by source admission.
+        # The typed SEC admission record requires the production feature
+        # branch. This record is diagnostic-only and is not passed to
+        # production admission for a candidate branch.
+        "branch": BASELINE_BRANCH,
         "source": "LOCAL_LIVE_FEATURE",
         "changed_paths": list(_changed_paths(root, head)),
     }
@@ -425,7 +426,7 @@ def _make_binding(
         evidence_sha256=hashlib.sha256(evidence).hexdigest(),
         evidence_path="pm-par6-fake-only-source-admission.json",
         evidence_bytes=evidence,
-        publication_range=publication_range,
+        publication_range=None,
     )
     authorization_bytes = b"PM-PAR6 fake-only effect authorization"
     authorization = acquisition.SECDocumentAuthorization(
@@ -442,7 +443,7 @@ def _make_binding(
         authorization_record_path="pm-par6-fake-only-authorization.json",
         authorization_record_bytes=authorization_bytes,
     )
-    return plan, admission, authorization
+    return plan, admission, authorization, publication_range
 
 
 class _CombinedClock:
@@ -464,7 +465,9 @@ def _run_fake_acquisition(
     runner: Any,
     changed_paths: tuple[str, ...],
 ) -> dict[str, Any]:
-    plan, admission, authorization = _make_binding(root, acquisition, native, current)
+    plan, admission, authorization, diagnostic_range = _make_binding(
+        root, acquisition, native, current
+    )
     index = _index_bytes(plan)
     instance = _instance_bytes()
 
@@ -583,6 +586,7 @@ def _run_fake_acquisition(
         "transport": transport_rows,
         "post_intent": post_intent,
         "attempt_root": result.attempt_root,
+        "diagnostic_feature_range": diagnostic_range.to_record(),
     }
 
 

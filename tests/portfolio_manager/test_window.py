@@ -207,8 +207,22 @@ def test_actual_a149_entrypoint_starts_renders_and_shuts_down(tmp_path):
                 errors.append("A149 mode is not visible before workers start")
             if not window._arch149_summary.isVisible():
                 errors.append("A149 pre-start explanation is not visible")
+            if not window._arch149_details.isVisible():
+                errors.append("A149 detail area is not reserved before Start")
+            if "will appear after Start" not in window._arch149_details.text():
+                errors.append("A149 pre-start details guidance is missing")
             if window._recommendations.isVisible() or window._previews.isVisible():
                 errors.append("PM1 panels appear before starting the A149 demo")
+            if any(
+                summary.isVisible()
+                for summary in (
+                    window._research_summary,
+                    window._allocation_summary,
+                    window._risk_summary,
+                    window._performance_summary,
+                )
+            ):
+                errors.append("generic PM1 summaries appear before starting A149")
             if "press Start" not in window._arch149_summary.text():
                 errors.append("A149 pre-start guidance is missing")
             if (
@@ -255,7 +269,50 @@ def test_actual_a149_entrypoint_starts_renders_and_shuts_down(tmp_path):
                 )
             if "EXPLORATORY_CANDIDATE_ONLY" not in window._arch149_summary.text():  # type: ignore[attr-defined]
                 errors.append("A149 classification and authority summary is missing")
-            if "maximum position weight of 25%" not in window._arch149_summary.text():  # type: ignore[attr-defined]
+            for summary_item in (
+                "Signal ",
+                "Account ",
+                "Data checks:",
+                "Historical exploratory evidence:",
+                "Rationale:",
+            ):
+                if summary_item not in window._arch149_details.text():  # type: ignore[attr-defined]
+                    errors.append(
+                        f"A149 wrapped summary field is missing: {summary_item}"
+                    )
+            for formatted_summary in (
+                "Account $2019.92",
+                "Current QQQ 50%; CASH 50%",
+                "Target 95% allocation",
+            ):
+                if formatted_summary not in window._arch149_details.text():  # type: ignore[attr-defined]
+                    errors.append(
+                        f"A149 amount formatting is missing: {formatted_summary}"
+                    )
+            top_score = window._arch149_table.item(0, 2)  # type: ignore[attr-defined]
+            if top_score is None or top_score.toolTip() == "":
+                errors.append("A149 compact score lacks its full canonical tooltip")
+            else:
+                if preview is not None and preview.ranked_scores:
+                    expected_tooltip = (
+                        "Canonical research score: " + preview.ranked_scores[0][1]
+                    )
+                    if top_score.toolTip() != expected_tooltip:
+                        errors.append("A149 score tooltip changed the canonical value")
+                if "e" in top_score.text().casefold():
+                    errors.append("A149 score is still shown in exponential notation")
+                if not top_score.text().endswith("%"):
+                    errors.append("A149 ranked score is missing its percentage unit")
+            if window._arch149_details.minimumHeight() < 200:  # type: ignore[attr-defined]
+                errors.append(
+                    "A149 detailed summary is too short to display its fields"
+                )
+            if (
+                window._arch149_details.geometry().bottom()
+                >= window._lifecycle.geometry().top()
+            ):
+                errors.append("A149 details overlap the worker controls")
+            if "maximum position weight of 25%" not in window._arch149_details.text():  # type: ignore[attr-defined]
                 errors.append("A149 current risk rejection rationale is not visible")
             if (
                 "no A149 order or broker reconciliation exists"

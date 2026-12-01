@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Context, Decimal, localcontext
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent
@@ -67,6 +67,19 @@ class PortfolioManagerWindow(QMainWindow):
         self._arch149_summary.setWordWrap(True)
         self._arch149_summary.hide()
         layout.addWidget(self._arch149_summary)
+        self._arch149_details = QLabel(central)
+        self._arch149_details.setObjectName("portfolioManagerArch149Details")
+        self._arch149_details.setWordWrap(True)
+        self._arch149_details.setMinimumHeight(210)
+        self._arch149_details.hide()
+        layout.addWidget(self._arch149_details)
+        if demo_mode == "a149":
+            self._arch149_summary.show()
+            self._arch149_details.setText(
+                "A149 synthetic diagnostic details will appear after Start; "
+                "no provider or brokerage access is used."
+            )
+            self._arch149_details.show()
 
         controls = QHBoxLayout()
         self._lifecycle = QLabel(central)
@@ -237,6 +250,13 @@ class PortfolioManagerWindow(QMainWindow):
             None if snapshot.latest is None else snapshot.latest.arch149_preview
         )
         a149_mode = self._demo_mode == "a149" or a149_preview is not None
+        for summary in (
+            self._research_summary,
+            self._allocation_summary,
+            self._risk_summary,
+            self._performance_summary,
+        ):
+            summary.setVisible(not a149_mode)
         if not a149_mode:
             self.setWindowTitle("Portfolio Manager — Synthetic Preview")
             self._safety.setText(
@@ -483,6 +503,7 @@ class PortfolioManagerWindow(QMainWindow):
 
     def _render_arch149(self, preview, *, active: bool) -> None:  # type: ignore[no-untyped-def]
         self._arch149_summary.setVisible(active)
+        self._arch149_details.setVisible(active)
         self._arch149_heading.setVisible(active)
         self._arch149_table.setVisible(active)
         self._recommendations_heading.setVisible(not active)
@@ -496,6 +517,12 @@ class PortfolioManagerWindow(QMainWindow):
                     "A149 synthetic diagnostic selected — press Start to "
                     "observe its unadmitted target and hypothetical legs."
                 )
+                self._arch149_details.setText(
+                    "A149 synthetic diagnostic details will appear after Start; "
+                    "no provider or brokerage access is used."
+                )
+            else:
+                self._arch149_details.clear()
             return
         evidence = preview.historical_evidence_summary
         checks = " | ".join(preview.data_checks)
@@ -504,14 +531,16 @@ class PortfolioManagerWindow(QMainWindow):
         self._arch149_summary.setText(
             f"{preview.strategy_id} | {preview.classification} | "
             f"Evidence {preview.evidence_status} | "
-            f"Authority {preview.authority_status}\n"
+            f"Authority {preview.authority_status}"
+        )
+        self._arch149_details.setText(
             f"Signal {preview.signal_date or 'UNAVAILABLE'} → next session "
             f"{preview.next_session or 'UNAVAILABLE'} | "
             f"Input {preview.input_status} | Target "
             f"{preview.selected_target or 'UNAVAILABLE'}\n"
-            f"Account {preview.account_value or 'UNKNOWN'} | "
-            f"Current {preview.current_allocation} | "
-            f"Target {preview.target_allocation}\n"
+            f"Account {_display_a149_amount(preview.account_value)} | "
+            f"Current {_display_a149_allocations(preview.current_allocation)} | "
+            f"Target {_display_a149_target_allocation(preview.target_allocation)}\n"
             f"Preview {preview.status} | Risk {preview.risk_status}: {risk_reasons}\n"
             f"Data checks: {checks}\n"
             f"Historical exploratory evidence: {evidence}"
@@ -521,7 +550,7 @@ class PortfolioManagerWindow(QMainWindow):
             (
                 "RANK",
                 f"{rank} / {symbol}",
-                score,
+                _display_a149_score(score),
                 "—",
                 "SELECTED TARGET"
                 if symbol == preview.selected_target
@@ -535,10 +564,12 @@ class PortfolioManagerWindow(QMainWindow):
                 item.symbol,
                 item.side,
                 (
-                    f"{item.quantity} @ OPEN {item.reference_price} / "
-                    f"est. fill {item.estimated_fill_price}"
+                    f"{_display_a149_number(item.quantity)} @ OPEN "
+                    f"{_display_a149_number(item.reference_price)} / est. fill "
+                    f"{_display_a149_number(item.estimated_fill_price)}"
                 ),
-                f"{item.cost_case} commission {item.estimated_commission}; "
+                f"{item.cost_case} commission "
+                f"{_display_a149_number(item.estimated_commission)}; "
                 f"{item.status}: {item.rationale}",
             )
             for item in preview.legs
@@ -556,6 +587,10 @@ class PortfolioManagerWindow(QMainWindow):
                 )
             )
         _set_rows(self._arch149_table, rows)
+        for row, (_, score) in enumerate(preview.ranked_scores):
+            score_item = self._arch149_table.item(row, 2)
+            if score_item is not None:
+                score_item.setToolTip(f"Canonical research score: {score}")
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if not self._closing:
@@ -576,6 +611,45 @@ def _history_a149_target(preview: Arch149PreviewDisplay | None) -> str:
         f"{preview.selected_target or 'UNAVAILABLE'} @ "
         f"{preview.signal_date or 'NO SIGNAL'}"
     )
+
+
+def _display_a149_number(value: str) -> str:
+    return _money(Decimal(value))
+
+
+def _display_a149_amount(value: str | None) -> str:
+    return "UNKNOWN" if value is None else f"${_display_a149_number(value)}"
+
+
+def _display_a149_allocations(value: str) -> str:
+    if value.startswith("Unknown:"):
+        return value
+    rendered: list[str] = []
+    for part in value.split(";"):
+        symbol, separator, weight = part.strip().rpartition(" ")
+        if not separator:
+            return value
+        rendered.append(f"{symbol} {_display_a149_percent(weight)}")
+    return "; ".join(rendered)
+
+
+def _display_a149_target_allocation(value: str) -> str:
+    amount, separator, suffix = value.partition(" allocation")
+    if not separator:
+        return value
+    return f"{_display_a149_percent(amount)} allocation{suffix}"
+
+
+def _display_a149_score(value: str) -> str:
+    return _display_a149_percent(value)
+
+
+def _display_a149_percent(value: str) -> str:
+    with localcontext(Context(prec=96, rounding=ROUND_HALF_UP)):
+        percent = Decimal(value) * Decimal("100")
+        rendered = format(percent.quantize(Decimal("0.0001")), "f")
+    rendered = rendered.rstrip("0").rstrip(".")
+    return f"{rendered or '0'}%"
 
 
 def _table(headers: tuple[str, ...], parent: QWidget) -> QTableWidget:

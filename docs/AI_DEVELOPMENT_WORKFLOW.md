@@ -378,7 +378,8 @@ only under separate explicit authorization for those exact paths and refs. Do
 not use `git worktree remove --force`, `git worktree prune`, `git clean`, recursive
 deletion, or remote-branch deletion as cleanup shortcuts. Record the before and
 after registry/inventory and every retained item with its reason; any identity
-or contents change is STOP.
+or contents change is STOP. Each subsequent milestone closeout records the
+reviewed cleanup result or the specific reason cleanup remains pending.
 
 ## Current canonical retry and inventory policy — pre-B2 correction
 

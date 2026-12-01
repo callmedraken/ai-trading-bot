@@ -81,8 +81,14 @@ public-source review rule and use PAR5-PAR7 reviewed implementations.
 A — A149 real-input readiness. Preserve the exact frozen strategy, eight
 symbols, 21/252 score, 95% whole shares, month end, next qualified OPEN,
 sell-before-buy, BASE/STRESS costs. Read the confirmation contract and
-accepted exploratory source. Prepare the narrow synthetic-only confirmation
-source with separate immutable pre-2024 and 2024-2026 inputs, exact hashes,
+accepted exploratory source. Owner direction on 2026-12-01 supersedes the
+unexecuted full-2026 contract before data access. The current protocol is
+`docs/validation/arch149-monthly-defensive-rotation-confirmation-v2.md`:
+[2024-01-01, 2026-01-01), both completed years 2024 and 2025, two positive
+years required, December 2025 terminal non-execution, no 2026 input. Preserve
+original historical contract and strategy; verify blindness before acquisition.
+Prepare the narrow synthetic-only confirmation source with separate immutable
+pre-2024 and 2024-2025 inputs, exact hashes,
 fresh capital, continuous performance partitions, chronology, classification
 and terminal nonexecution; never weaken exploratory post-2023 rejection.
 Use its existing planned route/worktree if required, not an invented PM
@@ -90,9 +96,9 @@ route. Exact A147 dataset and lawful custody remain unavailable. No repeat
 broad search: if not recovered via already identified authenticated evidence,
 return a separately reviewed replacement protocol design before opening any
 data; do not silently substitute history or change the frozen contract.
-No real confirmation acquisition/replay before full calendar 2026 is
-available and the existing separate source/acquisition/replay gates pass.
-No holdout data, signal, outcome or tuning now. Preserve candidate-only
+No wait for full calendar 2026. Real acquisition/replay only after the existing
+separate source/acquisition/replay gates and lawful input qualification pass.
+No real confirmation or holdout data, signal, outcome or tuning now. Preserve candidate-only
 classification and later robustness/shadow qualification. Official SPTR
 remains canonical comparison; do not make benchmark acquisition a GUI gate.
 

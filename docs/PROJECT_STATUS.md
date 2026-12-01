@@ -32,8 +32,12 @@ blocks PAR8. Evidence and exact remaining gates are in the current handoff.
 PAR8: bounded brokerage containment or explicit alternative broker decision;
 A149 source-only confirmation readiness and lawful warmup-input decision;
 strategy-specific risk/preview design. No new GUI campaign or broad research
-search. Exact A147 warmup history remains missing; the frozen 2024-2026
-confirmation remains sealed, including until all 2026 data is available.
+search. Exact A147 warmup history remains missing. The owner rejected waiting
+for the current year to end. Pre-data confirmation V2 is fixed to completed
+2024-2025: [2024-01-01, 2026-01-01). See
+`validation/arch149-monthly-defensive-rotation-confirmation-v2.md`.
+The old 2024-2026 contract is superseded unexecuted, preserved as history.
+No 2026 data requirement; V2 inputs remain unopened until separately admitted.
 Real acquisition, replay, read-only account/provider operations and live
 orders require separate exact review. PAR9 remains supervised small-money
 execution only after applicable gates. Defer SEC, Sharadar, advanced AI and

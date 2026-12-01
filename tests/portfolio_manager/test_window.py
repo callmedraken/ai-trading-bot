@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from datetime import UTC, datetime
 from decimal import Decimal
+from pathlib import Path
 from threading import Event, get_ident
 from time import monotonic, sleep
 
@@ -164,8 +165,24 @@ def test_close_waits_asynchronously_for_slow_observation_worker(tmp_path):
             application.processEvents()
 
 
-def test_actual_a149_entrypoint_starts_renders_and_shuts_down(tmp_path):
-    from trading_bot.portfolio_manager.application import main as application_main
+def test_actual_a149_entrypoint_starts_renders_and_shuts_down(tmp_path, monkeypatch):
+    from trading_bot.portfolio_manager import application as application_module
+
+    application_main = application_module.main
+    fixed_parent = application_module.A149_STATE_ROOT_PARENT
+    assert fixed_parent == Path(r"F:\AI\temp")
+    for rejected_root in (
+        Path(r"C:\Users\runneradmin\AppData\Local\Temp\pm-par7-negative"),
+        application_module.PM1_STATE_ROOT,
+    ):
+        assert (
+            application_main(["--demo", "a149", "--state-root", str(rejected_root)])
+            == 2
+        )
+
+    resolved_tmp_path = tmp_path.resolve()
+    if fixed_parent.resolve() not in resolved_tmp_path.parents:
+        monkeypatch.setattr(application_module, "A149_STATE_ROOT_PARENT", tmp_path)
 
     application = _application()
     image_path = tmp_path / "a149-dashboard.png"

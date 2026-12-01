@@ -26,6 +26,7 @@ from trading_bot.portfolio_manager.store import PortfolioManagerStore
 from trading_bot.portfolio_manager.synthetic_demo import synthetic_account_binding
 
 PM1_STATE_ROOT = Path(r"F:\AI\portfolio-manager-state\pm1")
+A149_STATE_ROOT_PARENT = Path(r"F:\AI\temp")
 
 
 def build_synthetic_service(
@@ -102,11 +103,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     if arguments.demo == "a149" and arguments.state_root is None:
         parser.error("--state-root is required when --demo a149 is selected")
     state_root = arguments.state_root or PM1_STATE_ROOT
-    if not state_root.is_absolute() or state_root.drive.casefold() != "f:":
-        print("Portfolio Manager state must be an absolute path on F:", file=sys.stderr)
-        return 2
-    if arguments.demo == "a149":
-        temp_root = Path(r"F:\AI\temp").resolve()
+    if arguments.demo == "pm1":
+        if not state_root.is_absolute() or state_root.drive.casefold() != "f:":
+            print(
+                "Portfolio Manager state must be an absolute path on F:",
+                file=sys.stderr,
+            )
+            return 2
+    else:
+        if (
+            not A149_STATE_ROOT_PARENT.is_absolute()
+            or not state_root.is_absolute()
+            or state_root.drive.casefold() != A149_STATE_ROOT_PARENT.drive.casefold()
+        ):
+            print(
+                "A149 demo state must be an absolute child of F:\\AI\\temp",
+                file=sys.stderr,
+            )
+            return 2
+        temp_root = A149_STATE_ROOT_PARENT.resolve()
         resolved_state_root = state_root.resolve()
         if (
             resolved_state_root == temp_root

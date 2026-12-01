@@ -26,14 +26,34 @@ def _git(root: Path, *arguments: str) -> str:
     return completed.stdout.strip()
 
 
-def _par3_range(root: Path, paths: tuple[str, ...]) -> current.PublicationRange:
+def _par3_range(
+    root: Path,
+    paths: tuple[str, ...],
+    *,
+    prior_paths: tuple[str, ...] = (),
+) -> current.PublicationRange:
     _git(root, "init", "--quiet")
     _git(root, "config", "user.email", "par3@example.invalid")
     _git(root, "config", "user.name", "PAR3 tests")
+    _git(
+        root,
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/callmedraken/ai-trading-bot.git",
+    )
     _git(root, "checkout", "-b", runner.ARCH152_PM_PAR2_BRANCH)
     (root / "README.md").write_text("base\n", encoding="utf-8")
     _git(root, "add", "README.md")
     _git(root, "commit", "--quiet", "-m", "base")
+    _git(root, "rev-parse", "HEAD")
+    if prior_paths:
+        for relative in prior_paths:
+            target = root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("prior publication fixture\n", encoding="utf-8")
+        _git(root, "add", "--", *prior_paths)
+        _git(root, "commit", "--quiet", "-m", "prior publication")
     base = _git(root, "rev-parse", "HEAD")
     for relative in paths:
         target = root / relative
@@ -58,6 +78,396 @@ def _par3_range(root: Path, paths: tuple[str, ...]) -> current.PublicationRange:
             "changed_paths": list(changed_paths),
         },
     )
+
+
+_PAR5_C1_PUBLICATION_PATHS = (
+    "docs/architecture/132-tiered-certification-profiles.md",
+    "docs/validation/arch146-b-historical-research-acquisition-custody-plan.md",
+    "scripts/run_test_certification.py",
+    "tests/scripts/certification_runner/fixtures/full_timing_calibration_pm_par5_c1.json",
+    "tests/scripts/certification_runner/test_lanes.py",
+)
+_PAR5_C2_PUBLICATION_PATHS = (
+    "scripts/checkpoint_runner.py",
+    "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py",
+    "tests/scripts/certification_runner/test_lanes.py",
+    "docs/validation/arch152-pm-par5-c2-exact-routing-admission-fixture-portability.md",
+)
+
+
+@pytest.mark.parametrize(
+    "paths", (_PAR5_C1_PUBLICATION_PATHS, _PAR5_C2_PUBLICATION_PATHS)
+)
+def test_par5_c1_and_c2_exact_git_ranges_select_mapped_full(
+    monkeypatch, tmp_path: Path, paths: tuple[str, ...]
+):
+    repo = tmp_path / "publication-range"
+    repo.mkdir()
+    route = _par3_range(repo, paths)
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", route.base)
+
+    assert runner._arch152_pm_par3_completion_range_is_verified(
+        repo, route, route.changed_paths
+    )
+    checkpoint = runner.resolve_ci_checkpoint(
+        runner._checkpoint_specs(),
+        runner.ARCH152_PM_PAR2_BRANCH,
+        "push",
+        changed_paths=route.changed_paths,
+        publication_range=route,
+        repo_root=repo,
+    )
+    assert checkpoint == runner.ARCH152_PM_PAR2_NAME
+    assert runner.resolve_ci_certification_profile(checkpoint) == "full"
+
+
+def test_par5_prepublication_route_proof_binds_exact_c2_range(monkeypatch, tmp_path):
+    repo = tmp_path / "route-proof"
+    repo.mkdir()
+    prior = "src/trading_bot/portfolio_manager/prior_feature.py"
+    route = _par3_range(repo, _PAR5_C2_PUBLICATION_PATHS, prior_paths=(prior,))
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", route.base)
+    candidate = runner._git_state(repo)
+    proof = runner._prepublication_pm_route_proof(
+        repo, candidate=candidate, feature_publication_range=route
+    )
+    initial = _git(repo, "rev-list", "--max-parents=0", "HEAD")
+    cumulative = tuple(_git(repo, "diff", "--name-only", initial, "HEAD").splitlines())
+
+    assert prior in cumulative and prior not in route.changed_paths
+    assert proof is not None
+    assert proof["status"] == "PASS"
+    assert proof["route"] == "ACTIVE"
+    assert proof["checkpoint"] == runner.ARCH152_PM_PAR2_NAME
+    assert proof["profile"] == "full"
+    assert proof["branch"] == runner.ARCH152_PM_PAR2_BRANCH
+    assert proof["origin"] == "https://github.com/callmedraken/ai-trading-bot.git"
+    assert proof["live_feature_tip"] == route.base
+    assert proof["candidate_head"] == route.head
+    assert proof["candidate_tree"] == route.tree
+    assert proof["changed_paths"] == list(route.changed_paths)
+    assert proof["publication_range"] == route.to_record()
+
+
+@pytest.mark.parametrize("wrong", ("missing_fixture", "checkpoint", "profile"))
+def test_par5_route_rejection_stops_admission_before_verification(
+    monkeypatch, tmp_path: Path, wrong: str
+):
+    repo = tmp_path / "route-stop-repo"
+    repo.mkdir()
+    route = _par3_range(repo, _PAR5_C1_PUBLICATION_PATHS)
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", route.base)
+    if wrong == "missing_fixture":
+        fixture = (
+            "tests/scripts/certification_runner/fixtures/"
+            "full_timing_calibration_pm_par5_c1.json"
+        )
+        monkeypatch.setattr(
+            runner,
+            "ARCH152_PM_PAR3_ROUTE_PATHS",
+            tuple(
+                path for path in runner.ARCH152_PM_PAR3_ROUTE_PATHS if path != fixture
+            ),
+        )
+    elif wrong == "checkpoint":
+        monkeypatch.setattr(
+            runner,
+            "resolve_ci_checkpoint",
+            lambda *_args, **_kwargs: runner.ARCH152_PM1_NAME,
+        )
+    else:
+        monkeypatch.setattr(
+            runner,
+            "resolve_ci_certification_profile",
+            lambda _checkpoint: "robinhood",
+        )
+
+    candidate = runner._git_state(repo)
+    proof = runner._prepublication_pm_route_proof(
+        repo, candidate=candidate, feature_publication_range=route
+    )
+    assert proof is not None and proof["status"] == "FAIL"
+    source = runner.PrepublicationSource(
+        candidate=candidate,
+        base_head=route.base,
+        base_tree=_git(repo, "rev-parse", f"{route.base}^{{tree}}"),
+        changed_paths=route.changed_paths,
+        mode="FULL",
+        failures=(),
+        feature_publication_range=route,
+        feature_publication_route=proof,
+    )
+    monkeypatch.setattr(runner, "_source_gate_phase", lambda: "all")
+    monkeypatch.setattr(runner, "_source_gate_shard", lambda: None)
+    monkeypatch.setattr(runner, "_prepublication_source", lambda _repo: source)
+    monkeypatch.setattr(runner, "local_feature_range", lambda *_a, **_k: route)
+    monkeypatch.setattr(
+        runner,
+        "verify_checkpoint",
+        lambda *_args, **_kwargs: pytest.fail("rejected route reached verification"),
+    )
+    monkeypatch.setattr(
+        runner,
+        "check_ruff_version",
+        lambda *_args, **_kwargs: pytest.fail("rejected route reached Ruff check"),
+    )
+
+    passed, report_path = runner.prepublication_admission(
+        repo_root=repo, evidence_root=tmp_path / "evidence"
+    )
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert not passed and report["status"] == "FAIL"
+    assert report["feature_publication_route"]["status"] == "FAIL"
+    assert report["authority_checked"] is False
+    assert report["executed_tests"] == []
+    assert report["commands"] == []
+
+
+def test_par5_docs_only_local_route_preserves_fast_path(monkeypatch, tmp_path: Path):
+    repo = tmp_path / "docs-only-route"
+    repo.mkdir()
+    route = _par3_range(repo, ("docs/validation/future-closeout.md",))
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", route.base)
+    proof = runner._prepublication_pm_route_proof(
+        repo, candidate=runner._git_state(repo), feature_publication_range=route
+    )
+    assert proof is not None
+    assert proof["status"] == "PASS"
+    assert proof["route"] == "DOCS_ONLY"
+    assert proof["checkpoint"] is None and proof["profile"] is None
+    source = runner.PrepublicationSource(
+        candidate=runner._git_state(repo),
+        base_head=route.base,
+        base_tree=_git(repo, "rev-parse", f"{route.base}^{{tree}}"),
+        changed_paths=route.changed_paths,
+        mode="DOCS_ONLY",
+        failures=(),
+        feature_publication_range=route,
+        feature_publication_route=proof,
+    )
+    monkeypatch.setattr(runner, "_source_gate_phase", lambda: "all")
+    monkeypatch.setattr(runner, "_source_gate_shard", lambda: None)
+    monkeypatch.setattr(runner, "_prepublication_source", lambda _repo: source)
+    observed = []
+    monkeypatch.setattr(
+        runner,
+        "_docs_only_prepublication_admission",
+        lambda **kwargs: (
+            observed.append(kwargs) or (True, tmp_path / "docs-report.json")
+        ),
+    )
+
+    assert runner.prepublication_admission(
+        repo_root=repo, evidence_root=tmp_path / "evidence"
+    ) == (True, tmp_path / "docs-report.json")
+    assert observed[0]["source"].feature_publication_route == proof
+
+
+@pytest.mark.parametrize("drift", ("head", "tree", "paths", "branch"))
+def test_prepublication_pm_route_proof_rejects_publication_identity_drift(
+    monkeypatch, tmp_path: Path, drift: str
+):
+    repo = tmp_path / "mismatched-route"
+    repo.mkdir()
+    route = _par3_range(repo, _PAR5_C2_PUBLICATION_PATHS)
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", route.base)
+    candidate = runner._git_state(repo)
+    altered_candidate = candidate.copy()
+    altered_route = route
+    if drift == "head":
+        altered_candidate["head"] = "0" * 40
+    elif drift == "tree":
+        altered_candidate["tree"] = "0" * 40
+    elif drift == "paths":
+        altered_route = replace(route, changed_paths=("src/unowned/future.py",))
+    else:
+        altered_route = replace(route, branch="feature/unrelated")
+
+    proof = runner._prepublication_pm_route_proof(
+        repo, candidate=altered_candidate, feature_publication_range=altered_route
+    )
+
+    assert proof is not None and proof["status"] == "FAIL"
+
+
+def test_par5_admission_uses_exact_range_paths_for_route_test_selection(
+    monkeypatch, tmp_path: Path
+):
+    repo = tmp_path / "admission-range"
+    repo.mkdir()
+    prior = runner.ARCH152_PM2D_B1_SOURCE_PATHS[0]
+    route = _par3_range(repo, _PAR5_C2_PUBLICATION_PATHS, prior_paths=(prior,))
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", route.base)
+    candidate = runner._git_state(repo)
+    proof = runner._prepublication_pm_route_proof(
+        repo, candidate=candidate, feature_publication_range=route
+    )
+    initial = _git(repo, "rev-list", "--max-parents=0", "HEAD")
+    cumulative = tuple(_git(repo, "diff", "--name-only", initial, "HEAD").splitlines())
+    source = runner.PrepublicationSource(
+        candidate=candidate,
+        base_head=initial,
+        base_tree=_git(repo, "rev-parse", f"{initial}^{{tree}}"),
+        changed_paths=cumulative,
+        mode="FULL",
+        failures=(),
+        feature_publication_range=route,
+        feature_publication_route=proof,
+    )
+    monkeypatch.setattr(runner, "_source_gate_phase", lambda: "all")
+    monkeypatch.setattr(runner, "_source_gate_shard", lambda: None)
+    monkeypatch.setattr(runner, "_prepublication_source", lambda _repo: source)
+    monkeypatch.setattr(
+        runner,
+        "check_ruff_version",
+        lambda *_args, **_kwargs: {
+            "expected": "ruff 0.17.3",
+            "actual": "ruff 0.17.3",
+            "exit_code": 0,
+        },
+    )
+    selected = []
+
+    def admission_tests(paths, **kwargs):
+        selected.append((tuple(paths), kwargs))
+        return ("tests/runtime/checkpoint_runner/test_arch152_pm_par2.py",)
+
+    captured = []
+
+    def verify(spec, **kwargs):
+        captured.append((spec, kwargs))
+        return True, tmp_path / "admission-report.json"
+
+    monkeypatch.setattr(runner, "_prepublication_admission_tests", admission_tests)
+    monkeypatch.setattr(runner, "verify_checkpoint", verify)
+    passed, _ = runner.prepublication_admission(
+        repo_root=repo, evidence_root=tmp_path / "evidence"
+    )
+
+    assert passed
+    assert selected[0][0] == route.changed_paths
+    assert selected[0][0] != cumulative
+    assert prior in cumulative and prior not in selected[0][0]
+    assert captured[0][0].tests == (
+        "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py",
+    )
+    assert captured[0][1]["feature_publication_range"] == route
+    assert captured[0][1]["feature_publication_route"] == proof
+
+
+def test_par5_source_static_report_survives_hosted_route_consumer(
+    monkeypatch, tmp_path: Path
+):
+    repo = tmp_path / "hosted-c2-range"
+    repo.mkdir()
+    _git(repo, "init", "--quiet")
+    _git(repo, "config", "user.email", "par5@example.invalid")
+    _git(repo, "config", "user.name", "PAR5 route test")
+    _git(
+        repo,
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/callmedraken/ai-trading-bot.git",
+    )
+    _git(repo, "checkout", "-b", runner.ARCH152_PM_PAR2_BRANCH)
+    (repo / "README.md").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "--quiet", "-m", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    for relative in _PAR5_C2_PUBLICATION_PATHS:
+        target = repo / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("C2 route fixture\n", encoding="utf-8")
+    _git(repo, "add", "--", *_PAR5_C2_PUBLICATION_PATHS)
+    _git(repo, "commit", "--quiet", "-m", "C2 route fixture")
+    head = _git(repo, "rev-parse", "HEAD")
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", base)
+    ref = f"refs/heads/{runner.ARCH152_PM_PAR2_BRANCH}"
+    event = {
+        "before": base,
+        "after": head,
+        "ref": ref,
+        "created": False,
+        "deleted": False,
+        "forced": False,
+        "head_commit": {"id": head, "tree_id": tree},
+    }
+    event_path = tmp_path / "c2-event.json"
+    event_path.write_text(json.dumps(event), encoding="utf-8")
+    for key, value in {
+        "GITHUB_EVENT_PATH": str(event_path),
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": ref,
+        "GITHUB_REF_NAME": runner.ARCH152_PM_PAR2_BRANCH,
+        "GITHUB_SHA": head,
+        "GITHUB_REPOSITORY": runner.SOURCE_REPOSITORY,
+        "GITHUB_REPOSITORY_ID": "7",
+        "GITHUB_SERVER_URL": "https://github.com",
+        "GITHUB_RUN_ID": "42360000002",
+        "GITHUB_RUN_ATTEMPT": "1",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    passed, report_path = runner.verify_ci_changes(
+        repo_root=repo, evidence_root=tmp_path / "evidence"
+    )
+    assert passed
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["status"] == "PASS"
+    assert report["reason"] == "non-docs or empty diff"
+    assert report["publication_route"]["checkpoint"] == runner.ARCH152_PM_PAR2_NAME
+    assert report["publication_route"]["profile"] == "full"
+    assert report["publication_route"]["range"]["changed_paths"] == sorted(
+        _PAR5_C2_PUBLICATION_PATHS
+    )
+    assert runner.resolve_hosted_source_gate_route(repo, report_path) == {
+        "route": "ACTIVE",
+        "checkpoint": runner.ARCH152_PM_PAR2_NAME,
+        "profile": "full",
+    }
+
+
+def test_verified_pm_route_rejection_has_distinct_diagnostic_and_falls_back_full(
+    monkeypatch, tmp_path: Path
+):
+    repo = tmp_path / "hosted-unknown-range"
+    repo.mkdir()
+    route = _par3_range(repo, ("src/unowned/future_module.py",))
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", route.base)
+    event_path = tmp_path / "unknown-event.json"
+    event_path.write_text("{}", encoding="utf-8")
+    for key, value in {
+        "GITHUB_EVENT_PATH": str(event_path),
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": f"refs/heads/{runner.ARCH152_PM_PAR2_BRANCH}",
+        "GITHUB_REF_NAME": runner.ARCH152_PM_PAR2_BRANCH,
+        "GITHUB_SHA": route.head,
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(runner, "hosted_push_range", lambda *_a, **_k: route)
+    monkeypatch.setattr(
+        runner,
+        "_hosted_publication_identity",
+        lambda _route: {"head": route.head},
+    )
+
+    passed, report_path = runner.verify_ci_changes(
+        repo_root=repo, evidence_root=tmp_path / "evidence"
+    )
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert passed and report["status"] == "PASS"
+    assert report["mode"] == "FULL"
+    assert report["base"] == route.base
+    assert report["changed_paths"] == list(route.changed_paths)
+    assert report["reason"] == "verified publication range has no eligible checkpoint"
+    assert "publication_route" not in report
+    assert runner.resolve_hosted_source_gate_route(repo, report_path) == {
+        "route": "FULL",
+        "checkpoint": None,
+        "profile": None,
+    }
 
 
 def test_par2_route_requires_the_complete_mixed_campaign_path_set():
@@ -255,16 +665,21 @@ def test_pm_docs_only_range_bypasses_unknown_narrow_source_routing(
     }
 
 
-def test_feature_par3_authority_expands_to_the_predecessor_union(
-    monkeypatch, tmp_path: Path
-):
-    route = _par3_range(
-        tmp_path,
+@pytest.mark.parametrize(
+    "paths",
+    (
         (
             "src/trading_bot/portfolio_manager/account_reconciliation.py",
             "tests/portfolio_manager/test_account_reconciliation.py",
         ),
-    )
+        _PAR5_C2_PUBLICATION_PATHS,
+    ),
+    ids=("pm-source", "c2-route"),
+)
+def test_feature_par3_authority_expands_to_the_predecessor_union(
+    monkeypatch, tmp_path: Path, paths: tuple[str, ...]
+):
+    route = _par3_range(tmp_path, paths)
     monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", route.base)
     state = runner._git_state(tmp_path)
     registered = runner._checkpoint_specs()

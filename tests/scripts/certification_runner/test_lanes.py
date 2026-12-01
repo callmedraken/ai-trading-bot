@@ -2,6 +2,7 @@ import copy
 import hashlib
 import json
 import re
+import subprocess
 from collections import Counter
 from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
@@ -101,14 +102,144 @@ _FULL_TIMING_CALIBRATION_FIXTURE_SHA256 = (
 )
 
 
+def _full_timing_calibration_from_bytes(raw: bytes) -> dict:
+    """Verify exact canonical bytes or their uniform CRLF checkout form."""
+    if b"\r" in raw:
+        crlf_count = raw.count(b"\r\n")
+        if (
+            not crlf_count
+            or raw.count(b"\n") != crlf_count
+            or b"\r" in raw.replace(b"\r\n", b"")
+        ):
+            raise ValueError("FULL timing calibration fixture line endings are invalid")
+        canonical = raw.replace(b"\r\n", b"\n")
+    else:
+        canonical = raw
+    try:
+        evidence = json.loads(canonical.decode("utf-8", errors="strict"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("FULL timing calibration fixture malformed JSON") from exc
+    if hashlib.sha256(canonical).hexdigest() != _FULL_TIMING_CALIBRATION_FIXTURE_SHA256:
+        raise ValueError("FULL timing calibration fixture digest mismatch")
+    return evidence
+
+
 def _full_timing_calibration_fixture() -> dict:
     path = Path(__file__).with_name("fixtures") / (
         "full_timing_calibration_pm_par5_c1.json"
     )
-    raw = path.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != _FULL_TIMING_CALIBRATION_FIXTURE_SHA256:
-        raise ValueError("FULL timing calibration fixture digest mismatch")
-    return json.loads(raw)
+    return _full_timing_calibration_from_bytes(path.read_bytes())
+
+
+def _committed_full_timing_calibration_bytes() -> bytes:
+    repo_root = Path(__file__).resolve().parents[3]
+    fixture = (
+        "tests/scripts/certification_runner/fixtures/"
+        "full_timing_calibration_pm_par5_c1.json"
+    )
+    completed = subprocess.run(
+        ("git", "show", f"HEAD:{fixture}"),
+        cwd=repo_root,
+        check=True,
+        capture_output=True,
+    )
+    return completed.stdout
+
+
+def _mock_fixture_checkout_bytes(
+    monkeypatch: pytest.MonkeyPatch, line_ending: bytes
+) -> None:
+    fixture_path = (
+        Path(__file__).with_name("fixtures") / "full_timing_calibration_pm_par5_c1.json"
+    ).resolve()
+    canonical = _committed_full_timing_calibration_bytes()
+    checkout = canonical if line_ending == b"\n" else canonical.replace(b"\n", b"\r\n")
+    read_bytes = Path.read_bytes
+
+    def read_fixture_bytes(path: Path) -> bytes:
+        if path.resolve() == fixture_path:
+            return checkout
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_fixture_bytes)
+
+
+@pytest.mark.parametrize(
+    ("autocrlf", "line_ending"), (("false", b"\n"), ("true", b"\r\n"))
+)
+def test_full_timing_calibration_fixture_git_checkout_endings(
+    tmp_path: Path, autocrlf: str, line_ending: bytes
+) -> None:
+    source_bytes = _committed_full_timing_calibration_bytes()
+    assert (
+        hashlib.sha256(source_bytes).hexdigest()
+        == _FULL_TIMING_CALIBRATION_FIXTURE_SHA256
+    )
+    assert b"\r" not in source_bytes
+    repo = tmp_path / f"fixture-autocrlf-{autocrlf}"
+    repo.mkdir()
+
+    def git(*arguments: str) -> str:
+        completed = subprocess.run(
+            ("git", *arguments),
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return completed.stdout.strip()
+
+    git("init", "--quiet")
+    git("config", "--local", "user.name", "Fixture Portability Test")
+    git("config", "--local", "user.email", "fixture@example.invalid")
+    git("config", "--local", "core.autocrlf", autocrlf)
+    git("config", "--local", "core.safecrlf", "false")
+    fixture_rel = "tests/scripts/certification_runner/fixtures/calibration.json"
+    fixture = repo / fixture_rel
+    fixture.parent.mkdir(parents=True)
+    fixture.write_bytes(source_bytes)
+    git("add", "--", fixture_rel)
+    git("commit", "--quiet", "-m", "fixture")
+    fixture.unlink()
+    git("checkout", "--", fixture_rel)
+
+    checked_out = fixture.read_bytes()
+    assert git("config", "--local", "--get", "core.autocrlf") == autocrlf
+    assert checked_out.count(line_ending) == source_bytes.count(b"\n")
+    assert _full_timing_calibration_from_bytes(checked_out) == json.loads(source_bytes)
+
+
+@pytest.mark.parametrize(
+    ("corruption", "message"),
+    (
+        ("mixed", "line endings"),
+        ("bare_cr", "line endings"),
+        ("content", "digest mismatch"),
+        ("whitespace", "digest mismatch"),
+        ("bom", "malformed JSON"),
+        ("malformed", "malformed JSON"),
+    ),
+)
+def test_full_timing_calibration_fixture_rejects_corruption(
+    corruption: str, message: str
+) -> None:
+    canonical = _committed_full_timing_calibration_bytes()
+    crlf = canonical.replace(b"\n", b"\r\n")
+    if corruption == "mixed":
+        raw = crlf.replace(b"\r\n", b"\n", 1)
+    elif corruption == "bare_cr":
+        raw = canonical.replace(b"\n", b"\r", 1)
+    elif corruption == "content":
+        raw = canonical.replace(b'"schema_version": 1', b'"schema_version": 2', 1)
+    elif corruption == "whitespace":
+        raw = canonical + b" "
+    elif corruption == "bom":
+        raw = b"\xef\xbb\xbf" + canonical
+    else:
+        raw = canonical.rstrip(b"\n")[:-1]
+
+    with pytest.raises(ValueError, match=message):
+        _full_timing_calibration_from_bytes(raw)
 
 
 def _calibration_weight_ms(seconds: Decimal) -> int:
@@ -519,9 +650,11 @@ def test_empty_lane_never_launches_pytest(
         runner.run_children(SimpleNamespace(), lanes, tmp_path)
 
 
+@pytest.mark.parametrize("line_ending", (b"\n", b"\r\n"), ids=("lf", "crlf"))
 def test_full_seven_lane_current_model_is_valid_and_repeatable(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, line_ending: bytes
 ) -> None:
+    _mock_fixture_checkout_bytes(monkeypatch, line_ending)
     root = Path(runner.__file__).resolve().parents[1]
     inventory = runner.select_inventory(runner.discover_inventory(root), "full")
     evidence = _full_timing_calibration_fixture()
@@ -587,7 +720,11 @@ def test_full_seven_lane_current_model_is_valid_and_repeatable(
     assert max(totals) < old_maximum
 
 
-def test_full_timing_calibration_rejects_ambiguous_or_incomplete_evidence() -> None:
+@pytest.mark.parametrize("line_ending", (b"\n", b"\r\n"), ids=("lf", "crlf"))
+def test_full_timing_calibration_rejects_ambiguous_or_incomplete_evidence(
+    monkeypatch: pytest.MonkeyPatch, line_ending: bytes
+) -> None:
+    _mock_fixture_checkout_bytes(monkeypatch, line_ending)
     evidence = _full_timing_calibration_fixture()
 
     duplicate_run = copy.deepcopy(evidence)

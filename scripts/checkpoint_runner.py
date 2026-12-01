@@ -698,6 +698,7 @@ ARCH152_PM_PAR3_ROUTE_PATHS: Final = (
     "tests/runtime/checkpoint_runner/test_ci.py",
     "tests/runtime/checkpoint_runner/test_core.py",
     "tests/runtime/checkpoint_runner/test_source_authority.py",
+    "tests/scripts/certification_runner/fixtures/full_timing_calibration_pm_par5_c1.json",
     "tests/scripts/certification_runner/test_lanes.py",
     "tests/scripts/certification_runner/test_profiles.py",
 )
@@ -22935,6 +22936,214 @@ class PrepublicationSource:
     mode: str | None
     failures: tuple[str, ...]
     feature_publication_range: PublicationRange | None = None
+    feature_publication_route: dict[str, object] | None = None
+
+
+def _prepublication_pm_route_proof(
+    repo_root: Path,
+    *,
+    candidate: Mapping[str, object],
+    feature_publication_range: PublicationRange | None,
+) -> dict[str, object] | None:
+    """Bind a PM feature admission to its exact mapped FULL publication route."""
+    if candidate.get("branch") != ARCH152_PM2D_B1_BRANCH:
+        return None
+
+    origin: str | None = None
+    reason: str | None = None
+    try:
+        origin = _git_output(repo_root, "remote", "get-url", "origin")
+    except (OSError, RuntimeError, ValueError):
+        reason = "canonical origin unavailable"
+
+    branch = candidate.get("branch")
+    publication_record = (
+        feature_publication_range.to_record()
+        if feature_publication_range is not None
+        else None
+    )
+    checkpoint: str | None = None
+    profile: str | None = None
+    route = "FULL"
+    if candidate.get("porcelain") and reason is None:
+        reason = "candidate worktree is not clean"
+    if origin not in SOURCE_ORIGIN_URLS and reason is None:
+        reason = "origin is not canonical"
+
+    verified_range: PublicationRange | None = None
+    if feature_publication_range is None:
+        if reason is None:
+            reason = "exact live feature publication range unavailable"
+    else:
+        try:
+            verified_range = range_from_git_objects(
+                repo_root, feature_publication_range.to_record()
+            )
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            if reason is None:
+                reason = "feature publication range invalid: " + type(exc).__name__
+        if verified_range is not None:
+            if verified_range != feature_publication_range and reason is None:
+                reason = "feature publication range changed"
+            elif (
+                verified_range.branch != ARCH152_PM2D_B1_BRANCH
+                or verified_range.source != "LOCAL_LIVE_FEATURE"
+                or verified_range.head != candidate.get("head")
+                or verified_range.tree != candidate.get("tree")
+            ) and reason is None:
+                reason = "feature publication range identity mismatch"
+            elif reason is None:
+                publication_mode = classify_changed_paths(verified_range.changed_paths)
+                if publication_mode == "DOCS_ONLY":
+                    route = "DOCS_ONLY"
+                else:
+                    checkpoint = resolve_ci_checkpoint(
+                        _checkpoint_specs(),
+                        ARCH152_PM2D_B1_BRANCH,
+                        "push",
+                        changed_paths=verified_range.changed_paths,
+                        publication_range=verified_range,
+                        repo_root=repo_root,
+                    )
+                    profile = resolve_ci_certification_profile(checkpoint)
+                    route = "ACTIVE" if checkpoint is not None else "FULL"
+                    if checkpoint != ARCH152_PM_PAR2_NAME:
+                        reason = "PM feature range selected a different checkpoint"
+                    elif profile != "full":
+                        reason = "PM feature range selected a different profile"
+
+    publication_mode = (
+        classify_changed_paths(feature_publication_range.changed_paths)
+        if feature_publication_range is not None
+        else None
+    )
+    expected = (
+        {"route": "DOCS_ONLY", "checkpoint": None, "profile": None}
+        if publication_mode == "DOCS_ONLY"
+        else {
+            "route": "ACTIVE",
+            "checkpoint": ARCH152_PM_PAR2_NAME,
+            "profile": "full",
+        }
+    )
+    proof: dict[str, object] = {
+        "schema": "ai-trading-bot/pm-prepublication-route/v1",
+        "status": "PASS" if reason is None else "FAIL",
+        "route": route,
+        "checkpoint": checkpoint,
+        "profile": profile,
+        "publication_mode": publication_mode,
+        "expected": expected,
+        "branch": branch,
+        "origin": origin,
+        "live_feature_tip": (
+            feature_publication_range.base
+            if feature_publication_range is not None
+            else None
+        ),
+        "candidate_head": candidate.get("head"),
+        "candidate_tree": candidate.get("tree"),
+        "changed_paths": (
+            list(feature_publication_range.changed_paths)
+            if feature_publication_range is not None
+            else None
+        ),
+        "publication_range": publication_record,
+        "reason": reason,
+    }
+    return proof
+
+
+def _prepublication_route_stop_report(
+    repo_root: Path,
+    evidence_root: Path,
+    source: PrepublicationSource,
+) -> tuple[bool, Path]:
+    """Persist an early, effect-free STOP when PM routing is not proven."""
+    if evidence_root.resolve().is_relative_to(repo_root.resolve()):
+        raise RuntimeError("admission evidence root must be external")
+    proof = source.feature_publication_route
+    if proof is None:
+        proof = _prepublication_pm_route_proof(
+            repo_root,
+            candidate=source.candidate,
+            feature_publication_range=source.feature_publication_range,
+        )
+    if proof is None:
+        raise RuntimeError("PM route STOP report requires a route decision")
+
+    evidence_dir = evidence_root / ARCH132_R3N_ADMISSION_NAME / f"route-stop-{_stamp()}"
+    evidence_dir.mkdir(parents=True, exist_ok=False)
+    final_state = _git_state(repo_root)
+    identity_stable = source.candidate == final_state and not final_state.get(
+        "porcelain"
+    )
+    range_stable = False
+    if source.feature_publication_range is not None:
+        try:
+            live = local_feature_range(
+                repo_root,
+                expected_branch=ARCH152_PM2D_B1_BRANCH,
+                allowed_origins=SOURCE_ORIGIN_URLS,
+            )
+            range_stable = live == source.feature_publication_range
+        except (OSError, RuntimeError, ValueError):
+            range_stable = False
+    identity_stable = identity_stable and (
+        range_stable if source.feature_publication_range is not None else False
+    )
+    failures = list(source.failures)
+    if proof.get("status") != "PASS":
+        failures.append(
+            "R3N PM publication route rejected: "
+            + str(proof.get("reason") or "route proof failed")
+        )
+    report_path = evidence_dir / "report.json"
+    _write_json(
+        report_path,
+        {
+            "schema": SCHEMA,
+            "kind": "source_gate",
+            "checkpoint": ARCH132_R3N_ADMISSION_NAME,
+            "mode": "FULL",
+            "status": "FAIL",
+            "started_from": source.candidate,
+            "finished_at": final_state,
+            "base": {"head": source.base_head, "tree": source.base_tree},
+            "changed_paths": list(source.changed_paths),
+            "feature_publication_range": (
+                source.feature_publication_range.to_record()
+                if source.feature_publication_range is not None
+                else None
+            ),
+            "feature_publication_route": proof,
+            "identity_stable": identity_stable,
+            "authority_checked": False,
+            "authority_contexts": {
+                context.value: {"status": "NOT_RUN"} for context in PublicationContext
+            },
+            "executed_tests": [],
+            "ruff_check": "NOT_RUN",
+            "ruff_format": "NOT_RUN",
+            "canonical_certification": "NOT_RUN",
+            "host_diagnostics": "NOT_RUN",
+            "authority_failures": failures,
+            "commands": [],
+            "production_effects": "NOT_RUN",
+            "protected_effects": "NOT_RUN",
+            "scheduler_mutation": "NOT_RUN",
+            "provider_effects": "NOT_RUN",
+            "broker_live_effects": "NOT_RUN",
+        },
+    )
+    print(f"CHECKPOINT={ARCH132_R3N_ADMISSION_NAME} MODE=FULL")
+    print("FEATURE_PUBLICATION_ROUTE=FAIL")
+    print(f"IDENTITY_STABLE={identity_stable}")
+    for failure in failures:
+        print(f"AUTHORITY_FAILURE={failure}")
+    print(f"EVIDENCE={report_path}")
+    print("OVERALL=FAIL")
+    return False, report_path
 
 
 def _prepublication_source(repo_root: Path) -> PrepublicationSource:
@@ -22944,6 +23153,7 @@ def _prepublication_source(repo_root: Path) -> PrepublicationSource:
     base_head = base_tree = mode = None
     changed: tuple[str, ...] = ()
     feature_publication_range = None
+    feature_publication_route = None
     try:
         state = _git_state(repo_root)
         if repo_root.resolve() != _REPOSITORY_ROOT.resolve():
@@ -23033,6 +23243,30 @@ def _prepublication_source(repo_root: Path) -> PrepublicationSource:
                         failures.append("R3N changed-path classification drift")
                     else:
                         mode = classification
+                        if (
+                            branch == ARCH152_PM2D_B1_BRANCH
+                            and feature_publication_range is not None
+                        ):
+                            mode = classify_changed_paths(
+                                feature_publication_range.changed_paths
+                            )
+                        if branch == ARCH152_PM2D_B1_BRANCH:
+                            feature_publication_route = _prepublication_pm_route_proof(
+                                repo_root,
+                                candidate=state,
+                                feature_publication_range=feature_publication_range,
+                            )
+                            if (
+                                feature_publication_route is None
+                                or feature_publication_route.get("status") != "PASS"
+                            ):
+                                failures.append(
+                                    "R3N PM publication route rejected: "
+                                    + str(
+                                        (feature_publication_route or {}).get("reason")
+                                        or "route proof unavailable"
+                                    )
+                                )
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, SyntaxError) as exc:
         failures.append(f"R3N admission unavailable: {type(exc).__name__}")
     return PrepublicationSource(
@@ -23043,6 +23277,7 @@ def _prepublication_source(repo_root: Path) -> PrepublicationSource:
         mode,
         tuple(failures),
         feature_publication_range,
+        feature_publication_route,
     )
 
 
@@ -26216,6 +26451,7 @@ def verify_checkpoint(
     evidence_root: Path,
     ruff_version: Mapping[str, object] | None = None,
     feature_publication_range: PublicationRange | None = None,
+    feature_publication_route: Mapping[str, object] | None = None,
 ) -> tuple[bool, Path]:
     state_before = _git_state(repo_root)
     if state_before["porcelain"]:
@@ -26250,6 +26486,39 @@ def verify_checkpoint(
                 raise PublicationRangeError("feature publication range changed")
         except (OSError, RuntimeError, ValueError) as exc:
             route_failure = "feature publication range invalid: " + type(exc).__name__
+        if route_failure is None and feature_publication_route is not None:
+            current_route = _prepublication_pm_route_proof(
+                repo_root,
+                candidate=state_before,
+                feature_publication_range=feature_publication_range,
+            )
+            if (
+                current_route != dict(feature_publication_route)
+                or current_route is None
+                or current_route.get("status") != "PASS"
+            ):
+                route_failure = "feature publication route changed before verification"
+        if route_failure is not None and feature_publication_route is not None:
+            rejected = dict(feature_publication_route)
+            rejected.update(status="FAIL", reason=route_failure)
+            return _prepublication_route_stop_report(
+                repo_root,
+                evidence_root,
+                PrepublicationSource(
+                    candidate=state_before,
+                    base_head=None,
+                    base_tree=None,
+                    changed_paths=tuple(
+                        feature_publication_range.changed_paths
+                        if feature_publication_range is not None
+                        else ()
+                    ),
+                    mode="FULL",
+                    failures=(route_failure,),
+                    feature_publication_range=feature_publication_range,
+                    feature_publication_route=rejected,
+                ),
+            )
 
     evidence_dir = evidence_root / spec.name / f"source-gate-{_stamp()}"
     command_dir = evidence_dir / "commands"
@@ -26361,6 +26630,24 @@ def verify_checkpoint(
             route_failure = (
                 "feature publication range recheck failed: " + type(exc).__name__
             )
+    route_after_proof = None
+    if (
+        route_failure is None
+        and spec.name == ARCH132_R3N_ADMISSION_NAME
+        and state_before.get("branch") == ARCH152_PM2D_B1_BRANCH
+        and feature_publication_route is not None
+    ):
+        route_after_proof = _prepublication_pm_route_proof(
+            repo_root,
+            candidate=state_after,
+            feature_publication_range=feature_publication_range,
+        )
+        if (
+            route_after_proof != dict(feature_publication_route)
+            or route_after_proof is None
+            or route_after_proof.get("status") != "PASS"
+        ):
+            route_failure = "feature publication route changed during admission"
     if route_failure is not None:
         authority_failures = (*authority_failures, route_failure)
         identity_stable = False
@@ -26392,6 +26679,20 @@ def verify_checkpoint(
                     if route_failure is None and feature_publication_range is not None
                     else None
                 )
+            }
+            if spec.name == ARCH132_R3N_ADMISSION_NAME
+            else {}
+        ),
+        **(
+            {
+                "feature_publication_route": (
+                    dict(feature_publication_route)
+                    if feature_publication_route is not None
+                    else None
+                ),
+                "feature_publication_route_after": (
+                    route_after_proof if route_after_proof is not None else None
+                ),
             }
             if spec.name == ARCH132_R3N_ADMISSION_NAME
             else {}
@@ -26440,6 +26741,11 @@ def prepublication_admission(
     if _source_gate_phase() != "all" or _source_gate_shard() is not None:
         raise RuntimeError("general admission requires the all/unsharded source gate")
     source = _prepublication_source(repo_root)
+    if (
+        source.feature_publication_route is not None
+        and source.feature_publication_route.get("status") != "PASS"
+    ):
+        return _prepublication_route_stop_report(repo_root, evidence_root, source)
     if source.mode == "DOCS_ONLY":
         return _docs_only_prepublication_admission(
             repo_root=repo_root, evidence_root=evidence_root, source=source
@@ -26454,11 +26760,16 @@ def prepublication_admission(
             authority_check,
             feature_publication_range=source.feature_publication_range,
         )
+    admission_paths = source.changed_paths
+    if source.feature_publication_route is not None:
+        # Route and route-owned tests follow the exact proposed push. The
+        # cumulative develop diff remains the authority evaluator's input.
+        admission_paths = source.feature_publication_range.changed_paths
     spec = CheckpointSpec(
         name=ARCH132_R3N_ADMISSION_NAME,
         description=("Architecture 132-R3N source-only pre-publication admission"),
         tests=_prepublication_admission_tests(
-            source.changed_paths,
+            admission_paths,
             repo_root=repo_root,
             publication_range=source.feature_publication_range,
         ),
@@ -26471,13 +26782,17 @@ def prepublication_admission(
             f"Ruff toolchain mismatch: expected {version['expected']}; "
             f"current {version['actual']}. STOP before static checks or pytest."
         )
-    return verify_checkpoint(
-        spec,
-        repo_root=repo_root,
-        evidence_root=evidence_root,
-        ruff_version=version,
-        feature_publication_range=source.feature_publication_range,
-    )
+    verification_kwargs: dict[str, object] = {
+        "repo_root": repo_root,
+        "evidence_root": evidence_root,
+        "ruff_version": version,
+        "feature_publication_range": source.feature_publication_range,
+    }
+    if source.feature_publication_route is not None:
+        verification_kwargs["feature_publication_route"] = (
+            source.feature_publication_route
+        )
+    return verify_checkpoint(spec, **verification_kwargs)
 
 
 def _docs_only_prepublication_admission(
@@ -26554,6 +26869,7 @@ def _docs_only_prepublication_admission(
                 if source.feature_publication_range is not None
                 else None
             ),
+            "feature_publication_route": source.feature_publication_route,
             "started_from": source.candidate,
             "finished_at": final.candidate,
             "identity_stable": stable,
@@ -26879,7 +27195,16 @@ def _ci_changes(repo_root: Path, head: str) -> dict[str, object]:
             )
             profile = resolve_ci_certification_profile(checkpoint)
             if checkpoint is None or profile != "full":
-                return fallback
+                return {
+                    "mode": "FULL",
+                    "base": route.base,
+                    "changed_paths": paths,
+                    "reason": (
+                        "verified publication range has no eligible checkpoint"
+                        if checkpoint is None
+                        else "verified publication route has unsupported profile"
+                    ),
+                }
             return {
                 "mode": mode,
                 "base": route.base,

@@ -115,6 +115,7 @@ def _install_fake_session(
     page_tools: dict[str | None, list[object]] | None = None,
     received_cursors: list[str | None] | None = None,
     dispatches: list[int] | None = None,
+    cleanup_failure: str | None = None,
 ) -> None:
     delays = delays or {}
     page_cursors = page_cursors or {None: None}
@@ -139,7 +140,11 @@ def _install_fake_session(
     @asynccontextmanager
     async def open_fake(oauth_factory):
         oauth_factory()
-        yield FakeClient()
+        try:
+            yield FakeClient()
+        finally:
+            if cleanup_failure is not None:
+                raise RuntimeError(cleanup_failure)
 
     monkeypatch.setattr(metadata, "open_robinhood_client", open_fake)
 
@@ -399,6 +404,200 @@ def test_late_oauth_factory_does_not_open_session_or_reach_tools_list(
     assert evidence["provider_attempts"]["session_contexts_opened"] == 0
     assert evidence["provider_attempts"]["tools_list_call_attempts"] == 0
     assert evidence["automatic_retry"] == "FORBIDDEN"
+
+
+def test_async_oauth_factory_timeout_does_not_open_session_or_reach_tools_list(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fake_custody(tmp_path, monkeypatch)
+    monkeypatch.setattr(metadata, "METADATA_TOTAL_DEADLINE_SECONDS", 0.05)
+    monkeypatch.setattr(metadata, "METADATA_REQUEST_DEADLINE_SECONDS", 0.01)
+    list_calls: list[str | None] = []
+    _install_fake_session(
+        monkeypatch,
+        [_tool(name) for name in READ_TOOLS],
+        received_cursors=list_calls,
+    )
+    oauth_calls: list[int] = []
+
+    async def late_async_oauth_factory() -> object:
+        oauth_calls.append(1)
+        await asyncio.sleep(0.1)
+        return object()
+
+    result = asyncio.run(
+        metadata.run_pm2a_metadata_observation_async(
+            attempt_id="a" * 32,
+            expected_source_head=_HEAD,
+            expected_source_tree=_TREE,
+            async_oauth_factory=late_async_oauth_factory,
+        )
+    )
+
+    assert result.status is metadata.MetadataObservationStatus.AMBIGUOUS
+    assert result.reason == "TOTAL_DEADLINE_EXCEEDED"
+    assert oauth_calls == [1]
+    assert list_calls == []
+    evidence = json.loads(result.evidence_file.read_text(encoding="ascii"))
+    assert evidence["provider_attempts"]["oauth_factory_invocation_attempts"] == 1
+    assert evidence["provider_attempts"]["session_contexts_opened"] == 0
+    assert evidence["provider_attempts"]["tools_list_call_attempts"] == 0
+    assert evidence["automatic_retry"] == "FORBIDDEN"
+
+
+def test_async_metadata_observer_cancellation_consumes_attempt_and_cleans_session(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fake_custody(tmp_path, monkeypatch)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    closed = asyncio.Event()
+    dispatches: list[int] = []
+
+    class BlockingClient:
+        async def list_tools(self, *, cursor: str | None) -> object:
+            assert cursor is None
+            entered.set()
+            await release.wait()
+            return SimpleNamespace(tools=[], next_cursor=None)
+
+        async def call_tool(self, *_args: object, **_kwargs: object) -> object:
+            dispatches.append(1)
+            raise AssertionError("metadata observer must not dispatch provider tools")
+
+    @asynccontextmanager
+    async def open_fake(oauth_factory):
+        oauth_factory()
+        try:
+            yield BlockingClient()
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(metadata, "open_robinhood_client", open_fake)
+
+    async def invoke() -> None:
+        task = asyncio.create_task(
+            metadata.run_pm2a_metadata_observation_async(
+                attempt_id="6" * 32,
+                expected_source_head=_HEAD,
+                expected_source_tree=_TREE,
+                oauth_factory=lambda: object(),
+            )
+        )
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert closed.is_set()
+
+    asyncio.run(invoke())
+    assert dispatches == []
+    evidence_file = (
+        tmp_path / f"arch152-pm2a-metadata-attempt-{'6' * 32}" / "evidence.json"
+    )
+    evidence = json.loads(evidence_file.read_text(encoding="ascii"))
+    assert evidence["status"] == "AMBIGUOUS"
+    assert evidence["reason"] == "OBSERVATION_CANCELLED"
+    assert evidence["automatic_retry"] == "FORBIDDEN"
+    prepared_again = custody.prepare_pm2a_metadata_attempt(
+        attempt_id="6" * 32,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+    )
+    assert (
+        prepared_again.status
+        is custody.PM2AMetadataPreparationStatus.ATTEMPT_ALREADY_CONSUMED
+    )
+
+
+def test_metadata_observer_sanitizes_session_cleanup_failure(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fake_custody(tmp_path, monkeypatch)
+    _install_fake_session(
+        monkeypatch,
+        [_tool(name) for name in READ_TOOLS],
+        cleanup_failure="cleanup-token-secret",
+    )
+
+    result = metadata.run_pm2a_metadata_observation(
+        attempt_id="7" * 32,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        oauth_factory=lambda: object(),
+    )
+
+    assert result.status is metadata.MetadataObservationStatus.AMBIGUOUS
+    assert result.reason == "PROVIDER_SESSION_OR_LIST_FAILED"
+    assert result.evidence_file is not None
+    raw = result.evidence_file.read_text(encoding="ascii")
+    assert "cleanup-token-secret" not in raw
+    evidence = json.loads(raw)
+    assert evidence["provider_attempts"]["session_contexts_opened"] == 1
+    assert evidence["provider_attempts"]["tools_list_call_attempts"] == 1
+    assert evidence["dispatch_attempts"]["other_tool"] == 0
+
+
+def test_metadata_observer_records_source_drift_during_attempt(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fake_custody(tmp_path, monkeypatch)
+    source_checks = iter((True, False))
+    monkeypatch.setattr(
+        metadata,
+        "pm2a_metadata_source_is_current",
+        lambda _reservation: next(source_checks),
+    )
+    _install_fake_session(
+        monkeypatch,
+        [_tool(name) for name in READ_TOOLS],
+    )
+
+    result = metadata.run_pm2a_metadata_observation(
+        attempt_id="8" * 32,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        oauth_factory=lambda: object(),
+    )
+
+    assert (
+        result.status
+        is metadata.MetadataObservationStatus.SOURCE_CHANGED_DURING_ATTEMPT
+    )
+    assert result.reason == "SOURCE_CHANGED_DURING_ATTEMPT"
+    assert result.evidence_file is not None
+    evidence = json.loads(result.evidence_file.read_text(encoding="ascii"))
+    assert evidence["source_stable_after_attempt"] is False
+    assert evidence["provider_attempts"]["tools_list_call_attempts"] == 1
+
+
+def test_metadata_observer_reports_evidence_write_failure_without_dispatch(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fake_custody(tmp_path, monkeypatch)
+    dispatches: list[int] = []
+    _install_fake_session(
+        monkeypatch,
+        [_tool(name) for name in READ_TOOLS],
+        dispatches=dispatches,
+    )
+    monkeypatch.setattr(
+        metadata,
+        "write_pm2a_metadata_evidence",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("write-secret")),
+    )
+
+    result = metadata.run_pm2a_metadata_observation(
+        attempt_id="9" * 32,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        oauth_factory=lambda: object(),
+    )
+
+    assert result.status is metadata.MetadataObservationStatus.EVIDENCE_WRITE_FAILURE
+    assert result.reason == "EVIDENCE_WRITE_FAILURE"
+    assert result.evidence_file is None
+    assert dispatches == []
 
 
 def test_source_mismatch_stops_before_session_or_oauth(

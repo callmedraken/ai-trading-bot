@@ -9,6 +9,7 @@ order, or live-trading authority.
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
@@ -182,12 +183,12 @@ def run_pm2a_metadata_observation(
     expected_source_tree: str,
     oauth_factory: Callable[[], object],
 ) -> MetadataObservationResult:
-    """Reserve and capture only bounded PM2A tool metadata for later review.
+    """Run the bounded metadata observation from a synchronous caller.
 
-    The source and custody profile is fixed internally to the canonical
-    portfolio-manager feature worktree. The only caller-bound identity is the
-    exact accepted HEAD/tree. A successful result is ``CAPTURED_FOR_REVIEW``
-    and always leaves actual provider order scope unqualified.
+    The provider phase is implemented by
+    :func:`run_pm2a_metadata_observation_async`. This wrapper deliberately
+    rejects an active event loop so callers that need cancellation can await
+    the async entry point directly.
     """
     if not callable(oauth_factory):
         raise TypeError("oauth_factory must be callable")
@@ -202,6 +203,45 @@ def run_pm2a_metadata_observation(
             None,
             None,
         )
+
+    return asyncio.run(
+        run_pm2a_metadata_observation_async(
+            attempt_id=attempt_id,
+            expected_source_head=expected_source_head,
+            expected_source_tree=expected_source_tree,
+            oauth_factory=oauth_factory,
+        )
+    )
+
+
+async def run_pm2a_metadata_observation_async(
+    *,
+    attempt_id: str,
+    expected_source_head: str,
+    expected_source_tree: str,
+    oauth_factory: Callable[[], object] | None = None,
+    async_oauth_factory: Callable[[], Awaitable[object]] | None = None,
+) -> MetadataObservationResult:
+    """Await one cancellable, metadata-only PM2A observation.
+
+    Exactly one of ``oauth_factory`` and ``async_oauth_factory`` must be
+    provided. The latter is a small cooperative seam for callers that can
+    construct authentication asynchronously; its result is passed to the
+    existing MCP opener through a trivial synchronous closure. Reservation and
+    evidence custody remain synchronous and create-once. The provider phase
+    uses the existing MCP async context lifecycle and exposes only
+    ``tools/list``. Cancellation is terminal: the reserved attempt is
+    consumed, an ambiguous evidence record is attempted, and no retry is
+    performed. A synchronous OAuth factory cannot be forcibly preempted, and
+    an awaitable factory can suppress cancellation; the deadline/cancellation
+    guard only prevents a late result from opening a session.
+    """
+    if (oauth_factory is None) == (async_oauth_factory is None):
+        raise TypeError("provide exactly one OAuth factory")
+    if oauth_factory is not None and not callable(oauth_factory):
+        raise TypeError("oauth_factory must be callable")
+    if async_oauth_factory is not None and not callable(async_oauth_factory):
+        raise TypeError("async_oauth_factory must be callable")
 
     prepared = prepare_pm2a_metadata_attempt(
         attempt_id=attempt_id,
@@ -220,8 +260,10 @@ def run_pm2a_metadata_observation(
         session_outcome = _SessionOutcome(status, reason, None)
     else:
         try:
-            session_outcome = asyncio.run(
-                _observe_metadata_session(oauth_factory, trace)
+            session_outcome = await _observe_metadata_session(
+                oauth_factory,
+                async_oauth_factory,
+                trace,
             )
         except asyncio.CancelledError:
             source_stable = pm2a_metadata_source_is_current(reservation)
@@ -284,23 +326,45 @@ def run_pm2a_metadata_observation(
 
 
 async def _observe_metadata_session(
-    oauth_factory: Callable[[], object], trace: _ProviderTrace
+    oauth_factory: Callable[[], object] | None,
+    async_oauth_factory: Callable[[], Awaitable[object]] | None,
+    trace: _ProviderTrace,
 ) -> _SessionOutcome:
     total_scope = asyncio.timeout(METADATA_TOTAL_DEADLINE_SECONDS)
     deadline = asyncio.get_running_loop().time() + METADATA_TOTAL_DEADLINE_SECONDS
 
-    def counted_oauth_factory() -> object:
-        trace.counters.oauth_factory_invocation_attempts += 1
-        oauth = oauth_factory()
-        if asyncio.get_running_loop().time() >= deadline:
+    async def resolve_oauth() -> object:
+        loop = asyncio.get_running_loop()
+        if total_scope.expired() or loop.time() >= deadline:
             trace.total_deadline_exceeded = True
             raise _SessionDeadlineExceeded
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            trace.externally_cancelled = True
+            raise asyncio.CancelledError
+        trace.counters.oauth_factory_invocation_attempts += 1
+        if async_oauth_factory is not None:
+            candidate = async_oauth_factory()
+            if not inspect.isawaitable(candidate):
+                trace.list_operation_failed = True
+                raise _ListPageStopped from None
+            oauth = await candidate
+        else:
+            assert oauth_factory is not None
+            oauth = oauth_factory()
+        if total_scope.expired() or loop.time() >= deadline:
+            trace.total_deadline_exceeded = True
+            raise _SessionDeadlineExceeded
+        if task is not None and task.cancelling():
+            trace.externally_cancelled = True
+            raise asyncio.CancelledError
         return oauth
 
     try:
         async with total_scope:
             trace.counters.session_context_attempts += 1
-            async with open_robinhood_client(counted_oauth_factory) as client:
+            oauth = await resolve_oauth()
+            async with open_robinhood_client(lambda: oauth) as client:
                 trace.counters.session_contexts_opened += 1
                 list_method = getattr(client, "list_tools", None)
                 if not callable(list_method):

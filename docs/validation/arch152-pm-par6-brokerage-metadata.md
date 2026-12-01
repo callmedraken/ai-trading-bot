@@ -1,0 +1,78 @@
+# Architecture 152-PM-PAR6-B — Brokerage Metadata Validation
+
+**Status:** focused fake-only validation on exact source parent
+`651304b156099a73593d4f5b4a11452d341aa0f1` / tree
+`fb90e2c85bbd859d9bbde71cc633d9f973ef9727`. No real OAuth, credentials,
+provider session, account/order operation, or mutation was performed.
+
+## Evidence boundary
+
+The observer consumes one source-bound attempt before provider entry and writes
+only sanitized, create-once metadata evidence. The evidence records fixed
+attempt/session/list counters, bounded schema facts, source stability,
+`CURRENT_PROVIDER_ORDER_SCOPE_UNQUALIFIED`, zero dispatch counters,
+`CONSUMED_ON_RESERVATION`, and `automatic_retry=FORBIDDEN`. It does not record
+credentials, tokens, raw schemas, descriptions, account values, order rows, or
+unallowlisted tool names.
+
+## Focused coverage
+
+`tests/portfolio_manager/test_metadata_observation.py` covers:
+
+- normal one-session metadata capture and two-page pagination;
+- the 20-page ceiling and repeated-cursor rejection;
+- per-request and total deadline ambiguity;
+- synchronous late-factory return with no session opening;
+- cooperative awaitable-factory timeout with no session opening;
+- external cancellation, normal session cleanup, consumed attempt custody, and
+  no automatic retry;
+- sanitized cleanup failure evidence;
+- source drift during the attempt;
+- evidence-write failure with no provider dispatch; and
+- source mismatch and replaced-reservation rejection before provider entry.
+
+The fake clients expose a deliberate `call_tool` tripwire. No test dispatches
+an account, order, review, placement, cancellation, or other provider tool.
+The existing custody tests remain unchanged and continue to cover the
+create-once reservation and source-bound evidence contract.
+
+The focused command uses the canonical interpreter, disables pytest's cache,
+and requires a fresh external root under `F:\AI\temp` for every run:
+
+```powershell
+$guid = [Guid]::NewGuid().ToString('N')
+$testRoot = "F:\AI\temp\pmpar6-brokerage-focused-$guid"
+$env:PYTHONPATH = 'F:\AI\worktrees\ai-trading-bot-pm-par6-brokerage-metadata\src'
+& 'F:\AI\ai-trading-bot\.venv\Scripts\python.exe' -B -u -m pytest `
+  -p no:cacheprovider --basetemp $testRoot `
+  tests/portfolio_manager/test_metadata_observation.py `
+  tests/portfolio_manager/test_qualification_attempt.py -q
+```
+
+The metadata module focused run completed with 14 passed tests. The combined
+custody-plus-metadata command remains the final focused check for this local
+checkpoint; full certification is not run by Codex.
+
+## Residuals and stop conditions
+
+The cooperative async factory is a cancellation seam, not a preemption
+promise. A synchronous Windows OAuth factory, imports/provider construction,
+browser callback work, and Windows storage may still block synchronously.
+An awaitable that blocks outside the event loop or suppresses cancellation has
+the same limitation. The implementation checks monotonic expiry and pending
+cancellation before passing auth to the existing MCP opener, so a late result
+cannot open a session, but this does not bound termination or reverse work
+already done. No thread/process isolation was introduced.
+
+The source custody preflight currently fails closed when FEATURE authority lacks
+the retained nonempty publication-range binding required to prove the current
+HEAD/tree. A real metadata invocation is therefore NO-GO. A later source
+admission change must bind the exact retained range to the matching current
+HEAD/tree under separate review; it must not weaken range validation or use
+synthetic or unverified CI evidence.
+
+This checkpoint does not authorize real OAuth, credential access, provider
+metadata observation, account/order reads, or any order effect. The next
+milestone is independent exact-source review of this diff and, separately, a
+reviewed source-admission correction if the retained publication-range proof is
+made available.

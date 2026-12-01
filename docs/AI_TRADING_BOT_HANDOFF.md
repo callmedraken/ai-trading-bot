@@ -1,6 +1,137 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-PAR7 A149-first MVP completion
+## Current transition — PM-PAR8 real-input readiness and bounded brokerage
+
+PAR7-C1 executable HEAD `8e7f918cee2df5f96ce1e3aed132489c65774cd5` / tree
+`eda6971db1ce73e4621e792f8956da32c3181c6f` is integrated. Feature FULL
+46623408207 and develop 46626613075 terminal SUCCESS attempt 1; exact
+feature reuse and stable identity verified. Preserve 21-path cumulative
+publication, consolidation 1274c28c788e0071dcc8e820dcc9c9bc8357fbef and its
+ordered parents, initial failed run 46618236714, two-file C1 correction
+and static artifact 15474880255. All seven lanes passed (19,254 passed,
+10 skipped, zero failures/errors; walls 208.008, 188.677, 222.952, 229.901,
+146.092, 197.586, 207.796 s). Keep strict 300-second ceiling and exact
+push-range admission. No certification redesign.
+
+PAR7 application and brokerage validation:
+`docs/validation/arch152-pm-par7-application.md` and
+`docs/validation/arch152-pm-par7-brokerage.md`. The launchable A149 synthetic
+composition uses the original evaluator, adapter, existing service/window,
+store and worker lifecycle. Eight scenario and native GUI results are
+implementer-reported; source and hosted CI independently reviewed. Diagnostic
+previews are not recommendations or order plans. Preserve default PM1 demo.
+Retained A149 exploratory facts +82.59% STRESS net, 8.98% CAGR, 28.15% max
+drawdown, six of seven positive years; no confirmation or SPTR outperformance
+claim. Source-proof verification now accepts exact selected FULL run and
+retained range, including qualified docs-only suffix; no provider invocation.
+
+### Cleanup closeout — PASS_WITH_EXCEPTIONS
+
+Operator reported batch 1 eight worktrees and eight branches removed (53 -> 45)
+and final batch 25 worktrees and ten branches removed (45 -> 20), including
+seven noncanonical detached checkouts. Two empty pytest directories removed.
+All nine unmerged branch tips and 57 distinct unique commits preserved through
+durable refs; 17/17 canonical fingerprints unchanged; zero remote deletions.
+Final batch reported 713,236,743 estimated removed bytes and 682,790,912
+observed F: free-space increase. Process paths unavailable for 225 processes;
+complete process-use exclusion not established. No process termination.
+Evidence is operator-reported, not independent Windows filesystem access.
+
+Integration evidence:
+`F:\AI\temp\pm-par7-c1-integration-38fea619a2244ef2ba224628a88f2edf`.
+Batch 1 evidence:
+`F:\AI\temp\pm-par7-worktree-cleanup-78b125d5999249db869e5ce3d86b4421`.
+Use its untracked-after.txt or the newest reviewed closeout fingerprint manifest.
+Final evidence:
+`F:\AI\temp\pm-par7-final-guarded-cleanup-6d817d50-08b4-472c-a0d8-830a9b1c1a8b`;
+after.json SHA256
+`0AEA1FCF058BE837B15D0669E5AA60F58A3FD135CD12D532D4C437C4CDFAE51D`.
+Reviewed replacement manifest:
+`F:\AI\temp\pm-par7-cleanup-final-c6a679be-c905-4c3c-b9c7-0123cb2ed857\removal-manifest.json`;
+SHA256 `F9853C04810C1E097FA29CF60097D25AD52176D7582CCDEB194F9CFEE3A2E759`.
+Preserve disputed predecessor reports; no retry of their writes.
+Git 2.22 unsupported --path-format=absolute caused first cleanup STOP before
+mutation; corrected relative --git-path resolution succeeded.
+
+Retain six continuing product checkouts, C3-E37, the five previous blocked
+checkouts and eight newly blocked PM checkouts (pm-ai-strategy, pm-brokerage,
+pm-desktop, pm-market-data, pm-par2-c1-certification, pm-par2-certification,
+pm-par3-strategy, pm-sec-runtime; all under F:\AI\worktrees with the
+ai-trading-bot- prefix). Access-denied .pytest_cache blocks these eight.
+Preserve live-prototype reflog-only commits and local Arch150 pin-only branch.
+No ACL escalation, process termination, additional inventory or cleanup
+campaign required for PAR8. The workflow now requires temporary retirement
+after terminal integration and stale-behavior hygiene before publication.
+Mirror the concise rule into AGENTS.md in the next already-required source
+checkpoint only after auditing its exact route; do not broaden the docs-only
+closeout exception or trigger standalone FULL for this rule.
+
+### PAR8 — remaining concrete product gates
+
+Before implementation prove exact synchronized closeout refs, canonical
+origins, clean tracked/index state and 17 fingerprints. Reuse persistent
+PM worktree; provision only specifically needed canonical F: worktrees with
+exact ownership and retirement scope. Prefer one bounded implementation
+publication, focused tests, exact FEATURE/PROSPECTIVE admission and mapped
+terminal certification. Audit route and path ownership before changes;
+the separately frozen A149 confirmation route is not automatically a PM
+composite path. Do not fake ownership or broaden pins. Preserve existing
+public-source review rule and use PAR5-PAR7 reviewed implementations.
+
+A — A149 real-input readiness. Preserve the exact frozen strategy, eight
+symbols, 21/252 score, 95% whole shares, month end, next qualified OPEN,
+sell-before-buy, BASE/STRESS costs. Read the confirmation contract and
+accepted exploratory source. Prepare the narrow synthetic-only confirmation
+source with separate immutable pre-2024 and 2024-2026 inputs, exact hashes,
+fresh capital, continuous performance partitions, chronology, classification
+and terminal nonexecution; never weaken exploratory post-2023 rejection.
+Use its existing planned route/worktree if required, not an invented PM
+route. Exact A147 dataset and lawful custody remain unavailable. No repeat
+broad search: if not recovered via already identified authenticated evidence,
+return a separately reviewed replacement protocol design before opening any
+data; do not silently substitute history or change the frozen contract.
+No real confirmation acquisition/replay before full calendar 2026 is
+available and the existing separate source/acquisition/replay gates pass.
+No holdout data, signal, outcome or tuning now. Preserve candidate-only
+classification and later robustness/shadow qualification. Official SPTR
+remains canonical comparison; do not make benchmark acquisition a GUI gate.
+
+B — Risk and operational preview. Review exact existing risk policy and
+A149's 95% concentration versus PM 25% position / 75% exposure. Propose a
+narrow opt-in A149-specific risk contract, without changing default/global
+limits or altering the frozen backtest. No admission of A149 or permission
+for real orders. Keep research/preview separate from execution authority.
+Use synthetic/manual non-holdout inputs to demonstrate fail-closed preview
+and policy selection, account identity, buying power, fresh quote and order
+scope/reconciliation gates. No actual account values or sealed interval
+signals required. No broad GUI rewrite.
+
+C — Brokerage. Resolve remaining Windows OAuth containment once, using
+the actual native Job Object/supervisor path and official SDK, not another
+cooperative wrapper. Narrow reviewed reuse/isolation must prove assignment
+before provider code, consumed durable reservation before release, one
+supervisor monotonic deadline, worker/loopback exit and ambiguous-no-retry
+semantics; do not claim external browser closure or rollback. Preserve one
+session, 20 tools/list maximum, 60-second provider budget, 10-second list
+cap, metadata-only sanitized evidence, zero retries and exact retained
+FULL route proof. Fake-only native and failure tests. If unable to establish
+bounded termination, provide a concrete alternative documented brokerage
+decision with official API/account/order coverage and authentication,
+existing adapter compatibility, security, fees/data rights and realistic
+implementation delta. No indefinite connection checkpoints. No actual
+OAuth/metadata/account/order requests, credentials or provider reservation
+in the source checkpoint. Exact separately reviewed real read-only invocation
+only when prerequisites pass; CURRENT_PROVIDER_ORDER_SCOPE_UNQUALIFIED
+remains until separately proven. No real order previews from unqualified
+account/strategy inputs.
+
+PAR9 remains supervised small-money execution only after actual admitted
+strategy/data, account/order scope, risk and reconciliation qualification.
+No automatic execution or blanket trade authority. SEC, fundamentals,
+Sharadar, broad strategy search, advanced AI, CI redesign and historical
+maintenance exceptions remain outside the critical path.
+
+## Historical transition — PM-PAR7 A149-first MVP completion
 
 Accepted executable HEAD `1318f120ec6fc8d130e1f3b77c189e734a53e220` / tree
 `debe185eb7b53e4035a7e8bcd0cd17e2d26af306` is integrated. Feature FULL 46582202505

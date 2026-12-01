@@ -381,6 +381,27 @@ after registry/inventory and every retained item with its reason; any identity
 or contents change is STOP. Each subsequent milestone closeout records the
 reviewed cleanup result or the specific reason cleanup remains pending.
 
+Treat temporary worktree retirement as a required post-integration completion
+step, not optional housekeeping. Freeze temporary checkout ownership and
+retirement intent before creation; review only those new temporary paths and
+known eligible backlog at closeout. Preserve unique HEAD and raw reflog commits
+through durable retained refs before removing their custody. Only exact reviewed
+disposable artifacts may disappear with ordinary non-force removal. Inaccessible,
+active, dirty or uncertain candidates remain explicit exceptions; do not escalate
+ACLs or repeat broad inventories merely to remove them. Record actual before/after
+counts, removed paths/branches, retained reasons, artifact fingerprints and
+verification limitations. Completion with documented exceptions permits the next
+product milestone; do not call an inventory a completed removal. The prepublication
+behavior-change cleanup rule below also requires evidence of stale source, tests,
+fixtures, help, operator commands and documentation review in the same checkpoint.
+
+Windows operator commands must support the observed Git 2.22.0.windows.1 until
+an upgrade is independently verified. In that version `git rev-parse
+--path-format=absolute --git-path ...` can echo the unsupported argument and
+return success. Use `git rev-parse --git-path ...`, require exactly one nonempty
+path and resolve relative results against the queried checkout. Validate native
+exit code and output shape; do not assume exit zero means option recognition.
+
 ## Current canonical retry and inventory policy — pre-B2 correction
 
 The [current certification policy](architecture/132-tiered-certification-profiles.md#current-canonical-retry-and-inventory-policy--pre-b2-correction)

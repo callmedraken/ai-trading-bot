@@ -1,6 +1,45 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-PAR6 integrated; A149-first MVP completion
+## Current milestone — PM-PAR7 integrated and closed; PAR8 next
+
+Accepted executable HEAD `8e7f918cee2df5f96ce1e3aed132489c65774cd5` / tree
+`eda6971db1ce73e4621e792f8956da32c3181c6f`. Feature FULL 46623408207 and
+develop 46626613075 terminal SUCCESS attempt 1; exact-feature certification
+reuse. Seven lanes, 19,254 passed, 10 skipped, zero failures/errors,
+maximum wall 229.901 s. Initial run 46618236714 failed on a hosted GUI
+state-root fixture; C1 preserves the production F: boundary.
+
+A149 is launchable in explicitly disarmed synthetic mode using existing
+application/store/Qt infrastructure. Eight scenario results and native
+Windows startup/shutdown/restart were implementer-reported; source and hosted
+certification independently reviewed. A149 remains EXPLORATORY_CANDIDATE_ONLY,
+UNADMITTED, with no recommendation/order authority. The 95% frozen allocation
+conflicts with the PM default 25% single-position and 75% exposure limits.
+A149-specific risk design requires separate review; no global relaxation.
+PAR7 retained-range verification accepted; real Robinhood metadata remains
+NO-GO because bounded Windows OAuth/worker termination is unproven.
+CURRENT_PROVIDER_ORDER_SCOPE_UNQUALIFIED remains unchanged.
+
+Cleanup accepted PASS_WITH_EXCEPTIONS: operator reported 53 -> 45 -> 20
+registered worktrees, 33 removed, 18 local branches deleted, 2 empty pytest
+directories removed, 57/57 unique commits durably retained, 17/17 canonical
+artifact hashes unchanged, zero remote branch deletion. Eight newly excluded
+cache-access failures and five earlier blocked checkouts remain, alongside six
+continuing product checkouts and C3-E37. Full process-use exclusion was not
+established (225 process paths inaccessible). No further historical cleanup
+blocks PAR8. Evidence and exact remaining gates are in the current handoff.
+
+PAR8: bounded brokerage containment or explicit alternative broker decision;
+A149 source-only confirmation readiness and lawful warmup-input decision;
+strategy-specific risk/preview design. No new GUI campaign or broad research
+search. Exact A147 warmup history remains missing; the frozen 2024-2026
+confirmation remains sealed, including until all 2026 data is available.
+Real acquisition, replay, read-only account/provider operations and live
+orders require separate exact review. PAR9 remains supervised small-money
+execution only after applicable gates. Defer SEC, Sharadar, advanced AI and
+certification redesign.
+
+## Historical transition — PM-PAR6 integrated; A149-first MVP completion
 
 Accepted executable HEAD `1318f120ec6fc8d130e1f3b77c189e734a53e220` / tree
 `debe185eb7b53e4035a7e8bcd0cd17e2d26af306` passed feature FULL 46582202505 and develop

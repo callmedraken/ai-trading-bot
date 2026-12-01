@@ -1,6 +1,55 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-PAR4 blocked qualification accepted; data enablement next
+## Current milestone — PM-PAR5-C2 accepted and integrated; PM-PAR6 next
+
+Accepted executable HEAD `b80fb61c8fd8d693a0d28f86a99bf4f3f8910f61` / tree
+`8d21dde762c55c8f662edcac399bb7c01d926e46` passed feature FULL run 46557840079 and
+develop run 46567357018, both terminal SUCCESS on attempt 1. Develop used
+DEVELOP_CERTIFICATION_REUSE=True, REASON=exact_feature_certification,
+IDENTITY_STABLE=True, OVERALL=PASS; redundant test jobs were skipped.
+Independent review verified the cumulative 17-path diff, exact feature and
+develop identities, all seven hosted lanes (19,206 passed, 10 skipped, no
+failures/errors), and strict wall-time hygiene (maximum 253.669 seconds).
+The operator reported fast-forward integration and 17/17 unchanged canonical
+untracked fingerprints; evidence:
+`F:\AI\temp\pm-par5-c2-integration-a3ac460a2c8d4c92aacee523f1befdbc`.
+
+PAR5 original run 46397122477 failed broad-6 hygiene at 316.171 seconds with
+all functional tests passing. C1 run 46525893685 failed generic fallback
+routing and fixture raw-digest checks. Both attempts remain preserved.
+The accepted C1 timing model uses the maximum per-module exact Decimal JUnit
+duration across PAR3-C1 and PAR5 observations, ceil-to-ms, with the frozen
+historical C4 table unchanged. C2 registered only the exact fixture, verified
+canonical LF or uniform CRLF checkout bytes against its original digest, and
+requires exact mapped PM publication route proof before and after admission.
+The mapped seven-lane FULL and 300-second ceiling are unchanged. No further
+certification work is required absent a new concrete incident.
+
+PAR5's public implementation review requirement is accepted in the canonical
+workflow. The SEC offline diagnostic measured median 41.930 seconds combined
+post-intent authority, with PROSPECTIVE_DEVELOP the largest component; all
+three primary synthetic paths stopped before fake GET 2. SEC remains NO-GO
+under 30/10/10, two GETs and zero retries. The diagnostic is frozen historical
+evidence, not a command to repeat on this new source. The metadata-only
+Robinhood observer is source/fake accepted; synchronous OAuth factory and
+complete provider semantics remain unqualified. No real metadata or account
+operation is authorized. The Arch147 daily artifact was not recovered; the
+replacement plan is eight ETFs, 2,012 daily sessions each, two price bases,
+16 bars GETs maximum and no retries. Corporate-action custody, entitlement,
+retention, benchmark and executable policy remain open. Zero candidates were
+generated/evaluated; survivor count undetermined. PM1 remains disarmed.
+
+Next PM-PAR6: reduce measured internal authority overhead and close the
+metadata-only deadline boundary using existing components and public
+implementation patterns; prepare the exact daily acquisition source path and
+a minimal shared-portfolio research binding where supported by a frozen
+synthetic contract. Continue owner documentary data/benchmark work in parallel.
+No new data acquisition, real OAuth, SEC reservation, provider observation,
+strategy evaluation on historical rows or live operation is authorized.
+See the current handoff for the frozen scope. Begin only after terminal
+acceptance and exact integration of this closeout.
+
+## Historical transition — PM-PAR4 blocked qualification accepted; data enablement next
 
 The accepted executable foundation remains
 `49a4a2a585f1043abf252f35fba8f94cd5fe100e` / tree

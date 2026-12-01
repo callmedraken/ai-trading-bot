@@ -1,6 +1,101 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-PAR4 blocked; concrete data enablement
+## Current transition — PM-PAR6 practical product enablement
+
+Accepted executable source `b80fb61c8fd8d693a0d28f86a99bf4f3f8910f61` / tree
+`8d21dde762c55c8f662edcac399bb7c01d926e46` is integrated. Feature FULL 46557840079
+and develop 46567357018 succeeded on attempt 1, exact-feature reuse on
+develop; no duplicate FULL. PAR5 and C1 red runs 46397122477 and 46525893685
+remain immutable. C2 exact route admission and fixture portability are
+accepted. Preserve the calibrated seven-lane model, historical C4 timings,
+closed PM path ownership, and strict 300-second ceiling. No certification
+redesign or new timing calibration is in scope. The public source review
+rule in AI_DEVELOPMENT_WORKFLOW.md is mandatory.
+
+Before new implementation, prove terminal docs-closeout acceptance and
+fast-forward integration, exact local/live feature/develop HEAD/tree and
+canonical origin, clean tracked/index state and all 17 untracked fingerprints.
+Prior accepted operator manifest:
+`F:\AI\temp\pm-par5-c2-integration-a3ac460a2c8d4c92aacee523f1befdbc\untracked-after.txt`.
+Preserve canonical `F:\AI\ai-trading-bot` and persistent
+`F:\AI\worktrees\ai-trading-bot-portfolio-manager-current`.
+
+### PM-PAR6 frozen scope
+
+Sol High coordinates up to three Luna Extra High agents with nonoverlapping
+paths. Before new substantial custom work, compare existing code and exact
+public implementation/test/licensing references. Reuse PAR5's reviewed
+EdgarTools, MCP SDK, robinhood-for-agents, alpaca-py, LEAN and Qlib references;
+review additional concrete implementations where needed. Do not execute or
+install untrusted external code. No repeat general inventory or completed
+synthetic desktop work.
+
+- A — SEC: use accepted PAR5 timing evidence (41.930 s median combined
+  post-intent, approximately 12.5 s per warm PROSPECTIVE_DEVELOP evaluation).
+  Profile actual evaluator internals with bounded fresh-process fake-only
+  measurements at the new exact source. First eliminate demonstrably
+  redundant work within a single authority evaluation boundary using
+  existing evaluation-session machinery where safe. Preserve every fresh
+  post-intent authority boundary, exact source/ref/worktree and input
+  closure, authorization/consumption/revocation, request identity, deadlines
+  and fail-closed invalidation. No cross-boundary stale cache or production
+  C4 issuer/fence substitution. Test source/ref/input drift and negative
+  cases; compare baseline and candidate under the same frozen measurement
+  schedule, report all samples and honest remaining NO-GO. Keep 30/10/10,
+  two GETs, zero retry; no real SEC attempt or numerical contract change.
+- B — Brokerage: review the actual existing Windows OAuth factory and MCP
+  transport versus the reviewed public SDK. Implement the smallest safe
+  bounded metadata-only invocation composition, including the synchronous
+  factory deadline limitation. Do not pretend an asyncio timeout or a
+  timed-out thread stops synchronous work. Prefer an existing cooperative
+  bounded factory/transport if provable; if isolation is necessary, review
+  exact child lifecycle, cleanup, credentials boundary and consumed attempt
+  custody before implementation. Keep one session, 20 list calls, 60-second
+  session/list limit and 10-second per-call limit, no account/order dispatch,
+  no retry. Fake-only tests including timeout, late completion, cancellation,
+  source drift and ambiguous custody. Return exact separately reviewable
+  invocation and any remaining blocker. No real OAuth, credentials or
+  provider metadata observation; schema facts cannot prove account-wide
+  coverage.
+- C — Historical research: do not re-search the quarantined Arch147 artifact.
+  Use the PAR5 replacement daily plan (SPY, QQQ, IWM, EFA, EEM, TLT, GLD, PDBC;
+  2016–2023 OPEN only, 2016 warmup, 2,012 XNYS sessions per symbol/basis,
+  16 bars GETs maximum, zero retries). Prepare the minimal source-owned
+  bounded daily acquisition composition using the existing one-attempt
+  Alpaca transport and strict parser/custody framework, with fake-only
+  request/coverage/adjustment/negative tests. No real requests. Keep rights,
+  version/availability and distribution-aware NAV/action custody prerequisites
+  explicit; bars alone do not qualify total return. If feasible without
+  speculative infrastructure, freeze one exact synthetic signal-to-target
+  policy and prove a typed binding into the existing shared multi-asset
+  replay/optimizer path, following LEAN/Qlib patterns. Do not invent a new
+  simulator, reopen G1/retired campaigns, evaluate historical candidates or
+  treat synthetic results as profitability. If concrete binding cannot be
+  safely frozen, return the smallest exact unresolved dependency.
+  Owner documentary gate proceeds independently: nonsecret applicable
+  Alpaca product/terms, SIP availability and retention/reuse rights, listing
+  coverage, corporate-action package and benchmark entitlement. Canonical
+  benchmark remains official SPTR USD gross daily closes, 2015-12-31 baseline
+  through 2023-12-29. If unavailable or economically impractical, present a
+  separate exploratory dividend-reinvested SPY comparison policy (same
+  scored dates, explicit fees/distributions/limitations), not canonical
+  outperformance and not an implicit permission to evaluate. No vendor
+  purchase/contact, subscription change, data request or sealed data access.
+
+Use explicit F:\AI\worktrees paths; Sol coordinates/reviews only. Freeze
+exact ownership and all fixture/infrastructure paths, audit route eligibility
+before implementation, and use one designated Luna for reviewed
+history-preserving consolidation, exact push-range ACTIVE / PM composite /
+full proof, canonical FEATURE + PROSPECTIVE_DEVELOP admission, one ordinary
+feature push and mapped terminal CI. Focused tests only; no local FULL,
+routine owner ZIP or develop integration by Codex. Preserve the frozen
+startup, source/registry and correction/STOP rules. No real provider/AI,
+credential/OAuth, account/order, broker, SEC reservation, scheduler,
+production, PM1 arming, Arch149 or final-holdout effects. Return actual
+results, not another general plan; distinguish unresolved documentary
+dependencies and exact next protected operation from implementation.
+
+## Historical transition — PM-PAR4 blocked; concrete data enablement
 
 Accepted executable baseline `49a4a2a585f1043abf252f35fba8f94cd5fe100e`
 / tree `311e39209fab873282e66f5736aa76d6d8923ca4` is unchanged.

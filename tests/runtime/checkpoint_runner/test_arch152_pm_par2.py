@@ -203,6 +203,7 @@ def test_par8_r_c1_route_preserves_ordinary_pm_completion_behavior(
             "src/trading_bot/portfolio_manager/account_reconciliation.py",
             "tests/portfolio_manager/test_account_reconciliation.py",
         ),
+        prior_paths=("README-ordinary-base.md",),
     )
     monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", ordinary.base)
     monkeypatch.setattr(runner, "ARCH152_PM_PAR8_R_C1_PREDECESSOR", ordinary.base)

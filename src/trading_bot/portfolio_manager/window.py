@@ -28,7 +28,14 @@ from trading_bot.portfolio_manager.application_service import (
     PortfolioManagerApplicationService,
     PortfolioManagerSnapshot,
 )
-from trading_bot.portfolio_manager.models import decimal_sum
+from trading_bot.portfolio_manager.models import (
+    ObservationProvenance,
+    OrderCoverage,
+    OrderObservation,
+    PortfolioObservation,
+    canonical_decimal,
+    decimal_sum,
+)
 
 
 class PortfolioManagerWindow(QMainWindow):
@@ -62,6 +69,16 @@ class PortfolioManagerWindow(QMainWindow):
         self._safety.setTextFormat(Qt.TextFormat.PlainText)
         self._safety.setWordWrap(True)
         layout.addWidget(self._safety)
+        self._mode_summary = QLabel(central)
+        self._mode_summary.setObjectName("portfolioManagerMode")
+        self._mode_summary.setTextFormat(Qt.TextFormat.PlainText)
+        self._mode_summary.setWordWrap(True)
+        layout.addWidget(self._mode_summary)
+        self._dependencies_summary = QLabel(central)
+        self._dependencies_summary.setObjectName("portfolioManagerDependencies")
+        self._dependencies_summary.setTextFormat(Qt.TextFormat.PlainText)
+        self._dependencies_summary.setWordWrap(True)
+        layout.addWidget(self._dependencies_summary)
         self._arch149_summary = QLabel(central)
         self._arch149_summary.setObjectName("portfolioManagerArch149Summary")
         self._arch149_summary.setWordWrap(True)
@@ -193,6 +210,21 @@ class PortfolioManagerWindow(QMainWindow):
             central,
         )
         self._history.setObjectName("portfolioManagerHistory")
+        self._observed_orders = _table(
+            (
+                "Symbol",
+                "Side",
+                "State",
+                "Resolution",
+                "Quantity",
+                "Filled",
+                "Ownership",
+                "Created at",
+            ),
+            central,
+        )
+        self._observed_orders.setObjectName("portfolioManagerObservedOrders")
+        self._observed_orders.setMinimumHeight(100)
         summary_layout.addWidget(QLabel("Adopted holdings", central), 0, 0)
         summary_layout.addWidget(self._holdings, 1, 0)
         self._arch149_heading = QLabel(
@@ -211,6 +243,12 @@ class PortfolioManagerWindow(QMainWindow):
         summary_layout.addWidget(self._previews, 7, 0)
         summary_layout.addWidget(QLabel("Durable decision history", central), 8, 0)
         summary_layout.addWidget(self._history, 9, 0)
+        self._orders_heading = QLabel(
+            "Observed orders — visibility limited to the stated scope", central
+        )
+        self._orders_heading.setObjectName("portfolioManagerObservedOrdersHeading")
+        summary_layout.addWidget(self._orders_heading, 10, 0)
+        summary_layout.addWidget(self._observed_orders, 11, 0)
         layout.addLayout(summary_layout, 1)
         scroll_area = QScrollArea(self)
         scroll_area.setWidgetResizable(True)
@@ -250,6 +288,21 @@ class PortfolioManagerWindow(QMainWindow):
             None if snapshot.latest is None else snapshot.latest.arch149_preview
         )
         a149_mode = self._demo_mode == "a149" or a149_preview is not None
+        strategy = (
+            "not evaluated"
+            if snapshot.latest is None
+            else f"{snapshot.latest.strategy_id} v{snapshot.latest.strategy_version}"
+        )
+        if a149_mode:
+            strategy = (
+                "A149 synthetic diagnostic not evaluated"
+                if a149_preview is None
+                else (
+                    f"{a149_preview.strategy_id} (exploratory diagnostic) | "
+                    f"PM reference: {strategy}"
+                )
+            )
+        self._mode_summary.setText(f"Mode: {snapshot.mode} | Strategy: {strategy}")
         for summary in (
             self._research_summary,
             self._allocation_summary,
@@ -364,6 +417,8 @@ class PortfolioManagerWindow(QMainWindow):
         self._refresh_button.setEnabled(running and not self._closing)
         self._research_interval.setEnabled(not self._closing)
         self._render_portfolio(snapshot)
+        self._render_dependencies(snapshot)
+        self._render_observed_orders(snapshot.observation)
         self._render_presentation(snapshot.latest, snapshot.observation)
         self._render_arch149(a149_preview, active=a149_mode)
         self._render_history(snapshot.history)
@@ -432,6 +487,110 @@ class PortfolioManagerWindow(QMainWindow):
                 )
             )
         _set_rows(self._holdings, rows)
+
+    def _render_dependencies(self, snapshot: PortfolioManagerSnapshot) -> None:
+        blockers: list[str] = []
+        if snapshot.diagnostic is not None:
+            blockers.append(f"Worker/service diagnostic: {snapshot.diagnostic}")
+        observation = snapshot.observation
+        if observation is None:
+            self._dependencies_summary.setText(
+                "Dependencies: not evaluated; waiting for an observation after Start."
+                if not blockers
+                else "Current blockers: " + " | ".join(blockers)
+            )
+            return
+        if observation.conditions:
+            blockers.extend(
+                f"Observation: {condition.value}"
+                for condition in observation.conditions
+            )
+        blockers.extend(
+            f"{item.symbol}: {item.code} — {item.message}"
+            for item in snapshot.unavailable
+        )
+        if snapshot.latest is not None:
+            for decision in snapshot.latest.decisions:
+                if decision.risk_status not in {
+                    "BLOCKED",
+                    "RISK_BLOCKED",
+                    "UNAVAILABLE",
+                }:
+                    continue
+                reasons = ", ".join(decision.risk_reasons) or decision.risk_status
+                blockers.append(f"{decision.symbol}: {reasons}")
+        blockers = list(dict.fromkeys(blockers))
+        if blockers:
+            self._dependencies_summary.setText(
+                "Current blockers / unavailable dependencies: " + " | ".join(blockers)
+            )
+        elif snapshot.latest is None:
+            self._dependencies_summary.setText(
+                "Observation has no reported blocking conditions; decision evaluation "
+                "is pending. Outputs remain synthetic and disarmed."
+            )
+        else:
+            self._dependencies_summary.setText(
+                "No blocking dependencies reported for this synthetic observation. "
+                "Any previews remain disarmed and non-executable."
+            )
+
+    def _render_observed_orders(self, observation: PortfolioObservation | None) -> None:
+        if observation is None:
+            self._observed_orders.setRowCount(0)
+            self._orders_heading.setText(
+                "Observed orders — pending count UNKNOWN until an observation arrives"
+            )
+            return
+
+        orders = observation.orders
+        scope = observation.coverage.order_scope
+        pending = sum(_order_resolution(item) == "PENDING" for item in orders)
+        unresolved = sum(
+            _order_resolution(item) == "UNRESOLVED STATE" for item in orders
+        )
+        terminal = sum(_order_resolution(item) == "TERMINAL" for item in orders)
+        complete_synthetic_scope = (
+            observation.provenance is ObservationProvenance.SYNTHETIC
+            and scope is OrderCoverage.SYNTHETIC_COMPLETE
+        )
+        if complete_synthetic_scope:
+            summary = (
+                f"Scope {scope.value} / {observation.provenance.value} "
+                "(complete synthetic observation only): "
+                f"{pending} pending, {unresolved} unresolved-state, "
+                f"{terminal} terminal rows. This is not broker account evidence."
+            )
+        else:
+            observed_unsettled = sum(order.pending for order in orders)
+            if observed_unsettled:
+                count_text = f"at least {observed_unsettled} nonterminal rows observed"
+            else:
+                count_text = "no pending/unresolved rows observed"
+            summary = (
+                f"Scope {scope.value} / {observation.provenance.value}: {count_text}; "
+                "total pending order count "
+                "UNKNOWN because this scope/provenance does not establish complete "
+                "order visibility. Zero returned rows do not establish that no "
+                "orders exist."
+            )
+        self._orders_heading.setText("Observed orders — " + summary)
+        _set_rows(
+            self._observed_orders,
+            [
+                (
+                    str(order.symbol),
+                    order.side.upper(),
+                    "UNKNOWN" if order.state_uncertain else order.state.upper(),
+                    _order_resolution(order),
+                    _display_order_quantity(order.quantity),
+                    _display_order_quantity(order.filled_quantity),
+                    order.ownership.value,
+                    order.created_at.isoformat(),
+                )
+                for order in orders
+            ],
+        )
 
     def _render_presentation(
         self, result: OutcomePresentation | None, observation
@@ -680,3 +839,13 @@ def _money(value: Decimal | None) -> str:
     if "." in text:
         text = text.rstrip("0").rstrip(".")
     return text or "0"
+
+
+def _order_resolution(order: OrderObservation) -> str:
+    if not order.pending:
+        return "TERMINAL"
+    return "UNRESOLVED STATE" if order.state_uncertain else "PENDING"
+
+
+def _display_order_quantity(value: Decimal | None) -> str:
+    return "Unknown" if value is None else canonical_decimal(value)

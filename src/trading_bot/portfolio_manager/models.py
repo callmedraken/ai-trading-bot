@@ -230,6 +230,11 @@ class OrderOwnership(StrEnum):
     UNKNOWN = "UNKNOWN"
 
 
+_KNOWN_PENDING_ORDER_STATES = frozenset(
+    {"open", "queued", "partially_filled", "pending", "confirmed", "placed"}
+)
+
+
 @dataclass(frozen=True, slots=True)
 class PositionObservation:
     """Provider facts about one equity/ETF holding; no tax lots or entry dates."""
@@ -345,6 +350,11 @@ class OrderObservation:
             "rejected",
             "expired",
         }
+
+    @property
+    def state_uncertain(self) -> bool:
+        """Whether a nonterminal state is outside the recognized pending set."""
+        return self.pending and self.state.casefold() not in _KNOWN_PENDING_ORDER_STATES
 
 
 @dataclass(frozen=True, slots=True)
@@ -473,19 +483,7 @@ class PortfolioObservation:
             generated.append(ObservationCondition.DUPLICATE_ORDER_ID)
         if any(item.ownership is OrderOwnership.UNKNOWN for item in orders):
             generated.append(ObservationCondition.UNKNOWN_ORDER_OWNER)
-        if any(
-            item.pending
-            and item.state.casefold()
-            not in {
-                "open",
-                "queued",
-                "partially_filled",
-                "pending",
-                "confirmed",
-                "placed",
-            }
-            for item in orders
-        ):
+        if any(item.state_uncertain for item in orders):
             generated.append(ObservationCondition.UNKNOWN_ORDER_STATE)
         if (
             self.provenance is ObservationProvenance.ROBINHOOD_READ_ONLY

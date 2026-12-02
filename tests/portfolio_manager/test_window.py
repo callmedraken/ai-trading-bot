@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import os
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from pathlib import Path
 from threading import Event, get_ident
 from time import monotonic, sleep
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -17,8 +18,27 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QTableWidget
 
+from trading_bot.domain import Bar, Symbol
+from trading_bot.experiments.filtered_trend_data import UNIVERSE
 from trading_bot.portfolio_manager.application_service import (
     PortfolioManagerApplicationService,
+)
+from trading_bot.portfolio_manager.arch149_market_inputs import (
+    MarketInputPanel,
+    MarketInputSeries,
+    bind_synthetic_session_shape,
+)
+from trading_bot.portfolio_manager.decision_composition import (
+    DecisionCompositionPipeline,
+    InjectedDirective,
+    InjectedDirectiveAction,
+)
+from trading_bot.portfolio_manager.historical_research import HistoricalPriceBasis
+from trading_bot.portfolio_manager.models import (
+    ObservationCondition,
+    OrderCoverage,
+    OrderObservation,
+    OrderOwnership,
 )
 from trading_bot.portfolio_manager.synthetic_demo import (
     SyntheticDemoObservationSource,
@@ -26,6 +46,14 @@ from trading_bot.portfolio_manager.synthetic_demo import (
     synthetic_account_binding,
 )
 from trading_bot.portfolio_manager.window import PortfolioManagerWindow
+
+from .conftest import make_observation
+
+_NEW_YORK = ZoneInfo("America/New_York")
+_DECISION_SESSION = date(2025, 1, 2)
+_DECISION_AT = datetime.combine(_DECISION_SESSION, time(16, 0), _NEW_YORK).astimezone(
+    UTC
+)
 
 
 def _application() -> QApplication:
@@ -42,6 +70,37 @@ def _pump_until(application, condition, timeout: float = 5.0) -> bool:
         sleep(0.005)
     application.processEvents()
     return condition()
+
+
+def _decision_composition_pipeline():
+    series = []
+    for offset, value in enumerate(UNIVERSE):
+        price = Decimal(100 + offset)
+        bar = Bar(
+            Symbol(value),
+            _DECISION_AT,
+            price,
+            price + Decimal(1),
+            price - Decimal(1),
+            price,
+            1000 + offset,
+        )
+        series.append(MarketInputSeries(Symbol(value), (bar,)))
+    binding = bind_synthetic_session_shape(
+        MarketInputPanel(HistoricalPriceBasis.SIGNAL_ADJUSTED_ALL, tuple(series)),
+        MarketInputPanel(HistoricalPriceBasis.EXECUTION_RAW, tuple(series)),
+    )
+    return DecisionCompositionPipeline(
+        binding,
+        (
+            InjectedDirective(
+                Symbol("GLD"),
+                InjectedDirectiveAction.BUY,
+                "Offscreen synthetic UI fixture",
+                Decimal("4"),
+            ),
+        ),
+    )
 
 
 def test_window_renders_cached_synthetic_portfolio_and_preview(tmp_path):
@@ -114,6 +173,140 @@ def test_window_renders_cached_synthetic_portfolio_and_preview(tmp_path):
     finally:
         window.close()
         application.processEvents()
+        service.stop()
+        assert _pump_until(application, service.shutdown_complete)
+
+
+def test_order_visibility_unknown_is_not_rendered_as_zero(tmp_path):
+    application = _application()
+    service = PortfolioManagerApplicationService(
+        account_binding=synthetic_account_binding(),
+        state_root=tmp_path,
+        observation_source=SyntheticDemoObservationSource(),
+        pipeline=SyntheticPortfolioPipeline(),
+    )
+    window = PortfolioManagerWindow(service)
+    try:
+        unknown = make_observation(
+            account_fingerprint=synthetic_account_binding().fingerprint,
+            order_scope=OrderCoverage.UNKNOWN,
+        )
+        window._render_observed_orders(unknown)
+        assert window._observed_orders.rowCount() == 0
+        assert "Scope UNKNOWN" in window._orders_heading.text()
+        assert "total pending order count UNKNOWN" in window._orders_heading.text()
+        assert "Zero returned rows do not establish" in window._orders_heading.text()
+        assert "0 pending" not in window._orders_heading.text()
+
+        complete = make_observation(
+            account_fingerprint=synthetic_account_binding().fingerprint,
+            order_scope=OrderCoverage.SYNTHETIC_COMPLETE,
+        )
+        window._render_observed_orders(complete)
+        assert "SYNTHETIC_COMPLETE / SYNTHETIC" in window._orders_heading.text()
+        assert (
+            "0 pending, 0 unresolved-state, 0 terminal" in window._orders_heading.text()
+        )
+
+        now = datetime(2026, 11, 26, 20, 0, tzinfo=UTC)
+        orders = (
+            OrderObservation(
+                order_id="private-raw-order-id-1",
+                symbol=Symbol("GLD"),
+                side="buy",
+                state="partially_filled",
+                quantity=Decimal("3"),
+                filled_quantity=Decimal("1"),
+                created_at=now,
+                ownership=OrderOwnership.BOT,
+            ),
+            OrderObservation(
+                order_id="private-raw-order-id-2",
+                symbol=Symbol("SPY"),
+                side="sell",
+                state="routing_unknown",
+                quantity=None,
+                filled_quantity=Decimal("0"),
+                created_at=now,
+                ownership=OrderOwnership.UNKNOWN,
+            ),
+        )
+        partial = make_observation(
+            account_fingerprint=synthetic_account_binding().fingerprint,
+            orders=orders,
+            order_scope=OrderCoverage.UNKNOWN,
+        )
+        window._render_observed_orders(partial)
+        assert window._observed_orders.rowCount() == 2
+        assert "at least 2 nonterminal rows observed" in window._orders_heading.text()
+        assert "total pending order count UNKNOWN" in window._orders_heading.text()
+        cells = [
+            window._observed_orders.item(row, column).text()
+            for row in range(window._observed_orders.rowCount())
+            for column in range(window._observed_orders.columnCount())
+        ]
+        assert "PENDING" in cells
+        assert "UNRESOLVED STATE" in cells
+        assert "Unknown" in cells
+        assert "UNKNOWN" in cells
+        assert "routing_unknown" not in cells
+        assert not any("private-raw-order-id" in cell for cell in cells)
+        assert ObservationCondition.UNKNOWN_ORDER_STATE in partial.conditions
+    finally:
+        window.close()
+        service.stop()
+        application.processEvents()
+
+
+def test_window_renders_synthetic_pipeline_strategy_and_blocked_dependencies(tmp_path):
+    application = _application()
+    binding = synthetic_account_binding()
+    observation = make_observation(
+        account_fingerprint=binding.fingerprint,
+        observed_at=_DECISION_AT,
+        order_scope=OrderCoverage.UNKNOWN,
+    )
+
+    class StaticSource:
+        def observe(self):
+            return observation
+
+    service = PortfolioManagerApplicationService(
+        account_binding=binding,
+        state_root=tmp_path,
+        observation_source=StaticSource(),
+        pipeline=_decision_composition_pipeline(),
+        monitoring_interval=0.05,
+        clock=lambda: _DECISION_AT,
+    )
+    window = PortfolioManagerWindow(service, refresh_ms=50)
+    window.show()
+    application.processEvents()
+    try:
+        start = window.findChild(QPushButton, "portfolioManagerStart")
+        assert start is not None
+        start.click()
+        assert _pump_until(application, lambda: service.snapshot().latest is not None)
+        assert _pump_until(
+            application,
+            lambda: (
+                "INJECTED_SYNTHETIC_FIXTURE_DIRECTIVES" in window._mode_summary.text()
+            ),
+        )
+        assert "Mode: SYNTHETIC / DISARMED" in window._mode_summary.text()
+        assert "INJECTED_SYNTHETIC_FIXTURE_DIRECTIVES" in window._mode_summary.text()
+        assert "ORDER_SCOPE_INCOMPLETE" in window._dependencies_summary.text()
+        assert "RISK_BLOCKED" in window._recommendations.item(0, 4).text()
+        assert window._previews.rowCount() == 1
+        assert window._previews.item(0, 4).text() == "BLOCKED"
+        assert "dispatch" in window._safety.text().casefold()
+
+        stop = window.findChild(QPushButton, "portfolioManagerStop")
+        assert stop is not None and stop.isEnabled()
+        stop.click()
+        assert _pump_until(application, service.shutdown_complete)
+    finally:
+        window.close()
         service.stop()
         assert _pump_until(application, service.shutdown_complete)
 

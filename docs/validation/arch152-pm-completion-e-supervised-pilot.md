@@ -59,16 +59,33 @@ legacy database just to read status.
 
 ## Recovery boundary
 
-There is deliberately no late-response reconciliation or retry path in this
-checkpoint. The existing reconciliation book can append bounded fake facts,
-but clearing an E `PENDING`/`UNKNOWN`/partial hold would need an explicit
-cross-record recovery transition that proves the exact intent, response
-identity, fact certainty, and no-redispatch invariant. E does not infer that
-transition from a later fact and does not resend. Those holds remain blocked
-indefinitely until a separately reviewed recovery design is implemented.
+`SimulationRecoveryFact` and `recover_simulated_intent` add a synthetic-only,
+non-dispatch recovery path for a consumed `PENDING`, `UNKNOWN`, or partial
+reservation. Each fact is bound to the exact account, intent, leg, and retained
+request digest. The append-only simulation recovery journal records response
+and fact identities, typed certainty and terminal state, observed chronology,
+the cumulative reconciliation quantity, and the projected recovery state. The
+existing `DurableFakeReconciliationBook` remains the sole fold for fact
+identity, replay, chronology, cumulative quantity, and reconciliation holds.
 
-This limitation is intentional and applies only to the fake simulator. It does
-not grant authority to repair ambiguous production effects.
+Recovery appends its journal event and any reconciliation event in the same
+SQLite transaction. A crash rolls both back. Repeating an identical recovery
+fact is idempotent; mismatched, regressive, stale, or conflicting evidence is
+retained as a fail-closed result where possible and cannot lower the accepted
+cumulative state or release the hold. Only an authoritative known terminal
+fact can clear the recovery hold. The original reservation and response
+evidence remain immutable. If an in-flight original response races with a
+recovery fact, either transaction order retains truthful evidence and cannot
+unlock another fake call after a conflict.
+
+`load_simulation_status` exposes the typed recovery state and cumulative
+quantity without dispatching or upgrading a legacy database. After accepted
+account-changing facts, another intent still requires a strictly newer complete
+observation and a newly recomputed plan and risk result. Recovery never
+restores dispatch or resends a consumed intent.
+
+This boundary applies only to the fake simulator. It does not grant authority to
+repair ambiguous production effects.
 
 ## Proposed supervised paper-pilot prerequisites
 
@@ -101,18 +118,20 @@ and operator boundary are separately authorized, the paper pilot remains
 of the missing read-only account/order evidence; this source checkpoint does
 not itself perform either action.
 
-## Future supervised small-money gate — prerequisites only
+## Eventual real-money proposal — prerequisites only
 
-A later proposal may describe a supervised small-money real-money gate only after
-the data, strategy, shadow operation, selected-account binding, and account-wide
-order-scope evidence have each been accepted; supported broker order and
-response semantics are documented; and durable release, duplicate prevention,
-reconciliation, and recovery ownership are reviewed. A separate operator plan
-must explicitly name the selected account and paper mode, freeze one reviewed
-exact leg, and set its own numerical, time, and quantity ceilings. That plan
-must also freeze the exact sanitized evidence directory and the expected
-request, response, reconciliation, stop, and external-activity counters. This
-document assigns no ceiling values, evidence path, or execution authority.
+Any eventual real-money proposal is a separate gate from the paper pilot above.
+It requires accepted data, strategy, shadow operation, selected-account
+binding, and account-wide order-scope evidence; documented supported broker
+order and response semantics; and reviewed durable release, duplicate
+prevention, reconciliation, and recovery ownership. A real-money plan would
+need to name the account and mode it proposes to review, freeze one exact leg,
+and set its own numerical, time, and quantity ceilings. If a separately
+reviewed paper pilot is proposed, its plan must name the selected paper account
+and paper mode. Either plan must freeze its exact sanitized evidence directory
+and expected request, response, reconciliation, stop, and external-activity
+counters. This document assigns no ceiling values, evidence path, or execution
+authority.
 
 The gate must STOP on any unknown or lost response, late response, request or
 account mismatch, manual or external order activity, or incomplete observation.
@@ -125,15 +144,23 @@ resumes.
 
 ## E-owned source and verification
 
-- `src/trading_bot/portfolio_manager/store.py` — transactional v3 fake intent
-  journal layered onto the existing account-scoped SQLite transaction owner;
-  v1/v2 migration is transactional and status reads leave legacy stores alone.
+- `src/trading_bot/portfolio_manager/store.py` — transactional v4 fake intent
+  and append-only recovery journals layered onto the existing account-scoped
+  SQLite transaction owner; v1/v2/v3 migrations are transactional and status
+  reads leave legacy stores alone.
+- `src/trading_bot/portfolio_manager/account_reconciliation.py` — existing
+  durable fake reconciliation fold, with recovery holds cleared only by known
+  terminal evidence.
 - `src/trading_bot/portfolio_manager/execution_simulation.py` — fake-only
   validation, linearized Stop gate, PENDING-before-fake lifecycle, typed
-  dispositions, reconciliation reuse, and sanitized status projection.
+  dispositions and recovery API, reconciliation reuse, and sanitized typed
+  status projection.
 - `tests/portfolio_manager/test_execution_simulation.py` — legacy migration,
   synthetic and account binding, D-composed plan binding, exact-risk approval,
-  typed outcomes, duplicate/lost/partial/unknown holds, fresh-observation
-  requirements, sell-first behavior, and Stop/restart coverage.
+  typed outcomes, atomic/idempotent late recovery, interruption and restart,
+  duplicate/conflicting facts, in-flight ordering, fresh-observation
+  requirements, sell-first behavior, and Stop coverage.
+- `tests/portfolio_manager/test_account_reconciliation.py` — recovery hold
+  clearing requires an authoritative known terminal fact.
 
 No provider, broker, application dispatch, or execution UI path is added.

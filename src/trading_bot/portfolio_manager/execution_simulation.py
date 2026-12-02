@@ -11,7 +11,7 @@ import hashlib
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from threading import Condition, Lock
@@ -29,6 +29,7 @@ from trading_bot.portfolio_manager.brokerage import (
     FactCertainty,
     ManualApproval,
     ProposalStatus,
+    ProposalTrade,
     ReconciliationResult,
     ReconciliationStatus,
     adopt_observation,
@@ -50,6 +51,7 @@ from trading_bot.portfolio_manager.planning import OrderPlan, PreviewSide, plan_
 from trading_bot.portfolio_manager.risk import RiskPolicy, evaluate_recommendations
 from trading_bot.portfolio_manager.store import (
     PortfolioManagerStore,
+    PortfolioManagerStoreConflict,
     StoredSimulationIntent,
 )
 
@@ -164,6 +166,46 @@ class SimulatedOrderResponse:
             raise ValueError("filled_quantity must be a nonnegative finite Decimal")
 
 
+@dataclass(frozen=True, slots=True)
+class SimulationRecoveryFact:
+    """One typed synthetic late fact bound to its consumed PM reservation."""
+
+    account_fingerprint: str
+    intent_id: UUID
+    leg_id: UUID
+    request_digest: str
+    response: SimulatedOrderResponse
+    as_of: datetime
+    maximum_age: timedelta = timedelta(minutes=5)
+
+    def __post_init__(self) -> None:
+        AccountBinding(self.account_fingerprint)
+        if not isinstance(self.intent_id, UUID) or not isinstance(self.leg_id, UUID):
+            raise TypeError("simulation intent and leg IDs must be UUID values")
+        if (
+            not isinstance(self.request_digest, str)
+            or len(self.request_digest) != 64
+            or any(char not in "0123456789abcdef" for char in self.request_digest)
+        ):
+            raise ValueError("request_digest must be lowercase SHA-256 hex")
+        if not isinstance(self.response, SimulatedOrderResponse):
+            raise TypeError("response must be SimulatedOrderResponse")
+        object.__setattr__(self, "as_of", normalize_utc(self.as_of, "as_of"))
+        if not isinstance(self.maximum_age, timedelta) or not (
+            timedelta(0) < self.maximum_age <= timedelta(minutes=5)
+        ):
+            raise ValueError(
+                "maximum_age must be positive and no greater than five minutes"
+            )
+
+
+class SimulationRecoveryState(StrEnum):
+    NOT_REQUIRED = "NOT_REQUIRED"
+    REQUIRED = "REQUIRED"
+    RECOVERED = "RECOVERED"
+    BLOCKED = "BLOCKED"
+
+
 class SimulationStatus(StrEnum):
     PENDING = "PENDING"
     FILLED = "FILLED"
@@ -184,6 +226,9 @@ class SimulatedExecutionResult:
     recovery_required: bool
     reason: str | None = None
     reconciliation_status: ReconciliationStatus | None = None
+    recovery_state: SimulationRecoveryState = SimulationRecoveryState.NOT_REQUIRED
+    cumulative_filled_quantity: Decimal = _ZERO
+    terminal: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,6 +237,7 @@ class SimulationStatusProjection:
 
     intent_id: UUID
     leg_id: UUID
+    request_digest: str
     plan_id: UUID
     mode: SimulationMode
     status: SimulationStatus
@@ -199,8 +245,12 @@ class SimulationStatusProjection:
     side: PreviewSide
     requested_quantity: Decimal
     response_at: datetime | None
+    account_changed_at: datetime | None
     reconciliation_status: ReconciliationStatus | None
     recovery_required: bool
+    recovery_state: SimulationRecoveryState
+    cumulative_filled_quantity: Decimal
+    terminal: bool
 
 
 class SimulatedResponseLost(RuntimeError):
@@ -306,7 +356,12 @@ def simulate_leg(
         reserved_at=request.as_of,
     )
     if not created:
-        return _result_from_stored(reserved, reservation_created=False)
+        projection = next(
+            item
+            for item in load_simulation_status(store)
+            if item.intent_id == reserved.intent_id and item.leg_id == reserved.leg_id
+        )
+        return _result_from_projection(projection)
     if not stop_gate.admit():
         return SimulatedExecutionResult(
             request.proposal.intent_id,
@@ -316,6 +371,7 @@ def simulate_leg(
             False,
             True,
             "STOPPED_AFTER_RESERVATION",
+            recovery_state=SimulationRecoveryState.REQUIRED,
         )
 
     try:
@@ -342,6 +398,7 @@ def simulate_leg(
                 True,
                 True,
                 "FAKE_RESPONSE_NOT_RETAINED",
+                recovery_state=SimulationRecoveryState.REQUIRED,
             )
         if not isinstance(response, SimulatedOrderResponse):
             return SimulatedExecutionResult(
@@ -352,6 +409,7 @@ def simulate_leg(
                 True,
                 True,
                 "FAKE_RESPONSE_INVALID",
+                recovery_state=SimulationRecoveryState.REQUIRED,
             )
         try:
             _validate_response(response, leg, request.as_of)
@@ -364,8 +422,18 @@ def simulate_leg(
                 True,
                 True,
                 "FAKE_RESPONSE_INVALID",
+                recovery_state=SimulationRecoveryState.REQUIRED,
             )
         fact = _fact_for_response(request, leg, response)
+        late_fact = _fact_for_recovery(reserved, response, leg)
+        recovery_event = _recovery_event_core(
+            account_fingerprint=request.account_binding.fingerprint,
+            intent_id=request.proposal.intent_id,
+            leg_id=leg.leg_id,
+            request_digest=request_digest,
+            response=response,
+            fact=late_fact,
+        )
         response_record = {
             "schema": "pm-simulated-response/v1",
             "disposition": response.disposition.value,
@@ -404,43 +472,259 @@ def simulate_leg(
                     "status": result.status.value,
                     "fact_ids": [str(item) for item in result.fact_ids],
                     "recovery_required": result.recovery_required,
+                    "cumulative_filled_quantity": canonical_decimal(
+                        result.cumulative_filled_quantity
+                    ),
                 }
 
             apply_callback = apply_reconciliation
         else:
             apply_callback = None
 
-        finalized, _inserted = store.finalize_simulated_intent_with_reconciliation(
-            intent_id=request.proposal.intent_id,
-            leg_id=leg.leg_id,
-            request_digest=request_digest,
-            status=response.disposition.value,
-            response_digest=response_digest,
-            response=response_record,
-            response_at=response.observed_at,
-            recovery_required=recovery_required,
-            account_changed=(
-                fact is not None
-                and fact.certainty is not FactCertainty.UNKNOWN
-                and fact.filled_quantity > _ZERO
-            ),
-            apply_reconciliation=apply_callback,
-        )
-        reconciliation_status = (
-            None if not reconciliation_holder else reconciliation_holder[-1].status
+        try:
+            finalized, _inserted = store.finalize_simulated_intent_with_reconciliation(
+                intent_id=request.proposal.intent_id,
+                leg_id=leg.leg_id,
+                request_digest=request_digest,
+                status=response.disposition.value,
+                response_digest=response_digest,
+                response=response_record,
+                response_at=response.observed_at,
+                recovery_required=recovery_required,
+                account_changed=(
+                    fact is not None
+                    and fact.certainty is not FactCertainty.UNKNOWN
+                    and fact.filled_quantity > _ZERO
+                ),
+                apply_reconciliation=apply_callback,
+                recovery_event=recovery_event,
+            )
+        except PortfolioManagerStoreConflict:
+            recovered = recover_simulated_intent(
+                store,
+                SimulationRecoveryFact(
+                    account_fingerprint=request.account_binding.fingerprint,
+                    intent_id=request.proposal.intent_id,
+                    leg_id=leg.leg_id,
+                    request_digest=request_digest,
+                    response=response,
+                    as_of=response.observed_at,
+                    maximum_age=request.risk_policy.maximum_observation_age,
+                ),
+            )
+            return SimulatedExecutionResult(
+                recovered.intent_id,
+                recovered.leg_id,
+                recovered.status,
+                True,
+                True,
+                recovered.recovery_required,
+                recovered.reason or "IN_FLIGHT_RESPONSE_RECONCILED_AS_LATE_FACT",
+                recovered.reconciliation_status,
+                recovered.recovery_state,
+                recovered.cumulative_filled_quantity,
+                recovered.terminal,
+            )
+        projection = next(
+            item
+            for item in load_simulation_status(store)
+            if item.intent_id == finalized.intent_id and item.leg_id == finalized.leg_id
         )
         return SimulatedExecutionResult(
             finalized.intent_id,
             finalized.leg_id,
-            SimulationStatus(finalized.status),
+            projection.status,
             True,
             True,
-            finalized.recovery_required,
+            projection.recovery_required,
             None,
-            reconciliation_status,
+            projection.reconciliation_status,
+            projection.recovery_state,
+            projection.cumulative_filled_quantity,
+            projection.terminal,
         )
     finally:
         stop_gate.release()
+
+
+def recover_simulated_intent(
+    store: PortfolioManagerStore,
+    fact: SimulationRecoveryFact,
+) -> SimulatedExecutionResult:
+    """Reconcile one exact synthetic late fact without invoking a fake."""
+    if not isinstance(store, PortfolioManagerStore):
+        raise TypeError("store must be PortfolioManagerStore")
+    if not isinstance(fact, SimulationRecoveryFact):
+        raise TypeError("fact must be SimulationRecoveryFact")
+    if fact.account_fingerprint != store.account_fingerprint:
+        raise ValueError("simulation recovery account does not match store")
+    stored = next(
+        (
+            item
+            for item in store.load_simulated_intents()
+            if item.intent_id == fact.intent_id and item.leg_id == fact.leg_id
+        ),
+        None,
+    )
+    if stored is None:
+        raise ValueError("simulation recovery reservation is missing")
+    if stored.request_digest != fact.request_digest:
+        raise ValueError("simulation recovery request digest does not match")
+
+    request_record = json.loads(stored.request_json)
+    proposal, leg = _proposal_leg_from_request(request_record)
+    stored_maximum_age = timedelta(
+        seconds=int(request_record.get("maximum_observation_age_seconds", "300"))
+    )
+    if fact.maximum_age > stored_maximum_age:
+        raise ValueError("recovery maximum_age is looser than the retained PM policy")
+    _validate_response(fact.response, leg, stored.reserved_at)
+    if fact.as_of < fact.response.observed_at:
+        raise ValueError("recovery as_of cannot precede the synthetic fact")
+    broker_fact = _fact_for_recovery(stored, fact.response, leg)
+    recovery_event = _recovery_event_core(
+        account_fingerprint=fact.account_fingerprint,
+        intent_id=fact.intent_id,
+        leg_id=fact.leg_id,
+        request_digest=fact.request_digest,
+        response=fact.response,
+        fact=broker_fact,
+    )
+
+    def apply_reconciliation(
+        retained: StoredSimulationIntent,
+        previous_recovery: dict[str, object] | None,
+        events,
+        append,
+    ) -> dict[str, object]:
+        if retained.request_digest != fact.request_digest:
+            raise ValueError("simulation recovery reservation changed")
+        results, _replays = DurableFakeReconciliationBook(
+            store
+        ).apply_many_in_transaction(
+            proposal,
+            (broker_fact,),
+            as_of=fact.as_of,
+            maximum_age=fact.maximum_age,
+            recovery=True,
+            terminal_recovery_only=True,
+            events=events,
+            append=append,
+        )
+        result = results[-1]
+        accepted_terminal = (
+            broker_fact.certainty is not FactCertainty.UNKNOWN
+            and broker_fact.terminal
+            and result.status
+            not in {
+                ReconciliationStatus.UNKNOWN,
+                ReconciliationStatus.REPLAY_REJECTED,
+            }
+            and not result.recovery_required
+        )
+        recovery_required = not accepted_terminal
+        recovery_state = (
+            SimulationRecoveryState.BLOCKED
+            if result.status is ReconciliationStatus.REPLAY_REJECTED
+            else SimulationRecoveryState.RECOVERED
+            if accepted_terminal
+            else SimulationRecoveryState.REQUIRED
+        )
+        previous_outcome = (
+            None if previous_recovery is None else previous_recovery.get("outcome")
+        )
+        previous_changed = (
+            retained.account_changed
+            if not isinstance(previous_outcome, dict)
+            else previous_outcome["account_changed"]
+        )
+        previous_changed_at = (
+            None
+            if not isinstance(previous_outcome, dict)
+            else previous_outcome["account_changed_at"]
+        )
+        if previous_changed_at is None and retained.account_changed:
+            previous_changed_at = (
+                None
+                if retained.response_at is None
+                else retained.response_at.astimezone(UTC).isoformat()
+            )
+        account_changed = previous_changed or (
+            broker_fact.certainty is not FactCertainty.UNKNOWN
+            and broker_fact.filled_quantity > _ZERO
+        )
+        account_change_times = []
+        if previous_changed_at is not None:
+            account_change_times.append(
+                datetime.fromisoformat(str(previous_changed_at)).astimezone(UTC)
+            )
+        if (
+            broker_fact.certainty is not FactCertainty.UNKNOWN
+            and broker_fact.filled_quantity > _ZERO
+        ):
+            account_change_times.append(broker_fact.observed_at.astimezone(UTC))
+        account_changed_at = (
+            None if not account_change_times else max(account_change_times).isoformat()
+        )
+        if result.status is ReconciliationStatus.REPLAY_REJECTED:
+            effective_status = SimulationStatus(
+                previous_outcome["status"]
+                if isinstance(previous_outcome, dict)
+                else retained.status
+            )
+            effective_terminal = (
+                previous_outcome["terminal"]
+                if isinstance(previous_outcome, dict)
+                else _stored_terminal(retained)
+            )
+        else:
+            effective_status = (
+                SimulationStatus.UNKNOWN
+                if result.status is ReconciliationStatus.UNKNOWN
+                else SimulationStatus(fact.response.disposition.value)
+            )
+            effective_terminal = broker_fact.terminal
+        return {
+            "status": effective_status.value,
+            "recovery_required": recovery_required,
+            "account_changed": account_changed,
+            "account_changed_at": account_changed_at,
+            "cumulative_filled_quantity": canonical_decimal(
+                result.cumulative_filled_quantity
+            ),
+            "terminal": effective_terminal,
+            "recovery_state": recovery_state.value,
+            "reconciliation_status": result.status.value,
+            "reason": result.reason,
+            "fact_ids": [str(item) for item in result.fact_ids],
+        }
+
+    _stored, outcome, _inserted = store.recover_simulated_intent_with_reconciliation(
+        intent_id=fact.intent_id,
+        leg_id=fact.leg_id,
+        account_fingerprint=fact.account_fingerprint,
+        request_digest=fact.request_digest,
+        event=recovery_event,
+        apply_reconciliation=apply_reconciliation,
+    )
+    reconciliation_status = (
+        None
+        if outcome["outcome"]["reconciliation_status"] is None
+        else ReconciliationStatus(outcome["outcome"]["reconciliation_status"])
+    )
+    return SimulatedExecutionResult(
+        fact.intent_id,
+        fact.leg_id,
+        SimulationStatus(outcome["outcome"]["status"]),
+        False,
+        False,
+        outcome["outcome"]["recovery_required"],
+        outcome["outcome"]["reason"],
+        reconciliation_status,
+        SimulationRecoveryState(outcome["outcome"]["recovery_state"]),
+        Decimal(outcome["outcome"]["cumulative_filled_quantity"]),
+        outcome["outcome"]["terminal"],
+    )
 
 
 def load_simulation_status(
@@ -449,35 +733,95 @@ def load_simulation_status(
     """Return synthetic-only status facts without dispatch or state migration."""
     if not isinstance(store, PortfolioManagerStore):
         raise TypeError("store must be PortfolioManagerStore")
+    latest_recovery: dict[tuple[UUID, UUID], dict[str, object]] = {}
+    for stored_recovery in store.load_simulated_recovery_events():
+        payload = json.loads(stored_recovery.payload_json)
+        latest_recovery[
+            (UUID(str(payload["intent_id"])), UUID(str(payload["leg_id"])))
+        ] = payload
     projections = []
     for stored in store.load_simulated_intents():
         request = json.loads(stored.request_json)
         response_record = (
             {} if stored.response_json is None else json.loads(stored.response_json)
         )
-        reconciliation = response_record.get("reconciliation")
-        reconciliation_status = None
-        if isinstance(reconciliation, dict):
-            raw_status = reconciliation.get("status")
-            if raw_status is not None:
-                reconciliation_status = ReconciliationStatus(str(raw_status))
+        latest = latest_recovery.get((stored.intent_id, stored.leg_id))
+        if latest is not None:
+            outcome = latest["outcome"]
+            status = SimulationStatus(str(outcome["status"]))
+            recovery_required = outcome["recovery_required"]
+            recovery_state = SimulationRecoveryState(outcome["recovery_state"])
+            cumulative = Decimal(str(outcome["cumulative_filled_quantity"]))
+            terminal = outcome["terminal"]
+            reconciliation_status = (
+                None
+                if outcome["reconciliation_status"] is None
+                else ReconciliationStatus(str(outcome["reconciliation_status"]))
+            )
+            response_at = datetime.fromisoformat(
+                str(latest["fact"]["response_at"])
+            ).astimezone(UTC)
+            account_changed_at = (
+                None
+                if outcome["account_changed_at"] is None
+                else datetime.fromisoformat(
+                    str(outcome["account_changed_at"])
+                ).astimezone(UTC)
+            )
+        else:
+            reconciliation = response_record.get("reconciliation")
+            reconciliation_status = None
+            cumulative = Decimal(0)
+            if isinstance(reconciliation, dict):
+                raw_status = reconciliation.get("status")
+                if raw_status is not None:
+                    reconciliation_status = ReconciliationStatus(str(raw_status))
+                raw_cumulative = reconciliation.get("cumulative_filled_quantity")
+                if raw_cumulative is None:
+                    proposal, _leg = _proposal_leg_from_request(request)
+                    cumulative = (
+                        DurableFakeReconciliationBook(store)
+                        .current_result(proposal)
+                        .cumulative_filled_quantity
+                    )
+                else:
+                    cumulative = Decimal(str(raw_cumulative))
+            response = response_record.get("response")
+            disposition = (
+                response.get("disposition") if isinstance(response, dict) else None
+            )
+            status = SimulationStatus(stored.status)
+            recovery_required = stored.recovery_required
+            recovery_state = (
+                SimulationRecoveryState.REQUIRED
+                if stored.recovery_required
+                else SimulationRecoveryState.NOT_REQUIRED
+            )
+            terminal = disposition in {"FILLED", "REJECTED", "CANCELLED"}
+            response_at = (
+                None
+                if stored.response_at is None
+                else stored.response_at.astimezone(UTC)
+            )
+            account_changed_at = response_at if stored.account_changed else None
         projections.append(
             SimulationStatusProjection(
                 intent_id=stored.intent_id,
                 leg_id=stored.leg_id,
+                request_digest=stored.request_digest,
                 plan_id=UUID(str(request["plan_id"])),
                 mode=SimulationMode(str(request["mode"])),
-                status=SimulationStatus(stored.status),
+                status=status,
                 symbol=Symbol(str(request["symbol"])),
                 side=PreviewSide(str(request["side"])),
                 requested_quantity=Decimal(str(request["quantity"])),
-                response_at=(
-                    None
-                    if stored.response_at is None
-                    else stored.response_at.astimezone(UTC)
-                ),
+                response_at=response_at,
+                account_changed_at=account_changed_at,
                 reconciliation_status=reconciliation_status,
-                recovery_required=stored.recovery_required,
+                recovery_required=recovery_required,
+                recovery_state=recovery_state,
+                cumulative_filled_quantity=cumulative,
+                terminal=terminal,
             )
         )
     return tuple(projections)
@@ -753,6 +1097,9 @@ def _request_record(request, leg, risks) -> dict[str, object]:
         "research_input_id": str(request.research.research_input_id),
         "risk_digest": _sha256_json(risk_material),
         "policy_digest": _sha256_json(policy_material),
+        "maximum_observation_age_seconds": str(
+            int(policy.maximum_observation_age.total_seconds())
+        ),
         "approval_id": str(request.approval.approval_id),
         "approved_at": request.approval.approved_at.astimezone(UTC).isoformat(),
         "side": leg.side.value,
@@ -762,22 +1109,174 @@ def _request_record(request, leg, risks) -> dict[str, object]:
     }
 
 
-def _result_from_stored(
-    stored: StoredSimulationIntent,
-    *,
-    reservation_created: bool,
-) -> SimulatedExecutionResult:
-    status = SimulationStatus(stored.status)
-    return SimulatedExecutionResult(
-        stored.intent_id,
-        stored.leg_id,
-        status,
-        reservation_created,
-        False,
-        stored.recovery_required,
-        "SIMULATED_INTENT_ALREADY_CONSUMED",
-        None,
+def _proposal_leg_from_request(
+    request: dict[str, object],
+) -> tuple[BrokerageProposal, ProposalTrade]:
+    try:
+        intent_id = UUID(str(request["intent_id"]))
+        leg_id = UUID(str(request["leg_id"]))
+        proposal_id = UUID(str(request["proposal_id"]))
+        plan_id = UUID(str(request["plan_id"]))
+        snapshot_id = UUID(str(request["observation_snapshot_id"]))
+        decision_batch_id = UUID(str(request["decision_batch_id"]))
+        account_fingerprint = str(request["account_fingerprint"])
+        symbol = Symbol(str(request["symbol"]))
+        side = PreviewSide(str(request["side"]))
+        quantity = Decimal(str(request["quantity"]))
+        reference_price = Decimal(str(request["reference_price"]))
+    except (KeyError, TypeError, ValueError):
+        raise ValueError(
+            "stored simulation request cannot bind a recovery fact"
+        ) from None
+    current_quantity = quantity if side is PreviewSide.SELL else _ZERO
+    target_quantity = quantity if side is PreviewSide.BUY else _ZERO
+    leg = ProposalTrade(
+        symbol=symbol,
+        side=side,
+        current_quantity=current_quantity,
+        target_quantity=target_quantity,
+        quantity=quantity,
+        reference_price=reference_price,
+        source_id=leg_id,
     )
+    proposal = BrokerageProposal(
+        proposal_id=proposal_id,
+        intent_id=intent_id,
+        account_fingerprint=account_fingerprint,
+        adoption_id=uuid5(
+            _NAMESPACE,
+            f"pm-simulation-recovery-adoption/v1:{intent_id}",
+        ),
+        snapshot_id=snapshot_id,
+        target_id=None,
+        decision_batch_id=decision_batch_id,
+        order_plan_id=plan_id,
+        trades=(leg,),
+        status=ProposalStatus.READY,
+        reasons=(),
+    )
+    if proposal.intent_id != intent_id or proposal.preview_digest != request.get(
+        "preview_digest"
+    ):
+        raise ValueError("stored simulation request preview binding is inconsistent")
+    return proposal, leg
+
+
+def _fact_for_recovery(
+    stored: StoredSimulationIntent,
+    response: SimulatedOrderResponse,
+    leg: ProposalTrade,
+) -> BrokerOrderFact:
+    if response.disposition is SimulatedDisposition.UNKNOWN:
+        certainty = FactCertainty.UNKNOWN
+        filled = _ZERO
+        terminal = False
+    elif response.disposition is SimulatedDisposition.FILLED:
+        certainty = FactCertainty.CONFIRMED
+        filled = leg.quantity
+        terminal = True
+    elif response.disposition is SimulatedDisposition.REJECTED:
+        certainty = FactCertainty.CONFIRMED
+        filled = _ZERO
+        terminal = True
+    elif response.disposition is SimulatedDisposition.PARTIAL:
+        certainty = FactCertainty.PARTIAL
+        filled = response.filled_quantity or _ZERO
+        terminal = False
+    else:
+        filled = response.filled_quantity or _ZERO
+        certainty = FactCertainty.PARTIAL if filled > _ZERO else FactCertainty.CONFIRMED
+        terminal = True
+    fact_id = uuid5(
+        _NAMESPACE,
+        f"pm-execution-simulation/v1:{stored.intent_id}:"
+        f"{stored.leg_id}:{response.response_id}",
+    )
+    return BrokerOrderFact(
+        fact_id=fact_id,
+        provider_order_id=f"sim-order-{stored.intent_id}-{stored.leg_id}",
+        intent_id=stored.intent_id,
+        account_fingerprint=stored.account_fingerprint,
+        symbol=leg.symbol,
+        side=leg.side,
+        requested_quantity=leg.quantity,
+        filled_quantity=filled,
+        certainty=certainty,
+        observed_at=response.observed_at,
+        terminal=terminal,
+    )
+
+
+def _recovery_event_core(
+    *,
+    account_fingerprint: str,
+    intent_id: UUID,
+    leg_id: UUID,
+    request_digest: str,
+    response: SimulatedOrderResponse,
+    fact: BrokerOrderFact,
+) -> dict[str, object]:
+    response_at = response.observed_at.astimezone(UTC).isoformat()
+    response_quantity = (
+        None
+        if response.filled_quantity is None
+        else canonical_decimal(response.filled_quantity)
+    )
+    response_record = {
+        "schema": "pm-simulated-response/v1",
+        "disposition": response.disposition.value,
+        "response_id": str(response.response_id),
+        "response_at": response_at,
+        "filled_quantity": response_quantity,
+    }
+    return {
+        "schema": "pm-simulated-recovery/v1",
+        "account_fingerprint": account_fingerprint,
+        "intent_id": str(intent_id),
+        "leg_id": str(leg_id),
+        "request_digest": request_digest,
+        "fact": {
+            "response_id": str(response.response_id),
+            "response_digest": _sha256_json(response_record),
+            "response_at": response_at,
+            "disposition": response.disposition.value,
+            "response_filled_quantity": response_quantity,
+            "filled_quantity": canonical_decimal(fact.filled_quantity),
+            "certainty": fact.certainty.value,
+            "terminal": fact.terminal,
+            "fact_id": str(fact.fact_id),
+        },
+    }
+
+
+def _result_from_projection(
+    projection: SimulationStatusProjection,
+) -> SimulatedExecutionResult:
+    return SimulatedExecutionResult(
+        projection.intent_id,
+        projection.leg_id,
+        projection.status,
+        False,
+        False,
+        projection.recovery_required,
+        "SIMULATED_INTENT_ALREADY_CONSUMED",
+        projection.reconciliation_status,
+        projection.recovery_state,
+        projection.cumulative_filled_quantity,
+        projection.terminal,
+    )
+
+
+def _stored_terminal(stored: StoredSimulationIntent) -> bool:
+    if stored.response_json is None:
+        return False
+    payload = json.loads(stored.response_json)
+    response = payload.get("response")
+    return isinstance(response, dict) and response.get("disposition") in {
+        "FILLED",
+        "REJECTED",
+        "CANCELLED",
+    }
 
 
 def _canonical_json(value: object) -> str:
@@ -802,6 +1301,8 @@ def _sha256_json(value: object) -> str:
 __all__ = [
     "FakeResponseFunction",
     "SimulationMode",
+    "SimulationRecoveryFact",
+    "SimulationRecoveryState",
     "SimulationStatus",
     "SimulationStopGate",
     "SimulatedDisposition",
@@ -812,5 +1313,6 @@ __all__ = [
     "SimulatedResponseLost",
     "SimulationStatusProjection",
     "load_simulation_status",
+    "recover_simulated_intent",
     "simulate_leg",
 ]

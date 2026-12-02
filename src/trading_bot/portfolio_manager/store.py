@@ -13,6 +13,7 @@ import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TypeVar
 from uuid import UUID
@@ -21,12 +22,15 @@ _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _SCHEMA = "portfolio-manager-history/v1"
 _SCHEMA_V2 = "portfolio-manager-history/v2"
 _SCHEMA_V3 = "portfolio-manager-history/v3"
+_SCHEMA_V4 = "portfolio-manager-history/v4"
 _V1_TABLES = frozenset({"store_metadata", "outcomes"})
 _V2_TABLES = frozenset({"store_metadata", "outcomes", "reconciliation_events"})
 _V3_TABLES = frozenset({*_V2_TABLES, "simulation_intents"})
+_V4_TABLES = frozenset({*_V3_TABLES, "simulation_recovery_events"})
 _MAX_RECONCILIATION_EVENT_BYTES = 8192
 _MAX_RECONCILIATION_EVENTS = 10_000
 _MAX_SIMULATION_INTENTS = 10_000
+_MAX_SIMULATION_RECOVERY_EVENTS = 10_000
 _MAX_SIMULATION_RECORD_BYTES = 8192
 _SIMULATION_STATUSES = frozenset(
     {"PENDING", "FILLED", "PARTIAL", "REJECTED", "CANCELLED", "UNKNOWN"}
@@ -36,6 +40,15 @@ ReconciliationEvent = dict[str, object]
 ReconciliationAppend = Callable[[ReconciliationEvent], None]
 ReconciliationOperation = Callable[
     [tuple[tuple[str, ReconciliationEvent], ...], ReconciliationAppend], _ResultT
+]
+SimulationRecoveryOperation = Callable[
+    [
+        "StoredSimulationIntent",
+        dict[str, object] | None,
+        tuple[tuple[str, ReconciliationEvent], ...],
+        ReconciliationAppend,
+    ],
+    dict[str, object],
 ]
 
 
@@ -148,6 +161,37 @@ class StoredSimulationIntent:
                 or value.utcoffset() is None
             ):
                 raise ValueError(f"{name} must be timezone-aware when present")
+
+
+@dataclass(frozen=True, slots=True)
+class StoredSimulationRecovery:
+    """One immutable, exact-intent late-fact recovery transition."""
+
+    sequence: int
+    event_digest: str
+    payload_json: str
+
+    def __post_init__(self) -> None:
+        if type(self.sequence) is not int or self.sequence < 1:
+            raise ValueError("simulation recovery sequence must be positive")
+        if _HEX64.fullmatch(self.event_digest) is None:
+            raise ValueError("simulation recovery digest must be lowercase SHA-256 hex")
+        try:
+            payload = json.loads(self.payload_json)
+            encoded = self.payload_json.encode("ascii")
+        except (TypeError, UnicodeEncodeError, json.JSONDecodeError):
+            raise ValueError("simulation recovery payload is malformed") from None
+        if (
+            not isinstance(payload, dict)
+            or _canonical_json(payload) != self.payload_json
+            or len(encoded) > _MAX_SIMULATION_RECORD_BYTES
+            or hashlib.sha256(
+                _canonical_json(_simulation_recovery_core(payload)).encode("ascii")
+            ).hexdigest()
+            != self.event_digest
+        ):
+            raise ValueError("simulation recovery payload is inconsistent")
+        _validate_simulation_recovery_payload(payload)
 
 
 ReconciliationRestore = Callable[
@@ -481,27 +525,53 @@ class PortfolioManagerStore:
                     )
                 return stored, False
 
-            active = connection.execute(
-                "SELECT sequence FROM simulation_intents "
-                "WHERE status IN ('PENDING', 'PARTIAL', 'UNKNOWN') "
-                "OR recovery_required = 1 LIMIT 1"
-            ).fetchone()
-            if active is not None:
+            recovery_by_intent = _current_simulation_recovery_events(
+                connection, self._account_fingerprint
+            )
+            existing_rows = connection.execute(
+                "SELECT sequence, intent_id, leg_id, account_fingerprint, "
+                "request_digest, request_json, status, reserved_at, response_digest, "
+                "response_json, response_at, recovery_required, account_changed "
+                "FROM simulation_intents ORDER BY sequence"
+            ).fetchall()
+            existing_intents = tuple(_simulation_intent(item) for item in existing_rows)
+            if any(
+                _effective_simulation_outcome(stored, recovery_by_intent)[
+                    "recovery_required"
+                ]
+                for stored in existing_intents
+            ):
                 raise PortfolioManagerStoreConflict(
                     "unresolved simulated intent blocks account activity"
                 )
 
-            prior_change = connection.execute(
-                "SELECT plan_id, observation_snapshot_id, response_at "
-                "FROM simulation_intents WHERE account_changed = 1 "
-                "ORDER BY sequence DESC LIMIT 1"
-            ).fetchone()
-            if prior_change is not None:
-                prior_plan, prior_snapshot, prior_response_at = prior_change
+            account_changes = [
+                (
+                    stored.sequence,
+                    json.loads(stored.request_json)["plan_id"],
+                    json.loads(stored.request_json)["observation_snapshot_id"],
+                    _effective_simulation_outcome(stored, recovery_by_intent)[
+                        "account_changed_at"
+                    ],
+                )
+                for stored in existing_intents
+                if _effective_simulation_outcome(stored, recovery_by_intent)[
+                    "account_changed"
+                ]
+            ]
+            if account_changes:
+                _sequence, prior_plan, prior_snapshot, prior_response_at = max(
+                    account_changes, key=lambda item: item[0]
+                )
+                if prior_response_at is None:
+                    raise PortfolioManagerStoreCorruption(
+                        "account-changing simulation has no retained timestamp"
+                    )
                 if (
                     str(plan_id) == str(prior_plan)
                     or str(observation_snapshot_id) == str(prior_snapshot)
-                    or observed_timestamp <= str(prior_response_at)
+                    or observation_observed_at.astimezone(UTC)
+                    <= datetime.fromisoformat(str(prior_response_at)).astimezone(UTC)
                 ):
                     raise PortfolioManagerStoreConflict(
                         "account-changing fill requires a newer observation and replan"
@@ -561,6 +631,7 @@ class PortfolioManagerStore:
             dict[str, object],
         ]
         | None = None,
+        recovery_event: dict[str, object] | None = None,
     ) -> tuple[StoredSimulationIntent, bool]:
         """Persist a fake response with any durable PM reconciliation facts."""
         if not isinstance(intent_id, UUID) or not isinstance(leg_id, UUID):
@@ -582,6 +653,8 @@ class PortfolioManagerStore:
             raise TypeError("account_changed must be bool")
         if apply_reconciliation is not None and not callable(apply_reconciliation):
             raise TypeError("apply_reconciliation must be callable or None")
+        if recovery_event is not None and not isinstance(recovery_event, dict):
+            raise TypeError("recovery_event must be an object or None")
         if (
             not isinstance(response_at, datetime)
             or response_at.tzinfo is None
@@ -619,6 +692,23 @@ class PortfolioManagerStore:
                     return stored, False
                 raise PortfolioManagerStoreConflict(
                     "simulated intent already has a different response"
+                )
+            prior_recoveries = _load_simulation_recovery_events(connection)
+            latest_recovery = next(
+                (
+                    json.loads(item.payload_json)
+                    for item in reversed(prior_recoveries)
+                    if json.loads(item.payload_json).get("intent_id") == str(intent_id)
+                    and json.loads(item.payload_json).get("leg_id") == str(leg_id)
+                ),
+                None,
+            )
+            if latest_recovery is not None and (
+                recovery_event is None
+                or _simulation_recovery_core(latest_recovery) != recovery_event
+            ):
+                raise PortfolioManagerStoreConflict(
+                    "late recovery superseded a different in-flight response"
                 )
             if response_at.astimezone(UTC) < stored.reserved_at.astimezone(UTC):
                 raise ValueError("simulation response precedes its reservation")
@@ -671,7 +761,7 @@ class PortfolioManagerStore:
             schema = connection.execute(
                 "SELECT value FROM store_metadata WHERE name = 'schema'"
             ).fetchone()
-            if schema is None or schema[0] != _SCHEMA_V3:
+            if schema is None or schema[0] not in {_SCHEMA_V3, _SCHEMA_V4}:
                 return ()
             rows = connection.execute(
                 "SELECT sequence, intent_id, leg_id, account_fingerprint, "
@@ -680,6 +770,173 @@ class PortfolioManagerStore:
                 "FROM simulation_intents ORDER BY sequence"
             ).fetchall()
         return tuple(_simulation_intent(row) for row in rows)
+
+    def load_simulated_recovery_events(
+        self,
+    ) -> tuple[StoredSimulationRecovery, ...]:
+        """Read the append-only recovery journal without upgrading old stores."""
+        if not self._path.exists():
+            return ()
+        with self._transaction() as connection:
+            schema = connection.execute(
+                "SELECT value FROM store_metadata WHERE name = 'schema'"
+            ).fetchone()
+            if schema is None or schema[0] != _SCHEMA_V4:
+                return ()
+            return _load_simulation_recovery_events(connection)
+
+    def recover_simulated_intent_with_reconciliation(
+        self,
+        *,
+        intent_id: UUID,
+        leg_id: UUID,
+        account_fingerprint: str,
+        request_digest: str,
+        event: dict[str, object],
+        apply_reconciliation: SimulationRecoveryOperation,
+    ) -> tuple[StoredSimulationIntent, dict[str, object], bool]:
+        """Atomically retain a typed late fact and its reconciliation outcome.
+
+        The original reservation and response columns are immutable. Recovery
+        state is derived from this append-only event journal; a crash rolls back
+        both the recovery event and any reconciliation event written by the
+        callback.
+        """
+        if not isinstance(intent_id, UUID) or not isinstance(leg_id, UUID):
+            raise TypeError("simulation intent and leg IDs must be UUID values")
+        if account_fingerprint != self._account_fingerprint:
+            raise PortfolioManagerStoreConflict("simulation recovery account mismatch")
+        if _HEX64.fullmatch(request_digest) is None:
+            raise ValueError("request_digest must be lowercase SHA-256 hex")
+        if not isinstance(event, dict) or not callable(apply_reconciliation):
+            raise TypeError("event and reconciliation operation are required")
+        if set(event) != {
+            "schema",
+            "account_fingerprint",
+            "intent_id",
+            "leg_id",
+            "request_digest",
+            "fact",
+        }:
+            raise ValueError("simulation recovery event is malformed")
+        fact = event.get("fact")
+        if not isinstance(fact, dict) or set(fact) != {
+            "response_id",
+            "response_digest",
+            "response_at",
+            "disposition",
+            "response_filled_quantity",
+            "filled_quantity",
+            "certainty",
+            "terminal",
+            "fact_id",
+        }:
+            raise ValueError("simulation recovery fact is malformed")
+        if (
+            event.get("schema") != "pm-simulated-recovery/v1"
+            or event.get("account_fingerprint") != account_fingerprint
+            or event.get("intent_id") != str(intent_id)
+            or event.get("leg_id") != str(leg_id)
+            or event.get("request_digest") != request_digest
+        ):
+            raise PortfolioManagerStoreConflict(
+                "simulation recovery event identity does not match its call"
+            )
+        try:
+            UUID(str(fact["response_id"]))
+            UUID(str(fact["fact_id"]))
+            response_at = datetime.fromisoformat(str(fact["response_at"]))
+            response_digest = str(fact["response_digest"])
+        except (TypeError, ValueError):
+            raise ValueError("simulation recovery fact identity is malformed") from None
+        if (
+            _HEX64.fullmatch(response_digest) is None
+            or not isinstance(response_at, datetime)
+            or response_at.tzinfo is None
+            or response_at.utcoffset() is None
+            or type(fact["terminal"]) is not bool
+        ):
+            raise ValueError("simulation recovery fact is malformed")
+        event_json = _canonical_json(event)
+        event_bytes = event_json.encode("ascii")
+        if len(event_bytes) > _MAX_SIMULATION_RECORD_BYTES:
+            raise ValueError("simulation recovery event exceeds the bounded size")
+        event_digest = hashlib.sha256(event_bytes).hexdigest()
+
+        with self._transaction(simulation=True) as connection:
+            row = connection.execute(
+                "SELECT sequence, intent_id, leg_id, account_fingerprint, "
+                "request_digest, request_json, status, reserved_at, response_digest, "
+                "response_json, response_at, recovery_required, account_changed "
+                "FROM simulation_intents WHERE intent_id = ? AND leg_id = ?",
+                (str(intent_id), str(leg_id)),
+            ).fetchone()
+            if row is None:
+                raise PortfolioManagerStoreConflict(
+                    "simulation recovery reservation is missing"
+                )
+            stored = _simulation_intent(row)
+            if (
+                stored.account_fingerprint != account_fingerprint
+                or stored.request_digest != request_digest
+            ):
+                raise PortfolioManagerStoreConflict(
+                    "simulation recovery does not match its exact reservation"
+                )
+
+            prior_events = _load_simulation_recovery_events(connection)
+            prior = next(
+                (item for item in prior_events if item.event_digest == event_digest),
+                None,
+            )
+            if prior is not None:
+                prior_payload = json.loads(prior.payload_json)
+                if _simulation_recovery_core(prior_payload) != event:
+                    raise PortfolioManagerStoreCorruption(
+                        "simulation recovery identity is inconsistent"
+                    )
+                return stored, prior_payload, False
+
+            previous_recovery = None
+            for item in reversed(prior_events):
+                candidate = json.loads(item.payload_json)
+                if candidate.get("intent_id") == str(intent_id) and candidate.get(
+                    "leg_id"
+                ) == str(leg_id):
+                    previous_recovery = candidate
+                    break
+            if previous_recovery is None and not stored.recovery_required:
+                raise PortfolioManagerStoreConflict(
+                    "simulation intent has no unresolved recovery hold"
+                )
+
+            # Fact replay, chronology, cumulative quantity and hold semantics
+            # stay with DurableFakeReconciliationBook's existing event fold.
+            if response_at.astimezone(UTC) <= stored.reserved_at.astimezone(UTC):
+                raise PortfolioManagerStoreConflict(
+                    "simulation recovery fact predates its reservation"
+                )
+            events = _load_reconciliation_events(connection)
+            outcome = apply_reconciliation(
+                stored,
+                previous_recovery,
+                events,
+                _reconciliation_appender(connection, len(events)),
+            )
+            if not isinstance(outcome, dict):
+                raise TypeError("simulation recovery outcome must be an object")
+            payload = dict(event)
+            payload["outcome"] = outcome
+            _validate_simulation_recovery_payload(payload)
+            payload_json = _canonical_json(payload)
+            payload_bytes = payload_json.encode("ascii")
+            if len(payload_bytes) > _MAX_SIMULATION_RECORD_BYTES:
+                raise ValueError("simulation recovery event exceeds the bounded size")
+            append_recovery = _simulation_recovery_appender(
+                connection, len(prior_events)
+            )
+            append_recovery(payload)
+            return stored, payload, True
 
 
 class _StoreTransaction:
@@ -770,7 +1027,8 @@ def _initialize_schema(
             schema = _SCHEMA_V2
         if require_simulation:
             _create_simulation_table(connection)
-            schema = _SCHEMA_V3
+            _create_simulation_recovery_table(connection)
+            schema = _SCHEMA_V4
         connection.executemany(
             "INSERT INTO store_metadata (name, value) VALUES (?, ?)",
             (("schema", schema), ("account_fingerprint", account_fingerprint)),
@@ -808,7 +1066,8 @@ def _initialize_schema(
             schema = _SCHEMA_V2
             if require_simulation:
                 _create_simulation_table(connection)
-                schema = _SCHEMA_V3
+                _create_simulation_recovery_table(connection)
+                schema = _SCHEMA_V4
             connection.execute(
                 "UPDATE store_metadata SET value = ? WHERE name = 'schema'",
                 (schema,),
@@ -843,16 +1102,18 @@ def _initialize_schema(
         )
         if require_simulation:
             _create_simulation_table(connection)
+            _create_simulation_recovery_table(connection)
             connection.execute(
                 "UPDATE store_metadata SET value = ? WHERE name = 'schema'",
-                (_SCHEMA_V3,),
+                (_SCHEMA_V4,),
             )
         return
 
-    if existing_tables != _V3_TABLES:
+    if frozenset(existing_tables) not in {_V3_TABLES, _V4_TABLES}:
         raise PortfolioManagerStoreCorruption("history database schema is incomplete")
+    schema_version = _SCHEMA_V3 if existing_tables == _V3_TABLES else _SCHEMA_V4
     if (
-        metadata.get("schema") != _SCHEMA_V3
+        metadata.get("schema") != schema_version
         or metadata.get("account_fingerprint") != account_fingerprint
     ):
         raise PortfolioManagerStoreCorruption(
@@ -898,6 +1159,19 @@ def _initialize_schema(
             "recovery_required",
             "account_changed",
         },
+    )
+    if existing_tables == _V3_TABLES:
+        if require_simulation:
+            _create_simulation_recovery_table(connection)
+            connection.execute(
+                "UPDATE store_metadata SET value = ? WHERE name = 'schema'",
+                (_SCHEMA_V4,),
+            )
+        return
+    _require_columns(
+        connection,
+        "simulation_recovery_events",
+        {"sequence", "event_digest", "payload_json"},
     )
 
 
@@ -945,6 +1219,14 @@ def _create_simulation_table(connection: sqlite3.Connection) -> None:
     )
 
 
+def _create_simulation_recovery_table(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        "CREATE TABLE simulation_recovery_events ("
+        "sequence INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "event_digest TEXT NOT NULL UNIQUE, payload_json TEXT NOT NULL)"
+    )
+
+
 def _reconciliation_appender(
     connection: sqlite3.Connection, existing_count: int
 ) -> ReconciliationAppend:
@@ -977,6 +1259,321 @@ def _reconciliation_appender(
         appended += 1
 
     return append
+
+
+def _load_simulation_recovery_events(
+    connection: sqlite3.Connection,
+) -> tuple[StoredSimulationRecovery, ...]:
+    rows = connection.execute(
+        "SELECT sequence, event_digest, payload_json "
+        "FROM simulation_recovery_events ORDER BY sequence"
+    ).fetchall()
+    if len(rows) > _MAX_SIMULATION_RECOVERY_EVENTS:
+        raise PortfolioManagerStoreCorruption(
+            "simulation recovery history exceeds its bound"
+        )
+    try:
+        return tuple(
+            StoredSimulationRecovery(row[0], str(row[1]), str(row[2])) for row in rows
+        )
+    except (TypeError, ValueError):
+        raise PortfolioManagerStoreCorruption(
+            "stored simulation recovery history is malformed"
+        ) from None
+
+
+def _current_simulation_recovery_events(
+    connection: sqlite3.Connection, account_fingerprint: str
+) -> dict[tuple[str, str], dict[str, object]]:
+    latest: dict[tuple[str, str], dict[str, object]] = {}
+    for stored in _load_simulation_recovery_events(connection):
+        payload = json.loads(stored.payload_json)
+        if payload["account_fingerprint"] != account_fingerprint:
+            raise PortfolioManagerStoreCorruption(
+                "stored simulation recovery account binding is inconsistent"
+            )
+        key = (str(payload["intent_id"]), str(payload["leg_id"]))
+        latest[key] = payload
+    return latest
+
+
+def _effective_simulation_outcome(
+    stored: StoredSimulationIntent,
+    recovery_by_intent: dict[tuple[str, str], dict[str, object]],
+) -> dict[str, object]:
+    event = recovery_by_intent.get((str(stored.intent_id), str(stored.leg_id)))
+    if event is not None:
+        return event["outcome"]
+    response = {} if stored.response_json is None else json.loads(stored.response_json)
+    response_data = response.get("response")
+    reconciliation = response.get("reconciliation")
+    cumulative = _stored_simulation_cumulative(stored)
+    fact_ids: list[str] = []
+    reconciliation_status = None
+    if isinstance(reconciliation, dict):
+        raw_quantity = reconciliation.get("cumulative_filled_quantity")
+        if raw_quantity is not None:
+            cumulative = Decimal(str(raw_quantity))
+        raw_ids = reconciliation.get("fact_ids")
+        if isinstance(raw_ids, list):
+            fact_ids = [str(item) for item in raw_ids]
+        raw_status = reconciliation.get("status")
+        if raw_status is not None:
+            reconciliation_status = str(raw_status)
+    terminal = isinstance(response_data, dict) and response_data.get("disposition") in {
+        "FILLED",
+        "REJECTED",
+        "CANCELLED",
+    }
+    return {
+        "status": stored.status,
+        "recovery_required": stored.recovery_required,
+        "account_changed": stored.account_changed,
+        "account_changed_at": (
+            None
+            if not stored.account_changed or stored.response_at is None
+            else stored.response_at.astimezone(UTC).isoformat()
+        ),
+        "cumulative_filled_quantity": (None if cumulative is None else str(cumulative)),
+        "terminal": terminal,
+        "recovery_state": "REQUIRED" if stored.recovery_required else "NOT_REQUIRED",
+        "reconciliation_status": reconciliation_status,
+        "reason": None,
+        "fact_ids": fact_ids,
+    }
+
+
+def _validate_simulation_recovery_payload(payload: dict[str, object]) -> None:
+    if set(payload) != {
+        "schema",
+        "account_fingerprint",
+        "intent_id",
+        "leg_id",
+        "request_digest",
+        "fact",
+        "outcome",
+    }:
+        raise ValueError("simulation recovery payload keys are malformed")
+    if (
+        payload["schema"] != "pm-simulated-recovery/v1"
+        or not isinstance(payload["account_fingerprint"], str)
+        or _HEX64.fullmatch(payload["account_fingerprint"]) is None
+        or not isinstance(payload["request_digest"], str)
+        or _HEX64.fullmatch(payload["request_digest"]) is None
+    ):
+        raise ValueError("simulation recovery identity is malformed")
+    try:
+        UUID(str(payload["intent_id"]))
+        UUID(str(payload["leg_id"]))
+    except (TypeError, ValueError):
+        raise ValueError("simulation recovery identity is malformed") from None
+    fact = payload["fact"]
+    if not isinstance(fact, dict) or set(fact) != {
+        "response_id",
+        "response_digest",
+        "response_at",
+        "disposition",
+        "response_filled_quantity",
+        "filled_quantity",
+        "certainty",
+        "terminal",
+        "fact_id",
+    }:
+        raise ValueError("simulation recovery fact is malformed")
+    try:
+        UUID(str(fact["response_id"]))
+        UUID(str(fact["fact_id"]))
+        observed_at = datetime.fromisoformat(str(fact["response_at"]))
+        quantity = Decimal(str(fact["filled_quantity"]))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError("simulation recovery fact is malformed") from None
+    if (
+        not isinstance(fact["response_digest"], str)
+        or _HEX64.fullmatch(fact["response_digest"]) is None
+        or fact["disposition"]
+        not in {"FILLED", "PARTIAL", "REJECTED", "CANCELLED", "UNKNOWN"}
+        or fact["certainty"] not in {"CONFIRMED", "PARTIAL", "UNKNOWN"}
+        or type(fact["terminal"]) is not bool
+        or not isinstance(observed_at, datetime)
+        or observed_at.tzinfo is None
+        or observed_at.utcoffset() is None
+        or not quantity.is_finite()
+        or quantity < 0
+        or (fact["certainty"] == "UNKNOWN" and fact["terminal"])
+    ):
+        raise ValueError("simulation recovery fact is malformed")
+    response_quantity = fact["response_filled_quantity"]
+    if response_quantity is not None:
+        try:
+            parsed_response_quantity = Decimal(str(response_quantity))
+        except (InvalidOperation, TypeError, ValueError):
+            raise ValueError(
+                "simulation recovery response quantity is malformed"
+            ) from None
+        if not parsed_response_quantity.is_finite() or parsed_response_quantity < 0:
+            raise ValueError("simulation recovery response quantity is malformed")
+    if response_quantity is not None and parsed_response_quantity != quantity:
+        raise ValueError("simulation recovery quantities are inconsistent")
+    disposition = fact["disposition"]
+    certainty = fact["certainty"]
+    if (
+        (disposition == "UNKNOWN" and (certainty != "UNKNOWN" or fact["terminal"]))
+        or (
+            disposition == "FILLED"
+            and (certainty != "CONFIRMED" or not fact["terminal"])
+        )
+        or (
+            disposition == "REJECTED"
+            and (certainty != "CONFIRMED" or not fact["terminal"] or quantity != 0)
+        )
+        or (disposition == "PARTIAL" and (certainty != "PARTIAL" or fact["terminal"]))
+        or (
+            disposition == "CANCELLED"
+            and (
+                not fact["terminal"]
+                or certainty != ("PARTIAL" if quantity > 0 else "CONFIRMED")
+            )
+        )
+    ):
+        raise ValueError("simulation recovery certainty is inconsistent")
+    response_record = {
+        "schema": "pm-simulated-response/v1",
+        "disposition": fact["disposition"],
+        "response_id": fact["response_id"],
+        "response_at": fact["response_at"],
+        "filled_quantity": response_quantity,
+    }
+    if (
+        hashlib.sha256(_canonical_json(response_record).encode("ascii")).hexdigest()
+        != fact["response_digest"]
+    ):
+        raise ValueError("simulation recovery response digest is inconsistent")
+    outcome = payload["outcome"]
+    if not isinstance(outcome, dict) or set(outcome) != {
+        "status",
+        "recovery_required",
+        "account_changed",
+        "account_changed_at",
+        "cumulative_filled_quantity",
+        "terminal",
+        "recovery_state",
+        "reconciliation_status",
+        "reason",
+        "fact_ids",
+    }:
+        raise ValueError("simulation recovery outcome is malformed")
+    try:
+        cumulative = Decimal(str(outcome["cumulative_filled_quantity"]))
+        account_changed_at = (
+            None
+            if outcome["account_changed_at"] is None
+            else datetime.fromisoformat(str(outcome["account_changed_at"]))
+        )
+        fact_ids = outcome["fact_ids"]
+        if not isinstance(fact_ids, list) or any(
+            not isinstance(item, str) for item in fact_ids
+        ):
+            raise ValueError("recovery fact IDs are malformed")
+        for item in fact_ids:
+            UUID(item)
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError("simulation recovery outcome is malformed") from None
+    if (
+        outcome["status"] not in _SIMULATION_STATUSES
+        or type(outcome["recovery_required"]) is not bool
+        or type(outcome["account_changed"]) is not bool
+        or type(outcome["terminal"]) is not bool
+        or outcome["recovery_state"] not in {"REQUIRED", "RECOVERED", "BLOCKED"}
+        or outcome["recovery_required"] != (outcome["recovery_state"] != "RECOVERED")
+        or not cumulative.is_finite()
+        or cumulative < 0
+        or (
+            account_changed_at is not None
+            and (
+                account_changed_at.tzinfo is None
+                or account_changed_at.utcoffset() is None
+            )
+        )
+        or (outcome["account_changed"] and account_changed_at is None)
+        or (
+            outcome["reconciliation_status"] is not None
+            and outcome["reconciliation_status"]
+            not in {"CONFIRMED", "PARTIAL", "UNKNOWN", "REPLAY", "REPLAY_REJECTED"}
+        )
+        or (outcome["reason"] is not None and not isinstance(outcome["reason"], str))
+    ):
+        raise ValueError("simulation recovery outcome is malformed")
+
+
+def _simulation_recovery_appender(
+    connection: sqlite3.Connection, existing_count: int
+) -> Callable[[dict[str, object]], None]:
+    appended = 0
+
+    def append(event: dict[str, object]) -> None:
+        nonlocal appended
+        payload_json = _canonical_json(event)
+        payload_bytes = payload_json.encode("ascii")
+        if len(payload_bytes) > _MAX_SIMULATION_RECORD_BYTES:
+            raise ValueError("simulation recovery event exceeds the bounded size")
+        event_digest = hashlib.sha256(
+            _canonical_json(_simulation_recovery_core(event)).encode("ascii")
+        ).hexdigest()
+        prior = connection.execute(
+            "SELECT payload_json FROM simulation_recovery_events "
+            "WHERE event_digest = ?",
+            (event_digest,),
+        ).fetchone()
+        if prior is not None:
+            if prior[0] != payload_json:
+                raise PortfolioManagerStoreCorruption(
+                    "simulation recovery event identity is inconsistent"
+                )
+            return
+        if existing_count + appended >= _MAX_SIMULATION_RECOVERY_EVENTS:
+            raise PortfolioManagerStoreError(
+                "simulation recovery history capacity reached"
+            )
+        connection.execute(
+            "INSERT INTO simulation_recovery_events "
+            "(event_digest, payload_json) VALUES (?, ?)",
+            (event_digest, payload_json),
+        )
+        appended += 1
+
+    return append
+
+
+def _simulation_recovery_core(
+    payload: dict[str, object],
+) -> dict[str, object]:
+    return {key: value for key, value in payload.items() if key != "outcome"}
+
+
+def _stored_simulation_cumulative(
+    stored: StoredSimulationIntent,
+) -> Decimal | None:
+    if stored.response_json is None:
+        return Decimal(0)
+    response = json.loads(stored.response_json)
+    reconciliation = response.get("reconciliation")
+    if not isinstance(reconciliation, dict):
+        return Decimal(0)
+    raw_quantity = reconciliation.get("cumulative_filled_quantity")
+    if raw_quantity is None:
+        # Legacy projections with reconciliation facts need the canonical book.
+        return None
+    try:
+        quantity = Decimal(str(raw_quantity))
+    except (InvalidOperation, TypeError, ValueError):
+        raise PortfolioManagerStoreCorruption(
+            "stored simulation cumulative fill is malformed"
+        ) from None
+    if not quantity.is_finite() or quantity < 0:
+        raise PortfolioManagerStoreCorruption(
+            "stored simulation cumulative fill is malformed"
+        )
+    return quantity
 
 
 def _require_columns(

@@ -99,6 +99,7 @@ _PreparedFacts = tuple[
     datetime,
     timedelta,
     bool,
+    bool,
     str,
     tuple[dict[str, object], ...],
 ]
@@ -163,6 +164,7 @@ class DurableFakeReconciliationBook:
         as_of: datetime,
         maximum_age: timedelta = timedelta(minutes=5),
         recovery: bool = False,
+        terminal_recovery_only: bool = False,
     ) -> ReconciliationResult:
         results, _ = self.apply_many(
             proposal,
@@ -170,6 +172,7 @@ class DurableFakeReconciliationBook:
             as_of=as_of,
             maximum_age=maximum_age,
             recovery=recovery,
+            terminal_recovery_only=terminal_recovery_only,
         )
         return results[0]
 
@@ -181,16 +184,44 @@ class DurableFakeReconciliationBook:
         as_of: datetime,
         maximum_age: timedelta = timedelta(minutes=5),
         recovery: bool = False,
+        terminal_recovery_only: bool = False,
     ) -> tuple[tuple[ReconciliationResult, ...], tuple[ReconciliationResult, ...]]:
         """Atomically append a sequence and return its immediate replay results."""
         prepared = self._prepare_many(
-            proposal, facts, as_of, maximum_age=maximum_age, recovery=recovery
+            proposal,
+            facts,
+            as_of,
+            maximum_age=maximum_age,
+            recovery=recovery,
+            terminal_recovery_only=terminal_recovery_only,
         )
         return self._store.with_reconciliation_transaction(
             lambda events, append: self._apply_many_prepared(
                 proposal, prepared, append, events
             )
         )
+
+    def current_result(self, proposal: BrokerageProposal) -> ReconciliationResult:
+        """Read the canonical cumulative reconciliation state for a proposal."""
+        if not isinstance(proposal, BrokerageProposal):
+            raise TypeError("proposal must be BrokerageProposal")
+
+        def project(events, _append):
+            book, intent_digests, holds = _restore(
+                events, self._store.account_fingerprint
+            )
+            proposal_digest = hashlib.sha256(
+                proposal.preview_digest.encode("ascii")
+            ).hexdigest()
+            prior_digest = intent_digests.get(proposal.intent_id)
+            if prior_digest is not None and prior_digest != proposal_digest:
+                raise BrokerageBindingError(
+                    "intent ID is bound to a different reconciliation preview"
+                )
+            result = book._result(proposal, ReconciliationStatus.REPLAY)
+            return _apply_active_holds(result, holds, proposal)
+
+        return self._store.with_reconciliation_transaction(project)
 
     def apply_many_in_transaction(
         self,
@@ -200,12 +231,18 @@ class DurableFakeReconciliationBook:
         as_of: datetime,
         maximum_age: timedelta,
         recovery: bool,
+        terminal_recovery_only: bool = False,
         events: tuple[tuple[str, ReconciliationEvent], ...],
         append: ReconciliationAppend,
     ) -> tuple[tuple[ReconciliationResult, ...], tuple[ReconciliationResult, ...]]:
         """Apply facts inside the caller's admitted outcome transaction."""
         prepared = self._prepare_many(
-            proposal, facts, as_of, maximum_age=maximum_age, recovery=recovery
+            proposal,
+            facts,
+            as_of,
+            maximum_age=maximum_age,
+            recovery=recovery,
+            terminal_recovery_only=terminal_recovery_only,
         )
         return self._apply_many_prepared(proposal, prepared, append, events)
 
@@ -217,6 +254,7 @@ class DurableFakeReconciliationBook:
         *,
         maximum_age: timedelta,
         recovery: bool,
+        terminal_recovery_only: bool,
     ) -> _PreparedFacts:
         if not isinstance(proposal, BrokerageProposal):
             raise TypeError("proposal must be BrokerageProposal")
@@ -227,6 +265,10 @@ class DurableFakeReconciliationBook:
             raise ValueError("maximum_age must be a positive timedelta")
         if not isinstance(recovery, bool):
             raise TypeError("recovery must be bool")
+        if not isinstance(terminal_recovery_only, bool):
+            raise TypeError("terminal_recovery_only must be bool")
+        if terminal_recovery_only and not recovery:
+            raise ValueError("terminal_recovery_only requires recovery=True")
         stamp = normalize_utc(as_of, "as_of")
         for fact in facts:
             _validate_binding(self._store, proposal, fact)
@@ -236,7 +278,15 @@ class DurableFakeReconciliationBook:
             proposal.preview_digest.encode("ascii")
         ).hexdigest()
         fact_records = tuple(_fact_record(item) for item in facts)
-        return facts, stamp, maximum_age, recovery, proposal_digest, fact_records
+        return (
+            facts,
+            stamp,
+            maximum_age,
+            recovery,
+            terminal_recovery_only,
+            proposal_digest,
+            fact_records,
+        )
 
     def _apply_many_prepared(
         self,
@@ -245,7 +295,15 @@ class DurableFakeReconciliationBook:
         append: ReconciliationAppend,
         events: tuple[tuple[str, ReconciliationEvent], ...],
     ) -> tuple[tuple[ReconciliationResult, ...], tuple[ReconciliationResult, ...]]:
-        facts, stamp, maximum_age, recovery, proposal_digest, fact_records = prepared
+        (
+            facts,
+            stamp,
+            maximum_age,
+            recovery,
+            terminal_recovery_only,
+            proposal_digest,
+            fact_records,
+        ) = prepared
         book, intent_digests, holds = _restore(events, self._store.account_fingerprint)
         results = tuple(
             self._apply_locked(
@@ -259,6 +317,7 @@ class DurableFakeReconciliationBook:
                 stamp,
                 maximum_age,
                 recovery,
+                terminal_recovery_only,
                 append,
             )
             for fact, record in zip(facts, fact_records, strict=True)
@@ -287,6 +346,7 @@ class DurableFakeReconciliationBook:
         as_of: datetime,
         maximum_age: timedelta,
         recovery: bool,
+        terminal_recovery_only: bool,
         append,
     ) -> ReconciliationResult:
         intent_id = proposal.intent_id
@@ -431,6 +491,7 @@ class DurableFakeReconciliationBook:
             accepted
             and recovery
             and fact.certainty is not FactCertainty.UNKNOWN
+            and (fact.terminal or not terminal_recovery_only)
             and relevant_hold is not None
         ):
             if leg_hold is not None and fact.observed_at > leg_hold[1]:

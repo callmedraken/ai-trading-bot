@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
@@ -13,6 +14,7 @@ import pytest
 
 from trading_bot.domain import Bar, Symbol
 from trading_bot.experiments.filtered_trend_data import UNIVERSE
+from trading_bot.portfolio_manager import store as store_module
 from trading_bot.portfolio_manager.arch149_market_inputs import (
     MarketInputPanel,
     MarketInputSeries,
@@ -42,9 +44,12 @@ from trading_bot.portfolio_manager.execution_simulation import (
     SimulatedOrderResponse,
     SimulatedResponseLost,
     SimulationMode,
+    SimulationRecoveryFact,
+    SimulationRecoveryState,
     SimulationStatus,
     SimulationStopGate,
     load_simulation_status,
+    recover_simulated_intent,
     simulate_leg,
 )
 from trading_bot.portfolio_manager.historical_research import HistoricalPriceBasis
@@ -181,11 +186,37 @@ def _response(
     )
 
 
+def _recover(request, store, response, *, as_of=None):
+    stored = next(
+        item
+        for item in store.load_simulated_intents()
+        if item.intent_id == request.proposal.intent_id
+        and item.leg_id == request.leg_id
+    )
+    return recover_simulated_intent(
+        store,
+        SimulationRecoveryFact(
+            account_fingerprint=request.account_binding.fingerprint,
+            intent_id=request.proposal.intent_id,
+            leg_id=request.leg_id,
+            request_digest=stored.request_digest,
+            response=response,
+            as_of=response.observed_at if as_of is None else as_of,
+            maximum_age=request.risk_policy.maximum_observation_age,
+        ),
+    )
+
+
 def _schema(store: PortfolioManagerStore) -> str:
     with sqlite3.connect(store.path) as connection:
         return connection.execute(
             "SELECT value FROM store_metadata WHERE name = 'schema'"
         ).fetchone()[0]
+
+
+def _table_count(store: PortfolioManagerStore, table: str) -> int:
+    with sqlite3.connect(store.path) as connection:
+        return connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
 
 
 def _seed_history(store: PortfolioManagerStore, *, with_reconciliation: bool) -> None:
@@ -216,7 +247,7 @@ def test_execution_migrates_v1_and_v2_transactionally_and_preserves_history(
     )
 
     assert result.status is SimulationStatus.FILLED
-    assert _schema(store) == "portfolio-manager-history/v3"
+    assert _schema(store) == "portfolio-manager-history/v4"
     assert len(store.load_recent()) == 1
     assert len(store.load_simulated_intents()) == 1
 
@@ -230,6 +261,119 @@ def test_read_only_simulation_projection_does_not_upgrade_legacy_history(
 
     assert load_simulation_status(store) == ()
     assert _schema(store) == f"portfolio-manager-history/{legacy_schema}"
+
+
+def test_read_only_v3_status_and_recovery_migrate_without_changing_intent(tmp_path):
+    request, store = _request(tmp_path)
+
+    def lose_response(_instruction):
+        raise SimulatedResponseLost("fixture only")
+
+    simulate_leg(request, store, lose_response, stop_gate=SimulationStopGate())
+    original = store.load_simulated_intents()[0]
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("DROP TABLE simulation_recovery_events")
+        connection.execute(
+            "UPDATE store_metadata SET value = ? WHERE name = 'schema'",
+            ("portfolio-manager-history/v3",),
+        )
+
+    projection = load_simulation_status(store)[0]
+    assert projection.status is SimulationStatus.PENDING
+    assert _schema(store) == "portfolio-manager-history/v3"
+
+    recovered = _recover(
+        request,
+        store,
+        _response(
+            SimulatedDisposition.FILLED,
+            response_at=NOW + timedelta(seconds=2),
+            response_id=2,
+        ),
+    )
+    retained = store.load_simulated_intents()[0]
+    assert recovered.status is SimulationStatus.FILLED
+    assert _schema(store) == "portfolio-manager-history/v4"
+    assert retained.status == original.status == "PENDING"
+    assert retained.response_json is None
+    assert original.response_json is None
+    assert retained.response_digest is None
+    assert original.response_digest is None
+    assert _table_count(store, "simulation_recovery_events") == 1
+
+
+def test_v3_partial_status_uses_canonical_fold_and_duplicate_never_resends(tmp_path):
+    request, store = _request(tmp_path)
+    simulate_leg(
+        request,
+        store,
+        lambda _instruction: _response(
+            SimulatedDisposition.PARTIAL,
+            quantity="0.5",
+        ),
+        stop_gate=SimulationStopGate(),
+    )
+    with sqlite3.connect(store.path) as connection:
+        row = connection.execute(
+            "SELECT sequence, response_json FROM simulation_intents"
+        ).fetchone()
+        legacy_response = json.loads(row[1])
+        legacy_response["reconciliation"].pop("cumulative_filled_quantity")
+        legacy_json = json.dumps(
+            legacy_response,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        )
+        connection.execute(
+            "UPDATE simulation_intents SET response_json = ? WHERE sequence = ?",
+            (legacy_json, row[0]),
+        )
+        connection.execute("DROP TABLE simulation_recovery_events")
+        connection.execute(
+            "UPDATE store_metadata SET value = ? WHERE name = 'schema'",
+            ("portfolio-manager-history/v3",),
+        )
+    original = store.load_simulated_intents()[0]
+
+    before_status = hashlib.sha256(store.path.read_bytes()).digest()
+    projection = load_simulation_status(store)[0]
+    assert projection.status is SimulationStatus.PARTIAL
+    assert projection.cumulative_filled_quantity == Decimal("0.5")
+    assert _schema(store) == "portfolio-manager-history/v3"
+    assert hashlib.sha256(store.path.read_bytes()).digest() == before_status
+
+    calls = []
+    duplicate = simulate_leg(
+        request,
+        store,
+        lambda instruction: calls.append(instruction),
+        stop_gate=SimulationStopGate(),
+    )
+    assert duplicate.status is SimulationStatus.PARTIAL
+    assert duplicate.cumulative_filled_quantity == Decimal("0.5")
+    assert duplicate.recovery_required
+    assert not duplicate.fake_call_made
+    assert calls == []
+
+    recovered = _recover(
+        request,
+        store,
+        _response(
+            SimulatedDisposition.FILLED,
+            response_at=NOW + timedelta(seconds=2),
+            response_id=2,
+        ),
+    )
+    retained = store.load_simulated_intents()[0]
+    assert recovered.status is SimulationStatus.FILLED
+    assert recovered.cumulative_filled_quantity == Decimal("1")
+    assert _schema(store) == "portfolio-manager-history/v4"
+    assert retained.status == original.status == "PARTIAL"
+    assert retained.response_json == original.response_json
+    assert retained.response_digest == original.response_digest
+    assert _table_count(store, "simulation_recovery_events") == 1
 
 
 def test_non_synthetic_observation_is_rejected_before_any_store_write(tmp_path):
@@ -390,7 +534,9 @@ def test_pending_reservation_precedes_fake_call_and_lost_response_never_resends(
 
     assert first.status is SimulationStatus.PENDING
     assert first.recovery_required
+    assert first.recovery_state is SimulationRecoveryState.REQUIRED
     assert second.status is SimulationStatus.PENDING
+    assert second.recovery_state is SimulationRecoveryState.REQUIRED
     assert not second.fake_call_made
     assert calls == ["called"]
 
@@ -491,6 +637,318 @@ def test_partial_fill_hold_blocks_new_intents_even_after_restart(tmp_path):
     assert calls == []
 
 
+def test_pending_late_fact_recovery_is_durable_and_never_resends(tmp_path):
+    request, store = _request(tmp_path)
+    calls = []
+
+    def lose_response(_instruction):
+        calls.append("called")
+        raise SimulatedResponseLost("fixture only")
+
+    pending = simulate_leg(
+        request, store, lose_response, stop_gate=SimulationStopGate()
+    )
+    original = store.load_simulated_intents()[0]
+    assert pending.status is SimulationStatus.PENDING
+    assert original.response_json is None
+    assert original.recovery_required
+
+    late = _response(
+        SimulatedDisposition.FILLED,
+        response_at=NOW + timedelta(seconds=2),
+        response_id=2,
+    )
+    recovered = _recover(request, store, late)
+    assert recovered.status is SimulationStatus.FILLED
+    assert recovered.recovery_state is SimulationRecoveryState.RECOVERED
+    assert not recovered.recovery_required
+    assert recovered.cumulative_filled_quantity == Decimal("1")
+    assert recovered.terminal
+    assert store.load_simulated_intents()[0].response_json is None
+    assert _table_count(store, "simulation_recovery_events") == 1
+    assert _table_count(store, "reconciliation_events") == 1
+
+    restarted_store = PortfolioManagerStore(tmp_path, SIMULATION_ACCOUNT_FP)
+    projection = load_simulation_status(restarted_store)[0]
+    assert projection.status is SimulationStatus.FILLED
+    assert projection.recovery_state is SimulationRecoveryState.RECOVERED
+    assert not projection.recovery_required
+    duplicate = _recover(request, restarted_store, late)
+    assert duplicate.status is SimulationStatus.FILLED
+    assert _table_count(restarted_store, "simulation_recovery_events") == 1
+    assert _table_count(restarted_store, "reconciliation_events") == 1
+
+    repeated = simulate_leg(
+        request,
+        restarted_store,
+        lambda _instruction: calls.append("resend"),
+        stop_gate=SimulationStopGate(),
+    )
+    assert repeated.status is SimulationStatus.FILLED
+    assert not repeated.fake_call_made
+    assert calls == ["called"]
+
+    same_snapshot, _same_store = _request(tmp_path, target_quantity="3")
+    with pytest.raises(PortfolioManagerStoreConflict, match="newer observation"):
+        simulate_leg(
+            same_snapshot,
+            restarted_store,
+            lambda instruction: calls.append(instruction),
+            stop_gate=SimulationStopGate(),
+        )
+    next_at = NOW + timedelta(minutes=2)
+    fresh, _fresh_store = _request(
+        tmp_path,
+        current_quantity="2",
+        target_quantity="3",
+        observed_at=next_at,
+        as_of=next_at,
+        cash="9800",
+    )
+    new_leg = simulate_leg(
+        fresh,
+        restarted_store,
+        lambda instruction: _response(
+            SimulatedDisposition.FILLED,
+            response_at=next_at + timedelta(seconds=1),
+            response_id=3,
+        ),
+        stop_gate=SimulationStopGate(),
+    )
+    assert new_leg.status is SimulationStatus.FILLED
+    assert calls == ["called"]
+
+
+def test_unknown_and_partial_late_facts_hold_until_terminal_recovery(tmp_path):
+    request, store = _request(tmp_path)
+    initial = _response(SimulatedDisposition.UNKNOWN, quantity=None)
+    simulate_leg(
+        request, store, lambda _instruction: initial, stop_gate=SimulationStopGate()
+    )
+    original = store.load_simulated_intents()[0]
+    unknown = _recover(
+        request,
+        store,
+        _response(
+            SimulatedDisposition.PARTIAL,
+            quantity="0.5",
+            response_at=NOW + timedelta(seconds=2),
+            response_id=2,
+        ),
+    )
+    assert unknown.status is SimulationStatus.UNKNOWN
+    assert unknown.recovery_required
+    assert unknown.recovery_state is SimulationRecoveryState.REQUIRED
+
+    regressive = _recover(
+        request,
+        store,
+        _response(
+            SimulatedDisposition.PARTIAL,
+            quantity="0.4",
+            response_at=NOW + timedelta(seconds=3),
+            response_id=3,
+        ),
+    )
+    assert regressive.status is SimulationStatus.UNKNOWN
+    assert regressive.recovery_required
+    assert regressive.recovery_state is SimulationRecoveryState.BLOCKED
+
+    terminal = _recover(
+        request,
+        store,
+        _response(
+            SimulatedDisposition.FILLED,
+            response_at=NOW + timedelta(seconds=4),
+            response_id=4,
+        ),
+    )
+    assert terminal.status is SimulationStatus.FILLED
+    assert terminal.recovery_state is SimulationRecoveryState.RECOVERED
+    assert not terminal.recovery_required
+    restarted = PortfolioManagerStore(tmp_path, SIMULATION_ACCOUNT_FP)
+    projection = load_simulation_status(restarted)[0]
+    assert projection.cumulative_filled_quantity == Decimal("1")
+    assert projection.recovery_state is SimulationRecoveryState.RECOVERED
+    retained = restarted.load_simulated_intents()[0]
+    assert retained.status == original.status == "UNKNOWN"
+    assert retained.response_json == original.response_json
+    assert retained.response_digest == original.response_digest
+
+
+def test_recovery_rejects_wrong_request_and_quarantines_reused_fact_identity(tmp_path):
+    request, store = _request(tmp_path)
+    simulate_leg(
+        request,
+        store,
+        lambda _instruction: _response(SimulatedDisposition.UNKNOWN, quantity=None),
+        stop_gate=SimulationStopGate(),
+    )
+    stored = store.load_simulated_intents()[0]
+    wrong = SimulationRecoveryFact(
+        account_fingerprint=stored.account_fingerprint,
+        intent_id=stored.intent_id,
+        leg_id=stored.leg_id,
+        request_digest="f" * 64,
+        response=_response(
+            SimulatedDisposition.FILLED,
+            response_at=NOW + timedelta(seconds=2),
+            response_id=2,
+        ),
+        as_of=NOW + timedelta(seconds=2),
+    )
+    with pytest.raises(ValueError, match="request digest"):
+        recover_simulated_intent(store, wrong)
+    assert _table_count(store, "simulation_recovery_events") == 0
+
+    accepted = _recover(
+        request,
+        store,
+        _response(
+            SimulatedDisposition.FILLED,
+            response_at=NOW + timedelta(seconds=2),
+            response_id=2,
+        ),
+    )
+    assert accepted.status is SimulationStatus.FILLED
+    conflicting = _recover(
+        request,
+        store,
+        _response(
+            SimulatedDisposition.CANCELLED,
+            quantity="0.5",
+            response_at=NOW + timedelta(seconds=1),
+            response_id=2,
+        ),
+    )
+    assert conflicting.status is SimulationStatus.FILLED
+    assert conflicting.recovery_state is SimulationRecoveryState.BLOCKED
+    assert conflicting.recovery_required
+    restarted = PortfolioManagerStore(tmp_path, SIMULATION_ACCOUNT_FP)
+    projection = load_simulation_status(restarted)[0]
+    assert projection.status is SimulationStatus.FILLED
+    assert projection.recovery_state is SimulationRecoveryState.BLOCKED
+    assert projection.account_changed_at == NOW + timedelta(seconds=2)
+    assert projection.cumulative_filled_quantity == Decimal("1")
+    assert projection.terminal
+    calls = []
+    repeated = simulate_leg(
+        request,
+        restarted,
+        lambda instruction: calls.append(instruction),
+        stop_gate=SimulationStopGate(),
+    )
+    assert not repeated.fake_call_made
+    assert repeated.recovery_required
+    assert calls == []
+
+
+def test_recovery_rolls_back_with_reconciliation_on_interruption(tmp_path, monkeypatch):
+    request, store = _request(tmp_path)
+    simulate_leg(
+        request,
+        store,
+        lambda _instruction: _response(SimulatedDisposition.UNKNOWN, quantity=None),
+        stop_gate=SimulationStopGate(),
+    )
+    original = store.load_simulated_intents()[0]
+    before_reconciliation = _table_count(store, "reconciliation_events")
+
+    def fail_appender(_connection, _count):
+        def fail(_event):
+            raise RuntimeError("interrupted before recovery journal append")
+
+        return fail
+
+    monkeypatch.setattr(store_module, "_simulation_recovery_appender", fail_appender)
+    late = _response(
+        SimulatedDisposition.FILLED,
+        response_at=NOW + timedelta(seconds=2),
+        response_id=2,
+    )
+    with pytest.raises(RuntimeError, match="interrupted"):
+        _recover(request, store, late)
+
+    after = store.load_simulated_intents()[0]
+    assert after.response_json == original.response_json
+    assert after.response_digest == original.response_digest
+    assert _table_count(store, "reconciliation_events") == before_reconciliation
+    assert _table_count(store, "simulation_recovery_events") == 0
+    projection = load_simulation_status(store)[0]
+    assert projection.status is SimulationStatus.UNKNOWN
+    assert projection.recovery_required
+
+
+def test_recovery_wins_inflight_order_and_conflict_does_not_regress_or_unlock(
+    tmp_path,
+):
+    request, store = _request(tmp_path)
+    entered = Event()
+    release = Event()
+    calls = []
+    results = []
+
+    def delayed_fake(_instruction):
+        calls.append("called")
+        entered.set()
+        assert release.wait(timeout=2)
+        return _response(
+            SimulatedDisposition.UNKNOWN,
+            quantity=None,
+            response_at=NOW + timedelta(seconds=3),
+            response_id=1,
+        )
+
+    worker = Thread(
+        target=lambda: results.append(
+            simulate_leg(request, store, delayed_fake, stop_gate=SimulationStopGate())
+        )
+    )
+    worker.start()
+    assert entered.wait(timeout=2)
+    reserved = store.load_simulated_intents()[0]
+    assert reserved.status == "PENDING"
+
+    recovered = _recover(
+        request,
+        store,
+        _response(
+            SimulatedDisposition.FILLED,
+            response_at=NOW + timedelta(seconds=2),
+            response_id=2,
+        ),
+    )
+    assert recovered.status is SimulationStatus.FILLED
+    release.set()
+    worker.join(timeout=2)
+    assert not worker.is_alive()
+    assert len(results) == 1
+
+    final = results[0]
+    assert final.status is SimulationStatus.FILLED
+    assert final.recovery_state is SimulationRecoveryState.BLOCKED
+    assert final.recovery_required
+    assert final.terminal
+    row = store.load_simulated_intents()[0]
+    assert row.status == "PENDING"
+    assert row.response_json is None
+    projection = load_simulation_status(store)[0]
+    assert projection.status is SimulationStatus.FILLED
+    assert projection.recovery_state is SimulationRecoveryState.BLOCKED
+    assert projection.recovery_required
+
+    retry = simulate_leg(
+        request,
+        store,
+        lambda instruction: calls.append(instruction),
+        stop_gate=SimulationStopGate(),
+    )
+    assert retry.status is SimulationStatus.FILLED
+    assert retry.recovery_required
+    assert not retry.fake_call_made
+    assert calls == ["called"]
+
+
 def test_stop_closes_admission_and_previously_admitted_fake_call_settles(tmp_path):
     request, store = _request(tmp_path)
     gate = SimulationStopGate()
@@ -547,6 +1005,7 @@ def test_stop_race_after_reservation_leaves_consumed_pending_without_fake_call(
 
     assert result.status is SimulationStatus.PENDING
     assert result.reason == "STOPPED_AFTER_RESERVATION"
+    assert result.recovery_state is SimulationRecoveryState.REQUIRED
     assert store.load_simulated_intents()[0].status == "PENDING"
     assert calls == []
 

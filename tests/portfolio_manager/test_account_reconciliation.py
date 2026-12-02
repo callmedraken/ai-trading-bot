@@ -249,6 +249,57 @@ def test_unknown_recovery_observation_does_not_clear_the_persistent_hold(tmp_pat
     assert after_restart.recovery_required
 
 
+def test_nonterminal_known_recovery_clears_generic_unknown_hold(tmp_path):
+    proposal = _proposal()
+    trade = proposal.trades[0]
+    store = PortfolioManagerStore(tmp_path, ACCOUNT_FP)
+    book = DurableFakeReconciliationBook(store)
+    first = _fact(
+        proposal,
+        trade,
+        41,
+        certainty=FactCertainty.UNKNOWN,
+        filled_quantity="0",
+    )
+    assert book.apply(proposal, first, as_of=NOW).recovery_required
+
+    partial = _fact(
+        proposal,
+        trade,
+        42,
+        observed_at=NOW + timedelta(seconds=1),
+        filled_quantity=trade.quantity / Decimal("2"),
+        certainty=FactCertainty.PARTIAL,
+        terminal=False,
+    )
+    recovered_partial = book.apply(
+        proposal,
+        partial,
+        as_of=NOW + timedelta(seconds=1),
+        recovery=True,
+    )
+    assert recovered_partial.status is ReconciliationStatus.PARTIAL
+    assert not recovered_partial.recovery_required
+
+    terminal = _fact(
+        proposal,
+        trade,
+        43,
+        observed_at=NOW + timedelta(seconds=2),
+        filled_quantity=trade.quantity,
+        certainty=FactCertainty.CONFIRMED,
+        terminal=True,
+    )
+    recovered = book.apply(
+        proposal,
+        terminal,
+        as_of=NOW + timedelta(seconds=2),
+        recovery=True,
+    )
+    assert recovered.status is ReconciliationStatus.CONFIRMED
+    assert not recovered.recovery_required
+
+
 def test_equal_time_conflict_remains_unknown_while_another_leg_updates(tmp_path):
     proposal = _proposal(multi_leg=True)
     assert len(proposal.trades) == 2

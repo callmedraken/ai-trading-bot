@@ -103,7 +103,7 @@ not itself perform either action.
 
 ## Future supervised small-money gate — prerequisites only
 
-A later proposal may describe a supervised small-money paper gate only after
+A later proposal may describe a supervised small-money real-money gate only after
 the data, strategy, shadow operation, selected-account binding, and account-wide
 order-scope evidence have each been accepted; supported broker order and
 response semantics are documented; and durable release, duplicate prevention,

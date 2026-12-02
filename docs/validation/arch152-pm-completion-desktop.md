@@ -45,6 +45,13 @@ unresolved-order, and risk-rejected scenarios remain diagnostics only.
 
 ## State backup and restore
 
+**STOP — historical instructions below are not authorized for execution.** The
+multiline `python -c` transport violates AGENTS.md and the workflow's Windows
+operator rules. Retain these examples as implementation evidence only until
+reviewed, tested source-owned backup/restore helpers replace them. The focused
+verification example also requires scoped environment handling and the canonical
+external pytest temp root. No persistent state restoration is authorized.
+
 PM1 history is stored in
 `F:\AI\portfolio-manager-state\pm1\portfolio-manager\<account-fingerprint>\decision-history.sqlite3`.
 Find the exact account-bound path without opening the database:

@@ -1,6 +1,48 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-PAR8-R-C2 integrated and accepted; PM-COMPLETION next
+## Current milestone — PM-COMPLETION B/D/E/F integrated; remaining product completion
+
+The disarmed PM candidate is source/certification accepted and fast-forward
+integrated. Feature FULL 46860567591 and develop 46962516593 both completed
+SUCCESS on attempt 1; develop reused exact feature certification. Seven FULL
+lanes: 19,345 passed, 10 skipped, zero failures/errors, maximum 253.082 s;
+active tests 1,882 passed. No repeated local FULL.
+
+B adds synthetic-only market input bindings; D adds injectable synthetic
+BUY/SELL/HOLD/CASH/REBALANCE composition; E adds fake-only durable intent,
+no-resend and reconciliation; F adds disarmed desktop presentation and
+operations documentation. Existing PM1/A149 launch defaults are unchanged.
+D/E are not wired into a launchable combined operating composition. Late-fact
+release of an unresolved simulation hold is not implemented. Native desktop
+owner smoke is pending. A149 is unadmitted; real-input and real trading NO-GO.
+
+A's original unpublished patch is retained but correction required: frozen
+exploratory partition map rejects 2024/2025/full confirmation, confirmation
+arithmetic uses ambient Decimal context, report identity omits complete input
+binding and comparator endpoint material, parity tests need expansion.
+Approve narrow shared pure mechanics with distinct strict confirmation
+contracts, not widening historical exploration or changing strategy. Current
+registry lacks planned confirmation route; existing research-* branch trigger
+covers the planned branch. Review exact registry/current projection and
+historical ownership before publication. No confirmation data opened.
+
+Next: one coordinated remaining-product campaign (not another PAR series):
+A149 source/route, lawful warmup replacement protocol, PM-specific native
+containment, transactional late-fact recovery and coherent disarmed app wiring.
+Correct desktop runbook multiline Python transport and test environment scope
+in that application change. Do not execute existing backup/restore commands.
+Preserve the 2024–2025 frozen V2, exact A147 custody or reviewed replacement,
+PM1 defaults and all protected interlocks. No real provider/OAuth/account/order,
+confirmation replay, production effect or trade authorized. Separate actual
+data and strategy, brokerage, real-input preview and supervised pilot gates
+remain. Defer intraday, SEC, Sharadar, broad discovery and infrastructure redesign.
+
+The transition fingerprint STOP was reconciled without rebaselining or replacing
+artifacts; original cause unknown. See handoff for exact evidence and workflow
+regressions. Use the retained manifest rather than copied hash tables, and
+short reviewed operator commands. No broad cleanup reopened.
+
+## Historical milestone — PM-PAR8-R-C2 integrated and accepted; PM-COMPLETION next
 
 The A149-first Portfolio Manager diagnostic risk preview and consolidated
 Arch133 fixture portability correction are accepted and fast-forward

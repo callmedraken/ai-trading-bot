@@ -1,6 +1,127 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-PAR8-R-C2 accepted; coordinated PM-COMPLETION
+## Current transition — PM-COMPLETION integrated; reviewed remaining-product scope
+
+Accepted executable HEAD `8b415ac8b0a52d29c0fe68f0b77234e48d91e2dd` / tree
+`08671b6da63b826e5b88a97575d6f99cfbfff05f`. Both remote branches independently verified at that source
+before this closeout. Feature run 46860567591 and develop run 46962516593
+SUCCESS attempt 1, repository 1317968317, workflow 370646123.
+Develop static artifact 15649261966 independently inspected: reuse=True,
+reason=exact_feature_certification, selected exact feature run and range,
+stable clean develop source, full-batch static PASS, active/FULL skipped.
+Feature static 15593358572, active 15594065907, FULL artifacts in lane order
+15594501013, 15593621535, 15594300525, 15594135812, 15592848206, 15593761096,
+15592388753. FULL 19,345 passed/10 skipped, no failures/errors; lane walls
+253.082/243.994/168.676/225.479/233.960/195.686/235.327 s (<300 each);
+active 1,882 cases, 43 modules. Local focused 80, admission 1,704 cases across
+42 modules, both Ruff phases and FEATURE/PROSPECTIVE_DEVELOP PASS are
+implementer-reported. No local FULL. Preserve exact five linear commits
+from 72ce9de6b62ce094ef6b1ebc859ede3b54911c4a:
+6f4f5ac3509313479ecc1cfae4ffbe16d8ab9090 (B),
+1de14ed5a62db1f69193bb6562543eb6656405f1 (D),
+65f8a3b32212d326daba2871ec9b34938cba6014 (F),
+efb247db6b46e2fd39f643ef23f41964c7bb1915 (E), final F docs correction.
+Exact 13-path range independently reviewed. All six owners reportedly Luna
+Extra High; B/D/F/E serialized in persistent checkout with exclusive paths;
+index serialization alone does not prove source/test isolation. No new Git
+worktree reported; registry returned 20, including preexisting noncanonical
+exceptions. Do not remove or adopt those paths or restart broad cleanup.
+
+Transition regression PM_COMPLETION_TRANSITION_WORKFLOW_REGRESSION:
+initial generated integration stopped on Pareto JSON hash. Read-only
+diagnostic matched expected and actual 550B7C4A9238C25A7466288D9AFF5919C9D2981FB9BD484DCF8055AAA4DBC3C8;
+original failing actual hash absent, cause unknown. Retained manifest
+`F:\AI\temp\pm-par8-confirmation-v2-integration-9c0565e040934a17875879b6a6d55595\untracked-after.txt`
+SHA256 3CE8F854DBDDC660BD8B13A5F77E21C6C0970CD36BF1813E73720CDF98AE86FE,
+17 entries matching prior fingerprints. Corrected guarded integration
+reported PASS with no artifact rebaseline/replacement; local results
+operator-reported. Use pinned actual manifest with all discrepancies reported,
+discover registered worktrees, verify every fetch/push URL, immediate native
+exit checks, exact local/live refs, clean index and all artifacts before/after.
+Avoid generated giant blocks; prefer reviewed helpers and short guarded
+operator commands. No automatic retry after STOP. Routine GitHub review, not
+manual bundles; only unavailable local artifacts are uploaded. Desktop runbook
+multiline python -c violates standing transport rule; backup/restore suspended
+until tested source-owned helpers, scoped test environment, fresh F:\AI\temp\pytest
+evidence and import provenance. Correct misleading small-money paper wording.
+
+A's original uploaded patch SHA256
+5BE68DFC2982CFAD8ADEBE427B25A4E3B24B6DC10146D9FE5680A93B3D76A16E;
+README SHA256 D507EBFF2E25094F2EF4B48C4605ACCC4207B70BA6688D6B4FB5AF7BF5560243.
+Retained local folder
+`F:\AI\temp\pm-completion-a-source-prep-8a5a264bb1d14bd28cef308200ca5e54`.
+Base 72ce9de6b62ce094ef6b1ebc859ede3b54911c4a / c6e6d3481ca9a4a9d1a66fc45a85f78e72d88a2b.
+Four patch paths:
+src/trading_bot/experiments/arch149_monthly_defensive_rotation.py,
+src/trading_bot/experiments/arch149_monthly_defensive_rotation_confirmation.py,
+tests/experiments/test_arch149_monthly_defensive_rotation_evidence.py,
+tests/experiments/test_arch149_monthly_defensive_rotation_confirmation.py.
+Exact patch reviewed, CORRECTION_REQUIRED, never applied or pytest-executed.
+Existing _build_partition returns PartitionDiagnostics whose frozen _PARTITIONS
+rejects confirmation labels/dates; split pure statistics from strict
+exploratory/confirmation report validation. Use DECIMAL_CONTEXT for all
+confirmation signal/comparison/classification math, adversarial ambient-context
+parity. Bind input role/identity/hash/bytes/basis/dates and comparison endpoints
+in confirmation identity, validate complete dates/partitions and old behavior.
+Do not widen old exploratory validator or change accepted historical objects.
+Preserve exact strategy, both cost cases, first 2024 OPEN from Dec 2023 signal,
+fresh $100k each case, terminal Dec 2025 and no 2026 access. Keep old warmup
+pin until separately reviewed lawful replacement. V2 candidate-only not live.
+
+Existing route arch149-monthly-defensive-rotation-research remains bound to
+feature/research-arch149-monthly-defensive-rotation-current. Planned separate
+arch149-monthly-defensive-rotation-confirmation is absent. Existing workflow
+feature/research-* trigger covers planned branch
+feature/research-arch149-monthly-defensive-rotation-confirmation-current;
+canonical planned checkout
+F:\AI\worktrees\ai-trading-bot-arch149-monthly-defensive-rotation-confirmation-current.
+Register narrow source-only FULL route/active projection and tests; audit
+historical/current authority, exact branch/range ownership, workflow projection
+and all AST/pin consumers. No preflight or execute. No broad allowlist changes.
+Before edits freeze exact path ownership and route, prove no old-source drift.
+Runner changes require prescribed infrastructure-coherence focused admission.
+No per-workstream local FULL; distinct mapped publications as required.
+Do not use a first push from a multi-commit/ambiguous base as cheap-route proof.
+
+Remaining product campaign: Sol High coordinates, Luna Extra High implements
+with explicit canonical paths, nonoverlapping ownership or proved serialized
+edit/test lifecycle, exact common accepted base, max three active as prior.
+A correct/verify existing patch and register reviewed route. B freeze lawful
+warmup replacement proposal with documentary entitlement/rights, adjusted
+eight-ETF 2016–2023 sessions, correction/vintage and custody/comparability;
+no actual data access. C retain PM metadata proof and review minimal native
+Job Object mechanics from runtime/windows_effectful_capture_native.py;
+do not inherit C3 dispatch authority. Suspended worker, assignment before
+provider, durable reservation before release, one supervisor monotonic 60 s
+budget, one session/20 list attempts max/10 s per list/zero retry, verified
+exit and loopback cleanup, ambiguous nonretryable; external browser not
+claimed closed. Review exact affected source/tests and official references
+before substantial changes; fake-only qualification. E exact-intent
+transactional late-fact recovery using existing durable reconciliation and
+journal, idempotence, monotonic cumulative quantity, terminal certainty,
+immutable original evidence and consumed no-resend; fresh observation/replan
+after account-changing facts. D/F compose B/D/E with existing service and
+desktop in explicit synthetic/disarmed launch path; preserve PM1/A149 defaults,
+manual Start/Stop/restart, durable history and blocked status, safe tested
+backup/restore helper. End-to-end synthetic acceptance must exercise application
+composition, not just separately tested components. Native owner smoke pending.
+No provider, actual data, OAuth, account/order, real replay, FINAL_HOLDOUT,
+production, scheduler or trade effects. No new infrastructure campaign.
+Exact source/path review and hosted certification remain mandatory. Actual
+warmup/confirmation acquisition, one replay, robustness/shadow, official SPTR,
+brokerage account/order visibility, real-input disarmed preview and pilot
+are separately gated. No claim of S&P outperformance or trading readiness.
+
+Canonical develop F:\AI\ai-trading-bot, persistent PM
+F:\AI\worktrees\ai-trading-bot-portfolio-manager-current,
+feature/robinhood-portfolio-manager-current, origin
+https://github.com/callmedraken/ai-trading-bot.git, interpreter
+F:\AI\ai-trading-bot\.venv\Scripts\python.exe. This docs-only closeout
+requires exact terminal feature docs gate and owner fast-forward integration,
+terminal develop docs gate, and local synchronization before new publication.
+No redundant FULL. Do not create recursive documentation closeouts.
+
+## Historical transition — PM-PAR8-R-C2 accepted; coordinated PM-COMPLETION
 
 Accepted executable HEAD `3bb5565b00a97d1f8f506cc9f4eac5f14a2ebbf0` /
 tree `ed2cdcac1fa84efccf0f032434d44ee9e89a7ab9`. Feature FULL

@@ -1,7 +1,8 @@
 # PM-COMPLETION B — A149 market-input source contract
 
 Status: **SOURCE-ONLY SYNTHETIC INTERFACES; NO REAL INPUT IS QUALIFIED OR
-ADMITTED.**
+ADMITTED. The replacement protocol below is a pre-data proposal only; it has
+not been independently accepted and grants no acquisition authority.**
 
 ## Purpose and ownership
 
@@ -68,6 +69,178 @@ semantics, source correction/vintage limitations, corporate-action treatment,
 and immutable content/custody identities. No substitute history may be
 silently assigned the old A147 identity. Warmup remains signal history only;
 it cannot contribute confirmation performance.
+
+### Proposed pre-data replacement protocol — pending independent review
+
+This proposal selects one candidate replacement: Alpaca Market Data API v2,
+historical single-symbol stock bars, SIP feed, daily timeframe, with
+`adjustment=all`. Public Alpaca documentation describes this endpoint, its
+daily bars, SIP feed, adjustment choices, and one-page limit. The exact
+account's access and permitted use are separate owner-evidence gates below.
+These public facts establish product capability only; they do not qualify an
+account, grant rights, or admit data.
+
+#### Frozen request and coverage scope
+
+The only proposed dataset is signal warmup for the exact ordered universe:
+
+`SPY, QQQ, IWM, EFA, EEM, TLT, GLD, PDBC`.
+
+Freeze the logical interval as half-open `[2016-01-01, 2024-01-01)` in UTC,
+with the inclusive provider end represented as
+`2023-12-31T23:59:59.999999Z`. Use the already accepted published XNYS session
+authority. Its exact coverage is 2,012 qualified sessions for each symbol,
+16,096 bars total. Require one observation for every expected XNYS session and
+no other session. This scope is the 2016–2023 A147 warmup only; it excludes the
+2024–2025 confirmation interval and all 2026 data.
+
+If later approved, issue exactly one request per symbol, eight requests total,
+to `GET /v2/stocks/{symbol}/bars`, with these fixed nonsecret parameters:
+
+```text
+timeframe=1Day
+start=2016-01-01T00:00:00Z
+end=2023-12-31T23:59:59.999999Z
+limit=10000
+adjustment=all
+asof=-
+feed=sip
+currency=USD
+sort=asc
+```
+
+Each response is limited to 4 MiB and the eight responses together to 32 MiB.
+Require HTTP success, the expected symbol and response shape, no continuation
+token, valid finite positive prices, ascending unique timestamps, and exact
+session coverage. Any missing, duplicate, extra, malformed, unexpected, or
+unparseable value, non-null continuation token, request error, or size-bound
+exceedance fails the complete attempt closed. There is no retry, pagination,
+fallback, alternate symbol, date widening, interpolation, or partial dataset.
+In particular, `asof=-` disables symbol-name mapping; if a symbol does not
+cover every required session under that rule, stop for independent review
+instead of mapping or substituting another security.
+
+Do not add the raw execution-price basis to this warmup proposal. The existing
+PAR6 acquisition contract is dual-basis and has a separate 16-request bound;
+its raw panel is not needed for A147 signal warmup. Any later request for that
+additional panel requires its own explicit scope and rights review.
+
+#### Price, action, and comparability semantics
+
+Freeze the basis as Alpaca `adjustment=all`, which its API documentation
+defines as applying split, cash-dividend, and spin-off adjustments to
+historical bars. This is a provider-adjusted signal-price view. It is not a
+dividend-reinvestment calculation or gross total-return series, and it does
+not represent executable fills or cash distributions. No corporate-action
+endpoint or separate action dataset is in this warmup scope. Any later
+distribution-aware raw-price NAV requires separately reviewed, complete
+corporate-action custody for all eight symbols. Alpaca's corporate-actions
+documentation warns that provider delivery and processing delays can make
+actions unavailable immediately after announcement.
+
+The historical-bars `asof` parameter is documented for symbol/name mapping;
+it is not a price correction-vintage selector. The reviewed v2 bars contract
+exposes no point-in-time correction-vintage selector or provider snapshot
+identity. Treat any future response as the vendor view captured at that time,
+with correction lineage `CAPTURE_TIME_REVISED_NO_PIT_VINTAGE`; do not claim a
+point-in-time reconstruction, immutable provider history, or complete
+correction lineage. The identity and custody record below bind the exact
+captured content so a later capture cannot silently replace it.
+
+The proposal is protocol-comparable to the frozen warmup in date interval,
+ordered universe, XNYS calendar, daily frequency, and adjusted-price role.
+Because the exact prior bytes are unavailable, it cannot establish
+bar-for-bar equivalence, reproduce the old dataset identity, or prove that
+any derived signal matches the original. Record that limitation with any
+later comparison. The original A147 identity and hash above remain unchanged
+and pinned; this proposal does not rebind A149 or accept a replacement.
+
+#### Identity and custody to freeze before any permitted request
+
+Use a new, versioned replacement identity contract, for example
+`arch152-a147-warmup-replacement/v1`. After a separately approved acquisition,
+derive the replacement dataset UUID5 from explicit canonical structured
+material containing that schema version, source/product and endpoint version,
+feed, timeframe, adjustment, currency, symbol order, exact interval, XNYS
+authority identity, and each ordered normalized bar's typed session and
+decimal values. Canonicalize that structured identity material under the
+explicit schema version; do not derive the UUID from a file or serialized
+artifact digest. Compute the content SHA-256 and byte length separately over
+the canonical normalized dataset for custody. The replacement UUID must be
+new and must never be set to the pinned A147 UUID. Do not assign a replacement
+dataset UUID or content digest before actual permitted content exists.
+Identity derivation must not use capture time, filesystem path, locale,
+serialized provider-response bytes, UUID4, or other ambient values.
+
+Keep the capture manifest separate from the semantic dataset identity. It
+must bind the exact request descriptors and response digests/lengths to the
+dataset identity; record source/version documentation, captured-at UTC,
+provider request/response identifiers when supplied (otherwise a clearly
+local receipt identifier), rights and retention evidence references, and
+custody location. Preserve the canonical bars and manifest immutably for the
+approved retention period, with create-once behavior and no overwrite. Retain
+raw provider response bytes only if the applicable written terms permit it.
+The local manifest proves custody of captured bytes; it is not an Alpaca
+source signature, a guarantee of accuracy, or provider-authenticated evidence
+unless Alpaca documents that property. This local manifest alone does not meet
+the current source-authenticated-manifest gate. If Alpaca supplies no
+source-authenticated response receipt and independent review does not approve
+a valid equivalent before the request, stop before acquisition.
+
+The accepted `MarketInputPanel`/`MarketInputBinding` and PM-PAR6
+historical-research/custody code remain source-only synthetic components.
+They can inform schemas and canonicalization but cannot qualify this proposed
+real dataset, authorize transport, attest rights, or serve as an authenticated
+receipt. No acquisition CLI, credential path, or real-source eligibility is
+added here.
+
+#### Owner evidence required before any request or local retention
+
+Before any provider request, the owner must supply and independently review
+current evidence for all of the following:
+
+- The applicable Alpaca market-data product, customer classification, account
+  state, and account-specific entitlement to historical SIP data for this
+  endpoint, all eight ETFs, and the full date interval.
+- The currently applicable customer, market-data, and exchange terms, with
+  written confirmation that this exact internal research, replay, and
+  reporting use is permitted for the identified user and outputs.
+- Written permission and exact limits for local retention of the canonical
+  bar content, required working copies, backup, access, and deletion period.
+  If durable retention of the bars needed for reproducible research is not
+  clearly permitted, the result remains NO-GO; a digest alone is not a usable
+  warmup dataset.
+- Any restrictions on derived metrics, reports, internal sharing, publication,
+  display, or redistribution, with no output beyond those permitted terms.
+- The provider's documented source/version, adjustment/action scope, listing
+  and symbol-mapping scope, and correction/vintage limitations for the exact
+  product. The contract and product evidence must not be inferred from the
+  public API schema alone.
+- A lawful custody procedure binding retained content (or only those digests
+  the terms expressly permit) to exact requests and receipts. Verify whether
+  the source provides authenticated receipts; a locally computed hash is
+  custody evidence, not source authentication.
+
+Public documentation cannot establish these private entitlement and retention
+facts. Alpaca's public FAQ describes SIP and historical access conditions;
+the applicable customer agreement includes market-data use restrictions and
+disclaims guarantees about data accuracy, completeness, and reliability.
+Neither page proves this account's terms or grants retention for this research
+use. Missing, conflicting, expired, or ambiguous owner evidence means STOP;
+preserve the source-only synthetic state.
+
+This protocol is frozen only as a proposal pending independent review. It
+does not authorize a request, credential lookup, response opening, local
+retention, quarantine change, replay, source substitution, or confirmation
+evaluation. Each of those remains outside this documentation checkpoint.
+
+#### Public documentation reviewed
+
+- [Historical bars (single symbol), Alpaca Market Data API v2](https://docs.alpaca.markets/us/reference/stockbarsingle-1)
+- [Historical Stock Data: SIP and IEX feeds](https://docs.alpaca.markets/us/docs/historical-stock-data-1)
+- [Market Data FAQ: SIP access and symbol mapping](https://docs.alpaca.markets/us/docs/market-data-faq)
+- [Corporate Actions API and availability caveat](https://docs.alpaca.markets/us/reference/corporateactions-1)
+- [Alpaca Customer Agreement, market data terms](https://files.alpaca.markets/disclosures/library/AcctAppMarginAndCustAgmt.pdf?deviceId=vPa3lspVdDT-Q53kKFs9O7#page=16)
 
 The frozen confirmation window is `[2024-01-01, 2026-01-01)`, requiring all
 qualified 2024 and 2025 XNYS sessions. No 2026 confirmation data is admitted or

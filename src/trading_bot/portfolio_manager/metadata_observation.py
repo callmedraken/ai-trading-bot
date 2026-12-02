@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Final
@@ -19,6 +19,7 @@ from typing import Final
 from trading_bot.portfolio_manager.qualification_attempt import (
     PM2AMetadataAttemptOutcome,
     PM2AMetadataAttemptPreparation,
+    PM2AMetadataAttemptReservation,
     PM2AMetadataPreparationStatus,
     PM2AMetadataToolClassification,
     pm2a_metadata_source_is_current,
@@ -43,6 +44,7 @@ class MetadataObservationStatus(StrEnum):
     SCHEMA_INCOMPLETE = "SCHEMA_INCOMPLETE"
     SCHEMA_MALFORMED = "SCHEMA_MALFORMED"
     AMBIGUOUS = "AMBIGUOUS"
+    CONTAINMENT_BLOCKED = "CONTAINMENT_BLOCKED"
     SOURCE_AUTHORITY_BLOCKED = "SOURCE_AUTHORITY_BLOCKED"
     SOURCE_CHANGED_BEFORE_PROVIDER = "SOURCE_CHANGED_BEFORE_PROVIDER"
     SOURCE_CHANGED_DURING_ATTEMPT = "SOURCE_CHANGED_DURING_ATTEMPT"
@@ -326,6 +328,74 @@ async def run_pm2a_metadata_observation_async(
     return MetadataObservationResult(
         session_outcome.status,
         session_outcome.reason,
+        evidence_file,
+        digest,
+    )
+
+
+def persist_pm2a_metadata_outcome(
+    reservation: PM2AMetadataAttemptReservation,
+    outcome: PM2AMetadataAttemptOutcome,
+    *,
+    deadline_monotonic_ns: int,
+    monotonic_ns: Callable[[], int],
+) -> MetadataObservationResult:
+    """Recheck source identity and let the parent write one terminal result."""
+    source_stable = pm2a_metadata_source_is_current(reservation)
+    provider_started = (
+        outcome.session_context_attempts > 0
+        or outcome.oauth_factory_invocation_attempts > 0
+        or (outcome.containment is not None and outcome.containment.resume_attempts > 0)
+    )
+    if not source_stable and provider_started:
+        if outcome.status == MetadataObservationStatus.AMBIGUOUS.value:
+            outcome = replace(outcome, source_stable=False)
+        else:
+            outcome = replace(
+                outcome,
+                status=MetadataObservationStatus.SOURCE_CHANGED_DURING_ATTEMPT.value,
+                reason="SOURCE_CHANGED_DURING_ATTEMPT",
+                source_stable=False,
+            )
+    else:
+        outcome = replace(outcome, source_stable=source_stable)
+    if (
+        outcome.containment is None
+        and outcome.status != MetadataObservationStatus.AMBIGUOUS.value
+    ):
+        outcome = replace(
+            outcome,
+            status=MetadataObservationStatus.AMBIGUOUS.value,
+            reason="WORKER_RESULT_INVALID",
+            provider_attempts_complete=False,
+        )
+    try:
+        now_ns = monotonic_ns()
+    except Exception:
+        now_ns = None
+    if (
+        outcome.containment is not None
+        and outcome.containment.resume_attempts > 0
+        and (type(now_ns) is not int or now_ns >= deadline_monotonic_ns)
+        and outcome.status != MetadataObservationStatus.AMBIGUOUS.value
+    ):
+        outcome = replace(
+            outcome,
+            status=MetadataObservationStatus.AMBIGUOUS.value,
+            reason="SUPERVISOR_DEADLINE_EXCEEDED",
+        )
+    try:
+        evidence_file, digest = write_pm2a_metadata_evidence(reservation, outcome)
+    except Exception:
+        return MetadataObservationResult(
+            MetadataObservationStatus.EVIDENCE_WRITE_FAILURE,
+            "EVIDENCE_WRITE_FAILURE",
+            None,
+            None,
+        )
+    return MetadataObservationResult(
+        MetadataObservationStatus(outcome.status),
+        outcome.reason,
         evidence_file,
         digest,
     )

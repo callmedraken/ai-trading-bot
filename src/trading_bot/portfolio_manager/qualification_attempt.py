@@ -85,6 +85,28 @@ _METADATA_OUTCOME_REASONS: Final = {
             "PROVIDER_SESSION_OR_LIST_FAILED",
             "TOOLS_LIST_REQUEST_DEADLINE_EXCEEDED",
             "TOTAL_DEADLINE_EXCEEDED",
+            "SUPERVISOR_DEADLINE_EXCEEDED",
+            "JOB_CONFIGURATION_OUTCOME_UNKNOWN",
+            "JOB_ASSIGNMENT_OUTCOME_UNKNOWN",
+            "REQUEST_DELIVERY_OUTCOME_UNKNOWN",
+            "WORKER_CREATION_OUTCOME_UNKNOWN",
+            "WORKER_RESUME_OUTCOME_UNKNOWN",
+            "WORKER_RESULT_INVALID",
+            "WORKER_EXIT_NONZERO",
+            "WORKER_EXIT_UNCONFIRMED",
+            "WORKER_EXIT_LATE",
+            "LOOPBACK_CLEANUP_UNVERIFIED",
+            "PARENT_HANDLE_CLEANUP_UNRESOLVED",
+        }
+    ),
+    "CONTAINMENT_BLOCKED": frozenset(
+        {
+            "SUPERVISOR_DEADLINE_BEFORE_RELEASE",
+            "JOB_CONFIGURATION_FAILED",
+            "WORKER_NOT_CREATED",
+            "JOB_ASSIGNMENT_FAILED",
+            "REQUEST_NOT_DELIVERED",
+            "SOURCE_CHANGED_BEFORE_RELEASE",
         }
     ),
     "SOURCE_CHANGED_BEFORE_PROVIDER": frozenset({"SOURCE_CHANGED_BEFORE_PROVIDER"}),
@@ -226,6 +248,66 @@ class PM2AMetadataAttemptOutcome:
     per_request_deadline_seconds: float
     schema_qualification: CurrentReadSchemaQualification | None
     tool_classifications: tuple[PM2AMetadataToolClassification, ...]
+    containment: PM2AMetadataContainmentFacts | None = None
+    provider_attempts_complete: bool = True
+
+
+class PM2AMetadataWorkerCreationStatus(StrEnum):
+    NOT_ATTEMPTED = "NOT_ATTEMPTED"
+    SUSPENDED = "SUSPENDED"
+    NOT_CREATED = "NOT_CREATED"
+    UNKNOWN = "UNKNOWN"
+
+
+class PM2AMetadataJobAssignmentStatus(StrEnum):
+    NOT_ATTEMPTED = "NOT_ATTEMPTED"
+    ASSIGNED = "ASSIGNED"
+    FAILED = "FAILED"
+    UNKNOWN = "UNKNOWN"
+
+
+class PM2AMetadataRequestDeliveryStatus(StrEnum):
+    NOT_ATTEMPTED = "NOT_ATTEMPTED"
+    DELIVERED = "DELIVERED"
+    FAILED = "FAILED"
+    UNKNOWN = "UNKNOWN"
+
+
+class PM2AMetadataProcessExitStatus(StrEnum):
+    NOT_CREATED = "NOT_CREATED"
+    EXITED_ZERO = "EXITED_ZERO"
+    EXITED_NONZERO = "EXITED_NONZERO"
+    UNCONFIRMED = "UNCONFIRMED"
+
+
+class PM2AMetadataLoopbackCleanupStatus(StrEnum):
+    NOT_STARTED = "NOT_STARTED"
+    NOT_REQUIRED = "NOT_REQUIRED"
+    VERIFIED_CLOSED = "VERIFIED_CLOSED"
+    UNRESOLVED = "UNRESOLVED"
+
+
+class PM2AMetadataParentCleanupStatus(StrEnum):
+    NOT_STARTED = "NOT_STARTED"
+    COMPLETE = "COMPLETE"
+    FAILED = "FAILED"
+    UNRESOLVED = "UNRESOLVED"
+
+
+@dataclass(frozen=True, slots=True)
+class PM2AMetadataContainmentFacts:
+    """Allowlisted parent/worker lifecycle facts for the C containment path."""
+
+    worker_creation: PM2AMetadataWorkerCreationStatus
+    job_assignment: PM2AMetadataJobAssignmentStatus
+    request_delivery: PM2AMetadataRequestDeliveryStatus
+    resume_attempts: int
+    process_exit: PM2AMetadataProcessExitStatus
+    process_exit_before_deadline: bool | None
+    loopback_cleanup: PM2AMetadataLoopbackCleanupStatus
+    parent_cleanup: PM2AMetadataParentCleanupStatus
+    worker_claim_sha256: str | None = None
+    browser_termination: str = "NOT_CLAIMED"
 
 
 class PM2AMetadataPreparationStatus(StrEnum):
@@ -890,9 +972,25 @@ def prepare_pm2a_metadata_attempt(
             None,
         )
     except Exception:
+        try:
+            reservation_path = _resolve_attempt_root() / (
+                f"{_PM2A_METADATA_PROFILE.attempt_prefix}{attempt_id}"
+            )
+            reservation_path.lstat()
+        except FileNotFoundError:
+            reservation_status = PM2AMetadataPreparationStatus.RESERVATION_FAILED
+            reservation_reason = "ATTEMPT_RESERVATION_FAILED"
+        except (OSError, ValueError):
+            reservation_status = PM2AMetadataPreparationStatus.ATTEMPT_ALREADY_CONSUMED
+            reservation_reason = "ATTEMPT_RESERVATION_OUTCOME_UNKNOWN"
+        else:
+            # mkdir is the create-once consumption point. A later write/fsync
+            # failure must not make this attempt ID appear reusable.
+            reservation_status = PM2AMetadataPreparationStatus.ATTEMPT_ALREADY_CONSUMED
+            reservation_reason = "ATTEMPT_RESERVATION_OUTCOME_UNKNOWN"
         return PM2AMetadataAttemptPreparation(
-            PM2AMetadataPreparationStatus.RESERVATION_FAILED,
-            "ATTEMPT_RESERVATION_FAILED",
+            reservation_status,
+            reservation_reason,
             None,
         )
     reservation = PM2AMetadataAttemptReservation(
@@ -928,6 +1026,196 @@ def pm2a_metadata_source_is_current(
     )
 
 
+def claim_pm2a_metadata_worker_attempt(
+    *,
+    attempt_id: str,
+    expected_source_head: str,
+    expected_source_tree: str,
+    source_certification_run_id: int,
+    attempt_record_sha256: str,
+) -> tuple[PM2AMetadataAttemptReservation, str] | None:
+    """Claim the existing durable reservation once, before worker provider entry."""
+    if (
+        not isinstance(attempt_id, str)
+        or _ATTEMPT_ID.fullmatch(attempt_id) is None
+        or not isinstance(expected_source_head, str)
+        or _OBJECT_ID.fullmatch(expected_source_head) is None
+        or not isinstance(expected_source_tree, str)
+        or _OBJECT_ID.fullmatch(expected_source_tree) is None
+        or type(source_certification_run_id) is not int
+        or source_certification_run_id <= 0
+        or not isinstance(attempt_record_sha256, str)
+        or _SHA256.fullmatch(attempt_record_sha256) is None
+    ):
+        return None
+    try:
+        directory = _resolve_attempt_root() / (
+            f"{_PM2A_METADATA_PROFILE.attempt_prefix}{attempt_id}"
+        )
+        record = directory / "attempt.json"
+        record_info = record.lstat()
+        if (
+            not stat.S_ISREG(record_info.st_mode)
+            or _is_reparse_point(record_info)
+            or record_info.st_size > _MAX_METADATA_RESERVATION_BYTES
+        ):
+            return None
+        with record.open("rb") as stream:
+            opened_info = os.fstat(stream.fileno())
+            if (
+                opened_info.st_dev != record_info.st_dev
+                or opened_info.st_ino != record_info.st_ino
+                or _is_reparse_point(opened_info)
+            ):
+                return None
+            raw = stream.read(_MAX_METADATA_RESERVATION_BYTES + 1)
+        if (
+            len(raw) > _MAX_METADATA_RESERVATION_BYTES
+            or hashlib.sha256(raw).hexdigest() != attempt_record_sha256
+        ):
+            return None
+        material = json.loads(raw.decode("ascii"))
+        if (
+            type(material) is not dict
+            or set(material)
+            != {
+                "schema",
+                "attempt_id",
+                "expected_source_head",
+                "expected_source_tree",
+                "consumption",
+                "source",
+                "reserved_at_utc",
+            }
+            or material.get("schema") != _PM2A_METADATA_PROFILE.reservation_schema
+            or material.get("attempt_id") != attempt_id
+            or material.get("expected_source_head") != expected_source_head
+            or material.get("expected_source_tree") != expected_source_tree
+            or material.get("consumption") != "CONSUMED_ON_RESERVATION"
+            or type(material.get("reserved_at_utc")) is not str
+        ):
+            return None
+        source_record = material.get("source")
+        if type(source_record) is not dict or set(source_record) != {
+            "repository",
+            "branch",
+            "head",
+            "tree",
+            "origin",
+            "remote_feature_head",
+            "remote_develop_head",
+            "feature_authority",
+            "prospective_develop_authority",
+            "source_certification_run_id",
+            "retained_source_proof_json",
+        }:
+            return None
+        source = _SourceIdentity(
+            repository=source_record["repository"],
+            branch=source_record["branch"],
+            head=source_record["head"],
+            tree=source_record["tree"],
+            origin=source_record["origin"],
+            remote_feature_head=source_record["remote_feature_head"],
+            remote_develop_head=source_record["remote_develop_head"],
+            feature_authority=source_record["feature_authority"],
+            prospective_develop_authority=source_record[
+                "prospective_develop_authority"
+            ],
+            source_certification_run_id=source_record["source_certification_run_id"],
+            retained_source_proof_json=source_record["retained_source_proof_json"],
+        )
+        reservation = PM2AMetadataAttemptReservation(
+            attempt_id,
+            expected_source_head,
+            expected_source_tree,
+            source,
+            directory,
+            attempt_record_sha256,
+        )
+        if (
+            source.source_certification_run_id != source_certification_run_id
+            or not _valid_metadata_reservation(reservation)
+            or not pm2a_metadata_source_is_current(reservation)
+        ):
+            return None
+        evidence_path = directory / "evidence.json"
+        try:
+            evidence_path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            return None
+        claim_material = {
+            "schema": "arch152-pm2a-metadata-worker-claim/v1",
+            "attempt_id": attempt_id,
+            "expected_source_head": expected_source_head,
+            "expected_source_tree": expected_source_tree,
+            "source_certification_run_id": source_certification_run_id,
+            "attempt_record_sha256": attempt_record_sha256,
+            "consumption": "CONSUMED_ON_RESERVATION",
+        }
+        _, claim_digest = _write_once(directory / "worker-claim.json", claim_material)
+        return reservation, claim_digest
+    except (OSError, TypeError, ValueError, KeyError):
+        return None
+
+
+def pm2a_metadata_worker_claim_sha256(
+    reservation: PM2AMetadataAttemptReservation,
+) -> str | None:
+    """Return the digest only for the exact durable claim bound to a reservation."""
+    if not _valid_metadata_reservation(reservation):
+        return None
+    path = reservation.attempt_directory / "worker-claim.json"
+    try:
+        path_info = path.lstat()
+        if (
+            not stat.S_ISREG(path_info.st_mode)
+            or _is_reparse_point(path_info)
+            or path_info.st_size > _MAX_METADATA_RESERVATION_BYTES
+        ):
+            return None
+        with path.open("rb") as stream:
+            opened_info = os.fstat(stream.fileno())
+            if (
+                opened_info.st_dev != path_info.st_dev
+                or opened_info.st_ino != path_info.st_ino
+                or _is_reparse_point(opened_info)
+            ):
+                return None
+            raw = stream.read(_MAX_METADATA_RESERVATION_BYTES + 1)
+        if len(raw) > _MAX_METADATA_RESERVATION_BYTES:
+            return None
+        material = json.loads(raw.decode("ascii"))
+        expected = {
+            "schema": "arch152-pm2a-metadata-worker-claim/v1",
+            "attempt_id": reservation.attempt_id,
+            "expected_source_head": reservation.expected_source_head,
+            "expected_source_tree": reservation.expected_source_tree,
+            "source_certification_run_id": (
+                reservation.source.source_certification_run_id
+            ),
+            "attempt_record_sha256": reservation.attempt_record_sha256,
+            "consumption": "CONSUMED_ON_RESERVATION",
+        }
+        expected_raw = (
+            json.dumps(
+                expected,
+                ensure_ascii=True,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+            + "\n"
+        ).encode("ascii")
+        if type(material) is not dict or material != expected or raw != expected_raw:
+            return None
+        return hashlib.sha256(raw).hexdigest()
+    except (OSError, UnicodeDecodeError, ValueError, TypeError):
+        return None
+
+
 def write_pm2a_metadata_evidence(
     reservation: PM2AMetadataAttemptReservation,
     outcome: PM2AMetadataAttemptOutcome,
@@ -943,6 +1231,77 @@ def write_pm2a_metadata_evidence(
         or outcome.reason
         not in _METADATA_OUTCOME_REASONS.get(outcome.status, frozenset())
         or type(outcome.source_stable) is not bool
+        or type(outcome.provider_attempts_complete) is not bool
+        or (
+            outcome.containment is not None
+            and not _valid_metadata_containment(outcome.containment)
+        )
+        or (
+            outcome.containment is not None
+            and outcome.containment.process_exit
+            in {
+                PM2AMetadataProcessExitStatus.UNCONFIRMED,
+                PM2AMetadataProcessExitStatus.EXITED_NONZERO,
+            }
+            and outcome.status != "AMBIGUOUS"
+        )
+        or (
+            outcome.containment is not None
+            and outcome.containment.process_exit_before_deadline is False
+            and outcome.status != "AMBIGUOUS"
+        )
+        or (
+            outcome.containment is not None
+            and (
+                outcome.containment.worker_creation
+                is PM2AMetadataWorkerCreationStatus.UNKNOWN
+                or outcome.containment.job_assignment
+                is PM2AMetadataJobAssignmentStatus.UNKNOWN
+                or outcome.containment.request_delivery
+                is PM2AMetadataRequestDeliveryStatus.UNKNOWN
+            )
+            and outcome.status != "AMBIGUOUS"
+        )
+        or (
+            outcome.containment is not None
+            and outcome.containment.resume_attempts > 0
+            and outcome.containment.loopback_cleanup
+            is not PM2AMetadataLoopbackCleanupStatus.VERIFIED_CLOSED
+            and outcome.status != "AMBIGUOUS"
+        )
+        or (
+            outcome.containment is not None
+            and outcome.containment.parent_cleanup
+            in {
+                PM2AMetadataParentCleanupStatus.FAILED,
+                PM2AMetadataParentCleanupStatus.UNRESOLVED,
+            }
+            and outcome.status != "AMBIGUOUS"
+        )
+        or (
+            outcome.status == "CAPTURED_FOR_REVIEW"
+            and outcome.containment is not None
+            and (
+                outcome.schema_qualification is None
+                or outcome.schema_qualification.status
+                is not SchemaQualificationStatus.COMPLETE
+                or outcome.containment.worker_creation
+                is not PM2AMetadataWorkerCreationStatus.SUSPENDED
+                or outcome.containment.job_assignment
+                is not PM2AMetadataJobAssignmentStatus.ASSIGNED
+                or outcome.containment.request_delivery
+                is not PM2AMetadataRequestDeliveryStatus.DELIVERED
+                or outcome.containment.resume_attempts != 1
+                or outcome.containment.process_exit
+                is not PM2AMetadataProcessExitStatus.EXITED_ZERO
+                or outcome.containment.process_exit_before_deadline is not True
+                or outcome.containment.loopback_cleanup
+                is not PM2AMetadataLoopbackCleanupStatus.VERIFIED_CLOSED
+                or outcome.containment.parent_cleanup
+                is not PM2AMetadataParentCleanupStatus.COMPLETE
+                or not outcome.provider_attempts_complete
+            )
+        )
         or any(
             type(value) is not int or value < 0
             for value in (
@@ -1044,6 +1403,9 @@ def write_pm2a_metadata_evidence(
             "session_contexts_opened": outcome.session_contexts_opened,
             "tools_list_call_attempts": outcome.tools_list_call_attempts,
             "tools_list_pages_received": outcome.tools_list_pages_received,
+            "count_basis": (
+                "EXACT" if outcome.provider_attempts_complete else "LOWER_BOUND"
+            ),
         },
         "dispatch_attempts": {
             "read_tool": 0,
@@ -1059,7 +1421,29 @@ def write_pm2a_metadata_evidence(
             schema_result, outcome.tool_classifications
         ),
     }
+    if outcome.containment is not None:
+        material["worker_containment"] = _metadata_containment_material(
+            outcome.containment
+        )
     return _write_once(reservation.attempt_directory / "evidence.json", material)
+
+
+def _metadata_containment_material(
+    facts: PM2AMetadataContainmentFacts,
+) -> dict[str, object]:
+    return {
+        "worker_creation": facts.worker_creation.value,
+        "job_assignment": facts.job_assignment.value,
+        "request_delivery": facts.request_delivery.value,
+        "resume_attempts": facts.resume_attempts,
+        "process_exit": facts.process_exit.value,
+        "process_exit_before_deadline": facts.process_exit_before_deadline,
+        "loopback_cleanup": facts.loopback_cleanup.value,
+        "parent_cleanup": facts.parent_cleanup.value,
+        "worker_claim_sha256": facts.worker_claim_sha256,
+        "browser_termination": facts.browser_termination,
+        "supervisor_deadline_seconds": 60,
+    }
 
 
 def _metadata_schema_material(
@@ -1124,6 +1508,108 @@ def _valid_metadata_schema_result(
         ):
             return False
     return True
+
+
+def _valid_metadata_containment(facts: PM2AMetadataContainmentFacts) -> bool:
+    if (
+        type(facts) is not PM2AMetadataContainmentFacts
+        or type(facts.worker_creation) is not PM2AMetadataWorkerCreationStatus
+        or type(facts.job_assignment) is not PM2AMetadataJobAssignmentStatus
+        or type(facts.request_delivery) is not PM2AMetadataRequestDeliveryStatus
+        or type(facts.resume_attempts) is not int
+        or facts.resume_attempts not in {0, 1}
+        or type(facts.process_exit) is not PM2AMetadataProcessExitStatus
+        or type(facts.process_exit_before_deadline) not in {bool, type(None)}
+        or type(facts.loopback_cleanup) is not PM2AMetadataLoopbackCleanupStatus
+        or type(facts.parent_cleanup) is not PM2AMetadataParentCleanupStatus
+        or (
+            facts.worker_claim_sha256 is not None
+            and (
+                type(facts.worker_claim_sha256) is not str
+                or _SHA256.fullmatch(facts.worker_claim_sha256) is None
+            )
+        )
+        or facts.browser_termination != "NOT_CLAIMED"
+    ):
+        return False
+    process_signaled = facts.process_exit in {
+        PM2AMetadataProcessExitStatus.EXITED_ZERO,
+        PM2AMetadataProcessExitStatus.EXITED_NONZERO,
+    }
+    if process_signaled != (facts.process_exit_before_deadline is not None):
+        return False
+    if facts.resume_attempts == 0:
+        if facts.loopback_cleanup is not PM2AMetadataLoopbackCleanupStatus.NOT_STARTED:
+            return False
+    elif facts.loopback_cleanup is PM2AMetadataLoopbackCleanupStatus.NOT_STARTED:
+        return False
+    if facts.worker_creation in {
+        PM2AMetadataWorkerCreationStatus.NOT_ATTEMPTED,
+        PM2AMetadataWorkerCreationStatus.NOT_CREATED,
+    }:
+        return (
+            facts.job_assignment is PM2AMetadataJobAssignmentStatus.NOT_ATTEMPTED
+            and facts.request_delivery
+            is PM2AMetadataRequestDeliveryStatus.NOT_ATTEMPTED
+            and facts.resume_attempts == 0
+            and facts.process_exit is PM2AMetadataProcessExitStatus.NOT_CREATED
+            and facts.process_exit_before_deadline is None
+            and facts.loopback_cleanup is PM2AMetadataLoopbackCleanupStatus.NOT_STARTED
+            and facts.worker_claim_sha256 is None
+        )
+    if facts.worker_creation is PM2AMetadataWorkerCreationStatus.UNKNOWN:
+        return (
+            facts.job_assignment is PM2AMetadataJobAssignmentStatus.NOT_ATTEMPTED
+            and facts.request_delivery
+            is PM2AMetadataRequestDeliveryStatus.NOT_ATTEMPTED
+            and facts.resume_attempts == 0
+            and facts.process_exit is PM2AMetadataProcessExitStatus.UNCONFIRMED
+            and facts.process_exit_before_deadline is None
+            and facts.loopback_cleanup is PM2AMetadataLoopbackCleanupStatus.NOT_STARTED
+        )
+    if facts.job_assignment is PM2AMetadataJobAssignmentStatus.NOT_ATTEMPTED:
+        return (
+            facts.request_delivery is PM2AMetadataRequestDeliveryStatus.NOT_ATTEMPTED
+            and facts.resume_attempts == 0
+            and facts.process_exit
+            in {
+                PM2AMetadataProcessExitStatus.EXITED_ZERO,
+                PM2AMetadataProcessExitStatus.EXITED_NONZERO,
+                PM2AMetadataProcessExitStatus.UNCONFIRMED,
+            }
+        )
+    if facts.job_assignment is not PM2AMetadataJobAssignmentStatus.ASSIGNED:
+        return (
+            facts.request_delivery is PM2AMetadataRequestDeliveryStatus.NOT_ATTEMPTED
+            and facts.resume_attempts == 0
+            and facts.process_exit
+            in {
+                PM2AMetadataProcessExitStatus.EXITED_ZERO,
+                PM2AMetadataProcessExitStatus.EXITED_NONZERO,
+                PM2AMetadataProcessExitStatus.UNCONFIRMED,
+            }
+        )
+    if facts.request_delivery is not PM2AMetadataRequestDeliveryStatus.DELIVERED:
+        return facts.resume_attempts == 0 and facts.process_exit in {
+            PM2AMetadataProcessExitStatus.EXITED_ZERO,
+            PM2AMetadataProcessExitStatus.EXITED_NONZERO,
+            PM2AMetadataProcessExitStatus.UNCONFIRMED,
+        }
+    if facts.resume_attempts == 0:
+        return (
+            facts.process_exit
+            in {
+                PM2AMetadataProcessExitStatus.EXITED_ZERO,
+                PM2AMetadataProcessExitStatus.EXITED_NONZERO,
+                PM2AMetadataProcessExitStatus.UNCONFIRMED,
+            }
+            and facts.loopback_cleanup is PM2AMetadataLoopbackCleanupStatus.NOT_STARTED
+        )
+    return facts.process_exit in {
+        PM2AMetadataProcessExitStatus.EXITED_ZERO,
+        PM2AMetadataProcessExitStatus.EXITED_NONZERO,
+        PM2AMetadataProcessExitStatus.UNCONFIRMED,
+    }
 
 
 def _valid_metadata_reservation(

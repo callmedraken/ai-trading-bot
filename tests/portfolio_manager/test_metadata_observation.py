@@ -813,3 +813,124 @@ def test_replaced_reservation_stops_before_provider_and_keeps_preprovider_status
     assert result.evidence_file is None
     assert list_calls == []
     assert oauth_calls == []
+
+
+def test_partial_reservation_failure_remains_consumed_and_nonretryable(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fake_custody(tmp_path, monkeypatch)
+    reserve = custody._reserve_profile_attempt
+
+    def reserve_then_report_failure(**kwargs):
+        reserve(**kwargs)
+        raise OSError("simulated fsync reporting failure")
+
+    monkeypatch.setattr(
+        custody, "_reserve_profile_attempt", reserve_then_report_failure
+    )
+    prepared = custody.prepare_pm2a_metadata_attempt(
+        attempt_id="a" * 32,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+    )
+
+    assert (
+        prepared.status
+        is custody.PM2AMetadataPreparationStatus.ATTEMPT_ALREADY_CONSUMED
+    )
+    assert prepared.reason == "ATTEMPT_RESERVATION_OUTCOME_UNKNOWN"
+    attempt_directory = tmp_path / f"arch152-pm2a-metadata-attempt-{'a' * 32}"
+    assert (attempt_directory / "attempt.json").is_file()
+    retried = custody.prepare_pm2a_metadata_attempt(
+        attempt_id="a" * 32,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+    )
+    assert (
+        retried.status is custody.PM2AMetadataPreparationStatus.ATTEMPT_ALREADY_CONSUMED
+    )
+
+
+def test_parent_persistence_preserves_ambiguity_when_source_changes(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fake_custody(tmp_path, monkeypatch)
+    prepared = custody.prepare_pm2a_metadata_attempt(
+        attempt_id="d" * 32,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+    )
+    reservation = prepared.reservation
+    assert reservation is not None
+    monkeypatch.setattr(metadata, "pm2a_metadata_source_is_current", lambda _r: False)
+    outcome = custody.PM2AMetadataAttemptOutcome(
+        status="AMBIGUOUS",
+        reason="WORKER_RESULT_INVALID",
+        source_stable=True,
+        oauth_factory_invocation_attempts=1,
+        session_context_attempts=1,
+        session_contexts_opened=1,
+        tools_list_call_attempts=1,
+        tools_list_pages_received=1,
+        total_deadline_seconds=60.0,
+        per_request_deadline_seconds=10.0,
+        schema_qualification=None,
+        tool_classifications=(),
+    )
+
+    result = metadata.persist_pm2a_metadata_outcome(
+        reservation,
+        outcome,
+        deadline_monotonic_ns=1_000,
+        monotonic_ns=lambda: 100,
+    )
+
+    assert result.status is metadata.MetadataObservationStatus.AMBIGUOUS
+    evidence = json.loads(result.evidence_file.read_text(encoding="ascii"))
+    assert evidence["status"] == "AMBIGUOUS"
+    assert evidence["reason"] == "WORKER_RESULT_INVALID"
+    assert evidence["source_stable_after_attempt"] is False
+
+
+def test_parent_persistence_rejects_capture_without_parent_facts(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fake_custody(tmp_path, monkeypatch)
+    prepared = custody.prepare_pm2a_metadata_attempt(
+        attempt_id="e" * 32,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+    )
+    reservation = prepared.reservation
+    assert reservation is not None
+    outcome = custody.PM2AMetadataAttemptOutcome(
+        status="CAPTURED_FOR_REVIEW",
+        reason="SCHEMAS_CAPTURED_FOR_REVIEW_ONLY",
+        source_stable=True,
+        oauth_factory_invocation_attempts=1,
+        session_context_attempts=1,
+        session_contexts_opened=1,
+        tools_list_call_attempts=1,
+        tools_list_pages_received=1,
+        total_deadline_seconds=60.0,
+        per_request_deadline_seconds=10.0,
+        schema_qualification=None,
+        tool_classifications=(),
+    )
+
+    result = metadata.persist_pm2a_metadata_outcome(
+        reservation,
+        outcome,
+        deadline_monotonic_ns=1_000,
+        monotonic_ns=lambda: 100,
+    )
+
+    assert result.status is metadata.MetadataObservationStatus.AMBIGUOUS
+    evidence = json.loads(result.evidence_file.read_text(encoding="ascii"))
+    assert evidence["status"] == "AMBIGUOUS"
+    assert evidence["reason"] == "WORKER_RESULT_INVALID"
+    assert evidence["provider_attempts"]["count_basis"] == "LOWER_BOUND"

@@ -190,7 +190,7 @@ $worktree = 'F:\AI\worktrees\ai-trading-bot-portfolio-manager-current'
 Set-Location $worktree
 $env:QT_QPA_PLATFORM = 'offscreen'
 $env:PYTHONPATH = Join-Path $worktree 'src'
-$base = Join-Path ([System.IO.Path]::GetTempPath()) ('pm-completion-f-final-' + [guid]::NewGuid().ToString('N'))
+$base = Join-Path 'F:\AI\worktrees' ('pm-completion-f-final-' + [guid]::NewGuid().ToString('N'))
 $junit = Join-Path $base 'focused.junit.xml'
 & $python -B -m pytest -q -p no:cacheprovider --basetemp $base --junitxml $junit tests/portfolio_manager/test_window.py tests/portfolio_manager/test_application_service.py tests/portfolio_manager/test_store.py
 ```

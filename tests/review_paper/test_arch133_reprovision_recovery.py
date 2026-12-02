@@ -47,6 +47,7 @@ def fake(tmp_path, monkeypatch):
     fixture = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(fixture)
     f = fixture.fake.__wrapped__(tmp_path, monkeypatch)
+    f.reserve_object_id(99)
     # Fixture construction only, under pytest's external temporary root. W itself
     # has no stage/reseal method or ACL/database writer.
     fixture.native.WindowsEdges(dict(operator.ZERO_EFFECTS)).stage(f.material)
@@ -61,14 +62,14 @@ def fake(tmp_path, monkeypatch):
     monkeypatch.setattr(
         operator, "authorize", lambda sha: f.events.append("authorized")
     )
-    monkeypatch.setattr(admission, "ROOT_IDENTITY", (42, f.active.stat().st_ino))
+    monkeypatch.setattr(admission, "ROOT_IDENTITY", f.identity_for(f.active))
     monkeypatch.setattr(admission, "FILE_HASHES", fixture.predecessor.FILE_HASHES)
     monkeypatch.setattr(
         admission, "PREDECESSOR_NAMESPACE", reads.namespace(str(f.active))
     )
     monkeypatch.setattr(admission, "SEALED_SECURITY_SHA256", "e" * 64)
     monkeypatch.setattr(
-        admission, "STAGING_PARENT_IDENTITY", (42, f.stage.parent.stat().st_ino)
+        admission, "STAGING_PARENT_IDENTITY", f.identity_for(f.stage.parent)
     )
     monkeypatch.setattr(admission, "STAGING_PARENT_SECURITY_SHA256", "e" * 64)
     fresh = generation.observe_generation(str(f.stage), f.material)
@@ -229,21 +230,21 @@ def test_execute_reobserves_and_swaps_only_with_exact_preserved_state(
 )
 def test_plan_requires_exact_v_state(fake, monkeypatch, target):
     if target == "active_missing":
-        fake.active.rename(fake.active.with_name("unobserved"))
+        fake.rename(fake.active, fake.active.with_name("unobserved"))
     elif target == "archive_present":
-        fake.archive.mkdir()
+        fake.mkdir(fake.archive)
     elif target == "stage_missing":
-        fake.stage.rename(fake.stage.with_name("other"))
+        fake.rename(fake.stage, fake.stage.with_name("other"))
     elif target == "extra":
-        (fake.active / "unexpected").write_bytes(b"x")
+        fake.write_bytes(fake.active / "unexpected", b"x")
     elif target == "staging_extra":
-        (fake.stage.parent / "unexpected").mkdir()
+        fake.mkdir(fake.stage.parent / "unexpected")
     elif target == "sealed_security":
         monkeypatch.setattr(admission, "SEALED_SECURITY_SHA256", "0" * 64)
     elif target == "sealed_identity":
         monkeypatch.setattr(admission, "ROOT_IDENTITY", (42, 1))
     elif target == "sealed_file":
-        (fake.active / "activation.json").write_bytes(b"changed")
+        fake.write_bytes(fake.active / "activation.json", b"changed")
     elif target == "sealed_policy":
         fake.policies[str(fake.active / "wake.sqlite")] = 0x12019F
     elif target == "stage_identity":
@@ -255,7 +256,7 @@ def test_plan_requires_exact_v_state(fake, monkeypatch, target):
     elif target == "staging_security":
         monkeypatch.setattr(admission, "STAGING_PARENT_SECURITY_SHA256", "0" * 64)
     elif target == "stage_bytes":
-        (fake.stage / "host-binding.json").write_bytes(b"changed")
+        fake.write_bytes(fake.stage / "host-binding.json", b"changed")
     elif target == "stage_policy":
         fake.policies[str(fake.stage / "wake.sqlite")] = 0x120089
     else:

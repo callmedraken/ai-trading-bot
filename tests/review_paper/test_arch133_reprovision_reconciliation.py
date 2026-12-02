@@ -75,6 +75,20 @@ def fake(tmp_path, monkeypatch):
     for root in (active, stage):
         for name in reads.FINAL_NAMES:
             (root / name).write_bytes((root.name + name).encode())
+    volume = operator.ROOT_IDENTITY[0]
+    stage_parent_identity = (volume, 0x7000000000000001)
+    stage_identity = (volume, 0x7000000000000002)
+    file_identities = {
+        (volume, index) for _name, index in operator.PREDECESSOR_NAMESPACE
+    } | {(volume, index + 100) for _name, index in operator.PREDECESSOR_NAMESPACE}
+    if {
+        operator.ROOT_IDENTITY,
+        *file_identities,
+    } & {
+        stage_parent_identity,
+        stage_identity,
+    } or stage_parent_identity == stage_identity:
+        raise ValueError("fixture directory identity collision")
     for name, value in (
         ("ACTIVE", active),
         ("ARCHIVE", archive),
@@ -93,6 +107,10 @@ def fake(tmp_path, monkeypatch):
         ),
         security={},
         policies={},
+        directory_identities={
+            str(stage): stage_identity,
+            str(staging): stage_parent_identity,
+        },
     )
     monkeypatch.setattr(operator, "observe_runtime", lambda: {"source_head": "a" * 40})
     monkeypatch.setattr(operator, "administrator_sid", lambda: f.events.append("admin"))
@@ -109,13 +127,16 @@ def fake(tmp_path, monkeypatch):
 
     def security(handle, path):
         predecessor = path in (str(active), str(archive))
+        identity = (
+            operator.ROOT_IDENTITY if predecessor else f.directory_identities.get(path)
+        )
+        if identity is None:
+            raise ValueError("fixture directory identity unavailable")
         obs = read_only.DirectoryObservation(
             read_only.ADMINISTRATORS_SID,
             True,
             read_only.ROOT_ACES if path == str(stage) else read_only.ADMIN_ACES,
-            operator.ROOT_IDENTITY
-            if predecessor
-            else (operator.ROOT_IDENTITY[0], Path(path).stat().st_ino),
+            identity,
         )
         return f.security.get(path, (obs, "e" * 64))
 
@@ -190,6 +211,39 @@ def fake(tmp_path, monkeypatch):
 
     monkeypatch.setattr(namespace, "parent_guard", parents)
     return f
+
+
+def test_stage_directory_identity_is_fixture_owned_distinct_and_stable(
+    fake, monkeypatch
+):
+    stage_observations = [
+        read_only.inspect_directory_security(str(fake.stage), str(fake.stage))[0],
+        read_only.inspect_directory_security(str(fake.staging), str(fake.staging))[0],
+    ]
+    repeated = [
+        read_only.inspect_directory_security(str(fake.stage), str(fake.stage))[0],
+        read_only.inspect_directory_security(str(fake.staging), str(fake.staging))[0],
+    ]
+    identities = [observation.identity for observation in stage_observations]
+    assert identities == [observation.identity for observation in repeated]
+    assert identities[0] != identities[1]
+
+    existing = {
+        operator.ROOT_IDENTITY,
+        *(
+            (operator.ROOT_IDENTITY[0], index)
+            for _name, index in operator.PREDECESSOR_NAMESPACE
+        ),
+        *(
+            (operator.ROOT_IDENTITY[0], index + 100)
+            for _name, index in operator.PREDECESSOR_NAMESPACE
+        ),
+    }
+    assert not existing.intersection(identities)
+    assert identities == [
+        fake.directory_identities[str(fake.stage)],
+        fake.directory_identities[str(fake.staging)],
+    ]
 
 
 @pytest.mark.parametrize("committed", [False, True])

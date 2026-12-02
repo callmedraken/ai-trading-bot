@@ -39,6 +39,9 @@ class FakeKernel:
         self.volume = tmp_path / "volume"
         (self.volume / "AI/temp").mkdir(parents=True)
         self.handles = {}
+        self.handle_object_ids = {}
+        self.object_ids = {}
+        self.next_object_id = 1
         self.next_handle = 100
         self.error = 0
         self.calls = []
@@ -52,6 +55,7 @@ class FakeKernel:
         self.filesystem = "NTFS"
         self.drive = 3
         self.reparse = set()
+        self._register_tree(self.volume)
         for name in (
             "CreateFileW",
             "CloseHandle",
@@ -79,6 +83,76 @@ class FakeKernel:
             else self.volume.joinpath(*relative.split("\\"))
         )
 
+    def _register_tree(self, root):
+        if not root.exists():
+            return
+        paths = [root, *root.rglob("*")]
+        paths.sort(
+            key=lambda path: (
+                len(path.relative_to(self.volume).parts),
+                path.relative_to(self.volume).as_posix(),
+            )
+        )
+        for path in paths:
+            if path not in self.object_ids:
+                self.object_ids[path] = self.next_object_id
+                self.next_object_id += 1
+
+    def identity_for(self, path):
+        self._register_tree(self.volume)
+        try:
+            return self.object_ids[path]
+        except KeyError:
+            raise ValueError("synthetic object identity unavailable") from None
+
+    def mkdir(self, path, *args, **kwargs):
+        path.mkdir(*args, **kwargs)
+        self._register_tree(self.volume)
+
+    def touch(self, path, *args, **kwargs):
+        self._register_tree(self.volume)
+        path.touch(*args, **kwargs)
+        self._register_tree(self.volume)
+
+    def write_bytes(self, path, raw):
+        self._register_tree(self.volume)
+        result = path.write_bytes(raw)
+        self._register_tree(self.volume)
+        return result
+
+    def unlink(self, path):
+        self._register_tree(self.volume)
+        path.unlink()
+        self.object_ids.pop(path, None)
+
+    def rmdir(self, path):
+        self._register_tree(self.volume)
+        path.rmdir()
+        self.object_ids.pop(path, None)
+
+    def rename(self, source, target):
+        self._register_tree(self.volume)
+        moved = sorted(
+            (
+                (path, identity)
+                for path, identity in self.object_ids.items()
+                if path == source or source in path.parents
+            ),
+            key=lambda item: (
+                len(item[0].relative_to(source).parts),
+                item[0].relative_to(source).as_posix(),
+            ),
+        )
+        source.rename(target)
+        for path, _identity in moved:
+            self.object_ids.pop(path, None)
+        for path, identity in moved:
+            relative = path.relative_to(source)
+            self.object_ids[target / relative] = identity
+        for handle, path in tuple(self.handles.items()):
+            if path == source or source in path.parents:
+                self.handles[handle] = target / path.relative_to(source)
+
     def windows(self, path):
         if path == self.volume:
             return "F:\\"
@@ -97,12 +171,13 @@ class FakeKernel:
         self.calls.append(("open", path, access, share, disposition, flags))
         local = self.path(path)
         if disposition == 1:
-            local.touch(exist_ok=False)
+            self.touch(local, exist_ok=False)
         if not local.exists():
             self.error = 2
             return None
         self.next_handle += 1
         self.handles[self.next_handle] = local
+        self.handle_object_ids[self.next_handle] = self.identity_for(local)
         return self.next_handle
 
     def CloseHandle(self, handle):
@@ -112,6 +187,7 @@ class FakeKernel:
             self.error = 5
             return 0
         self.handles.pop(handle)
+        self.handle_object_ids.pop(handle)
         return 1
 
     def GetFinalPathNameByHandleW(self, handle, buffer, size, flags):
@@ -126,11 +202,12 @@ class FakeKernel:
         local = self.handles[handle]
         info = ctypes.cast(pointer, ctypes.POINTER(native.FileInformation)).contents
         stat = local.stat()
+        identity = self.handle_object_ids[handle]
         info.attributes = (0x10 if local.is_dir() else 0) | (
             0x400 if self.windows(local).rstrip("\\") in self.reparse else 0
         )
         info.volume = 123
-        info.index_low, info.index_high = stat.st_ino & 0xFFFFFFFF, stat.st_ino >> 32
+        info.index_low, info.index_high = identity & 0xFFFFFFFF, identity >> 32
         info.links = stat.st_nlink
         info.size_low = 0 if local.is_dir() else stat.st_size
         return 1
@@ -150,7 +227,7 @@ class FakeKernel:
     def WriteFile(self, handle, raw, size, count, overlapped):
         if self.rejecting("WriteFile"):
             return 0
-        self.handles[handle].write_bytes(raw)
+        self.write_bytes(self.handles[handle], raw)
         ctypes.cast(count, ctypes.POINTER(ctypes.c_uint32)).contents.value = size
         return 1
 
@@ -170,7 +247,7 @@ class FakeKernel:
     def CreateDirectoryW(self, path, security):
         if self.rejecting("CreateDirectoryW"):
             return 0
-        self.path(path).mkdir()
+        self.mkdir(self.path(path))
         return 1
 
     def SetFileInformationByHandle(self, handle, kind, buffer, size):
@@ -197,22 +274,19 @@ class FakeKernel:
             self.error = 5  # NTFS directory rename with open descendants.
             return 0
         assert not target.exists()
-        source.rename(target)
-        for number, path in tuple(self.handles.items()):
-            if path == source or source in path.parents:
-                self.handles[number] = target / path.relative_to(source)
+        self.rename(source, target)
         return 1
 
     def DeleteFileW(self, path):
         if self.rejecting("DeleteFileW"):
             return 0
-        self.path(path).unlink()
+        self.unlink(self.path(path))
         return 1
 
     def RemoveDirectoryW(self, path):
         if self.rejecting("RemoveDirectoryW"):
             return 0
-        self.path(path).rmdir()
+        self.rmdir(self.path(path))
         return 1
 
 
@@ -227,6 +301,107 @@ def fake(tmp_path, monkeypatch):
     monkeypatch.setattr(operator, "administrator_sid", lambda: "S-1-5-21-test-admin")
     monkeypatch.setattr(operator, "authorize", lambda head: None)
     return kernel
+
+
+def _handle_identity(fake, handle):
+    info = native.FileInformation()
+    assert fake.GetFileInformationByHandle(handle, ctypes.byref(info))
+    return (info.index_high << 32) | info.index_low
+
+
+def test_synthetic_identity_registry_ignores_host_inode_aliases_and_tracks_objects(
+    fake, monkeypatch
+):
+    scratch = fake.path(native.SCRATCH_ROOT)
+    fake.mkdir(scratch)
+    first = scratch / "first.bin"
+    second = scratch / "second.bin"
+    fake.write_bytes(first, b"first")
+    fake.write_bytes(second, b"second")
+
+    original_stat = Path.stat
+
+    def aliased_host_inode(path, *args, **kwargs):
+        metadata = original_stat(path, *args, **kwargs)
+        if path in (first, second):
+            return SimpleNamespace(
+                st_ino=7, st_nlink=metadata.st_nlink, st_size=metadata.st_size
+            )
+        return metadata
+
+    monkeypatch.setattr(Path, "stat", aliased_host_inode)
+
+    def open_existing(path):
+        return fake.CreateFileW(fake.windows(path), 0, 0, None, 3, 0, None)
+
+    first_handle = open_existing(first)
+    second_handle = open_existing(second)
+    repeated_handle = open_existing(first)
+    first_identity = _handle_identity(fake, first_handle)
+    assert first_identity != _handle_identity(fake, second_handle)
+    assert first_identity == _handle_identity(fake, repeated_handle)
+
+    fake.write_bytes(first, b"content changed")
+    assert _handle_identity(fake, first_handle) == first_identity
+
+    retained = first.with_name("first-retained.bin")
+    fake.rename(first, retained)
+    fake.write_bytes(first, b"replacement object")
+    assert fake.identity_for(retained) == first_identity
+    assert fake.identity_for(first) != first_identity
+    assert _handle_identity(fake, first_handle) == first_identity
+
+    second_identity = fake.identity_for(second)
+    fake.unlink(second)
+    fake.write_bytes(second, b"recreated object")
+    assert fake.identity_for(second) != second_identity
+
+    assert fake.CloseHandle(first_handle)
+    assert fake.CloseHandle(second_handle)
+    assert fake.CloseHandle(repeated_handle)
+
+
+def test_host_inode_aliases_do_not_alias_production_directory_observations(
+    fake, monkeypatch
+):
+    original_stat = Path.stat
+
+    def aliased_host_inode(path, *args, **kwargs):
+        metadata = original_stat(path, *args, **kwargs)
+        if path == fake.volume or fake.volume in path.parents:
+            return SimpleNamespace(
+                st_mode=metadata.st_mode,
+                st_ino=7,
+                st_dev=metadata.st_dev,
+                st_nlink=metadata.st_nlink,
+                st_size=metadata.st_size,
+            )
+        return metadata
+
+    monkeypatch.setattr(Path, "stat", aliased_host_inode)
+    result = assert_result(operator.run(), "PASS")
+    assert result["scratch"]["cleanups_completed"] == 1
+    assert not fake.path(native.SCRATCH_ROOT).exists()
+
+
+def test_successful_directory_rename_preserves_descendant_synthetic_identities(fake):
+    scratch = fake.path(native.SCRATCH_ROOT)
+    original = scratch / "directory"
+    child = original / "child"
+    grandchild = child / "object.bin"
+    fake.mkdir(scratch)
+    fake.mkdir(child, parents=True)
+    fake.write_bytes(grandchild, b"contents")
+    identities = {
+        path: fake.identity_for(path) for path in (original, child, grandchild)
+    }
+
+    renamed = scratch / "renamed"
+    fake.rename(original, renamed)
+
+    assert fake.identity_for(renamed) == identities[original]
+    assert fake.identity_for(renamed / "child") == identities[child]
+    assert fake.identity_for(renamed / "child" / "object.bin") == identities[grandchild]
 
 
 def assert_result(outcome, status):
@@ -343,7 +518,7 @@ def test_pre_mutation_failure_blocked_and_no_cleanup(fake, monkeypatch, boundary
     elif boundary == "volume":
         fake.filesystem = "FAT32"
     else:
-        fake.path(native.SCRATCH_ROOT).mkdir()
+        fake.mkdir(fake.path(native.SCRATCH_ROOT))
     result = assert_result(operator.run(), "BLOCKED")
     assert result["scratch"] == dict.fromkeys(operator.SCRATCH_COUNTERS, 0)
     assert "PRIVATE" not in json.dumps(result)
@@ -428,18 +603,20 @@ def test_each_rename_rejects_object_or_held_child_drift(fake, monkeypatch, step,
         if current_step == step:
             current = native.ARCHIVE
             if drift == "child_bytes":
-                fake.path(ntpath.join(current, "activation.json")).write_bytes(b"DRIFT")
+                fake.write_bytes(
+                    fake.path(ntpath.join(current, "activation.json")), b"DRIFT"
+                )
             elif drift == "child_identity":
                 path = fake.path(ntpath.join(current, "activation.json"))
                 old = path.read_bytes()
-                path.rename(path.with_suffix(".retained"))
-                path.write_bytes(old)
+                fake.rename(path, path.with_suffix(".retained"))
+                fake.write_bytes(path, old)
             elif drift == "extra":
-                (fake.path(current) / "unexpected").write_bytes(b"EXTRA")
+                fake.write_bytes(fake.path(current) / "unexpected", b"EXTRA")
             elif drift == "directory":
                 path = fake.path(current)
-                path.rename(path.with_name("replaced"))
-                path.mkdir()
+                fake.rename(path, path.with_name("replaced"))
+                fake.mkdir(path)
             else:
                 fake.reparse.add(native.STAGING_PARENT)
         return previous(edge, current_step)
@@ -502,10 +679,10 @@ def test_cleanup_reobserves_invocation_tree_before_any_deletion(fake, drift):
     edge.close()
     path = fake.path(native.SCRATCH_ROOT)
     if drift == "extra":
-        (path / "unrelated").write_bytes(b"PRESERVE")
+        fake.write_bytes(path / "unrelated", b"PRESERVE")
     elif drift == "replacement":
-        path.rename(path.with_name("preserved"))
-        path.mkdir()
+        fake.rename(path, path.with_name("preserved"))
+        fake.mkdir(path)
     else:
         fake.reparse.add(native.SCRATCH_ROOT)
     with pytest.raises((ValueError, native.NativeError)):
@@ -1244,7 +1421,9 @@ def test_namespace_injected_during_last_child_close_blocks_native_rename(
             and edge.rename_step + 1 == step
             and path.endswith(native.FINAL_NAMES[-1])
         ):
-            (fake.path(ntpath.dirname(path)) / "unexpected").write_bytes(b"PRESERVE")
+            fake.write_bytes(
+                fake.path(ntpath.dirname(path)) / "unexpected", b"PRESERVE"
+            )
 
     monkeypatch.setattr(native.WindowsScratch, "_close", close)
     result = assert_result(operator.run(), "INDETERMINATE")
@@ -1348,13 +1527,47 @@ def test_fixed_synthetic_observation_and_native_shape_drift_fail_closed(
 
         def verify(edge, step):
             if step == 1:
-                fake.path(native.ACTIVE).mkdir()
+                fake.mkdir(fake.path(native.ACTIVE))
             return previous(edge, step)
 
         monkeypatch.setattr(native.WindowsScratch, "verify", verify)
     result = assert_result(operator.run(), "INDETERMINATE")
     assert result["scratch"]["cleanup_attempts"] == 0
     assert fake.rename_calls == (1 if drift == "source_present" else 0)
+    assert fake.path(native.SCRATCH_ROOT).exists()
+
+
+def test_directory_identity_alias_reaches_production_rejection_without_cleanup(
+    fake, monkeypatch
+):
+    previous_facts = fake.GetFileInformationByHandle.function
+
+    def aliased_directories(handle, pointer):
+        result = previous_facts(handle, pointer)
+        if fake.handles[handle].is_dir():
+            info = ctypes.cast(pointer, ctypes.POINTER(native.FileInformation)).contents
+            info.index_low, info.index_high = 1, 0
+        return result
+
+    previous_snapshot = native.WindowsScratch.snapshot
+    rejected = []
+
+    def capture_production_rejection(edge):
+        try:
+            return previous_snapshot(edge)
+        except ValueError as exc:
+            rejected.append(str(exc))
+            raise
+
+    monkeypatch.setattr(
+        fake.GetFileInformationByHandle, "function", aliased_directories
+    )
+    monkeypatch.setattr(native.WindowsScratch, "snapshot", capture_production_rejection)
+
+    result = assert_result(operator.run(), "INDETERMINATE")
+    assert rejected == ["scratch directory alias rejected"]
+    assert result["scratch"]["cleanup_attempts"] == 0
+    assert fake.rename_calls == 0
     assert fake.path(native.SCRATCH_ROOT).exists()
 
 

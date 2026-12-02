@@ -128,14 +128,146 @@ def fake(tmp_path, monkeypatch):
         events=[],
         policies={},
         root_policies={},
+        object_ids={},
+        next_object_id=1,
+        reserved_object_ids=set(),
+        identity_roots=(active, stage_parent, archive),
     )
+
+    def tracked_root(path):
+        path = Path(path)
+        return next(
+            (root for root in f.identity_roots if path == root or root in path.parents),
+            None,
+        )
+
+    def register_tree(root):
+        root = Path(root)
+        if not root.exists():
+            return
+        paths = [root, *root.rglob("*")]
+        paths.sort(
+            key=lambda path: (
+                len(path.relative_to(root).parts),
+                path.relative_to(root).as_posix(),
+            )
+        )
+        for path in paths:
+            if path not in f.object_ids:
+                while f.next_object_id in f.reserved_object_ids:
+                    f.next_object_id += 1
+                f.object_ids[path] = f.next_object_id
+                f.next_object_id += 1
+
+    def reserve_object_id(identity):
+        if (
+            type(identity) is not int
+            or identity <= 0
+            or identity in f.object_ids.values()
+        ):
+            raise ValueError("synthetic object identity reservation rejected")
+        f.reserved_object_ids.add(identity)
+
+    def identity_for(path):
+        path = Path(path)
+        root = tracked_root(path)
+        if root is None or not path.exists():
+            raise ValueError("synthetic filesystem identity unavailable")
+        register_tree(root)
+        try:
+            return (42, f.object_ids[path])
+        except KeyError:
+            raise ValueError("synthetic filesystem identity unavailable") from None
+
+    def mkdir(path, *args, **kwargs):
+        path = Path(path)
+        root = tracked_root(path)
+        path.mkdir(*args, **kwargs)
+        if root is not None:
+            register_tree(root)
+
+    def touch(path, *args, **kwargs):
+        path = Path(path)
+        root = tracked_root(path)
+        if root is not None:
+            register_tree(root)
+        path.touch(*args, **kwargs)
+        if root is not None:
+            register_tree(root)
+
+    def write_bytes(path, raw):
+        path = Path(path)
+        root = tracked_root(path)
+        if root is not None and path.exists():
+            register_tree(root)
+        result = path.write_bytes(raw)
+        if root is not None:
+            register_tree(root)
+        return result
+
+    def remove(path, operation):
+        path = Path(path)
+        root = tracked_root(path)
+        if root is not None:
+            register_tree(root)
+        operation(path)
+        if root is not None:
+            for existing in tuple(f.object_ids):
+                if existing == path or path in existing.parents:
+                    f.object_ids.pop(existing, None)
+
+    def unlink(path):
+        remove(path, Path.unlink)
+
+    def rmdir(path):
+        remove(path, Path.rmdir)
+
+    def rename(source, destination):
+        source, destination = Path(source), Path(destination)
+        root = tracked_root(source)
+        if root is None:
+            source.rename(destination)
+            return
+        register_tree(root)
+        moved = sorted(
+            (
+                (path, identity)
+                for path, identity in f.object_ids.items()
+                if path == source or source in path.parents
+            ),
+            key=lambda item: (
+                len(item[0].relative_to(source).parts),
+                item[0].relative_to(source).as_posix(),
+            ),
+        )
+        source.rename(destination)
+        for path, _identity in moved:
+            f.object_ids.pop(path, None)
+        for path, identity in moved:
+            f.object_ids[destination / path.relative_to(source)] = identity
+        for mapping in (f.policies, f.root_policies):
+            for key in tuple(mapping):
+                if key == str(source) or key.startswith(str(source) + os.sep):
+                    mapping[str(destination) + key[len(str(source)) :]] = mapping.pop(
+                        key
+                    )
+
+    f.identity_for = identity_for
+    f.register_tree = register_tree
+    f.reserve_object_id = reserve_object_id
+    f.mkdir = mkdir
+    f.touch = touch
+    f.write_bytes = write_bytes
+    f.unlink = unlink
+    f.rmdir = rmdir
+    f.rename = rename
     f.path.write_bytes(fresh_material.raw)
     counters = dict(operator.ZERO_EFFECTS)
     monkeypatch.setattr(
         primitive,
         "create_admin_directory",
         lambda path: (
-            Path(path).mkdir(),
+            f.mkdir(path),
             f.policies.__setitem__(path, None) if path == str(stage_parent) else None,
         ),
     )
@@ -156,11 +288,12 @@ def fake(tmp_path, monkeypatch):
     # Use the real stage/database builder only beneath pytest's external temp root.
     native.STAGE = str(active)
     native.WindowsEdges(counters).stage(old_material)
+    f.register_tree(active)
     native.STAGE = str(stage)
     # The initial temporary staging parent is deliberately removed by fixture
     # setup only. The operator contains no cleanup or deletion path.
-    stage_parent.rmdir()
-    old_identity = (42, active.stat().st_ino)
+    f.rmdir(stage_parent)
+    old_identity = f.identity_for(active)
     monkeypatch.setattr(predecessor, "ROOT_IDENTITY", old_identity)
     f.runtime_facts = {
         "operator_source_head": "a" * 40,
@@ -199,7 +332,7 @@ def fake(tmp_path, monkeypatch):
             read_only.ADMIN_ACES if kind == "ADMIN_SYSTEM_ONLY" else read_only.ROOT_ACES
         )
         observation = read_only.DirectoryObservation(
-            read_only.ADMINISTRATORS_SID, True, aces, (42, Path(path).stat().st_ino)
+            read_only.ADMINISTRATORS_SID, True, aces, f.identity_for(path)
         )
         return (
             observation,
@@ -211,7 +344,9 @@ def fake(tmp_path, monkeypatch):
     monkeypatch.setattr(read_only, "inspect_directory_security", security)
 
     def names(handle):
-        found = tuple(sorted((p.name, p.stat().st_ino) for p in Path(handle).iterdir()))
+        found = tuple(
+            sorted((p.name, f.identity_for(p)[1]) for p in Path(handle).iterdir())
+        )
         if tuple(name for name, _ in found) != reads.FINAL_NAMES:
             raise ValueError("namespace rejected")
         return found
@@ -227,7 +362,7 @@ def fake(tmp_path, monkeypatch):
 
     def snapshot(handle, *args):
         path = Path(handle)
-        return (42, path.stat().st_ino), material.digest(path.read_bytes())
+        return f.identity_for(path), material.digest(path.read_bytes())
 
     monkeypatch.setattr(reads, "file_snapshot", snapshot)
     monkeypatch.setattr(retained_reads, "file_snapshot", snapshot)
@@ -250,18 +385,91 @@ def fake(tmp_path, monkeypatch):
         },
     )
 
-    def rename(handle, parent, source, destination):
+    def rename_for_operator(handle, parent, source, destination):
         f.events.append(("rename", source, destination))
-        os.rename(source, destination)
-        for mapping in (f.policies, f.root_policies):
-            for key, _value in list(mapping.items()):
-                if key == source or key.startswith(source + os.sep):
-                    mapping[destination + key[len(source) :]] = mapping.pop(key)
+        f.rename(source, destination)
 
     monkeypatch.setattr(native, "_open_rename_root", lambda root: root)
-    monkeypatch.setattr(native, "_rename", rename)
+    monkeypatch.setattr(native, "_rename", rename_for_operator)
     f.old_material = old_material
     return f
+
+
+def test_fixture_identity_observations_ignore_host_inode_aliases(fake, monkeypatch):
+    native.WindowsEdges(dict(operator.ZERO_EFFECTS)).stage(fake.material)
+    fake.register_tree(fake.stage.parent)
+    paths = (
+        fake.active,
+        *sorted(fake.active.iterdir()),
+        fake.stage,
+        *sorted(fake.stage.iterdir()),
+    )
+    expected = {path: fake.identity_for(path) for path in paths}
+    assert len(set(expected.values())) == len(paths)
+
+    original_stat = Path.stat
+
+    def aliased_host_inode(path, *args, **kwargs):
+        metadata = original_stat(path, *args, **kwargs)
+        if any(path == root or root in path.parents for root in fake.identity_roots):
+            return SimpleNamespace(
+                st_mode=metadata.st_mode,
+                st_ino=7,
+                st_dev=metadata.st_dev,
+                st_nlink=metadata.st_nlink,
+                st_size=metadata.st_size,
+                st_mtime_ns=metadata.st_mtime_ns,
+                st_ctime_ns=metadata.st_ctime_ns,
+                st_atime_ns=metadata.st_atime_ns,
+            )
+        return metadata
+
+    monkeypatch.setattr(Path, "stat", aliased_host_inode)
+    assert {path: fake.identity_for(path) for path in paths} == expected
+    assert (
+        read_only.inspect_directory_security(str(fake.active), str(fake.active))[
+            0
+        ].identity
+        == expected[fake.active]
+    )
+    active_namespace = dict(reads.namespace(str(fake.active)))
+    for path in sorted(fake.active.iterdir()):
+        identity, _digest = reads.file_snapshot(str(path))
+        assert identity == (42, active_namespace[path.name]) == expected[path]
+
+
+def test_fixture_identity_lifecycle_tracks_rename_content_and_recreation(fake):
+    native.WindowsEdges(dict(operator.ZERO_EFFECTS)).stage(fake.material)
+    fake.register_tree(fake.stage.parent)
+    original_root = fake.identity_for(fake.stage)
+    original_files = {
+        path: fake.identity_for(path) for path in sorted(fake.stage.iterdir())
+    }
+    child = fake.stage / "activation.json"
+    content = child.read_bytes()
+    child_identity = fake.identity_for(child)
+
+    moved = fake.stage.with_name("generation-moved")
+    fake.rename(fake.stage, moved)
+    assert fake.identity_for(moved) == original_root
+    assert {
+        moved / path.name: fake.identity_for(moved / path.name)
+        for path in original_files
+    } == {moved / path.name: identity for path, identity in original_files.items()}
+
+    moved_child = moved / child.name
+    fake.write_bytes(moved_child, b"content-only mutation")
+    assert fake.identity_for(moved_child) == child_identity
+    fake.rename(moved_child, moved / "activation.retained")
+    fake.write_bytes(moved_child, content)
+    assert fake.identity_for(moved / "activation.retained") == child_identity
+    assert fake.identity_for(moved_child) != child_identity
+
+    removed = moved / "host-binding.json"
+    removed_identity = fake.identity_for(removed)
+    fake.unlink(removed)
+    fake.write_bytes(removed, b"recreated object")
+    assert fake.identity_for(removed) != removed_identity
 
 
 def plan_hash(fake):
@@ -327,9 +535,9 @@ def test_predecessor_drift_blocks_before_staging(fake, monkeypatch, corruption):
     if corruption == "root":
         monkeypatch.setattr(predecessor, "ROOT_IDENTITY", (42, 999))
     elif corruption == "hash":
-        fake.active.joinpath("activation.json").write_bytes(b"invalid")
+        fake.write_bytes(fake.active.joinpath("activation.json"), b"invalid")
     elif corruption == "extra_name":
-        fake.active.joinpath("unexpected").touch()
+        fake.touch(fake.active.joinpath("unexpected"))
     elif corruption == "wake_revision":
         with sqlite3.connect(fake.active / "wake.sqlite") as c:
             c.execute("UPDATE wakes SET revision=1")
@@ -534,7 +742,9 @@ def test_staging_does_not_modify_active_and_readback_detects_mixed_generation(fa
         generation.observe_generation(str(fake.stage), fake.material)["wake_revision"]
         == 0
     )
-    fake.stage.joinpath("host-binding.json").write_bytes(before["host-binding.json"])
+    fake.write_bytes(
+        fake.stage.joinpath("host-binding.json"), before["host-binding.json"]
+    )
     with pytest.raises(ValueError):
         generation.observe_generation(str(fake.stage), fake.material)
 
@@ -638,8 +848,9 @@ def test_retained_generation_byte_identity_is_independent(fake):
     native.WindowsEdges(dict(operator.ZERO_EFFECTS)).stage(fake.material)
     staged = generation.observe_generation(generation.STAGE, fake.material)
     assert staged["root_identity"] != plan["predecessor"]["root_identity"]
-    fake.stage.joinpath("wake.sqlite").write_bytes(
-        fake.active.joinpath("wake.sqlite").read_bytes()
+    fake.write_bytes(
+        fake.stage.joinpath("wake.sqlite"),
+        fake.active.joinpath("wake.sqlite").read_bytes(),
     )
     with pytest.raises(ValueError):
         generation.observe_generation(generation.STAGE, fake.material)

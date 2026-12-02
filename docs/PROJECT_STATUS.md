@@ -1,6 +1,48 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-PAR7 integrated and closed; PAR8 next
+## Current milestone — PM-PAR8-R-C2 integrated and accepted; PM-COMPLETION next
+
+The A149-first Portfolio Manager diagnostic risk preview and consolidated
+Arch133 fixture portability correction are accepted and fast-forward
+integrated. Feature FULL 46826167481 and develop 46829350389 both completed
+SUCCESS on attempt 1. Develop reused the exact feature certification.
+All seven lanes passed: 19,300 passed, 10 skipped, no failures or errors;
+maximum wall time 250.465 s (<300 s). The exact executable identity and
+evidence are in the current handoff. No repeat local FULL is required.
+
+A149's frozen 95% cash-after-sells sizing remains separate from the proposed
+95% diagnostic position/exposure ceiling and 5% projected cash reserve.
+Preview valuation uses raw next-session OPEN and net post-cost equity;
+unknown buying power is not treated as zero. Generic PM1 risk limits remain
+unchanged. A149 is synthetic/diagnostic only, EXPLORATORY_CANDIDATE_ONLY and
+UNADMITTED. No recommendation, executable order plan or real-order authority.
+
+The owner requested a coordinated, one-shot source-completion campaign, not
+another serial PAR sequence. PM-COMPLETION prioritizes six bounded workstreams:
+A149 confirmation V2, historical/operational market data, bounded brokerage,
+portfolio decisions/risk, execution/reconciliation and desktop operations.
+Codex Sol High coordinates Luna Extra High implementation, maximum three
+active implementation agents; preserve exact ownership, compatible
+consolidation, separate confirmation routing where required and independent
+ChatGPT acceptance. Existing source and data contracts govern. Complete
+unblocked software work in parallel; do not make external qualification an
+excuse for further infrastructure expansion.
+
+Actual warmup custody and lawful confirmation inputs remain unresolved.
+Confirmation V2 is frozen to completed 2024-2025, no 2026 lookup; it remains
+unexecuted. Robinhood real metadata/account access remains NO-GO; bounded
+Windows OAuth/worker termination and provider order scope remain unqualified.
+Resolve containment or return a concrete alternative brokerage decision.
+No real provider or broker operation, protected effect or trade is authorized.
+After source acceptance, proceed through separately reviewed lawful data,
+single confirmation replay, robustness/shadow, account/order scope, real-input
+disarmed preview, risk/reconciliation and supervised pilot gates.
+Do not claim profitability, benchmark outperformance or live readiness.
+The intraday variant, SEC, Sharadar, broad AI discovery, CI redesign and
+historical cleanup are deferred. The private desktop Start/Stop/manual-update
+model and paper default remain unchanged.
+
+## Historical transition — PM-PAR7 integrated and closed; PAR8 next
 
 Accepted executable HEAD `8e7f918cee2df5f96ce1e3aed132489c65774cd5` / tree
 `eda6971db1ce73e4621e792f8956da32c3181c6f`. Feature FULL 46623408207 and

@@ -1,6 +1,161 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-PAR8 real-input readiness and bounded brokerage
+## Current transition — PM-PAR8-R-C2 accepted; coordinated PM-COMPLETION
+
+Accepted executable HEAD `3bb5565b00a97d1f8f506cc9f4eac5f14a2ebbf0` /
+tree `ed2cdcac1fa84efccf0f032434d44ee9e89a7ab9`. Feature FULL
+46826167481 and develop 46829350389 terminal SUCCESS attempt 1; exact
+feature certification reuse, stable identity and full-batch static PASS.
+Develop static artifact 15579046947 records reuse=True,
+reason=exact_feature_certification, exact feature range and matching
+HEAD/tree. Feature static 15577599025 and active 15578670838; seven
+canonical FULL artifacts 15577759592, 15577834155, 15577991549, 15577774135,
+15577368446, 15576839084, 15578560201 in lane order. Independent review
+accepted source, route and hosted evidence. FULL 19,300 passed, 10 skipped,
+zero failures/errors; walls 250.465, 210.658, 156.125, 190.409, 144.679,
+170.079, 186.373 seconds. Hosted active 2,440 passing cases includes Q/U/V/W/Y/Z
+(59/65/93/111/123/152; 603 total). Local admission FEATURE/PROSPECTIVE_DEVELOP
+PASS, identity stable and 4,118 passing cases are implementer-reported.
+No duplicate FULL required.
+
+Exact four-commit feature range from prior develop
+`b18ebeab63a97ba2fd53bd5bc9e3904ab00c557c`:
+`57cd473c70136590705a8b1b5aa702061f80d90d` ->
+`20cffd60cf9801ea441ed730937e2f7d8a943225` ->
+`766eddd2a4593b85fd942f84d833046f91f0e5fb` ->
+accepted C2. Cumulative 14 paths; C2 exact eight-file direct child.
+Preserve failed runs 46763991551, 46796581032, 46799650219 (all attempt 1).
+Original run 46763991551 failed broad-6; its broad-2 artifact exists but
+broad-2 passed. The later closed-descendant broad-2 failure was 46799650219
+(45 failures; primary alias rejection; exact hosted inode values unknown).
+C2 corrects five current fake fixtures; Y remains unchanged and regression
+covered. See `docs/validation/arch152-pm-par8-risk-preview-c1.md` and
+`docs/validation/arch152-pm-par8-risk-preview-c2.md`. Preserve production
+Arch133 sources and immutable historical pins. Both bounded correction
+recognizers retain existing PM composite FULL ownership without broadening
+ordinary PM paths or protected authority.
+
+Operator reported exact fast-forward integration, both remote and local
+worktrees synchronized at executable identity and 17/17 canonical artifacts
+unchanged. Independent live refs and develop artifact verified. Persistent
+PM worktree `F:\AI\worktrees\ai-trading-bot-portfolio-manager-current`,
+branch `feature/robinhood-portfolio-manager-current`; canonical develop
+`F:\AI\ai-trading-bot`; canonical origin
+`https://github.com/callmedraken/ai-trading-bot.git`; interpreter
+`F:\AI\ai-trading-bot\.venv\Scripts\python.exe`. Use full exact frozen
+startup gates, Git 2.22 compatible commands and the newest reviewed 17-path
+fingerprint manifest. The docs-only closeout descendant requires terminal
+docs gate and exact fast-forward local/develop synchronization before new
+source implementation. Distinguish executable from docs-only identities.
+
+No new temporary Git checkout was reported in C1/C2; evidence archives and
+external pytest directories are not checkout-removal candidates. No cleanup
+or deletion was performed in this acceptance. Previously documented active,
+dirty, unique, inaccessible and uncertain checkout exceptions remain retained;
+no new exact reviewed eligible removal manifest is available. Do not restart
+a historical cleanup campaign. Freeze worktree ownership and retirement intent
+for new campaign checkouts; review exact eligible paths after acceptance.
+No ACL escalation or force removal. The new AGENTS.md retirement and Git
+compatibility rules are already integrated.
+
+### PM-COMPLETION — bounded coordinated source campaign
+
+Owner direction: complete remaining A149-first Portfolio Manager software
+in a coordinated one-shot campaign. Codex Sol High coordinates only; Luna
+Extra High implements, tests and owns reviewed repository mutations. Six
+milestone owners, at most three active concurrently. Start A/B/C independently,
+then D/E/F as interfaces and nonoverlapping ownership permit. Designated Luna
+publication owner consolidates compatible local workstream commits with
+explicitly reviewed topology; no individual FULL per local workstream.
+Audit exact common base, paths, branch/worktree and route before edits;
+if a new route, protected contract, material scope expansion or uncertain
+authority is needed, return the precise dependency for review while continuing
+unrelated safe work. No Codex develop integration.
+
+A — Confirmation V2: implement narrow synthetic-only two-input support in
+existing A149 evaluator, preserve exploratory post-2023 rejection and
+frozen strategy. Read `docs/validation/arch149-monthly-defensive-rotation-confirmation-v2.md`
+and original contract. [2024-01-01, 2026-01-01), both completed XNYS years,
+December 2023 target for first 2024 OPEN, fresh $100,000 per BASE/STRESS,
+continuous annual slices, December 2025 non-executable terminal target,
+no 2026 data. Apply frozen STRESS classification, including both years
+positive and max drawdown <=35%. Candidate-only, no profitability claim.
+Audit existing confirmation route
+`arch149-monthly-defensive-rotation-confirmation`, branch
+`feature/research-arch149-monthly-defensive-rotation-confirmation-current`,
+worktree `F:\AI\worktrees\ai-trading-bot-arch149-monthly-defensive-rotation-confirmation-current`.
+Do not invent PM ownership for confirmation-specific paths.
+
+B — Data: exact missing immutable A147 warmup dataset
+`d5aa8ed7-b5cd-53a3-8671-5370f976e8e3` / SHA256
+`ebe1839d510db0f24f58f9ebe02b7efb09221d4b8c06c23122f84912c3225214`.
+Use concrete authenticated evidence only; otherwise propose a separately
+reviewed lawful replacement protocol before opening any confirmation data.
+Reuse existing daily eight-ETF composition and bounded Alpaca transport.
+Prepare separate qualified warmup/confirmation/operational input interfaces,
+coverage, data rights, adjustment/corporate-action consistency and custody.
+Official SPTR USD gross total return remains canonical comparison, not a
+synthetic GUI prerequisite. No provider acquisition or real replay now.
+
+C — Brokerage: retain PAR7 exact source-proof semantics; use reviewed
+native supervisor/Job Object containment or return a concrete alternative
+official brokerage assessment. Assignment before worker release, durable
+consumed reservation before provider code, supervisor monotonic deadline,
+worker/loopback termination; do not claim browser rollback. One metadata
+session, at most 20 list attempts, 60 s total, 10 s per list, zero retries,
+sanitized evidence. Source/fake-only. Real OAuth/metadata/account/order
+access remains NO-GO; CURRENT_PROVIDER_ORDER_SCOPE_UNQUALIFIED until
+separate qualification. Assess selected-account binding, holdings/cash,
+unleveraged buying power, full open-order visibility/pagination, quotes,
+external-order reconciliation and auth expiration. No reverse-engineered API,
+unreviewed broker switch or account transfer.
+
+D — Decisions/risk: reuse existing PM service, account/research models,
+A149 adapter and deterministic risk/planning. Compose qualified typed
+inputs and disarmed BUY/SELL/HOLD/CASH/REBALANCE previews; maintain account,
+freshness, completeness and scope checks. Keep A149 synthetic diagnostic
+95% sizing/position/exposure and 5% reserve separate from actual operational
+risk authority and generic 25/75 PM1 limits. Distinguish estimated acquisition
+cost, marked value, cash/equity, exposure, actual buying power and hypothetical
+sale proceeds. Never admit unqualified strategy or turn projected proceeds
+into actual buying power. No real AI invocation required.
+
+E — Execution: reuse durable intent, correlation, risk, execution/reconciliation
+and recovery. Fake-only exact order binding, disarmed default, deterministic
+risk, sell-before-buy with verified proceeds, durable intent before effect,
+duplicate prevention, partial fills/rejections/unknown outcomes, no automatic
+retry, restart and Stop reconciliation. Prepare independently reviewable
+supervised small-money pilot protocol. No live dispatch, reservation or effect
+authority; no new protected contract without independent review.
+
+F — Desktop: reuse PM1 default and A149 synthetic Qt/service/store/worker
+composition; complete strategy/mode display, holdings/account/cash, freshness,
+signals/reasons, blocked previews, pending/unknown orders, history, health,
+manual Start/Stop and restart/recovery. Fake/offscreen tests; distinct native
+owner-local smoke instructions if required. Private Windows manual stopped
+updates; no scheduler, self-update, release promotion or broad GUI rewrite.
+
+All workstreams retain public-source immutable revision/license review before
+substantial custom integrations. Reuse accepted components. Freeze exact
+path ownership, route and worktree lifecycle before mutations. Focused tests
+and current authority checks only while iterating; exact-file staging,
+canonical FEATURE/PROSPECTIVE_DEVELOP admission, one ordinary push per
+compatible coherent candidate, mapped terminal GitHub certification by same
+implementer; separate confirmation publication if its route requires it.
+Keep seven FULL lanes and strict <300 s budget; no local duplicate FULL,
+unchanged retries, repins or CI redesign. Return exact source, tests,
+publication/evidence identities, capability matrix and commands for separately
+reviewable operational gates. Source success does not authorize effects.
+
+Next product qualification after independent source acceptance and integration:
+lawful warmup and confirmation input admission; single frozen V2 replay;
+applicable robustness/shadow; actual read-only brokerage qualification;
+real-input disarmed decisions; reviewed supervised pilot and reconciliation.
+No protected effect authorized by this closeout. SEC, Sharadar, broad new
+strategy discovery, advanced AI, intraday variant and historical cleanup
+remain deferred.
+
+## Historical transition — PM-PAR8 real-input readiness and bounded brokerage
 
 PAR7-C1 executable HEAD `8e7f918cee2df5f96ce1e3aed132489c65774cd5` / tree
 `eda6971db1ce73e4621e792f8956da32c3181c6f` is integrated. Feature FULL

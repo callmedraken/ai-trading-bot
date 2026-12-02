@@ -330,10 +330,12 @@ def test_actual_a149_entrypoint_starts_renders_and_shuts_down(tmp_path, monkeypa
             ):
                 errors.append("A149 details overlap the worker controls")
             if (
-                "maximum single-position and total exposure 95%"
+                "frozen 95% cash-after-sells strategy sizing basis"
                 not in window._arch149_details.text()
             ):  # type: ignore[attr-defined]
                 errors.append("A149 diagnostic risk profile is not visible")
+            if "total exposure limit 95%" not in window._arch149_details.text():  # type: ignore[attr-defined]
+                errors.append("A149 proposed resulting exposure limit is not visible")
             if (
                 "no A149 order or broker reconciliation exists"
                 not in window._reconciliation_summary.text()

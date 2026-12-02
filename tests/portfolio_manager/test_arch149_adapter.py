@@ -40,7 +40,10 @@ from trading_bot.portfolio_manager.arch149_demo import (
     build_arch149_demo_inputs,
     build_arch149_preview,
 )
-from trading_bot.portfolio_manager.models import canonical_decimal
+from trading_bot.portfolio_manager.models import (
+    ObservationCondition,
+    canonical_decimal,
+)
 from trading_bot.portfolio_manager.risk import RiskPolicy
 from trading_bot.portfolio_manager.synthetic_demo import synthetic_account_binding
 
@@ -228,6 +231,23 @@ def test_arch149_preview_blocks_insufficient_unleveraged_buying_power(
     assert preview.order_authority is False
 
 
+def test_arch149_unknown_buying_power_is_not_inferred_from_sale_proceeds(
+    _switch_inputs,
+):
+    inputs = _switch_inputs
+    observation = Arch149DemoObservationSource(inputs).observe()
+    unknown = replace(observation, unleveraged_buying_power=None)
+
+    preview = build_arch149_preview(inputs, unknown)
+
+    assert ObservationCondition.MISSING_UNLEVERAGED_BUYING_POWER in unknown.conditions
+    assert not unknown.preview_eligible
+    assert preview.status == "BLOCKED_RECONCILIATION_UNCERTAINTY"
+    assert preview.risk_status == "BLOCKED_RECONCILIATION_UNCERTAINTY"
+    assert preview.legs == ()
+    assert preview.order_authority is False
+
+
 def test_arch149_preview_reports_exposure_conflict_without_resizing(
     _switch_inputs, monkeypatch
 ):
@@ -258,6 +278,77 @@ def test_arch149_preview_reports_exposure_conflict_without_resizing(
     assert all("PM_RISK_BLOCKED" in leg.status for leg in preview.legs)
     assert any("quantity is unchanged" in reason for reason in preview.risk_reasons)
     assert preview.order_authority is False
+
+
+def test_arch149_risk_limits_pass_at_exact_95_percent_and_5_percent_boundaries(
+    _switch_inputs, monkeypatch
+):
+    import trading_bot.portfolio_manager.arch149_demo as arch149_demo
+
+    inputs = replace(
+        _switch_inputs,
+        next_open_prices=tuple((symbol, Decimal("1")) for symbol in UNIVERSE),
+    )
+    generated = Arch149DemoObservationSource(inputs).observe()
+    observation = replace(
+        generated,
+        positions=(),
+        cash=Decimal("1821.06"),
+        buying_power=Decimal("1821.06"),
+        unleveraged_buying_power=Decimal("1821.06"),
+        broker_reported_equity=Decimal("1821.06"),
+        broker_reported_position_value=Decimal(0),
+    )
+
+    exact_policy = RiskPolicy(
+        maximum_position_weight=Decimal("0.95"),
+        maximum_total_exposure_weight=Decimal("0.95"),
+        minimum_cash_reserve_weight=Decimal("0.05"),
+        estimated_commission=Decimal("1.06"),
+        slippage_bps=Decimal(0),
+    )
+    monkeypatch.setattr(
+        arch149_demo, "_a149_diagnostic_risk_policy", lambda _inputs: exact_policy
+    )
+    preview = build_arch149_preview(inputs, observation)
+
+    assert preview.status == "HYPOTHETICAL_ONLY"
+    assert preview.risk_status == "A149_SYNTHETIC_DIAGNOSTIC_ONLY"
+    assert tuple(
+        Decimal(leg.quantity) for leg in preview.legs if leg.side == "BUY"
+    ) == (Decimal(1729),)
+    assert any(
+        "exposure are 95% and 95% of $1820 projected net equity" in reason
+        for reason in preview.risk_reasons
+    )
+    assert any("minimum cash reserve $91" in reason for reason in preview.risk_reasons)
+    assert any("remaining cash is $91" in reason for reason in preview.risk_reasons)
+
+    monkeypatch.setattr(
+        arch149_demo,
+        "_a149_diagnostic_risk_policy",
+        lambda _inputs: replace(
+            exact_policy, maximum_position_weight=Decimal("0.9499")
+        ),
+    )
+    position_block = build_arch149_preview(inputs, observation)
+    assert position_block.risk_status == "BLOCKED_A149_PROJECTED_EXPOSURE_LIMIT"
+    assert tuple(
+        Decimal(leg.quantity) for leg in position_block.legs if leg.side == "BUY"
+    ) == (Decimal(1729),)
+
+    monkeypatch.setattr(
+        arch149_demo,
+        "_a149_diagnostic_risk_policy",
+        lambda _inputs: replace(
+            exact_policy, minimum_cash_reserve_weight=Decimal("0.0501")
+        ),
+    )
+    reserve_block = build_arch149_preview(inputs, observation)
+    assert reserve_block.risk_status == "BLOCKED_A149_CASH_RESERVE"
+    assert tuple(
+        Decimal(leg.quantity) for leg in reserve_block.legs if leg.side == "BUY"
+    ) == (Decimal(1729),)
 
 
 def test_arch149_cost_aware_whole_share_boundary_preserves_completed_sell(
@@ -297,6 +388,18 @@ def test_arch149_cost_aware_whole_share_boundary_preserves_completed_sell(
     assert buy.estimated_commission == canonical_decimal(BASE_COSTS.commission)
     assert buy.cost_case == "BASE"
     assert Decimal(buy.quantity) == Decimal(1)
+    assert any(
+        "Cash before BUY is $210.4" in reason
+        and "estimated BUY execution cost including commission is $1.05" in reason
+        and "slippage $0.05 plus commission $1" in reason
+        and "remaining cash is $109.35" in reason
+        for reason in base_preview.risk_reasons
+    )
+    assert any(
+        "Position value uses the conservative raw next-session OPEN: $100" in reason
+        and "$209.35 projected net equity" in reason
+        for reason in base_preview.risk_reasons
+    )
 
     with localcontext() as decimal_context:
         decimal_context.prec = 4

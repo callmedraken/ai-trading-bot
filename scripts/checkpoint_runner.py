@@ -703,6 +703,25 @@ ARCH152_PM_PAR3_ROUTE_PATHS: Final = (
     "tests/scripts/certification_runner/test_lanes.py",
     "tests/scripts/certification_runner/test_profiles.py",
 )
+# One reviewed current-test-harness correction is admitted through the existing
+# PM composite only for its exact direct-child publication range. These paths
+# do not expand the ordinary PM completion route.
+ARCH152_PM_PAR8_R_C1_PREDECESSOR: Final = "57cd473c70136590705a8b1b5aa702061f80d90d"
+ARCH152_PM_PAR8_R_C1_FIXTURE_PATH: Final = (
+    "tests/review_paper/test_arch133_windows_rename_qualification.py"
+)
+ARCH152_PM_PAR8_R_C1_CORRECTION_PATHS: Final = frozenset(
+    {
+        "AGENTS.md",
+        "docs/validation/arch152-pm-par8-risk-preview-c1.md",
+        "scripts/checkpoint_runner.py",
+        "src/trading_bot/portfolio_manager/arch149_demo.py",
+        "tests/portfolio_manager/test_arch149_adapter.py",
+        "tests/portfolio_manager/test_window.py",
+        "tests/review_paper/test_arch133_windows_rename_qualification.py",
+        "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py",
+    }
+)
 # The six independent PAR1 tips are immutable campaign inputs.  The first
 # parent of the reviewed octopus is the accepted PM1/B1 source tip; each
 # remaining parent owns one disjoint workstream (desktop deliberately overlaps
@@ -1517,6 +1536,9 @@ def _prepublication_admission_tests(
             "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py",
             *ARCH152_PM_PAR2_TEST_PATHS,
         )
+    corrective_fixture_range = _arch152_pm_par8_r_c1_corrective_range_is_verified(
+        repo_root, publication_range, changed_paths
+    )
     if _arch152_pm_par3_completion_range_is_verified(
         repo_root, publication_range, changed_paths
     ):
@@ -1526,6 +1548,8 @@ def _prepublication_admission_tests(
             *ARCH152_PM_PAR2_TEST_PATHS,
             *_current_portfolio_manager_test_paths(repo_root),
         )
+        if corrective_fixture_range:
+            tests = (*tests, ARCH152_PM_PAR8_R_C1_FIXTURE_PATH)
     if _pm_campaign_test_applies(changed_paths, repo_root=repo_root):
         tests = (*tests, ARCH152_PM_CAMPAIGN_TEST_PATH)
     if _prepublication_requires_arch147_prototype(changed_paths):
@@ -1589,6 +1613,46 @@ def _arch152_pm_docs_only_path(path: str) -> bool:
     return classify_changed_paths((path,)) == "DOCS_ONLY"
 
 
+def _arch152_pm_par8_r_c1_corrective_range_is_verified(
+    repo_root: Path | None,
+    publication_range: PublicationRange | Mapping[str, object] | None,
+    changed_paths: Sequence[str],
+) -> bool:
+    """Prove only the reviewed Arch133 fixture correction on its exact parent."""
+    if repo_root is None or publication_range is None:
+        return False
+    if isinstance(publication_range, PublicationRange):
+        record: object = publication_range.to_record()
+        reported_base = publication_range.base
+    elif isinstance(publication_range, Mapping):
+        record = publication_range
+        reported_base = publication_range.get("base")
+    else:
+        return False
+    if reported_base != ARCH152_PM_PAR8_R_C1_PREDECESSOR:
+        return False
+    if not _arch152_pm_par3_publication_range_is_verified(
+        repo_root, publication_range, changed_paths
+    ):
+        return False
+    try:
+        verified = range_from_git_objects(repo_root, record)
+        parents = _git_output(
+            repo_root, "rev-list", "--parents", "-n", "1", verified.head
+        ).split()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+    return (
+        verified.base == ARCH152_PM_PAR8_R_C1_PREDECESSOR
+        and verified.branch == ARCH152_PM_PAR2_BRANCH
+        and verified.source in {"LOCAL_LIVE_FEATURE", "GITHUB_PUSH"}
+        and parents == [verified.head, ARCH152_PM_PAR8_R_C1_PREDECESSOR]
+        and set(verified.changed_paths) == ARCH152_PM_PAR8_R_C1_CORRECTION_PATHS
+        and ARCH152_PM_PAR8_R_C1_FIXTURE_PATH in verified.changed_paths
+        and verified.changed_paths == tuple(changed_paths)
+    )
+
+
 def _arch152_pm_par3_publication_range_is_verified(
     repo_root: Path | None,
     publication_range: PublicationRange | Mapping[str, object] | None,
@@ -1627,6 +1691,10 @@ def _arch152_pm_par3_completion_range_is_verified(
     changed_paths: Sequence[str],
 ) -> bool:
     """Require a PAR3 range and a closed set of supported completion paths."""
+    if _arch152_pm_par8_r_c1_corrective_range_is_verified(
+        repo_root, publication_range, changed_paths
+    ):
+        return True
     if not _arch152_pm_par3_publication_range_is_verified(
         repo_root, publication_range, changed_paths
     ):
@@ -26418,6 +26486,11 @@ def _active_checkpoint_tests(
     if spec.name == ARCH152_PM_PAR2_NAME:
         route = changes.get("publication_route")
         route_range = route.get("range") if isinstance(route, dict) else None
+        corrective_fixture_range = type(
+            changed_paths
+        ) is list and _arch152_pm_par8_r_c1_corrective_range_is_verified(
+            repo_root, route_range, tuple(changed_paths)
+        )
         if (
             isinstance(route, dict)
             and route.get("checkpoint") == ARCH152_PM_PAR2_NAME
@@ -26426,11 +26499,10 @@ def _active_checkpoint_tests(
                 repo_root, route_range, tuple(changed_paths)
             )
         ):
-            return tuple(
-                dict.fromkeys(
-                    (*tests, *_current_portfolio_manager_test_paths(repo_root))
-                )
-            )
+            selected = (*tests, *_current_portfolio_manager_test_paths(repo_root))
+            if corrective_fixture_range:
+                selected = (*selected, ARCH152_PM_PAR8_R_C1_FIXTURE_PATH)
+            return tuple(dict.fromkeys(selected))
         return tests
     if spec.name != ARCH152_PM1_NAME:
         return tests

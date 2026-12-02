@@ -175,6 +175,23 @@ merely to classify it as retired.
 - Do not treat missing market data as zero.
 - Prefer clear and testable code over complicated abstractions.
 
+### Post-integration temporary worktree retirement
+
+After terminal independent develop acceptance, complete the reviewed temporary-
+worktree retirement step. Freeze temporary-checkout ownership and retirement
+intent before creation; at closeout review only those paths and known eligible
+backlog. Revalidate each exact manifest entry immediately before removal and
+preserve each unique HEAD and raw reflog commit with durable retained refs.
+Remove only exact reviewed disposable worktrees with ordinary
+non-force commands and the separately reviewed authorization for those paths;
+delete only local branches already merged into their intended base under the
+same exact-ref review. Retain active, dirty, inaccessible, ambiguous or unique
+contents. Never use force removal, prune, clean, recursive deletion or remote
+branch deletion. Record before/after inventories, removed paths and branches,
+retained reasons, artifact fingerprints and verification limits. Documented
+exceptions permit the next milestone; an inventory alone is not a completed
+removal.
+
 ### Behavioral replacement/removal non-regression
 
 **Behavioral replacement/removal non-regression:** When a feature, behavior,

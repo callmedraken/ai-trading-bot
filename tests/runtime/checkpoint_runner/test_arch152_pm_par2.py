@@ -80,6 +80,15 @@ def _par3_range(
     )
 
 
+def _par8_r_c1_range(root: Path, monkeypatch) -> current.PublicationRange:
+    route = _par3_range(
+        root, tuple(sorted(runner.ARCH152_PM_PAR8_R_C1_CORRECTION_PATHS))
+    )
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", route.base)
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR8_R_C1_PREDECESSOR", route.base)
+    return route
+
+
 _PAR5_C1_PUBLICATION_PATHS = (
     "docs/architecture/132-tiered-certification-profiles.md",
     "docs/validation/arch146-b-historical-research-acquisition-custody-plan.md",
@@ -119,6 +128,233 @@ def test_par5_c1_and_c2_exact_git_ranges_select_mapped_full(
     )
     assert checkpoint == runner.ARCH152_PM_PAR2_NAME
     assert runner.resolve_ci_certification_profile(checkpoint) == "full"
+
+
+def test_par8_r_c1_owner_is_bound_to_the_reviewed_predecessor():
+    assert (
+        runner.ARCH152_PM_PAR8_R_C1_PREDECESSOR
+        == "57cd473c70136590705a8b1b5aa702061f80d90d"
+    )
+
+
+def test_par8_r_c1_exact_range_uses_pm_composite_and_scoped_fixture_coverage(
+    monkeypatch, tmp_path: Path
+):
+    route = _par8_r_c1_range(tmp_path, monkeypatch)
+    specs = runner._checkpoint_specs()
+    checkpoint = runner.resolve_ci_checkpoint(
+        specs,
+        runner.ARCH152_PM_PAR2_BRANCH,
+        "push",
+        changed_paths=route.changed_paths,
+        publication_range=route,
+        repo_root=tmp_path,
+    )
+    assert checkpoint == runner.ARCH152_PM_PAR2_NAME
+    assert runner.resolve_ci_certification_profile(checkpoint) == "full"
+    spec = specs[runner.ARCH152_PM_PAR2_NAME]
+    assert spec.preflight is None
+    assert spec.execute is None
+    assert spec.remote_head_env is None
+
+    proof = runner._prepublication_pm_route_proof(
+        tmp_path,
+        candidate=runner._git_state(tmp_path),
+        feature_publication_range=route,
+    )
+    assert proof is not None and proof["status"] == "PASS"
+    assert proof["checkpoint"] == runner.ARCH152_PM_PAR2_NAME
+    assert proof["profile"] == "full"
+
+    monkeypatch.setattr(
+        runner,
+        "_ci_changes",
+        lambda _repo, _head: {
+            "base": route.base,
+            "changed_paths": list(route.changed_paths),
+            "publication_route": {
+                "checkpoint": runner.ARCH152_PM_PAR2_NAME,
+                "range": route.to_record(),
+            },
+        },
+    )
+    active = runner._active_checkpoint_tests(spec, repo_root=tmp_path, phase="tests")
+    prepublication = runner._prepublication_admission_tests(
+        route.changed_paths, repo_root=tmp_path, publication_range=route
+    )
+    assert runner.ARCH152_PM_PAR8_R_C1_FIXTURE_PATH in active
+    assert runner.ARCH152_PM_PAR8_R_C1_FIXTURE_PATH in prepublication
+    assert set(runner.ARCH152_PM_PAR2_TEST_PATHS) <= set(active)
+    assert set(runner.ARCH152_PM_PAR2_TEST_PATHS) <= set(prepublication)
+    assert runner.ARCH152_PM_PAR8_R_C1_FIXTURE_PATH not in spec.tests
+
+
+def test_par8_r_c1_route_preserves_ordinary_pm_completion_behavior(
+    monkeypatch, tmp_path: Path
+):
+    exact_root = tmp_path / "exact"
+    exact_root.mkdir()
+    exact = _par8_r_c1_range(exact_root, monkeypatch)
+    ordinary_root = tmp_path / "ordinary"
+    ordinary_root.mkdir()
+    ordinary = _par3_range(
+        ordinary_root,
+        (
+            "src/trading_bot/portfolio_manager/account_reconciliation.py",
+            "tests/portfolio_manager/test_account_reconciliation.py",
+        ),
+    )
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", ordinary.base)
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR8_R_C1_PREDECESSOR", ordinary.base)
+
+    assert runner._arch152_pm_par3_completion_range_is_verified(
+        ordinary_root, ordinary, ordinary.changed_paths
+    )
+    assert not runner._arch152_pm_par8_r_c1_corrective_range_is_verified(
+        ordinary_root, ordinary, ordinary.changed_paths
+    )
+    specs = runner._checkpoint_specs()
+    assert (
+        runner.resolve_ci_checkpoint(
+            specs,
+            runner.ARCH152_PM_PAR2_BRANCH,
+            "push",
+            changed_paths=ordinary.changed_paths,
+            publication_range=ordinary,
+            repo_root=ordinary_root,
+        )
+        == runner.ARCH152_PM_PAR2_NAME
+    )
+    monkeypatch.setattr(
+        runner,
+        "_ci_changes",
+        lambda _repo, _head: {
+            "base": ordinary.base,
+            "changed_paths": list(ordinary.changed_paths),
+            "publication_route": {
+                "checkpoint": runner.ARCH152_PM_PAR2_NAME,
+                "range": ordinary.to_record(),
+            },
+        },
+    )
+    spec = specs[runner.ARCH152_PM_PAR2_NAME]
+    active = runner._active_checkpoint_tests(
+        spec, repo_root=ordinary_root, phase="tests"
+    )
+    prepublication = runner._prepublication_admission_tests(
+        ordinary.changed_paths,
+        repo_root=ordinary_root,
+        publication_range=ordinary,
+    )
+    assert runner.ARCH152_PM_PAR8_R_C1_FIXTURE_PATH not in active
+    assert runner.ARCH152_PM_PAR8_R_C1_FIXTURE_PATH not in prepublication
+
+    # The correction route is tied to its exact direct-child predecessor.
+    assert exact.base != ordinary.base
+
+
+@pytest.mark.parametrize(
+    "mutation", ("base", "head", "branch", "source", "tree", "paths")
+)
+def test_par8_r_c1_route_rejects_unverified_range_identity(
+    monkeypatch, tmp_path: Path, mutation: str
+):
+    route = _par8_r_c1_range(tmp_path, monkeypatch)
+    record = route.to_record()
+    paths = route.changed_paths
+    if mutation == "base":
+        record["base"] = "0" * 40
+    elif mutation == "head":
+        record["head"] = route.base
+    elif mutation == "branch":
+        record["branch"] = "feature/unreviewed"
+    elif mutation == "source":
+        record["source"] = "CALLER_ASSERTION"
+    elif mutation == "tree":
+        record["tree"] = "0" * 40
+    else:
+        record["changed_paths"] = [*record["changed_paths"], "scripts/unexpected.py"]
+        paths = (*paths, "scripts/unexpected.py")
+
+    assert not runner._arch152_pm_par8_r_c1_corrective_range_is_verified(
+        tmp_path, record, paths
+    )
+
+
+def test_par8_r_c1_route_rejects_non_direct_child_candidate(
+    monkeypatch, tmp_path: Path
+):
+    route = _par8_r_c1_range(tmp_path, monkeypatch)
+    changed = tmp_path / "docs/validation/arch152-pm-par8-risk-preview-c1.md"
+    changed.write_text(
+        changed.read_text(encoding="utf-8") + "follow-up\n", encoding="utf-8"
+    )
+    _git(tmp_path, "add", "--", changed.relative_to(tmp_path).as_posix())
+    _git(tmp_path, "commit", "--quiet", "-m", "non-direct child")
+    record = route.to_record()
+    record["head"] = _git(tmp_path, "rev-parse", "HEAD")
+    record["tree"] = _git(tmp_path, "rev-parse", "HEAD^{tree}")
+    descendant = current.range_from_git_objects(tmp_path, record)
+
+    assert not runner._arch152_pm_par8_r_c1_corrective_range_is_verified(
+        tmp_path, descendant, descendant.changed_paths
+    )
+
+
+def test_par8_r_c1_local_and_hosted_routes_agree_on_git_publication_identity(
+    monkeypatch, tmp_path: Path
+):
+    local_route = _par8_r_c1_range(tmp_path, monkeypatch)
+    hosted_record = local_route.to_record()
+    hosted_record["source"] = "GITHUB_PUSH"
+    hosted_route = current.range_from_git_objects(tmp_path, hosted_record)
+    event_path = tmp_path.parent / "par8-event.json"
+    event_path.write_text("{}", encoding="utf-8")
+    hosted_run = {"run_id": 52, "run_attempt": 1, "repository_id": 7}
+    monkeypatch.setattr(runner, "hosted_push_range", lambda *_a, **_k: hosted_route)
+    monkeypatch.setattr(
+        runner, "_hosted_publication_identity", lambda _route: hosted_run
+    )
+    for key, value in {
+        "GITHUB_EVENT_PATH": str(event_path),
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": f"refs/heads/{runner.ARCH152_PM_PAR2_BRANCH}",
+        "GITHUB_REF_NAME": runner.ARCH152_PM_PAR2_BRANCH,
+        "GITHUB_SHA": hosted_route.head,
+        "GITHUB_REPOSITORY": runner.SOURCE_REPOSITORY,
+        "GITHUB_REPOSITORY_ID": "7",
+        "GITHUB_SERVER_URL": "https://github.com",
+        "GITHUB_RUN_ID": "52",
+        "GITHUB_RUN_ATTEMPT": "1",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    passed, report_path = runner.verify_ci_changes(
+        repo_root=tmp_path, evidence_root=tmp_path.parent / f"{tmp_path.name}-evidence"
+    )
+    assert passed
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    hosted_report_range = current.range_from_git_objects(
+        tmp_path, report["publication_route"]["range"]
+    )
+    assert runner.resolve_hosted_source_gate_route(tmp_path, report_path) == {
+        "route": "ACTIVE",
+        "checkpoint": runner.ARCH152_PM_PAR2_NAME,
+        "profile": "full",
+    }
+    assert (
+        local_route.base,
+        local_route.head,
+        local_route.tree,
+        local_route.branch,
+        local_route.changed_paths,
+    ) == (
+        hosted_report_range.base,
+        hosted_report_range.head,
+        hosted_report_range.tree,
+        hosted_report_range.branch,
+        hosted_report_range.changed_paths,
+    )
 
 
 def test_par5_prepublication_route_proof_binds_exact_c2_range(monkeypatch, tmp_path):
@@ -730,14 +966,17 @@ def test_pm_docs_only_range_bypasses_unknown_narrow_source_routing(
             "tests/portfolio_manager/test_account_reconciliation.py",
         ),
         _PAR5_C2_PUBLICATION_PATHS,
+        tuple(sorted(runner.ARCH152_PM_PAR8_R_C1_CORRECTION_PATHS)),
     ),
-    ids=("pm-source", "c2-route"),
+    ids=("pm-source", "c2-route", "par8-r-c1"),
 )
 def test_feature_par3_authority_expands_to_the_predecessor_union(
     monkeypatch, tmp_path: Path, paths: tuple[str, ...]
 ):
     route = _par3_range(tmp_path, paths)
     monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", route.base)
+    if set(paths) == runner.ARCH152_PM_PAR8_R_C1_CORRECTION_PATHS:
+        monkeypatch.setattr(runner, "ARCH152_PM_PAR8_R_C1_PREDECESSOR", route.base)
     state = runner._git_state(tmp_path)
     registered = runner._checkpoint_specs()
     selected = {

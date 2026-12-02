@@ -39,6 +39,9 @@ class FakeKernel:
         self.volume = tmp_path / "volume"
         (self.volume / "AI/temp").mkdir(parents=True)
         self.handles = {}
+        self.handle_identities = {}
+        self.object_identities = {}
+        self.next_object_identity = 0x1_0000_0000
         self.next_handle = 100
         self.error = 0
         self.calls = []
@@ -75,6 +78,58 @@ class FakeKernel:
             else self.volume.joinpath(*relative.split("\\"))
         )
 
+    def _identity(self, local):
+        if local not in self.object_identities:
+            self.next_object_identity += 1
+            self.object_identities[local] = self.next_object_identity
+        return self.object_identities[local]
+
+    def _forget_identity_tree(self, local):
+        for current in tuple(self.object_identities):
+            if current == local or local in current.parents:
+                del self.object_identities[current]
+
+    def write_content(self, path, raw):
+        local = Path(path)
+        local.write_bytes(raw)
+        self._identity(local)
+
+    def create_file(self, path, raw=b""):
+        local = Path(path)
+        local.write_bytes(raw)
+        self._identity(local)
+
+    def create_directory(self, path):
+        local = Path(path)
+        local.mkdir()
+        self._identity(local)
+
+    def rename_path(self, source, target):
+        source, target = Path(source), Path(target)
+        identities = {
+            current: identity
+            for current, identity in self.object_identities.items()
+            if current == source or source in current.parents
+        }
+        source.rename(target)
+        for current in identities:
+            del self.object_identities[current]
+        for current, identity in identities.items():
+            self.object_identities[target / current.relative_to(source)] = identity
+        for handle, current in tuple(self.handles.items()):
+            if current == source or source in current.parents:
+                self.handles[handle] = target / current.relative_to(source)
+
+    def remove_file(self, path):
+        local = Path(path)
+        local.unlink()
+        self._forget_identity_tree(local)
+
+    def remove_directory(self, path):
+        local = Path(path)
+        local.rmdir()
+        self._forget_identity_tree(local)
+
     def windows(self, path):
         if path == self.volume:
             return "F:\\"
@@ -99,10 +154,12 @@ class FakeKernel:
             return None
         self.next_handle += 1
         self.handles[self.next_handle] = local
+        self.handle_identities[self.next_handle] = self._identity(local)
         return self.next_handle
 
     def CloseHandle(self, handle):
         self.handles.pop(handle)
+        self.handle_identities.pop(handle)
         return 0 if self.rejecting("CloseHandle") else 1
 
     def GetFinalPathNameByHandleW(self, handle, buffer, size, flags):
@@ -121,7 +178,8 @@ class FakeKernel:
             0x400 if self.windows(local).rstrip("\\") in self.reparse else 0
         )
         info.volume = 123
-        info.index_low, info.index_high = stat.st_ino & 0xFFFFFFFF, stat.st_ino >> 32
+        identity = self.handle_identities[handle]
+        info.index_low, info.index_high = identity & 0xFFFFFFFF, identity >> 32
         info.links = stat.st_nlink
         info.size_low = 0 if local.is_dir() else stat.st_size
         return 1
@@ -140,7 +198,7 @@ class FakeKernel:
     def WriteFile(self, handle, raw, size, count, overlapped):
         if self.rejecting("WriteFile"):
             return 0
-        self.handles[handle].write_bytes(raw)
+        self.write_content(self.handles[handle], raw)
         ctypes.cast(count, ctypes.POINTER(ctypes.c_uint32)).contents.value = size
         return 1
 
@@ -160,7 +218,7 @@ class FakeKernel:
     def CreateDirectoryW(self, path, security):
         if self.rejecting("CreateDirectoryW"):
             return 0
-        self.path(path).mkdir()
+        self.create_directory(self.path(path))
         return 1
 
     def SetFileInformationByHandle(self, handle, kind, buffer, size):
@@ -182,22 +240,19 @@ class FakeKernel:
             return 0
         source, target = self.handles[handle], self.path(destination)
         assert not target.exists()
-        source.rename(target)
-        for number, path in tuple(self.handles.items()):
-            if path == source or source in path.parents:
-                self.handles[number] = target / path.relative_to(source)
+        self.rename_path(source, target)
         return 1
 
     def DeleteFileW(self, path):
         if self.rejecting("DeleteFileW"):
             return 0
-        self.path(path).unlink()
+        self.remove_file(self.path(path))
         return 1
 
     def RemoveDirectoryW(self, path):
         if self.rejecting("RemoveDirectoryW"):
             return 0
-        self.path(path).rmdir()
+        self.remove_directory(self.path(path))
         return 1
 
 
@@ -328,7 +383,7 @@ def test_pre_mutation_failure_blocked_and_no_cleanup(fake, monkeypatch, boundary
     elif boundary == "volume":
         fake.filesystem = "FAT32"
     else:
-        fake.path(native.SCRATCH_ROOT).mkdir()
+        fake.create_directory(fake.path(native.SCRATCH_ROOT))
     result = assert_result(operator.run(), "BLOCKED")
     assert result["scratch"] == dict.fromkeys(operator.SCRATCH_COUNTERS, 0)
     assert "PRIVATE" not in json.dumps(result)
@@ -412,18 +467,20 @@ def test_each_rename_rejects_object_or_held_child_drift(fake, monkeypatch, step,
         if current_step == step:
             current = native.ARCHIVE
             if drift == "child_bytes":
-                fake.path(ntpath.join(current, "activation.json")).write_bytes(b"DRIFT")
+                fake.write_content(
+                    fake.path(ntpath.join(current, "activation.json")), b"DRIFT"
+                )
             elif drift == "child_identity":
                 path = fake.path(ntpath.join(current, "activation.json"))
                 old = path.read_bytes()
-                path.rename(path.with_suffix(".retained"))
-                path.write_bytes(old)
+                fake.rename_path(path, path.with_suffix(".retained"))
+                fake.create_file(path, old)
             elif drift == "extra":
-                (fake.path(current) / "unexpected").write_bytes(b"EXTRA")
+                fake.create_file(fake.path(current) / "unexpected", b"EXTRA")
             elif drift == "directory":
                 path = fake.path(current)
-                path.rename(path.with_name("replaced"))
-                path.mkdir()
+                fake.rename_path(path, path.with_name("replaced"))
+                fake.create_directory(path)
             else:
                 fake.reparse.add(native.STAGING_PARENT)
         return previous(edge, current_step)
@@ -486,15 +543,119 @@ def test_cleanup_reobserves_invocation_tree_before_any_deletion(fake, drift):
     edge.close()
     path = fake.path(native.SCRATCH_ROOT)
     if drift == "extra":
-        (path / "unrelated").write_bytes(b"PRESERVE")
+        fake.create_file(path / "unrelated", b"PRESERVE")
     elif drift == "replacement":
-        path.rename(path.with_name("preserved"))
-        path.mkdir()
+        fake.rename_path(path, path.with_name("preserved"))
+        fake.create_directory(path)
     else:
         fake.reparse.add(native.SCRATCH_ROOT)
     with pytest.raises((ValueError, native.NativeError)):
         edge.cleanup()
     assert "DeleteFileW" not in fake.calls and not fake.handles
+
+
+def _file_information_identity(fake, handle):
+    info = native.FileInformation()
+    assert fake.GetFileInformationByHandle(handle, ctypes.byref(info))
+    return (info.index_high << 32) | info.index_low
+
+
+def test_fake_object_identity_is_stable_on_reopen_and_parent_rename(fake):
+    directory = fake.volume / "AI/temp/identity"
+    fake.create_directory(directory)
+    file_path = directory / "child.bin"
+    fake.create_file(file_path, b"same bytes")
+    original_directory_id = fake._identity(directory)
+    original_file_id = fake._identity(file_path)
+
+    first = fake.CreateFileW(fake.windows(file_path), 0, 0, None, 3, 0, None)
+    second = fake.CreateFileW(fake.windows(file_path), 0, 0, None, 3, 0, None)
+    assert fake.handle_identities[first] == fake.handle_identities[second]
+
+    renamed = directory.with_name("identity-renamed")
+    fake.rename_path(directory, renamed)
+    reopened_directory = fake.CreateFileW(fake.windows(renamed), 0, 0, None, 3, 0, None)
+    reopened_file = fake.CreateFileW(
+        fake.windows(renamed / "child.bin"), 0, 0, None, 3, 0, None
+    )
+    assert fake.handle_identities[reopened_directory] == original_directory_id
+    assert fake.handle_identities[reopened_file] == original_file_id
+    assert fake.handles[first].read_bytes() == b"same bytes"
+
+
+def test_fake_replacement_gets_new_identity_while_held_handle_keeps_old_object(fake):
+    path = fake.volume / "AI/temp/replaced.bin"
+    fake.create_file(path, b"original")
+    held = fake.CreateFileW(fake.windows(path), 0, 0, None, 3, 0, None)
+    original_identity = fake.handle_identities[held]
+
+    retained = path.with_name("replaced.retained")
+    fake.rename_path(path, retained)
+    fake.create_file(path, b"original")
+    reopened = fake.CreateFileW(fake.windows(path), 0, 0, None, 3, 0, None)
+
+    assert fake.handle_identities[held] == original_identity
+    assert fake.handle_identities[reopened] != original_identity
+    assert fake.handles[held] == retained
+    assert fake.handles[held].read_bytes() == fake.handles[reopened].read_bytes()
+    assert _file_information_identity(fake, held) == original_identity
+    assert _file_information_identity(fake, reopened) != original_identity
+
+
+def test_fake_removed_object_identity_is_not_reused_on_recreation(fake):
+    path = fake.volume / "AI/temp/recreated.bin"
+    fake.create_file(path, b"first")
+    first_identity = fake._identity(path)
+
+    fake.remove_file(path)
+    fake.create_file(path, b"second")
+
+    assert fake._identity(path) != first_identity
+
+
+def test_fake_object_ids_ignore_host_inode_aliases(fake, monkeypatch):
+    first_path = fake.volume / "AI/temp/host-id-one"
+    second_path = fake.volume / "AI/temp/host-id-two"
+    fake.create_directory(first_path)
+    fake.create_directory(second_path)
+    first = fake.CreateFileW(fake.windows(first_path), 0, 0, None, 3, 0, None)
+    second = fake.CreateFileW(fake.windows(second_path), 0, 0, None, 3, 0, None)
+    real_stat = Path.stat
+
+    class HostStat:
+        def __init__(self, value):
+            self.value = value
+            self.st_ino = 7
+
+        def __getattr__(self, name):
+            return getattr(self.value, name)
+
+    monkeypatch.setattr(
+        Path,
+        "stat",
+        lambda path, *args, **kwargs: HostStat(real_stat(path, *args, **kwargs)),
+    )
+
+    first_identity = _file_information_identity(fake, first)
+    second_identity = _file_information_identity(fake, second)
+    assert first_identity > 0xFFFFFFFF
+    assert second_identity > 0xFFFFFFFF
+    assert first_identity != second_identity
+
+
+def test_identical_observed_object_ids_reproduce_snapshot_alias_rejection(fake):
+    edge = native.WindowsScratch()
+    edge.admit()
+    edge.create(dict.fromkeys(operator.SCRATCH_COUNTERS, 0))
+    active_handle = edge.handles[native.ACTIVE]
+    stage_handle = edge.handles[native.STAGE]
+    shared_identity = fake.handle_identities[stage_handle]
+    fake.handle_identities[active_handle] = shared_identity
+    fake.object_identities[fake.path(native.ACTIVE)] = shared_identity
+    edge.directory_identities[native.ACTIVE] = (123, shared_identity)
+
+    with pytest.raises(ValueError, match="scratch directory alias rejected"):
+        edge.snapshot()
 
 
 @pytest.mark.parametrize(

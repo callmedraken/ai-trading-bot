@@ -8,6 +8,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QDoubleSpinBox,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -53,8 +54,8 @@ class PortfolioManagerWindow(QMainWindow):
             raise TypeError("PortfolioManagerApplicationService required")
         if type(refresh_ms) is not int or refresh_ms < 50:
             raise ValueError("refresh_ms must be at least 50 milliseconds")
-        if demo_mode not in {"pm1", "a149"}:
-            raise ValueError("demo_mode must be 'pm1' or 'a149'")
+        if demo_mode not in {"pm1", "a149", "simulation"}:
+            raise ValueError("demo_mode must be 'pm1', 'a149', or 'simulation'")
         self._service = service
         self._demo_mode = demo_mode
         self._closing = False
@@ -144,6 +145,33 @@ class PortfolioManagerWindow(QMainWindow):
         self._performance_summary.setObjectName("portfolioManagerPerformance")
         self._reconciliation_summary = QLabel(central)
         self._reconciliation_summary.setObjectName("portfolioManagerReconciliation")
+        self._simulation_status_summary = QLabel(central)
+        self._simulation_status_summary.setObjectName(
+            "portfolioManagerSimulationStatus"
+        )
+        self._simulation_export_status = QLabel(central)
+        self._simulation_export_status.setObjectName("portfolioManagerSimulationExport")
+        self._simulation_status_table = _table(
+            (
+                "Symbol",
+                "Side",
+                "Status",
+                "Recovery",
+                "Filled / requested",
+                "Terminal",
+                "Account changed at",
+                "Reconciliation",
+            ),
+            central,
+        )
+        self._simulation_status_table.setObjectName("portfolioManagerSimulationHistory")
+        self._simulation_status_summary.hide()
+        self._simulation_export_status.hide()
+        self._simulation_status_table.hide()
+        self._simulation_export = QPushButton("Export simulation status", central)
+        self._simulation_export.setObjectName("portfolioManagerSimulationExportButton")
+        self._simulation_export.clicked.connect(self._choose_simulation_status_export)
+        self._simulation_export.hide()
         layout.addWidget(self._account)
         layout.addWidget(self._portfolio_summary)
         layout.addWidget(self._worker_health)
@@ -153,6 +181,9 @@ class PortfolioManagerWindow(QMainWindow):
         layout.addWidget(self._risk_summary)
         layout.addWidget(self._performance_summary)
         layout.addWidget(self._reconciliation_summary)
+        layout.addWidget(self._simulation_status_summary)
+        layout.addWidget(self._simulation_export_status)
+        layout.addWidget(self._simulation_export)
 
         summary_layout = QGridLayout()
         self._holdings = _table(
@@ -249,6 +280,7 @@ class PortfolioManagerWindow(QMainWindow):
         self._orders_heading.setObjectName("portfolioManagerObservedOrdersHeading")
         summary_layout.addWidget(self._orders_heading, 10, 0)
         summary_layout.addWidget(self._observed_orders, 11, 0)
+        summary_layout.addWidget(self._simulation_status_table, 12, 0)
         layout.addLayout(summary_layout, 1)
         scroll_area = QScrollArea(self)
         scroll_area.setWidgetResizable(True)
@@ -262,6 +294,11 @@ class PortfolioManagerWindow(QMainWindow):
         self._timer.timeout.connect(self._refresh)
         self._refresh()
         self._timer.start()
+
+        if demo_mode == "simulation":
+            self._simulation_status_summary.show()
+            self._simulation_export.show()
+            self._simulation_status_table.show()
 
     def _start_workers(self) -> None:
         self._service.start()
@@ -288,6 +325,7 @@ class PortfolioManagerWindow(QMainWindow):
             None if snapshot.latest is None else snapshot.latest.arch149_preview
         )
         a149_mode = self._demo_mode == "a149" or a149_preview is not None
+        simulation_mode = self._demo_mode == "simulation"
         strategy = (
             "not evaluated"
             if snapshot.latest is None
@@ -310,6 +348,13 @@ class PortfolioManagerWindow(QMainWindow):
             self._performance_summary,
         ):
             summary.setVisible(not a149_mode)
+        if simulation_mode:
+            strategy = (
+                "SYNTHETIC_COMPOSITION_FIXTURE v1"
+                if snapshot.latest is not None
+                else "not evaluated"
+            )
+            self._mode_summary.setText(f"Mode: {snapshot.mode} | Strategy: {strategy}")
         if not a149_mode:
             self.setWindowTitle("Portfolio Manager — Synthetic Preview")
             self._safety.setText(
@@ -318,7 +363,7 @@ class PortfolioManagerWindow(QMainWindow):
                 "are unavailable."
             )
             self._recommendations_heading.setText("Recommendations and risk")
-        else:
+        elif a149_mode:
             self.setWindowTitle("Portfolio Manager — A149 Synthetic Preview")
             self._safety.setText(
                 "SYNTHETIC / DISARMED — A149 evidence is unadmitted and its "
@@ -327,6 +372,13 @@ class PortfolioManagerWindow(QMainWindow):
             )
             self._recommendations_heading.setText(
                 "Synthetic PM reference recommendations and risk (not A149)"
+            )
+        if simulation_mode:
+            self.setWindowTitle("Portfolio Manager — Synthetic Simulation")
+            self._safety.setText(
+                "SYNTHETIC / DISARMED — fixed in-memory session fixture and fake-only "
+                "simulation; no provider, credentials, broker, order dispatch, or "
+                "live effects are available. A simulated result is not a broker order."
             )
         self._worker_health.setText(
             f"Monitoring: {snapshot.monitor_health.value} | "
@@ -422,6 +474,10 @@ class PortfolioManagerWindow(QMainWindow):
         self._render_presentation(snapshot.latest, snapshot.observation)
         self._render_arch149(a149_preview, active=a149_mode)
         self._render_history(snapshot.history)
+        if simulation_mode:
+            self._render_simulation_status()
+        else:
+            self._simulation_status_table.setRowCount(0)
         if self._closing and self._service.shutdown_complete():
             self._timer.stop()
             self.close()
@@ -658,6 +714,71 @@ class PortfolioManagerWindow(QMainWindow):
                 )
                 for entry in reversed(history)
             ],
+        )
+
+    def _render_simulation_status(self) -> None:
+        try:
+            records = self._service.simulation_status()
+        except Exception:
+            self._simulation_status_summary.setText(
+                "Durable simulation status: unavailable; preserve the state for review."
+            )
+            self._simulation_status_table.setRowCount(0)
+            return
+        rows = []
+        for item in records:
+            rows.append(
+                (
+                    str(item.symbol),
+                    item.side.value,
+                    item.status.value,
+                    item.recovery_state.value,
+                    f"{item.cumulative_filled_quantity} / {item.requested_quantity}",
+                    "YES" if item.terminal else "NO",
+                    "—"
+                    if item.account_changed_at is None
+                    else item.account_changed_at.isoformat(),
+                    "NONE"
+                    if item.reconciliation_status is None
+                    else item.reconciliation_status.value,
+                )
+            )
+        _set_rows(self._simulation_status_table, rows)
+        if not records:
+            self._simulation_status_summary.setText(
+                "Durable fake simulation: no retained intents; start to run the "
+                "single synthetic composition."
+            )
+            return
+        latest = records[-1]
+        self._simulation_status_summary.setText(
+            "Durable fake simulation: "
+            f"{len(records)} retained | {latest.status.value} | "
+            f"recovery {latest.recovery_state.value} | "
+            f"filled {latest.cumulative_filled_quantity} / "
+            f"{latest.requested_quantity} | terminal "
+            f"{'YES' if latest.terminal else 'NO'}"
+        )
+
+    def _choose_simulation_status_export(self) -> None:
+        destination, _selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "Export synthetic simulation status",
+            "pm-simulation-status.json",
+            "JSON files (*.json)",
+        )
+        if not destination:
+            return
+        try:
+            saved = self._service.export_simulation_status(destination)
+        except Exception:
+            self._simulation_export_status.setText(
+                "Simulation status export failed; preserve the state and retry only "
+                "after review."
+            )
+            return
+        self._simulation_export_status.setText(
+            f"Synthetic status export written: {saved}"
         )
 
     def _render_arch149(self, preview, *, active: bool) -> None:  # type: ignore[no-untyped-def]

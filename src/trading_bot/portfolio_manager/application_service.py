@@ -13,7 +13,7 @@ from enum import StrEnum
 from pathlib import Path
 from threading import Condition, Event, Lock
 from time import monotonic
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 from uuid import UUID
 
 from trading_bot.domain._validation import normalize_utc
@@ -34,6 +34,11 @@ from trading_bot.portfolio_manager.store import (
     PortfolioManagerStoreError,
     StoredOutcome,
 )
+
+if TYPE_CHECKING:
+    from trading_bot.portfolio_manager.execution_simulation import (
+        SimulationStatusProjection,
+    )
 
 _HISTORY_LIMIT = 100
 _SENSITIVE_KEY_PARTS = (
@@ -265,6 +270,10 @@ class EvaluationPipeline(Protocol):
     def __call__(
         self, observation: PortfolioObservation, *, decision_at: datetime
     ) -> PipelineEvaluation: ...
+
+
+SimulationStatusReader = Callable[[], tuple["SimulationStatusProjection", ...]]
+SimulationStatusExporter = Callable[[Path], Path]
 
 
 @dataclass(frozen=True, slots=True)
@@ -658,6 +667,8 @@ class PortfolioManagerApplicationService:
         freshness_limit: float = 300.0,
         clock: Callable[[], datetime] | None = None,
         state_store: PortfolioManagerStore | None = None,
+        simulation_status_reader: SimulationStatusReader | None = None,
+        simulation_status_exporter: SimulationStatusExporter | None = None,
     ) -> None:
         if not isinstance(account_binding, AccountBinding):
             raise TypeError("an explicit AccountBinding is required")
@@ -691,6 +702,14 @@ class PortfolioManagerApplicationService:
             state_store, PortfolioManagerStore
         ):
             raise TypeError("state_store must be PortfolioManagerStore or None")
+        if simulation_status_reader is not None and not callable(
+            simulation_status_reader
+        ):
+            raise TypeError("simulation_status_reader must be callable or None")
+        if simulation_status_exporter is not None and not callable(
+            simulation_status_exporter
+        ):
+            raise TypeError("simulation_status_exporter must be callable or None")
         if (
             state_store is not None
             and state_store.account_fingerprint != account_binding.fingerprint
@@ -706,6 +725,8 @@ class PortfolioManagerApplicationService:
         self._store = state_store or PortfolioManagerStore(
             state_root, account_binding.fingerprint
         )
+        self._simulation_status_reader = simulation_status_reader
+        self._simulation_status_exporter = simulation_status_exporter
         self._lock = Lock()
         self._condition = Condition(self._lock)
         # Shared only by monitor publication and worker-side DB admission. Stop
@@ -735,6 +756,24 @@ class PortfolioManagerApplicationService:
     def state_path(self) -> Path:
         """Expose only the selected PM account's durable namespace path."""
         return self._store.path
+
+    def simulation_status(self) -> tuple[SimulationStatusProjection, ...]:
+        """Return an optional synthetic simulation status projection."""
+        reader = self._simulation_status_reader
+        return () if reader is None else tuple(reader())
+
+    def export_simulation_status(self, destination: str | Path) -> Path:
+        """Export optional synthetic simulation status to an explicit path."""
+        exporter = self._simulation_status_exporter
+        if exporter is None:
+            raise RuntimeError("simulation status export is unavailable")
+        target = Path(destination).expanduser()
+        if not target.is_absolute():
+            raise ValueError("simulation status export path must be absolute")
+        result = exporter(target)
+        if not isinstance(result, Path):
+            raise TypeError("simulation status exporter must return a Path")
+        return result
 
     @property
     def research_interval(self) -> float:
@@ -839,6 +878,7 @@ class PortfolioManagerApplicationService:
                 reconciliation=None,
             )
             try:
+                self._notify_pipeline_lifecycle("on_start")
                 started, _ = self._desktop_workers.start_workers(
                     (
                         (
@@ -875,7 +915,10 @@ class PortfolioManagerApplicationService:
         with self._condition:
             # The shared stop event is set under the same short state lock as
             # Start's worker handoff, preventing Stop from racing with reset.
-            self._stop.set()
+            try:
+                self._notify_pipeline_lifecycle("on_stop")
+            finally:
+                self._stop.set()
             if self._snapshot.lifecycle not in {
                 ServiceLifecycle.BLOCKED,
                 ServiceLifecycle.STOPPED,
@@ -896,6 +939,11 @@ class PortfolioManagerApplicationService:
                 )
             self._condition.notify_all()
             self._refresh_lifecycle_locked()
+
+    def _notify_pipeline_lifecycle(self, method_name: str) -> None:
+        callback = getattr(self._pipeline, method_name, None)
+        if callable(callback):
+            callback()
 
     def shutdown_complete(self) -> bool:
         """Poll worker termination without joining on the caller's thread."""

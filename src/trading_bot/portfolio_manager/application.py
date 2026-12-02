@@ -8,6 +8,7 @@ import argparse
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from time import sleep
 
 _SOURCE_ROOT = Path(__file__).resolve().parents[2]
 if str(_SOURCE_ROOT) not in sys.path:
@@ -22,10 +23,15 @@ from trading_bot.portfolio_manager.campaign_simulation import (
     CampaignObservationSource,
     CampaignPipeline,
 )
+from trading_bot.portfolio_manager.state_maintenance import (
+    PM1_STATE_ROOT,
+    SIMULATION_STATE_ROOT,
+    PortfolioManagerStateLock,
+    StateMaintenanceError,
+)
 from trading_bot.portfolio_manager.store import PortfolioManagerStore
 from trading_bot.portfolio_manager.synthetic_demo import synthetic_account_binding
 
-PM1_STATE_ROOT = Path(r"F:\AI\portfolio-manager-state\pm1")
 A149_STATE_ROOT_PARENT = Path(r"F:\AI\temp")
 
 
@@ -58,7 +64,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--demo",
-        choices=("pm1", "a149"),
+        choices=("pm1", "a149", "simulation"),
         default="pm1",
         help="synthetic demo composition; PM1 remains the default",
     )
@@ -97,12 +103,51 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def build_application_service(
+    arguments: argparse.Namespace,
+    *,
+    state_root_override: str | Path | None = None,
+) -> PortfolioManagerApplicationService:
+    """Build the selected CLI composition without starting workers or Qt."""
+    state_root = state_root_override or arguments.state_root
+    if arguments.demo == "a149":
+        from trading_bot.experiments.filtered_trend_campaign import (
+            BASE_COSTS,
+            STRESS_COSTS,
+        )
+        from trading_bot.portfolio_manager.arch149_demo import (
+            build_arch149_demo_service,
+        )
+
+        return build_arch149_demo_service(
+            state_root=state_root,
+            scenario=arguments.a149_scenario,
+            costs=BASE_COSTS if arguments.a149_cost_case == "base" else STRESS_COSTS,
+            research_interval=arguments.research_interval,
+        )
+    if arguments.demo == "simulation":
+        from trading_bot.portfolio_manager.simulated_pilot import (
+            build_simulated_pilot_service,
+        )
+
+        return build_simulated_pilot_service(
+            state_root=state_root or SIMULATION_STATE_ROOT,
+            research_interval=arguments.research_interval,
+        )
+    return build_synthetic_service(
+        state_root=state_root or PM1_STATE_ROOT,
+        research_interval=arguments.research_interval,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     arguments = parser.parse_args(argv)
     if arguments.demo == "a149" and arguments.state_root is None:
         parser.error("--state-root is required when --demo a149 is selected")
-    state_root = arguments.state_root or PM1_STATE_ROOT
+    state_root = arguments.state_root or (
+        SIMULATION_STATE_ROOT if arguments.demo == "simulation" else PM1_STATE_ROOT
+    )
     if arguments.demo == "pm1":
         if not state_root.is_absolute() or state_root.drive.casefold() != "f:":
             print(
@@ -110,7 +155,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-    else:
+    elif arguments.demo == "a149":
         if (
             not A149_STATE_ROOT_PARENT.is_absolute()
             or not state_root.is_absolute()
@@ -133,6 +178,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 2
         state_root = resolved_state_root
+    else:
+        expected_state_root = SIMULATION_STATE_ROOT.resolve(strict=False)
+        if (
+            not state_root.is_absolute()
+            or state_root.drive.casefold() != "f:"
+            or state_root.resolve(strict=False) != expected_state_root
+        ):
+            print(
+                "Synthetic simulation state must use its separate F: state namespace",
+                file=sys.stderr,
+            )
+            return 2
     try:
         from PySide6.QtWidgets import QApplication
 
@@ -144,36 +201,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     try:
-        if arguments.demo == "a149":
-            from trading_bot.experiments.filtered_trend_campaign import (
-                BASE_COSTS,
-                STRESS_COSTS,
-            )
-            from trading_bot.portfolio_manager.arch149_demo import (
-                build_arch149_demo_service,
-            )
-
-            service = build_arch149_demo_service(
-                state_root=state_root,
-                scenario=arguments.a149_scenario,
-                costs=(
-                    BASE_COSTS if arguments.a149_cost_case == "base" else STRESS_COSTS
-                ),
-                research_interval=arguments.research_interval,
-            )
-        else:
-            service = build_synthetic_service(
-                state_root=state_root,
-                research_interval=arguments.research_interval,
-            )
+        service = build_application_service(arguments, state_root_override=state_root)
     except ValueError as error:
         print(str(error), file=sys.stderr)
         return 2
     application = QApplication.instance() or QApplication([])
     application.setApplicationName("AI Trading Bot Portfolio Manager")
-    window = PortfolioManagerWindow(service, demo_mode=arguments.demo)
-    window.show()
-    return application.exec()
+    try:
+        with PortfolioManagerStateLock(service.state_path):
+            window = PortfolioManagerWindow(service, demo_mode=arguments.demo)
+            window.show()
+            try:
+                return application.exec()
+            finally:
+                service.stop()
+                while not service.shutdown_complete():
+                    application.processEvents()
+                    sleep(0.01)
+    except StateMaintenanceError as error:
+        print(str(error), file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

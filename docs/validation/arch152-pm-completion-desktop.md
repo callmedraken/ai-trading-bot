@@ -5,10 +5,11 @@
 The Portfolio Manager desktop remains a private, manually started Windows
 application. PM1 remains the default composition. The A149 command-line demo,
 scenario selection, and separate exploratory diagnostic remain available.
-Both modes are synthetic and disarmed: the UI exposes no provider, credential,
-broker, or order-dispatch control. An observed order row is only a fact returned
-inside the observation's declared scope. Simulated outcomes, when examined
-separately, are not broker pending orders.
+The optional `--demo simulation` composition adds a fixed synthetic decision,
+fake-only execution, and durable recovery display. All modes are synthetic and
+disarmed: the UI exposes no provider, credential, broker, or order-dispatch
+control. An observed order row is only a fact returned inside the observation's
+declared scope. Simulated outcomes are not broker pending orders.
 
 ## Owner-local launch and lifecycle
 
@@ -43,170 +44,162 @@ $stateRoot = Join-Path 'F:\AI\temp' ('pm-par7-a149-demo-' + [guid]::NewGuid().To
 Its existing `hold`, `switch`, `cash`, missing/stale input, unknown-account,
 unresolved-order, and risk-rejected scenarios remain diagnostics only.
 
-## State backup and restore
-
-**STOP — historical instructions below are not authorized for execution.** The
-multiline `python -c` transport violates AGENTS.md and the workflow's Windows
-operator rules. Retain these examples as implementation evidence only until
-reviewed, tested source-owned backup/restore helpers replace them. The focused
-verification example also requires scoped environment handling and the canonical
-external pytest temp root. No persistent state restoration is authorized.
-
-PM1 history is stored in
-`F:\AI\portfolio-manager-state\pm1\portfolio-manager\<account-fingerprint>\decision-history.sqlite3`.
-Find the exact account-bound path without opening the database:
+The separate synthetic composition and recovery display uses its own fixed
+state root; it does not select or migrate PM1 or A149 state:
 
 ```powershell
 $python = 'F:\AI\ai-trading-bot\.venv\Scripts\python.exe'
 $checkout = 'F:\AI\worktrees\ai-trading-bot-portfolio-manager-current'
-$stateDb = & $python -B -c "import sys; sys.path.insert(0, r'$checkout\src'); from trading_bot.portfolio_manager.application import build_synthetic_service; print(build_synthetic_service().state_path)"
-$stateDb = $stateDb.Trim()
+& $python -B (Join-Path $checkout 'src\trading_bot\portfolio_manager\application.py') --demo simulation
 ```
 
-Run backup only after Stop completed, the window closed, and the application
-process exited. The backup uses SQLite's backup API and checks the result:
+This screen composes a fixed A149-shaped in-memory market panel, an explicit
+GLD directive, the deterministic PM risk policy, an informational preview,
+and `simulate_leg` in disarmed simulation mode. The synthetic fake first
+returns an unknown response; a later, deterministic synthetic fact resolves
+its durable recovery. The retained result appears in the status table and can
+be exported as sanitized JSON, including after a fresh application process
+starts. Export creates a new file only; it refuses an existing file and paths
+inside the restorable state or backup areas. It does not establish broker
+behavior, funded-account suitability, or any real-money order-size capability.
+
+The application holds an OS-backed lock for the account's exact state database
+from before the window loads until workers finish shutting down. A second
+application or maintenance command for that same database fails closed while
+the lock is held. PM1 and `simulation` have separate fixed state and backup
+profiles. The A149 temporary diagnostic profile is not supported by the state
+maintenance commands.
+
+## State backup and restore
+
+First press Stop, wait for `Lifecycle: STOPPED`, close the window, and confirm
+the application process has exited. The app and maintenance CLI share a
+cross-process lock for the same account-bound SQLite file; maintenance refuses
+to run while the app owns it. These commands use the source-owned helper and
+fixed synthetic account binding. `pm1` remains the default profile; use
+`simulation` only for the separate composition/recovery state:
 
 ```powershell
-if (-not (Test-Path -LiteralPath $stateDb -PathType Leaf)) { throw 'PM1 state database does not exist yet' }
-$accountFingerprint = Split-Path -Leaf (Split-Path -Parent $stateDb)
-New-Item -ItemType Directory -Force -Path 'F:\AI\portfolio-manager-backups\pm1' | Out-Null
-$backupDb = Join-Path 'F:\AI\portfolio-manager-backups\pm1' ('pm1-state-backup-' + [guid]::NewGuid().ToString('N') + '.sqlite3')
-$backupCode = @'
-import sqlite3, sys
-from pathlib import Path
-
-schemas = {
-    "portfolio-manager-history/v1": {"store_metadata", "outcomes"},
-    "portfolio-manager-history/v2": {"store_metadata", "outcomes", "reconciliation_events"},
-    "portfolio-manager-history/v3": {"store_metadata", "outcomes", "reconciliation_events", "simulation_intents"},
-}
-def connect(path, mode):
-    return sqlite3.connect(Path(path).resolve().as_uri() + f"?mode={mode}", uri=True)
-def verify(connection, expected):
-    integrity = connection.execute("PRAGMA integrity_check").fetchone()
-    metadata = dict(connection.execute("SELECT name, value FROM store_metadata").fetchall())
-    tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()}
-    if integrity != ("ok",) or metadata.get("account_fingerprint") != expected or tables != schemas.get(metadata.get("schema")):
-        raise SystemExit("PM1 database integrity, account, or schema check failed")
-
-path, backup, expected = sys.argv[1:]
-source = connect(path, "ro")
-verify(source, expected)
-target = sqlite3.connect(backup)
-source.backup(target)
-verify(target, expected)
-target.close()
-source.close()
-print("PM1 backup integrity/account/schema: OK")
-'@
-& $python -B -c $backupCode $stateDb $backupDb $accountFingerprint
-if ($LASTEXITCODE -ne 0) { throw 'PM1 backup verification failed; preserve files and stop' }
+$python = 'F:\AI\ai-trading-bot\.venv\Scripts\python.exe'
+$checkout = 'F:\AI\worktrees\ai-trading-bot-portfolio-manager-current'
+$maintenance = Join-Path $checkout 'src\trading_bot\portfolio_manager\state_maintenance.py'
+& $python -B $maintenance backup --profile pm1
+& $python -B $maintenance backup --profile simulation
 ```
 
-To restore a known-good backup, keep the app stopped and closed. First make a
-distinct backup of the current database using the command above. Select the
-older backup to restore; never use the new pre-restore copy as the restore
-source. The restore checks both databases' integrity, account fingerprint,
-recognized schema and exact table set before overwriting the existing target.
-It opens the destination in read/write-existing mode, so it cannot create a
-missing database. If any check fails, STOP and preserve all files for review;
-do not delete, recreate, or rebind a corrupt or mismatched account database.
+The helper checks SQLite integrity, the exact synthetic account fingerprint,
+and recognized schema v1 through v4 including exact table and column sets. It
+creates a unique, no-overwrite copy in the profile's separate backup directory
+and verifies the copy. It does not migrate or repair state. A failed check
+stops and retains any partial file for review.
+
+Restore only from a reviewed, known-good backup for the selected profile. The
+target must already exist. The helper checks source/destination identity,
+including hard links, before writing. While holding the target state lock, it
+verifies and copies from the same opened read-only source connection. Before
+restore it creates and verifies a distinct, unique pre-restore backup. It
+preserves that copy if restore verification fails. Stop on any account, schema,
+integrity, lock, or copy error; do not delete, recreate, rebind, or retry an
+ambiguous state.
 
 ```powershell
 $restoreFrom = Read-Host 'Full path to the selected known-good PM1 backup file'
-$accountFingerprint = Split-Path -Leaf (Split-Path -Parent $stateDb)
-New-Item -ItemType Directory -Force -Path 'F:\AI\portfolio-manager-backups\pm1' | Out-Null
-$preRestoreBackup = Join-Path 'F:\AI\portfolio-manager-backups\pm1' ('pm1-pre-restore-' + [guid]::NewGuid().ToString('N') + '.sqlite3')
-& $python -B -c $backupCode $stateDb $preRestoreBackup $accountFingerprint
-if ($LASTEXITCODE -ne 0) { throw 'Pre-restore backup failed; destination was not restored' }
-$restoreCode = @'
-import sqlite3, sys
-from pathlib import Path
-
-schemas = {
-    "portfolio-manager-history/v1": {"store_metadata", "outcomes"},
-    "portfolio-manager-history/v2": {"store_metadata", "outcomes", "reconciliation_events"},
-    "portfolio-manager-history/v3": {"store_metadata", "outcomes", "reconciliation_events", "simulation_intents"},
-}
-def connect(path, mode):
-    return sqlite3.connect(Path(path).resolve().as_uri() + f"?mode={mode}", uri=True)
-def verify(connection, expected):
-    integrity = connection.execute("PRAGMA integrity_check").fetchone()
-    metadata = dict(connection.execute("SELECT name, value FROM store_metadata").fetchall())
-    tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()}
-    if integrity != ("ok",) or metadata.get("account_fingerprint") != expected or tables != schemas.get(metadata.get("schema")):
-        raise SystemExit("PM1 database integrity, account, or schema check failed")
-
-backup, target_path, pre_restore, expected = sys.argv[1:]
-paths = {Path(backup).resolve(), Path(target_path).resolve(), Path(pre_restore).resolve()}
-if len(paths) != 3:
-    raise SystemExit("restore source, destination, and pre-restore backup must differ")
-source = connect(backup, "ro")
-target = connect(target_path, "rw")
-preserved = connect(pre_restore, "ro")
-verify(source, expected)
-verify(target, expected)
-verify(preserved, expected)
-source.backup(target)
-verify(target, expected)
-preserved.close()
-target.close()
-source.close()
-print("PM1 restore integrity/account/schema: OK")
-'@
-& $python -B -c $restoreCode $restoreFrom $stateDb $preRestoreBackup $accountFingerprint
-if ($LASTEXITCODE -ne 0) { throw 'PM1 restore verification failed; preserve all files and stop' }
+$maintenance = Join-Path $checkout 'src\trading_bot\portfolio_manager\state_maintenance.py'
+& $python -B $maintenance restore --profile pm1 --source $restoreFrom
 ```
 
-The backup contains durable synthetic decision and reconciliation history, not
-source files or credentials. Keep backups in the owner-controlled
-`F:\AI\portfolio-manager-backups\pm1` folder with the same protection as the
-state directory. Do not run backup/restore against a live service. After a
-successful restore, launch PM1, press Start, confirm the durable history loads,
-then press Stop and wait for `Lifecycle: STOPPED`; this verifies synthetic
-recovery only.
+For the optional simulation state, substitute `simulation` for `pm1` in both
+the profile and prompt. Keep generated backups in the separate owner-controlled
+`F:\AI\portfolio-manager-backups\pm1` or
+`F:\AI\portfolio-manager-backups\synthetic-simulation` directory. Backups
+contain synthetic decision/reconciliation/simulation facts, not source files
+or credentials. After a successful restore, launch the matching demo, inspect
+the durable history or recovery status, then press Stop and wait for
+`Lifecycle: STOPPED`.
 
 ## Manual stopped-state update
 
 The running application never pulls, installs, replaces, or reloads its own
 source. For a manual update, press Stop, wait for `Lifecycle: STOPPED`, close
-the window, and confirm the process has exited. Back up PM1 state before a
-change that could affect persistence. Update the approved checkout while the
-app is stopped, complete the reviewed checks or migration, then launch the
-updated application and inspect the dashboard before pressing Start. If a
-check, migration, account binding, or history load fails, stop and preserve the
-state and checkout for review.
+the window, and confirm the process has exited. Back up the selected profile's
+state before a change that could affect persistence. Update the approved
+checkout while the app is stopped, complete the reviewed checks or migration,
+then launch the selected demo and inspect the dashboard before pressing Start.
+If a check, migration, account binding, or history load fails, stop and
+preserve the state and checkout for review.
 
 ## Focused verification
 
-Using the canonical `F:\AI\ai-trading-bot\.venv\Scripts\python.exe`, with the
-persistent worktree's `src` first on `PYTHONPATH`, offscreen Qt, pytest cache
-disabled, and a fresh external temporary evidence directory:
+The focused acceptance used the canonical
+`F:\AI\ai-trading-bot\.venv\Scripts\python.exe`, offscreen Qt, disabled pytest
+cache, `pyproject.toml`'s `pythonpath = ["src"]`, and a fresh basetemp under
+`F:\AI\temp\pytest`:
 
-- Portfolio Manager window, application-service lifecycle/restart, and durable
-  store modules: **45 passed**.
-- Exact-file Ruff 0.17.3 check and format check: **passed**.
-- `git diff --check` on the F-owned source/test files: **passed**.
-- The documented SQLite backup/restore logic was exercised against a generated
-  temporary synthetic v3 database. Integrity, schema, account binding, restore,
-  pre-restore preservation, and refusal to create a missing destination passed.
+- Seven affected PM modules, including the real two-process simulated recovery
+  and source-owned maintenance CLI tests: **112 passed**.
+- The recovery test exercises the CLI service builder, fake observation,
+  composed decision, deterministic risk, preview, one `simulate_leg` callback,
+  late synthetic fact, manual Start/Stop, fresh-process status display/export,
+  and zero fake callbacks on restart.
+- A process interruption after UNKNOWN finalization but before the recovery
+  transaction leaves no recovery journal entry. A fresh process resolves that
+  exact fixture response without another fake call; v3 responses remain
+  unmigrated and unresolved.
+- Status export refuses an existing destination and paths inside restorable
+  state or backup areas.
+- Maintenance coverage accepts exact v1-v4 schemas, rejects incompatible
+  columns and hard-link aliases, verifies a distinct pre-restore copy, and
+  proves the state lock excludes a different process.
+- Ruff check, Ruff format check, and `git diff --check`: **passed**.
+
+To repeat those focused checks without setting `PYTHONPATH` or leaving an
+environment change behind:
 
 ```powershell
 $python = 'F:\AI\ai-trading-bot\.venv\Scripts\python.exe'
 $worktree = 'F:\AI\worktrees\ai-trading-bot-portfolio-manager-current'
-Set-Location $worktree
-$env:QT_QPA_PLATFORM = 'offscreen'
-$env:PYTHONPATH = Join-Path $worktree 'src'
-$base = Join-Path 'F:\AI\worktrees' ('pm-completion-f-final-' + [guid]::NewGuid().ToString('N'))
-$junit = Join-Path $base 'focused.junit.xml'
-& $python -B -m pytest -q -p no:cacheprovider --basetemp $base --junitxml $junit tests/portfolio_manager/test_window.py tests/portfolio_manager/test_application_service.py tests/portfolio_manager/test_store.py
+$changedPython = @(
+    'src/trading_bot/portfolio_manager/application.py',
+    'src/trading_bot/portfolio_manager/application_service.py',
+    'src/trading_bot/portfolio_manager/window.py',
+    'src/trading_bot/portfolio_manager/simulated_pilot.py',
+    'src/trading_bot/portfolio_manager/state_maintenance.py',
+    'tests/portfolio_manager/test_simulated_pilot.py',
+    'tests/portfolio_manager/test_state_maintenance.py'
+)
+$priorQt = $env:QT_QPA_PLATFORM
+Push-Location $worktree
+try {
+    $env:QT_QPA_PLATFORM = 'offscreen'
+    $base = Join-Path 'F:\AI\temp\pytest' ('pm-df-final-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $base | Out-Null
+    $junit = Join-Path $base 'focused.junit.xml'
+    & $python -B -m pytest -q -p no:cacheprovider --basetemp $base --junitxml $junit `
+        tests/portfolio_manager/test_simulated_pilot.py `
+        tests/portfolio_manager/test_state_maintenance.py `
+        tests/portfolio_manager/test_application_service.py `
+        tests/portfolio_manager/test_window.py `
+        tests/portfolio_manager/test_store.py `
+        tests/portfolio_manager/test_execution_simulation.py `
+        tests/portfolio_manager/test_campaign_simulation.py
+    if ($LASTEXITCODE -ne 0) { throw 'Focused PM tests failed' }
+    & $python -B -m ruff check $changedPython
+    if ($LASTEXITCODE -ne 0) { throw 'Focused Ruff check failed' }
+    & $python -B -m ruff format --check $changedPython
+    if ($LASTEXITCODE -ne 0) { throw 'Focused Ruff format check failed' }
+    git diff --check
+    if ($LASTEXITCODE -ne 0) { throw 'git diff --check failed' }
+} finally {
+    Pop-Location
+    if ($null -eq $priorQt) {
+        Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
+    } else {
+        $env:QT_QPA_PLATFORM = $priorQt
+    }
+}
 ```
 
-The Qt coverage renders a disarmed synthetic decision composition, dependency
-blockers, pending and unresolved observed orders, incomplete-order scope, and
-the unknown-count state without exposing raw order IDs. Existing tests continue
-to own PM1 default composition, A149 diagnostics, manual worker Start/Stop,
-asynchronous close, and durable restart recovery. This verification used only
-synthetic fixtures; it did not open the real PM1 state path, launch the owner
-application, or perform provider, credential, broker, order, or production
-operations.
+This focused evidence used temporary synthetic state only. It did not start the
+owner's desktop process, open either fixed profile's state, or perform provider,
+credential, broker, order, or production operations. It is not FULL or a native
+owner smoke.

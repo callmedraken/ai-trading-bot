@@ -1459,6 +1459,7 @@ def test_ci_certification_profile_mapping_is_explicit_and_bounded():
         runner.ARCH148_CHURN_NAME: "full",
         runner.ARCH148_INTRADAY_MOMENTUM_NAME: "full",
         runner.ARCH149_MONTHLY_DEFENSIVE_ROTATION_NAME: "full",
+        runner.ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_NAME: "full",
         runner.ARCH150_INTRADAY_AI_NAME: "full",
         runner.ARCH150_D1_INTRADAY_DATA_CUSTODY_SOURCE_NAME: "full",
         runner.ARCH151_INTRADAY_WALKFORWARD_NAME: "full",

@@ -35,6 +35,7 @@ env:
               arch148-churn-research `
               arch148-intraday-momentum-research `
               arch149-monthly-defensive-rotation-research `
+              arch149-monthly-defensive-rotation-confirmation `
               arch150-intraday-ai-research-foundation `
               arch150-intraday-data-custody-source `
               arch151-intraday-walkforward-foundation `

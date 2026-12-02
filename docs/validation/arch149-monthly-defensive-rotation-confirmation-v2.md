@@ -1,7 +1,8 @@
 # Validation — Architecture 149 completed-years confirmation V2
 
-Status: **PRE-DATA REPLACEMENT CONTRACT FROZEN; SOURCE NOT IMPLEMENTED;
-REAL CONFIRMATION DATA UNOPENED PER RETAINED REPORTS**.
+Status: **SOURCE-ONLY IMPLEMENTATION PRESENT ON THE ISOLATED A CHECKPOINT;
+PENDING INDEPENDENT REVIEW; SYNTHETIC INPUTS ONLY; REAL CONFIRMATION DATA
+UNOPENED PER RETAINED REPORTS**.
 
 ## Reason and authority
 
@@ -90,13 +91,13 @@ and execution gates; V2 passing is not live authority.
 
 ## Source and protected operations
 
-PAR8 A implements source-only/synthetic-only V2 under the existing planned
-confirmation route, branch and canonical worktree after exact ownership
-audit. Use the original evaluator with narrow two-input support, not a new
-strategy engine. Focused tests cover all original confirmation invariants
+PAR8 A's source-only/synthetic-only V2 implementation is present on the
+isolated confirmation branch and remains pending independent review and
+acceptance. Use the original evaluator with narrow two-input support, not a
+new strategy engine. Focused tests cover all original confirmation invariants
 adapted to 2024-2025, both positive-year classification, exact boundaries,
-terminal December 2025 no-execution and rejection of any 2026+ data. Do
-not weaken exploratory rejection or source/route pins.
+terminal December 2025 no-execution and rejection of any 2026+ data. Do not
+weaken exploratory rejection or source/route pins.
 
 No actual provider acquisition, replay, credential use, holdout access,
 account/order operation or trade is authorized by this document. Separate

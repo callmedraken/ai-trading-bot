@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import ROUND_FLOOR, Decimal, localcontext
@@ -54,6 +55,7 @@ class TargetResolution(StrEnum):
 
     MISSING_INPUT = "MISSING_INPUT"
     END_OF_EXPLORATION = "END_OF_EXPLORATION"
+    END_OF_CONFIRMATION = "END_OF_CONFIRMATION"
     UNCHANGED_TARGET = "UNCHANGED_TARGET"
     REBALANCED = "REBALANCED"
     INSUFFICIENT_WHOLE_SHARES = "INSUFFICIENT_WHOLE_SHARES"
@@ -153,7 +155,10 @@ class MonthlyTarget:
                 or not self.missing_symbols
             ):
                 raise ValueError("missing-input decisions cannot carry a target")
-        elif self.resolution is TargetResolution.END_OF_EXPLORATION:
+        elif self.resolution in (
+            TargetResolution.END_OF_EXPLORATION,
+            TargetResolution.END_OF_CONFIRMATION,
+        ):
             if self.target not in (*UNIVERSE, CASH) or self.next_session is not None:
                 raise ValueError("terminal targets must be valid and non-executable")
         elif (
@@ -520,11 +525,13 @@ def _validated_bars(dataset: MultiAssetDataset) -> tuple[tuple[Bar, ...], ...]:
     return series
 
 
-def _month_end_indices(dates: tuple[date, ...]) -> tuple[int, ...]:
+def _month_end_indices(
+    dates: tuple[date, ...], start_date: date = EXPLORATION_START
+) -> tuple[int, ...]:
     return tuple(
         index
         for index, session in enumerate(dates)
-        if session >= EXPLORATION_START
+        if session >= start_date
         and (
             index + 1 == len(dates)
             or (dates[index + 1].year, dates[index + 1].month)
@@ -533,10 +540,15 @@ def _month_end_indices(dates: tuple[date, ...]) -> tuple[int, ...]:
     )
 
 
-def _signals(series: tuple[tuple[Bar, ...], ...]) -> tuple[_Signal, ...]:
+def _signals(
+    series: tuple[tuple[Bar, ...], ...],
+    *,
+    signal_start: date = EXPLORATION_START,
+    action_end: date = EXPLORATION_END,
+) -> tuple[_Signal, ...]:
     dates = tuple(_session_date(bar) for bar in series[0])
     signals: list[_Signal] = []
-    for index in _month_end_indices(dates):
+    for index in _month_end_indices(dates, signal_start):
         signal_date = dates[index]
         if index < RANK_LOOKBACK:
             raise ValueError(
@@ -575,7 +587,7 @@ def _signals(series: tuple[tuple[Bar, ...], ...]) -> tuple[_Signal, ...]:
         target = ranked[0][0] if ranked[0][1] > 0 else CASH
         next_session = (
             dates[index + 1]
-            if index + 1 < len(dates) and dates[index + 1] < EXPLORATION_END
+            if index + 1 < len(dates) and dates[index + 1] < action_end
             else None
         )
         signals.append(_Signal(index, signal_date, ranked, target, next_session, ()))
@@ -672,11 +684,11 @@ def _paper_fill(
 def replay_monthly_defensive_rotation(
     dataset: MultiAssetDataset, *, costs: Costs
 ) -> RotationReplay:
-    """Replay the one frozen candidate over synthetic or accepted in-memory bars.
+    """Replay the one frozen candidate over the accepted exploratory inputs.
 
-    The function performs no file, network, provider, broker, or holdout access.
-    It accepts only the exact validated A147 2016-2023 dataset type and never
-    looks up a session beyond that supplied interval.
+    The function retains its historical public signature, input firewall and
+    report interval. It performs no file, network, provider, broker, or holdout
+    access.
     """
     if type(costs) is not Costs or costs not in (BASE_COSTS, STRESS_COSTS):
         raise ValueError("only the frozen BASE and STRESS cost cases are supported")
@@ -684,6 +696,32 @@ def replay_monthly_defensive_rotation(
     dates = tuple(_session_date(bar) for bar in series[0])
     with localcontext(DECIMAL_CONTEXT):
         signals = _signals(series)
+    return _replay_monthly_defensive_rotation_series(
+        dataset_identity=dataset.identity,
+        series=series,
+        dates=dates,
+        costs=costs,
+        signals=signals,
+        reporting_start=EXPLORATION_START,
+        reporting_end=EXPLORATION_END,
+        terminal_resolution=TargetResolution.END_OF_EXPLORATION,
+    )
+
+
+def _replay_monthly_defensive_rotation_series(
+    *,
+    dataset_identity: str,
+    series: tuple[tuple[Bar, ...], ...],
+    dates: tuple[date, ...],
+    costs: Costs,
+    signals: tuple[_Signal, ...],
+    reporting_start: date,
+    reporting_end: date,
+    terminal_resolution: TargetResolution,
+    replay_type: Callable[..., RotationReplay] = RotationReplay,
+) -> RotationReplay:
+    """Shared deterministic ledger mechanics for prevalidated A149 inputs."""
+
     by_action_index = {
         signal.index + 1: signal
         for signal in signals
@@ -725,18 +763,18 @@ def replay_monthly_defensive_rotation(
                     signal.ranked_scores,
                     signal.target,
                     None,
-                    TargetResolution.END_OF_EXPLORATION,
+                    terminal_resolution,
                 )
             )
 
     daily_marks: list[DailyEquityMark] = []
-    month_end_indices = set(_month_end_indices(dates))
+    month_end_indices = set(_month_end_indices(dates, reporting_start))
     month_end_holdings: dict[str, int] = {symbol: 0 for symbol in UNIVERSE}
     invested_sessions = 0
 
     with localcontext(DECIMAL_CONTEXT):
         for index, session in enumerate(dates):
-            if not EXPLORATION_START <= session < EXPLORATION_END:
+            if not reporting_start <= session < reporting_end:
                 continue
             signal = by_action_index.get(index)
             if signal is not None:
@@ -906,7 +944,7 @@ def replay_monthly_defensive_rotation(
         )
         replay_material = (
             STRATEGY_ID,
-            dataset.identity,
+            dataset_identity,
             (costs.commission, costs.slippage_bps),
             STARTING_CASH,
             target_identity,
@@ -918,9 +956,9 @@ def replay_monthly_defensive_rotation(
             entry_counts,
         )
         replay_identity = monthly_rotation_identity("portfolio-replay", replay_material)
-        return RotationReplay(
+        return replay_type(
             STRATEGY_ID,
-            dataset.identity,
+            dataset_identity,
             costs,
             STARTING_CASH,
             frozen_targets,

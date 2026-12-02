@@ -96,11 +96,50 @@ def _build_report(
     )
 
 
+def test_synthetic_report_matches_accepted_pre_edit_full_parity_baseline(
+    monkeypatch: pytest.MonkeyPatch, synthetic_dataset: MultiAssetDataset
+) -> None:
+    # Frozen from accepted exploratory source 57087af056767c59ee48e3edb86063ac4f20c10d.
+    report = _build_report(monkeypatch, synthetic_dataset)
+
+    assert report.identity == "b08dcf52-df46-5e14-9e9e-53876c6b5d94"
+    assert hashlib.sha256(report.to_json().encode("utf-8")).hexdigest() == (
+        "7c653585a5f786a24ea37cd6722320ebebaf6f4f83890344ed80edd61b6dfc7a"
+    )
+    assert (
+        report.base.identity,
+        report.base.replay.identity,
+        report.base.replay.target_sequence_identity,
+        report.base.replay.trade_audit_identity,
+        report.base.replay.daily_equity_identity,
+    ) == (
+        "7c1614f9-2c17-5906-bf78-af2dbf396329",
+        "de3066e9-92d6-5e57-9659-99e0d1a8bc6c",
+        "a5416ace-9fc8-5542-9fd6-f8fba459eab9",
+        "f225e21b-01f8-58ad-a938-85d0ca49d1ee",
+        "bd573ae9-5151-587a-a124-20b1266ab6a6",
+    )
+    assert (
+        report.stress.identity,
+        report.stress.replay.identity,
+        report.stress.replay.target_sequence_identity,
+        report.stress.replay.trade_audit_identity,
+        report.stress.replay.daily_equity_identity,
+    ) == (
+        "0f8b6603-3cb0-5ea3-8d9e-3e2208b77632",
+        "c7f5b420-4904-5ba6-b5c5-dc5db72f06e1",
+        "a5416ace-9fc8-5542-9fd6-f8fba459eab9",
+        "97e35c5f-2d87-5505-8a87-10c77f0a9ea3",
+        "21835af4-78cc-59a3-a8e6-026d6c505eee",
+    )
+
+
 def test_report_preserves_frozen_costs_partitions_and_full_continuous_capture(
     monkeypatch: pytest.MonkeyPatch, synthetic_dataset: MultiAssetDataset
 ) -> None:
     report = _build_report(monkeypatch, synthetic_dataset)
 
+    assert report.schema == "arch149-monthly-defensive-rotation-evidence/v1"
     assert report.strategy_id == "MONTHLY_CROSS_ASSET_DEFENSIVE_ROTATION_V1"
     assert report.source_head == SOURCE_HEAD
     assert report.source_tree == SOURCE_TREE

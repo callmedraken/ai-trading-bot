@@ -875,6 +875,10 @@ def _reserve_attempt(
     )
 
 
+class _AttemptReservationDeadlineExpired(Exception):
+    pass
+
+
 def _reserve_profile_attempt(
     *,
     profile: _AttemptProfile,
@@ -883,6 +887,7 @@ def _reserve_profile_attempt(
     expected_source_head: str,
     expected_source_tree: str,
     selected_account_fingerprint: str | None = None,
+    pre_create_check: Callable[[], bool] | None = None,
 ) -> tuple[Path, str]:
     if profile.requires_account_fingerprint != (
         selected_account_fingerprint is not None
@@ -895,6 +900,8 @@ def _reserve_profile_attempt(
         raise ValueError("account fingerprint rejected")
     root = _resolve_attempt_root()
     directory = root / f"{profile.attempt_prefix}{attempt_id}"
+    if pre_create_check is not None and not pre_create_check():
+        raise _AttemptReservationDeadlineExpired
     directory.mkdir()
     material: dict[str, object] = {
         "schema": profile.reservation_schema,
@@ -920,6 +927,8 @@ def prepare_pm2a_metadata_attempt(
     expected_source_head: str,
     expected_source_tree: str,
     source_certification_run_id: int,
+    deadline_monotonic_ns: int | None = None,
+    monotonic_ns: Callable[[], int] | None = None,
 ) -> PM2AMetadataAttemptPreparation:
     """Admit and reserve one metadata-only attempt under its closed profile.
 
@@ -939,6 +948,24 @@ def prepare_pm2a_metadata_attempt(
         raise ValueError("expected source HEAD and tree must be lowercase Git IDs")
     if type(source_certification_run_id) is not int or source_certification_run_id <= 0:
         raise ValueError("source_certification_run_id must be a positive integer")
+    if (deadline_monotonic_ns is None) != (monotonic_ns is None) or (
+        deadline_monotonic_ns is not None
+        and (
+            type(deadline_monotonic_ns) is not int
+            or deadline_monotonic_ns <= 0
+            or not callable(monotonic_ns)
+        )
+    ):
+        raise ValueError("metadata reservation deadline rejected")
+
+    def before_create() -> bool:
+        if deadline_monotonic_ns is None or monotonic_ns is None:
+            return True
+        try:
+            now = monotonic_ns()
+        except Exception:
+            return False
+        return type(now) is int and 0 <= now < deadline_monotonic_ns
 
     try:
         source = _capture_source_identity(
@@ -964,6 +991,13 @@ def prepare_pm2a_metadata_attempt(
             source=source,
             expected_source_head=expected_source_head,
             expected_source_tree=expected_source_tree,
+            pre_create_check=before_create,
+        )
+    except _AttemptReservationDeadlineExpired:
+        return PM2AMetadataAttemptPreparation(
+            PM2AMetadataPreparationStatus.RESERVATION_FAILED,
+            "SUPERVISOR_DEADLINE_BEFORE_RESERVATION",
+            None,
         )
     except FileExistsError:
         return PM2AMetadataAttemptPreparation(
@@ -1034,7 +1068,46 @@ def claim_pm2a_metadata_worker_attempt(
     source_certification_run_id: int,
     attempt_record_sha256: str,
 ) -> tuple[PM2AMetadataAttemptReservation, str] | None:
-    """Claim the existing durable reservation once, before worker provider entry."""
+    """Claim after a fresh live source reproof (standalone/legacy use)."""
+    return _claim_pm2a_metadata_worker_attempt(
+        attempt_id=attempt_id,
+        expected_source_head=expected_source_head,
+        expected_source_tree=expected_source_tree,
+        source_certification_run_id=source_certification_run_id,
+        attempt_record_sha256=attempt_record_sha256,
+        reprove_source=True,
+    )
+
+
+def _claim_pm2a_metadata_worker_attempt_from_parent_witness(
+    *,
+    attempt_id: str,
+    expected_source_head: str,
+    expected_source_tree: str,
+    source_certification_run_id: int,
+    attempt_record_sha256: str,
+) -> tuple[PM2AMetadataAttemptReservation, str] | None:
+    """Disk-only one-shot claim behind the parent's suspended-process witness."""
+    return _claim_pm2a_metadata_worker_attempt(
+        attempt_id=attempt_id,
+        expected_source_head=expected_source_head,
+        expected_source_tree=expected_source_tree,
+        source_certification_run_id=source_certification_run_id,
+        attempt_record_sha256=attempt_record_sha256,
+        reprove_source=False,
+    )
+
+
+def _claim_pm2a_metadata_worker_attempt(
+    *,
+    attempt_id: str,
+    expected_source_head: str,
+    expected_source_tree: str,
+    source_certification_run_id: int,
+    attempt_record_sha256: str,
+    reprove_source: bool,
+) -> tuple[PM2AMetadataAttemptReservation, str] | None:
+    """Validate the canonical consumed record, optionally with live source proof."""
     if (
         not isinstance(attempt_id, str)
         or _ATTEMPT_ID.fullmatch(attempt_id) is None
@@ -1136,7 +1209,7 @@ def claim_pm2a_metadata_worker_attempt(
         if (
             source.source_certification_run_id != source_certification_run_id
             or not _valid_metadata_reservation(reservation)
-            or not pm2a_metadata_source_is_current(reservation)
+            or (reprove_source and not pm2a_metadata_source_is_current(reservation))
         ):
             return None
         evidence_path = directory / "evidence.json"
@@ -1426,6 +1499,42 @@ def write_pm2a_metadata_evidence(
             outcome.containment
         )
     return _write_once(reservation.attempt_directory / "evidence.json", material)
+
+
+def write_pm2a_metadata_completion_receipt(
+    reservation: PM2AMetadataAttemptReservation,
+    *,
+    evidence_sha256: str,
+    worker_claim_sha256: str | None,
+) -> tuple[Path, str]:
+    """Persist source/evidence digests without asserting self-attested durability."""
+    if (
+        not _valid_metadata_reservation(reservation)
+        or not isinstance(evidence_sha256, str)
+        or _SHA256.fullmatch(evidence_sha256) is None
+        or (
+            worker_claim_sha256 is not None
+            and (
+                not isinstance(worker_claim_sha256, str)
+                or _SHA256.fullmatch(worker_claim_sha256) is None
+            )
+        )
+    ):
+        raise ValueError("metadata completion receipt rejected")
+    material = {
+        "schema": "arch152-pm2a-metadata-completion-receipt/v1",
+        "attempt_id": reservation.attempt_id,
+        "expected_source_head": reservation.expected_source_head,
+        "expected_source_tree": reservation.expected_source_tree,
+        "source_certification_run_id": (reservation.source.source_certification_run_id),
+        "attempt_record_sha256": reservation.attempt_record_sha256,
+        "worker_claim_sha256": worker_claim_sha256,
+        "evidence_sha256": evidence_sha256,
+        "qualification": "REQUIRES_CONTEMPORANEOUS_PARENT_ACCEPTANCE",
+    }
+    return _write_once(
+        reservation.attempt_directory / "completion-receipt.json", material
+    )
 
 
 def _metadata_containment_material(

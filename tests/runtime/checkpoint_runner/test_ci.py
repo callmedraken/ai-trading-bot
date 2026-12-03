@@ -11,6 +11,7 @@ import subprocess
 import zipfile
 from dataclasses import replace
 from pathlib import Path
+from urllib.parse import unquote
 
 import pytest
 from scripts.current_source_authority import PublicationRange
@@ -1446,7 +1447,7 @@ def test_broad_push_policy_mutations_fail_closed(old, new):
     repo = Path(runner.__file__).resolve().parents[1]
     workflow = (repo / ".github/workflows/checkpoint-source-gates.yml").read_text()
     workflow = predecessor_workflow(workflow)
-    assert workflow.count(old) == 1
+    assert workflow.count(old) >= 1
     assert not runner._batch_workflow_is_reviewed(workflow.replace(old, new, 1))
 
 
@@ -1557,12 +1558,51 @@ def test_arch152_pm2d_b1_route_is_in_the_current_active_workflow_projection():
     assert runner.CURRENT_ACTIVE_CI_CHECKPOINTS.count(name) == 1
     assert runner.CI_CERTIFICATION_PROFILES[name] == "full"
     selector = "runner.resolve_hosted_source_gate_route("
-    assert workflow.count(selector) == 1
+    assert workflow.count(selector) == 2
+    assert workflow.index("id: reuse") < workflow.rindex(selector)
     assert "SOURCE_GATE_REPORT: ${{ steps.changes.outputs.evidence }}" in workflow
     assert runner._arch147_current_batch_workflow_is_reviewed(workflow)
     assert runner._arch147_batch_workflow_is_reviewed(workflow)
     assert not runner._arch147_current_batch_workflow_is_reviewed(
         workflow.replace(selector, "runner.unreviewed_changed_paths()", 1)
+    )
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        (
+            "reuse_evidence_class: ${{ steps.reuse.outputs.reuse_evidence_class }}",
+            "reuse_evidence_class: true",
+        ),
+        ("reuse_evidence=evidence", "reuse_evidence=None"),
+        (
+            'test "$REF" = "refs/heads/feature/robinhood-portfolio-manager-current"',
+            'test "$REF" = "refs/heads/develop"',
+        ),
+        (
+            'test "$MODE" != "DOCS_ONLY"',
+            'test "$MODE" = "DOCS_ONLY"',
+        ),
+        (
+            "steps.reuse.outputs.reuse_evidence_class == 'pm_feature_synchronization'",
+            "steps.reuse.outputs.reuse_evidence_class == 'unreviewed'",
+        ),
+        (
+            "needs.source-static.outputs.reuse_evidence_class != "
+            "'pm_feature_synchronization'",
+            "needs.source-static.outputs.reuse_evidence_class != 'unreviewed'",
+        ),
+    ],
+)
+def test_pm_sync_workflow_projection_rejects_unreviewed_dispatch_changes(old, new):
+    root = Path(runner.__file__).resolve().parents[1]
+    workflow = (root / ".github/workflows/checkpoint-source-gates.yml").read_text(
+        encoding="utf-8"
+    )
+    assert workflow.count(old) >= 1
+    assert not runner._arch147_current_batch_workflow_is_reviewed(
+        workflow.replace(old, new, 1)
     )
 
 
@@ -3484,6 +3524,8 @@ def test_r3m_terminal_aggregator_executes_exact_route_policy(
         "ROUTE": route,
         "CERT_PROFILE": profile,
         "REUSE": reuse,
+        "REUSE_CLASS": "",
+        "CHECKPOINT": "",
         "ACTIVE_RESULT": active,
         "FULL_RESULT": broad,
         "CERT_RESULT": "skipped" if profile == "full" else canonical,
@@ -3500,6 +3542,813 @@ def test_r3m_terminal_aggregator_executes_exact_route_policy(
         subprocess.run((bash, "-c", script), env=env, capture_output=True).returncode
         != 0
     )
+
+
+def test_pm_sync_aggregate_dispatch_requires_typed_evidence_and_exact_route():
+    import os
+    import shutil
+    import textwrap
+
+    if os.name == "nt":
+        bash = str(Path(shutil.which("git")).resolve().parents[1] / "bin/bash.exe")
+    else:
+        bash = shutil.which("bash")
+    assert bash, "Bash is required to verify the actual source-gates script"
+    root = Path(runner.__file__).resolve().parents[1]
+    workflow = (root / ".github/workflows/checkpoint-source-gates.yml").read_text(
+        encoding="utf-8"
+    )
+    script = textwrap.dedent(
+        workflow.split("  source-gates:\n", 1)[1].split("        run: |\n", 1)[1]
+    )
+    assert (
+        "reuse_evidence_class: ${{ steps.reuse.outputs.reuse_evidence_class }}"
+        in workflow
+    )
+    assert (
+        "steps.reuse.outputs.reuse_evidence_class == 'pm_feature_synchronization'"
+    ) in workflow
+    assert (
+        "needs.source-static.outputs.reuse_evidence_class != "
+        "'pm_feature_synchronization'"
+    ) in workflow
+    good = {
+        **os.environ,
+        "STATIC_RESULT": "success",
+        "ACTIVE_RESULT": "skipped",
+        "FULL_RESULT": "skipped",
+        "CERT_RESULT": "skipped",
+        "FULL_CERT_RESULT": "skipped",
+        "REUSE": "true",
+        "REUSE_CLASS": "pm_feature_synchronization",
+        "EVENT": "push",
+        "REF": "refs/heads/feature/robinhood-portfolio-manager-current",
+        "MODE": "FULL",
+        "ROUTE": "ACTIVE",
+        "CHECKPOINT": "arch152-pm-parallel-portfolio-manager-completion",
+        "CERT_PROFILE": "full",
+    }
+    result = subprocess.run(
+        (bash, "-c", script), env=good, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+    normal_pm = {
+        **good,
+        "REUSE": "false",
+        "REUSE_CLASS": "",
+        "ACTIVE_RESULT": "success",
+        "FULL_RESULT": "skipped",
+        "CERT_RESULT": "skipped",
+        "FULL_CERT_RESULT": "success",
+    }
+    result = subprocess.run(
+        (bash, "-c", script), env=normal_pm, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+    for name, value in (
+        ("REUSE", "false"),
+        ("EVENT", "pull_request"),
+        ("REF", "refs/heads/develop"),
+        ("MODE", "DOCS_ONLY"),
+        ("ROUTE", "FULL"),
+        ("CHECKPOINT", "arch152-pm-parallel-portfolio-manager-par1"),
+        ("CERT_PROFILE", ""),
+        ("ACTIVE_RESULT", "success"),
+        ("FULL_RESULT", "success"),
+        ("CERT_RESULT", "success"),
+        ("FULL_CERT_RESULT", "success"),
+        ("REUSE_CLASS", "develop_docs_successor"),
+    ):
+        bad = {**good, name: value}
+        result = subprocess.run(
+            (bash, "-c", script), env=bad, capture_output=True, text=True
+        )
+        assert result.returncode != 0, (name, result.stderr)
+
+
+def test_pm_sync_current_workflow_projection_reaches_frozen_predecessor():
+    root = Path(runner.__file__).resolve().parents[1]
+    workflow = (root / ".github/workflows/checkpoint-source-gates.yml").read_text(
+        encoding="utf-8"
+    )
+    current = runner._project_current_pm_sync_workflow_to_predecessor(workflow)
+    assert "reuse_evidence_class" not in current
+    assert "steps.route.outputs.route == 'FULL'" in current
+    assert "needs.source-static.outputs.route == 'ACTIVE'" in current
+    assert runner._arch147_current_batch_workflow_is_reviewed(workflow)
+
+
+PM_SYNC_A149_SOURCE_PATHS = (
+    ".github/workflows/checkpoint-source-gates.yml",
+    "scripts/checkpoint_runner.py",
+    "src/trading_bot/experiments/arch149_monthly_defensive_rotation.py",
+    "src/trading_bot/experiments/arch149_monthly_defensive_rotation_confirmation.py",
+    "src/trading_bot/experiments/arch149_monthly_defensive_rotation_evidence.py",
+    "tests/experiments/test_arch149_monthly_defensive_rotation_confirmation.py",
+    "tests/experiments/test_arch149_monthly_defensive_rotation_evidence.py",
+    "tests/runtime/checkpoint_runner/test_ci.py",
+    "tests/runtime/checkpoint_runner/test_core.py",
+)
+PM_SYNC_DOCS_CLOSEOUT_PATHS = (
+    "docs/AI_DEVELOPMENT_WORKFLOW.md",
+    "docs/AI_TRADING_BOT_HANDOFF.md",
+    "docs/PROJECT_STATUS.md",
+    "docs/validation/arch149-monthly-defensive-rotation-confirmation-v2.md",
+)
+
+
+def _pm_sync_resolver_fixture(tmp_path, monkeypatch, *, mutation=None, suffix="docs"):
+    from scripts.distributed_full import SKIPPED_FULL_JOB
+
+    from scripts import develop_reuse_successor as successor
+
+    repo = tmp_path / "pm-sync-resolver"
+    repo.mkdir()
+
+    def git(*args):
+        result = subprocess.run(
+            ("git", *args), cwd=repo, check=True, capture_output=True, text=True
+        )
+        return result.stdout.strip()
+
+    pm_branch = runner.ARCH152_PM2D_B1_BRANCH
+    source_branch = runner.ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_BRANCH
+    git("init")
+    git("config", "user.name", "PM sync fixture")
+    git("config", "user.email", "pm-sync@example.invalid")
+    git("checkout", "-b", pm_branch)
+    git("remote", "add", "origin", sorted(runner.SOURCE_ORIGIN_URLS)[0])
+    (repo / "README.md").write_text("base\n", encoding="utf-8")
+    git("add", "README.md")
+    git("commit", "-m", "base")
+    base = git("rev-parse", "HEAD")
+
+    for source_path in PM_SYNC_A149_SOURCE_PATHS:
+        source_file = repo / source_path
+        source_file.parent.mkdir(parents=True, exist_ok=True)
+        source_file.write_text(f"accepted source: {source_path}\n", encoding="utf-8")
+    source_path = PM_SYNC_A149_SOURCE_PATHS[2]
+    source_file = repo / source_path
+    git("add", "--", *PM_SYNC_A149_SOURCE_PATHS)
+    git("commit", "-m", "A149 accepted source")
+    candidate = git("rev-parse", "HEAD")
+    non_ancestor_candidate = None
+    if mutation == "non_ancestor":
+        git("checkout", "-b", "fixture-non-ancestor", base)
+        for unrelated_path in PM_SYNC_A149_SOURCE_PATHS:
+            unrelated_file = repo / unrelated_path
+            unrelated_file.parent.mkdir(parents=True, exist_ok=True)
+            unrelated_file.write_text(
+                f"unrelated source candidate: {unrelated_path}\n", encoding="utf-8"
+            )
+        git("add", "--", *PM_SYNC_A149_SOURCE_PATHS)
+        git("commit", "-m", "unrelated A149 candidate")
+        non_ancestor_candidate = git("rev-parse", "HEAD")
+        git("checkout", pm_branch)
+
+    for docs_path in PM_SYNC_DOCS_CLOSEOUT_PATHS:
+        docs_file = repo / docs_path
+        docs_file.parent.mkdir(parents=True, exist_ok=True)
+        docs_file.write_text(f"docs closeout: {docs_path}\n", encoding="utf-8")
+    docs_file = repo / PM_SYNC_DOCS_CLOSEOUT_PATHS[0]
+    git("add", "--", *PM_SYNC_DOCS_CLOSEOUT_PATHS)
+    git("commit", "-m", "docs successor")
+    head = git("rev-parse", "HEAD")
+    if suffix == "executable":
+        source_file.write_text("unreviewed executable suffix\n", encoding="utf-8")
+        git("add", "-f", "--", source_path)
+        git("commit", "-m", "executable suffix")
+        head = git("rev-parse", "HEAD")
+    elif suffix == "merge":
+        git("checkout", "-b", "fixture-docs-side", candidate)
+        (repo / "docs").mkdir(parents=True, exist_ok=True)
+        (repo / "docs" / "side.md").write_text("side docs\n", encoding="utf-8")
+        git("add", "--", "docs/side.md")
+        git("commit", "-m", "side docs")
+        git("checkout", pm_branch)
+        git("merge", "--no-ff", "fixture-docs-side", "-m", "docs merge")
+        head = git("rev-parse", "HEAD")
+
+    def tree_at(commit):
+        return git("rev-parse", f"{commit}^{{tree}}")
+
+    def changed_paths(start, end):
+        return git("diff", "--name-only", start, end, "--").splitlines()
+
+    push_commits = git("rev-list", "--reverse", f"{base}..{head}").splitlines()
+    event = {
+        "before": base,
+        "after": head,
+        "ref": f"refs/heads/{pm_branch}",
+        "created": False,
+        "deleted": False,
+        "forced": False,
+        "commits": [{"id": commit} for commit in push_commits],
+        "head_commit": {"id": head, "tree_id": tree_at(head)},
+    }
+    event_path = tmp_path / "pm-sync-event.json"
+    event_path.write_text(json.dumps(event), encoding="utf-8")
+    for branch in ("develop", pm_branch, source_branch):
+        ref = f"refs/remotes/origin/{branch}"
+        git("update-ref", ref, head)
+    env = {
+        "GITHUB_EVENT_PATH": str(event_path),
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": f"refs/heads/{pm_branch}",
+        "GITHUB_REF_NAME": pm_branch,
+        "GITHUB_SHA": head,
+        "GITHUB_REPOSITORY": runner.SOURCE_REPOSITORY,
+        "GITHUB_REPOSITORY_ID": "321",
+        "GITHUB_SERVER_URL": "https://github.com",
+        "GITHUB_WORKFLOW": "Checkpoint Source Gates",
+        "GITHUB_WORKFLOW_REF": (
+            f"{runner.SOURCE_REPOSITORY}/.github/workflows/"
+            f"checkpoint-source-gates.yml@refs/heads/{pm_branch}"
+        ),
+        "GITHUB_RUN_ID": "9000",
+        "GITHUB_RUN_ATTEMPT": "1",
+    }
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+    repository_id = 321
+    workflow_id = 876
+    run_ids = {
+        "feature": 8101,
+        "develop": 8102,
+        "feature_docs": 8103,
+        "develop_docs": 8104,
+    }
+    if mutation == "self_reuse":
+        run_ids["feature"] = 9000
+    artifact_ids = {
+        "feature": 9101,
+        "develop": 9102,
+        "feature_docs": 9103,
+        "develop_docs": 9104,
+    }
+    workflow = {
+        "id": workflow_id,
+        "name": "Checkpoint Source Gates",
+        "path": ".github/workflows/checkpoint-source-gates.yml",
+        "state": "active",
+    }
+
+    def run_record(
+        run_id,
+        branch,
+        run_head,
+        *,
+        status="completed",
+        conclusion="success",
+        attempt=1,
+    ):
+        return {
+            "id": run_id,
+            "run_attempt": attempt,
+            "repository": {"full_name": runner.SOURCE_REPOSITORY, "id": repository_id},
+            "head_repository": {
+                "full_name": runner.SOURCE_REPOSITORY,
+                "id": repository_id,
+            },
+            "name": workflow["name"],
+            "workflow_id": workflow_id,
+            "path": workflow["path"],
+            "head_sha": run_head,
+            "head_branch": branch,
+            "event": "push",
+            "status": status,
+            "conclusion": conclusion,
+        }
+
+    runs = {
+        "feature": run_record(run_ids["feature"], source_branch, candidate),
+        "develop": run_record(run_ids["develop"], "develop", candidate),
+        "feature_docs": run_record(run_ids["feature_docs"], source_branch, head),
+        "develop_docs": run_record(run_ids["develop_docs"], "develop", head),
+    }
+    if non_ancestor_candidate is not None:
+        runs["feature"]["head_sha"] = non_ancestor_candidate
+
+    def successful_step(name):
+        return {"name": name, "status": "completed", "conclusion": "success"}
+
+    def job(run_id, run_head, name, steps=(), conclusion="success"):
+        return {
+            "name": name,
+            "run_id": run_id,
+            "run_attempt": 1,
+            "head_sha": run_head,
+            "status": "completed",
+            "conclusion": conclusion,
+            "steps": [successful_step(step) for step in steps],
+        }
+
+    def jobs_for(kind):
+        run_id = run_ids[kind]
+        run_head = candidate if kind in {"feature", "develop"} else head
+        if kind == "feature":
+            values = [
+                job(
+                    run_id,
+                    run_head,
+                    "source-static",
+                    (
+                        "Resolve source gate route",
+                        "Verify active checkpoint static authority",
+                    ),
+                ),
+                job(
+                    run_id,
+                    run_head,
+                    "active-tests",
+                    ("Verify active checkpoint tests",),
+                ),
+                *(
+                    job(
+                        run_id,
+                        run_head,
+                        name,
+                        (
+                            "Run canonical certification profile",
+                            "Enforce canonical certification hygiene budget",
+                        ),
+                    )
+                    for name in FULL_JOB_NAMES
+                ),
+                job(run_id, run_head, "full-tests", conclusion="skipped"),
+                job(
+                    run_id,
+                    run_head,
+                    runner.REVIEWED_SKIPPED_CERTIFICATION_JOB,
+                    conclusion="skipped",
+                ),
+                job(run_id, run_head, "source-gates", ("Require source gate success",)),
+            ]
+        elif kind == "develop":
+            values = [
+                job(
+                    run_id,
+                    run_head,
+                    "source-static",
+                    (
+                        "Resolve source gate route",
+                        "Prove exact develop certification reuse",
+                        "Verify full batch static authority",
+                    ),
+                ),
+                job(run_id, run_head, "active-tests", conclusion="skipped"),
+                job(run_id, run_head, "full-tests", conclusion="skipped"),
+                job(
+                    run_id,
+                    run_head,
+                    runner.REVIEWED_SKIPPED_CERTIFICATION_JOB,
+                    conclusion="skipped",
+                ),
+                job(run_id, run_head, SKIPPED_FULL_JOB, conclusion="skipped"),
+                job(run_id, run_head, "source-gates", ("Require source gate success",)),
+            ]
+        else:
+            values = [
+                job(
+                    run_id,
+                    run_head,
+                    "source-static",
+                    ("Classify changed paths", "Validate docs-only range"),
+                ),
+                job(run_id, run_head, "active-tests", conclusion="skipped"),
+                job(run_id, run_head, "full-tests", conclusion="skipped"),
+                job(
+                    run_id,
+                    run_head,
+                    runner.REVIEWED_SKIPPED_CERTIFICATION_JOB,
+                    conclusion="skipped",
+                ),
+                job(run_id, run_head, SKIPPED_FULL_JOB, conclusion="skipped"),
+                job(run_id, run_head, "source-gates", ("Require source gate success",)),
+            ]
+        return values
+
+    def classification(kind, run_head, branch, range_base):
+        paths = changed_paths(range_base, run_head)
+        report_tree = tree_at(run_head)
+        if kind == "feature" and mutation == "wrong_source_tree":
+            report_tree = "f" * 40
+        state = {
+            "head": run_head,
+            "tree": report_tree,
+            "branch": branch,
+            "porcelain": "",
+        }
+        return {
+            "schema": runner.SCHEMA,
+            "kind": "ci_change_classification",
+            "status": "PASS",
+            "identity_stable": True,
+            "base": range_base,
+            "changed_paths": paths,
+            "mode": runner.classify_changed_paths(paths),
+            "source_before": state,
+            "source_after": state,
+        }
+
+    def archive_for(kind):
+        run = runs[kind]
+        run_head = run["head_sha"]
+        branch = run["head_branch"]
+        range_base = base if kind in {"feature", "develop"} else candidate
+        report = classification(kind, run_head, branch, range_base)
+        contents = io.BytesIO()
+        with zipfile.ZipFile(contents, "w", compression=zipfile.ZIP_DEFLATED) as zipped:
+            zipped.writestr(
+                "checkpoints/classification/report.json", json.dumps(report)
+            )
+            if kind.endswith("_docs"):
+                docs = {
+                    "schema": runner.SCHEMA,
+                    "kind": "docs_only_gate",
+                    "status": "PASS",
+                    "identity_stable": True,
+                    "source_before": report["source_before"],
+                    "source_after": report["source_after"],
+                    "base": candidate,
+                    "changed_paths": report["changed_paths"],
+                }
+                zipped.writestr("checkpoints/docs/report.json", json.dumps(docs))
+            if kind == "develop":
+                reuse = {
+                    "reuse": True,
+                    "reason": "exact_feature_certification",
+                    "reuse_kind": "mapped_certification",
+                    "repository": runner.SOURCE_REPOSITORY,
+                    "repository_id": repository_id,
+                    "head": candidate,
+                    "tree": tree_at(candidate),
+                    "run_id": run_ids["feature"],
+                    "run_attempt": 1,
+                    "branch": source_branch,
+                    "checkpoint": (
+                        runner.ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_NAME
+                    ),
+                    "profile": "full",
+                }
+                if mutation == "circular_reuse":
+                    reuse["run_id"] = run_ids["develop"]
+                zipped.writestr("develop-integration-reuse.json", json.dumps(reuse))
+        return contents.getvalue()
+
+    artifact_bytes = {kind: archive_for(kind) for kind in runs}
+    artifacts = {}
+    for kind, run in runs.items():
+        data = artifact_bytes[kind]
+        artifact = {
+            "id": artifact_ids[kind],
+            "name": "checkpoint-source-gate-static",
+            "expired": False,
+            "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+            "size_in_bytes": len(data),
+            "workflow_run": {
+                "id": run["id"],
+                "repository_id": repository_id,
+                "head_repository_id": repository_id,
+                "head_sha": run["head_sha"],
+                "head_branch": run["head_branch"],
+            },
+        }
+        artifacts[kind] = artifact
+
+    if mutation == "failed_feature":
+        runs["feature"].update(status="completed", conclusion="failure")
+    elif mutation == "in_progress_develop":
+        runs["develop"].update(status="in_progress", conclusion=None)
+    elif mutation == "wrong_attempt":
+        runs["feature"]["run_attempt"] = 2
+    elif mutation == "expired_artifact":
+        artifacts["feature"]["expired"] = True
+    elif mutation == "digest_mismatch":
+        artifacts["feature"]["digest"] = "sha256:" + "0" * 64
+    elif mutation == "size_mismatch":
+        artifacts["feature"]["size_in_bytes"] += 1
+    elif mutation == "duplicate_artifact":
+        artifacts["feature_duplicate"] = dict(artifacts["feature"])
+    elif mutation == "wrong_workflow":
+        workflow["path"] = "other.yml"
+    elif mutation == "wrong_repository":
+        monkeypatch.setenv("GITHUB_REPOSITORY_ID", "999")
+    # Build once after mutations so the API sees the exact registered job vectors.
+    jobs = {kind: jobs_for(kind) for kind in runs}
+    if mutation == "incomplete_topology":
+        jobs["feature"].pop()
+    ref_reads = {}
+
+    def lookup(endpoint):
+        prefix = f"repos/{runner.SOURCE_REPOSITORY}"
+        if endpoint == prefix:
+            return {"full_name": runner.SOURCE_REPOSITORY, "id": repository_id}
+        if endpoint == f"{prefix}/actions/workflows/checkpoint-source-gates.yml":
+            return dict(workflow)
+        if endpoint.startswith(f"{prefix}/git/ref/heads/"):
+            branch = unquote(endpoint.split("/git/ref/heads/", 1)[1])
+            value = {
+                "ref": f"refs/heads/{branch}",
+                "object": {"type": "commit", "sha": head},
+            }
+            ref_reads[branch] = ref_reads.get(branch, 0) + 1
+            if mutation == "stale_ref" and branch == "develop":
+                value["object"]["sha"] = "f" * 40
+            if (
+                mutation == "moving_ref"
+                and branch == "develop"
+                and ref_reads[branch] > 1
+            ):
+                value["object"]["sha"] = "f" * 40
+            return value
+        if endpoint.startswith(f"{prefix}/git/commits/"):
+            sha = endpoint.rsplit("/", 1)[1]
+            return {"sha": sha, "tree": {"sha": tree_at(sha)}}
+        if endpoint.startswith(f"{prefix}/actions/workflows/{workflow_id}/runs?"):
+            query = endpoint.split("?", 1)[1]
+            if "head_sha=" in query:
+                target = query.split("head_sha=", 1)[1].split("&", 1)[0]
+                selected = [run for run in runs.values() if run["head_sha"] == target]
+            else:
+                target = unquote(query.split("branch=", 1)[1].split("&", 1)[0])
+                selected = [
+                    run for run in runs.values() if run["head_branch"] == target
+                ]
+            if mutation == "truncated_runs" and selected:
+                return {"total_count": len(selected) + 1, "workflow_runs": selected}
+            if (
+                mutation == "duplicate_docs_gate"
+                and target == source_branch
+                and "branch=" in query
+            ):
+                selected = [*selected, runs["feature_docs"]]
+            if (
+                mutation == "duplicate_feature_run"
+                and target == source_branch
+                and "branch=" in query
+            ):
+                selected = [*selected, runs["feature"]]
+            return {"total_count": len(selected), "workflow_runs": selected}
+        if endpoint.startswith(f"{prefix}/actions/runs/"):
+            tail = endpoint[len(f"{prefix}/actions/runs/") :]
+            if "/attempts/1/jobs?" in tail:
+                run_id = int(tail.split("/", 1)[0])
+                kind = next(name for name, item in runs.items() if item["id"] == run_id)
+                return {"total_count": len(jobs[kind]), "jobs": jobs[kind]}
+            if tail.endswith("/artifacts?per_page=100"):
+                run_id = int(tail.split("/", 1)[0])
+                kind = next(name for name, item in runs.items() if item["id"] == run_id)
+                values = [artifacts[kind]]
+                if mutation == "duplicate_artifact" and kind == "feature":
+                    values.append(artifacts["feature_duplicate"])
+                return {"total_count": len(values), "artifacts": values}
+            run_id = int(tail)
+            return next(item for item in runs.values() if item["id"] == run_id)
+        if endpoint.startswith(f"{prefix}/actions/artifacts/"):
+            artifact_id = int(
+                endpoint.split("/actions/artifacts/", 1)[1].split("/", 1)[0]
+            )
+            kind = next(
+                name for name, value in artifact_ids.items() if value == artifact_id
+            )
+            return artifact_bytes[kind]
+        raise AssertionError(f"unexpected GitHub metadata lookup: {endpoint}")
+
+    if mutation == "wrong_event":
+        monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    elif mutation == "wrong_workflow_ref":
+        monkeypatch.setenv(
+            "GITHUB_WORKFLOW_REF", "example/repo/other.yml@refs/heads/main"
+        )
+    elif mutation == "wrong_ref":
+        monkeypatch.setenv("GITHUB_REF", "refs/heads/develop")
+    elif mutation == "unknown_branch":
+        monkeypatch.setenv("GITHUB_REF_NAME", "feature/unknown")
+    elif mutation == "forced":
+        event["forced"] = True
+        event_path.write_text(json.dumps(event), encoding="utf-8")
+    elif mutation == "new_branch":
+        event["created"] = True
+        event_path.write_text(json.dumps(event), encoding="utf-8")
+    elif mutation == "truncated_event":
+        event["commits"].pop()
+        event_path.write_text(json.dumps(event), encoding="utf-8")
+    elif mutation == "duplicate_event":
+        event["commits"].append(event["commits"][0])
+        event_path.write_text(json.dumps(event), encoding="utf-8")
+    elif mutation == "malformed_event":
+        event_path.write_text(json.dumps([]), encoding="utf-8")
+    elif mutation == "wrong_tree":
+        monkeypatch.setenv("GITHUB_SHA", "f" * 40)
+    elif mutation == "dirty_source":
+        (repo / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+    elif mutation == "cancelled_docs":
+        runs["feature_docs"].update(status="completed", conclusion="cancelled")
+
+    if mutation == "source_changes":
+        original_state = runner._git_state
+        state_reads = 0
+
+        def changing_state(root):
+            nonlocal state_reads
+            state_reads += 1
+            value = original_state(root)
+            if state_reads >= 3:
+                value = dict(value)
+                value["tree"] = "f" * 40
+            return value
+
+        monkeypatch.setattr(runner, "_git_state", changing_state)
+    monkeypatch.setattr(runner, "_github_ci_source_static_lookup", lookup)
+
+    def resolve(exact=False):
+        return successor.resolve_develop_ci_reuse(
+            repo,
+            "FULL",
+            exact_resolver=lambda *_: {
+                "reuse": False,
+                "reason": "provenance_not_proven",
+            },
+        )
+
+    route_report_index = 0
+
+    def resolve_route(evidence, mutation=None):
+        nonlocal route_report_index
+        evidence_root = tmp_path / f"pm-sync-route-evidence-{route_report_index}"
+        route_report_index += 1
+        passed, report_path = runner.verify_ci_changes(
+            repo_root=repo, evidence_root=evidence_root
+        )
+        assert passed
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        assert "publication_route" not in report
+        assert (
+            report["reason"] == "verified publication range has no eligible checkpoint"
+        )
+        if mutation == "missing_reason":
+            report.pop("reason")
+        elif mutation == "wrong_reason":
+            report["reason"] = "non-docs or empty diff"
+        elif mutation == "wrong_base":
+            report["base"] = "f" * 40
+        elif mutation == "wrong_paths":
+            report["changed_paths"] = ["docs/substituted.md"]
+        elif mutation == "wrong_mode":
+            report["mode"] = "DOCS_ONLY"
+        elif mutation == "unstable_source":
+            report["source_after"] = {**report["source_after"], "tree": "f" * 40}
+        elif mutation == "malformed_commands":
+            report["commands"] = None
+        elif mutation == "route_present":
+            report["publication_route"] = {"checkpoint": None, "profile": None}
+        elif mutation in {"wrong_head", "wrong_tree", "wrong_branch"}:
+            field = {
+                "wrong_head": "head",
+                "wrong_tree": "tree",
+                "wrong_branch": "branch",
+            }[mutation]
+            for source_key in ("source_before", "source_after"):
+                report[source_key] = {**report[source_key], field: "f" * 40}
+        elif mutation == "malformed_report":
+            report = []
+        report_path.write_text(json.dumps(report), encoding="utf-8")
+        return runner.resolve_hosted_source_gate_route(
+            repo, report_path, reuse_evidence=evidence
+        )
+
+    return resolve, runs, artifacts, resolve_route
+
+
+def test_pm_feature_sync_resolver_proves_live_run_and_artifact_chain(
+    tmp_path, monkeypatch
+):
+    resolve, runs, artifacts, resolve_route = _pm_sync_resolver_fixture(
+        tmp_path, monkeypatch
+    )
+    evidence = resolve()
+
+    assert evidence["reuse"] is True
+    assert evidence["reuse_evidence_class"] == "pm_feature_synchronization"
+    assert evidence["route"] == "ACTIVE"
+    assert evidence["checkpoint"] == runner.ARCH152_PM_PAR2_NAME
+    assert evidence["profile"] == "full"
+    assert evidence["current_run_id"] == 9000
+    assert evidence["raw_checkpoint"] is None
+    expected_event_paths = set(PM_SYNC_A149_SOURCE_PATHS) | set(
+        PM_SYNC_DOCS_CLOSEOUT_PATHS
+    )
+    assert len(expected_event_paths) == 13
+    assert set(evidence["push_range"]["changed_paths"]) == expected_event_paths
+    raw_route = {"route": "FULL", "checkpoint": None, "profile": None}
+    assert resolve_route(None) == raw_route
+    assert resolve_route(evidence) == {
+        "route": "ACTIVE",
+        "checkpoint": runner.ARCH152_PM_PAR2_NAME,
+        "profile": "full",
+    }
+    weak_evidence = {**evidence, "reuse_evidence_class": "develop_docs_successor"}
+    assert resolve_route(weak_evidence) == raw_route
+    assert evidence["accepted_source_head"] == runs["feature"]["head_sha"]
+    assert evidence["develop_source_acceptance"]["run_id"] == runs["develop"]["id"]
+    assert {gate["branch"] for gate in evidence["docs_only_gate_runs"]} == {
+        runner.ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_BRANCH,
+        "develop",
+    }
+    for artifact in (
+        evidence["accepted_source_static_artifact"],
+        evidence["develop_source_acceptance"]["artifact"],
+        *(gate["artifact"] for gate in evidence["docs_only_gate_runs"]),
+    ):
+        assert artifact["name"] == "checkpoint-source-gate-static"
+        assert artifact["digest"].startswith("sha256:")
+        assert artifact["size_in_bytes"] > 0
+
+
+def test_pm_sync_rejects_malformed_or_mismatched_no_route_reports(
+    tmp_path, monkeypatch
+):
+    resolve, _runs, _artifacts, resolve_route = _pm_sync_resolver_fixture(
+        tmp_path, monkeypatch
+    )
+    evidence = resolve()
+    raw_route = {"route": "FULL", "checkpoint": None, "profile": None}
+    for mutation in (
+        "missing_reason",
+        "wrong_reason",
+        "wrong_base",
+        "wrong_paths",
+        "wrong_mode",
+        "unstable_source",
+        "malformed_commands",
+        "route_present",
+        "wrong_head",
+        "wrong_tree",
+        "wrong_branch",
+        "malformed_report",
+    ):
+        assert resolve_route(evidence, mutation) == raw_route, mutation
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "wrong_event",
+        "wrong_ref",
+        "unknown_branch",
+        "forced",
+        "new_branch",
+        "wrong_tree",
+        "wrong_repository",
+        "wrong_workflow",
+        "wrong_workflow_ref",
+        "truncated_event",
+        "duplicate_event",
+        "malformed_event",
+        "truncated_runs",
+        "failed_feature",
+        "in_progress_develop",
+        "cancelled_docs",
+        "wrong_attempt",
+        "incomplete_topology",
+        "duplicate_feature_run",
+        "duplicate_docs_gate",
+        "expired_artifact",
+        "duplicate_artifact",
+        "digest_mismatch",
+        "size_mismatch",
+        "wrong_source_tree",
+        "circular_reuse",
+        "self_reuse",
+        "non_ancestor",
+        "stale_ref",
+        "moving_ref",
+        "dirty_source",
+        "source_changes",
+    ],
+)
+def test_pm_feature_sync_resolver_rejects_weak_or_unstable_evidence(
+    tmp_path, monkeypatch, mutation
+):
+    resolve, _runs, _artifacts, _bytes = _pm_sync_resolver_fixture(
+        tmp_path, monkeypatch, mutation=mutation
+    )
+    evidence = resolve()
+    assert evidence["reuse"] is False, mutation
+
+
+@pytest.mark.parametrize("suffix", ["executable", "merge"])
+def test_pm_feature_sync_resolver_rejects_invalid_docs_suffix(
+    tmp_path, monkeypatch, suffix
+):
+    resolve, _runs, _artifacts, _bytes = _pm_sync_resolver_fixture(
+        tmp_path, monkeypatch, suffix=suffix
+    )
+    assert resolve()["reuse"] is False
 
 
 def test_r3m_metadata_client_is_read_only_and_lookup_failures_fall_back(monkeypatch):

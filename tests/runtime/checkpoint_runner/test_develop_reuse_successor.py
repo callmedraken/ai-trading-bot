@@ -377,7 +377,9 @@ def _resolve(tmp_path, monkeypatch, **kwargs):
     )
 
 
-def test_exact_head_reuse_is_returned_unchanged(tmp_path, monkeypatch):
+def test_exact_head_reuse_preserves_proof_and_reports_classification(
+    tmp_path, monkeypatch
+):
     result = successor.resolve_develop_ci_reuse(
         tmp_path,
         "FULL",
@@ -390,6 +392,7 @@ def test_exact_head_reuse_is_returned_unchanged(tmp_path, monkeypatch):
     assert result == {
         "reuse": True,
         "reason": "exact_feature_certification",
+        "reuse_evidence_class": "exact_feature_certification",
         "run_id": 12,
     }
 

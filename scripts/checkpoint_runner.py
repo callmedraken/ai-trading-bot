@@ -27491,7 +27491,10 @@ def _ci_changes(repo_root: Path, head: str) -> dict[str, object]:
 
 
 def resolve_hosted_source_gate_route(
-    repo_root: Path, classification_report: Path
+    repo_root: Path,
+    classification_report: Path,
+    *,
+    reuse_evidence: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Resolve hosted routing from the classifier's exact source-static record."""
     branch = os.environ.get("GITHUB_REF_NAME", "")
@@ -27508,6 +27511,15 @@ def resolve_hosted_source_gate_route(
                 or report.get("identity_stable") is not True
             ):
                 return fallback
+            if "publication_route" not in report:
+                projected = _pm_sync_no_route_projection(
+                    repo_root,
+                    report=report,
+                    evidence=reuse_evidence,
+                    branch=branch,
+                    event_name=event_name,
+                )
+                return projected if projected is not None else fallback
             route = report.get("publication_route")
             if type(route) is not dict or set(route) != {
                 "schema",
@@ -27597,6 +27609,226 @@ def resolve_hosted_source_gate_route(
         "checkpoint": checkpoint,
         "profile": resolve_ci_certification_profile(checkpoint),
     }
+
+
+def _pm_sync_no_route_projection(
+    repo_root: Path,
+    *,
+    report: Mapping[str, object],
+    evidence: Mapping[str, object] | None,
+    branch: str,
+    event_name: str,
+) -> dict[str, object] | None:
+    """Project only the classifier's exact verified no-checkpoint report."""
+    if set(report) != {
+        "schema",
+        "kind",
+        "mode",
+        "base",
+        "changed_paths",
+        "reason",
+        "source_before",
+        "source_after",
+        "identity_stable",
+        "status",
+        "commands",
+        "production_effects",
+        "scheduler_mutation",
+        "provider_effects",
+        "broker_live_effects",
+    } or not (
+        report.get("reason") == "verified publication range has no eligible checkpoint"
+        and report.get("mode") == "FULL"
+        and report.get("commands") == []
+        and report.get("production_effects") == "NOT_RUN"
+        and report.get("scheduler_mutation") == "NOT_RUN"
+        and report.get("provider_effects") == "NOT_RUN"
+        and report.get("broker_live_effects") == "NOT_RUN"
+    ):
+        return None
+    try:
+        state = _git_state(repo_root)
+        if (
+            state["porcelain"]
+            or state["branch"] != branch
+            or report.get("source_before") != state
+            or report.get("source_after") != state
+        ):
+            return None
+        event = json.loads(
+            Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8")
+        )
+        event_range = hosted_push_range(
+            repo_root,
+            event=event,
+            event_name=event_name,
+            github_ref=os.environ.get("GITHUB_REF", ""),
+            github_ref_name=branch,
+            github_sha=os.environ.get("GITHUB_SHA", ""),
+            allowed_origins=SOURCE_ORIGIN_URLS,
+        )
+        _hosted_publication_identity(event_range)
+        changed_paths = list(event_range.changed_paths)
+        if (
+            event_range.head != state["head"]
+            or event_range.tree != state["tree"]
+            or event_range.branch != ARCH152_PM2D_B1_BRANCH
+            or report.get("base") != event_range.base
+            or type(report.get("changed_paths")) is not list
+            or report.get("changed_paths") != changed_paths
+            or report.get("mode") != classify_changed_paths(changed_paths)
+            or report.get("mode") != "FULL"
+        ):
+            return None
+        checkpoint = resolve_ci_checkpoint(
+            _checkpoint_specs(),
+            branch,
+            event_name,
+            changed_paths=event_range.changed_paths,
+            publication_range=event_range,
+            repo_root=repo_root,
+        )
+        if (
+            checkpoint is not None
+            or resolve_ci_certification_profile(checkpoint) is not None
+        ):
+            return None
+        return _pm_sync_route_projection(
+            repo_root, event_range=event_range, evidence=evidence
+        )
+    except (OSError, UnicodeError, KeyError, TypeError, ValueError, RuntimeError):
+        return None
+
+
+def _pm_sync_route_projection(
+    repo_root: Path,
+    *,
+    event_range: PublicationRange,
+    evidence: Mapping[str, object] | None,
+) -> dict[str, object] | None:
+    """Project only validated PM-sync evidence onto the registered PM route."""
+    if type(evidence) is not dict:
+        return None
+    specs = _checkpoint_specs()
+    spec = specs.get(ARCH152_PM_PAR2_NAME)
+    source_spec = specs.get(ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_NAME)
+    if spec is None or source_spec is None:
+        return None
+    branch = spec.remote_branch
+    source_branch = source_spec.remote_branch
+    state = _git_state(repo_root)
+    expected_refs = {
+        "develop": "develop",
+        "pm": branch,
+        "a149": source_branch,
+    }
+
+    def artifact_is_bound(value: object) -> bool:
+        return (
+            type(value) is dict
+            and type(value.get("id")) is int
+            and value["id"] > 0
+            and value.get("name") == "checkpoint-source-gate-static"
+            and type(value.get("digest")) is str
+            and re.fullmatch(r"sha256:[0-9a-f]{64}", value["digest"]) is not None
+            and type(value.get("size_in_bytes")) is int
+            and value["size_in_bytes"] > 0
+        )
+
+    try:
+        current_run_id = int(os.environ["GITHUB_RUN_ID"])
+        accepted_head = evidence.get("accepted_source_head")
+        accepted_tree = evidence.get("accepted_source_tree")
+        accepted_run_id = evidence.get("accepted_feature_run_id")
+        develop = evidence.get("develop_source_acceptance")
+        docs_gates = evidence.get("docs_only_gate_runs")
+        refs = evidence.get("live_refs")
+        if not (
+            evidence.get("reuse") is True
+            and evidence.get("reuse_evidence_class") == "pm_feature_synchronization"
+            and evidence.get("reason") == "pm_feature_synchronization"
+            and evidence.get("repository") == SOURCE_REPOSITORY
+            and evidence.get("repository_id") == int(os.environ["GITHUB_REPOSITORY_ID"])
+            and evidence.get("head") == event_range.head == state["head"]
+            and evidence.get("tree") == event_range.tree == state["tree"]
+            and evidence.get("branch") == branch == event_range.branch
+            and evidence.get("route") == "ACTIVE"
+            and evidence.get("checkpoint") == ARCH152_PM_PAR2_NAME
+            and evidence.get("profile") == "full"
+            and evidence.get("push_range") == event_range.to_record()
+            and evidence.get("raw_checkpoint") is None
+            and evidence.get("current_run_id") == current_run_id
+            and evidence.get("live_refs_stable") is True
+            and type(refs) is dict
+            and {
+                name: value.get("branch")
+                for name, value in refs.items()
+                if type(value) is dict
+            }
+            == expected_refs
+            and all(
+                type(value) is dict and value.get("head") == event_range.head
+                for value in refs.values()
+            )
+            and type(accepted_head) is str
+            and re.fullmatch(r"[0-9a-f]{40}", accepted_head) is not None
+            and type(accepted_tree) is str
+            and re.fullmatch(r"[0-9a-f]{40}", accepted_tree) is not None
+            and evidence.get("accepted_feature_branch") == source_branch
+            and evidence.get("accepted_checkpoint")
+            == ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_NAME
+            and type(accepted_run_id) is int
+            and 0 < accepted_run_id < current_run_id
+            and evidence.get("accepted_feature_run_attempt") == 1
+            and artifact_is_bound(evidence.get("accepted_source_static_artifact"))
+            and type(develop) is dict
+            and type(develop.get("run_id")) is int
+            and 0 < develop["run_id"] < current_run_id
+            and develop.get("run_attempt") == 1
+            and artifact_is_bound(develop.get("artifact"))
+            and type(docs_gates) is list
+            and len(docs_gates) == 2
+            and all(
+                type(gate) is dict
+                and gate.get("branch") in {source_branch, "develop"}
+                and gate.get("head") == event_range.head
+                and type(gate.get("run_id")) is int
+                and 0 < gate["run_id"] < current_run_id
+                and gate.get("run_attempt") == 1
+                and artifact_is_bound(gate.get("artifact"))
+                for gate in docs_gates
+            )
+            and {gate["branch"] for gate in docs_gates} == {source_branch, "develop"}
+            and len(
+                {
+                    accepted_run_id,
+                    develop["run_id"],
+                    *(gate["run_id"] for gate in docs_gates),
+                }
+            )
+            == 4
+            and not state["porcelain"]
+            and event_range.source == "GITHUB_PUSH"
+            and classify_changed_paths(event_range.changed_paths) == "FULL"
+            and resolve_ci_checkpoint(
+                specs,
+                branch,
+                "push",
+                changed_paths=event_range.changed_paths,
+                publication_range=event_range,
+                repo_root=repo_root,
+            )
+            is None
+            and resolve_ci_certification_profile(ARCH152_PM_PAR2_NAME) == "full"
+        ):
+            return None
+        return {
+            "route": "ACTIVE",
+            "checkpoint": ARCH152_PM_PAR2_NAME,
+            "profile": "full",
+        }
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return None
 
 
 def verify_ci_changes(
@@ -29403,6 +29635,129 @@ def _project_current_hosted_route_to_predecessor(workflow: str) -> str:
     )
 
 
+def _project_current_pm_sync_workflow_to_predecessor(workflow: str) -> str:
+    """Remove the current PM-sync adapter before frozen workflow projection."""
+    route_step = (
+        "\n".join(
+            (
+                "      - name: Resolve source gate route after reuse proof",
+                "        id: final-route",
+                "        env:",
+                "          SOURCE_GATE_REPORT: ${{ steps.changes.outputs.evidence }}",
+                "          REUSE_EVIDENCE: ${{ runner.temp }}/"
+                "develop-integration-reuse.json",
+                "        shell: powershell",
+                "        run: |",
+                "          $Code = @'",
+                "          import json",
+                "          import os",
+                "          from pathlib import Path",
+                "          from scripts import checkpoint_runner as runner",
+                "",
+                '          evidence = json.loads(Path(os.environ["REUSE_EVIDENCE"])'
+                ".read_text("
+                'encoding="utf-8"))',
+                "          decision = runner.resolve_hosted_source_gate_route(",
+                '              Path.cwd(), Path(os.environ["SOURCE_GATE_REPORT"]), '
+                "reuse_evidence=evidence",
+                "          )",
+                '          with open(os.environ["GITHUB_OUTPUT"], "a", '
+                'encoding="utf-8") as handle:',
+                "              handle.write(f\"route={decision['route']}\\n\")",
+                '              handle.write(f"checkpoint={decision['
+                "'checkpoint'] or ''}\\n\")",
+                '              handle.write(f"certification_profile={decision['
+                "'profile'] or ''}\\n\")",
+                "          '@",
+                "          $Code | python -B -",
+                "          exit $LASTEXITCODE",
+                "",
+            )
+        )
+        + "\n"
+    )
+    if workflow.count(route_step) != 1:
+        raise ValueError(
+            "validated source gate route step is unavailable, changed, or ambiguous"
+        )
+    projected = workflow.replace(route_step, "", 1)
+    for output in ("route", "checkpoint", "certification_profile"):
+        projected = projected.replace(
+            f"steps.final-route.outputs.{output}",
+            f"steps.route.outputs.{output}",
+        )
+    replacements = (
+        (
+            "      reuse_evidence_class: "
+            "${{ steps.reuse.outputs.reuse_evidence_class }}\n",
+            "",
+        ),
+        (
+            '              output.write(f"reuse_evidence_class={evidence.get('
+            "'reuse_evidence_class', '')}\\n\")\n",
+            "",
+        ),
+        (
+            "        if: steps.changes.outputs.mode != 'DOCS_ONLY' && "
+            "(steps.route.outputs.route == 'FULL' || "
+            "steps.reuse.outputs.reuse_evidence_class == "
+            "'pm_feature_synchronization')\n",
+            "        if: steps.changes.outputs.mode != 'DOCS_ONLY' && "
+            "steps.route.outputs.route == 'FULL'\n",
+        ),
+        (
+            "    if: needs.source-static.outputs.mode != 'DOCS_ONLY' && "
+            "needs.source-static.outputs.route == 'ACTIVE' && "
+            "needs.source-static.outputs.reuse_evidence_class != "
+            "'pm_feature_synchronization'\n",
+            "    if: needs.source-static.outputs.mode != 'DOCS_ONLY' && "
+            "needs.source-static.outputs.route == 'ACTIVE'\n",
+        ),
+        (
+            "    if: needs.source-static.outputs.mode != 'DOCS_ONLY' && "
+            "needs.source-static.outputs.certification_profile == 'full' && "
+            "needs.source-static.outputs.reuse_evidence_class != "
+            "'pm_feature_synchronization'\n",
+            "    if: needs.source-static.outputs.mode != 'DOCS_ONLY' && "
+            "needs.source-static.outputs.certification_profile == 'full'\n",
+        ),
+        (
+            "          REUSE_CLASS: "
+            "${{ needs.source-static.outputs.reuse_evidence_class }}\n",
+            "",
+        ),
+        (
+            "          CHECKPOINT: ${{ needs.source-static.outputs.checkpoint }}\n",
+            "",
+        ),
+        (
+            '          if [ "$REUSE_CLASS" = "pm_feature_synchronization" ]; then\n'
+            '            test "$REUSE" = "true"\n'
+            '            test "$EVENT" = "push"\n'
+            '            test "$REF" = "refs/heads/'
+            'feature/robinhood-portfolio-manager-current"\n'
+            '            test "$MODE" != "DOCS_ONLY"\n'
+            '            test "$ROUTE" = "ACTIVE"\n'
+            '            test "$CHECKPOINT" = "'
+            'arch152-pm-parallel-portfolio-manager-completion"\n'
+            '            test "$CERT_PROFILE" = "full"\n'
+            '            test "$ACTIVE_RESULT" = "skipped"\n'
+            '            test "$FULL_RESULT" = "skipped"\n'
+            '            test "$CERT_RESULT" = "skipped"\n'
+            '            test "$FULL_CERT_RESULT" = "skipped"\n'
+            '          elif [ "$MODE" = "DOCS_ONLY" ]; then\n',
+            '          if [ "$MODE" = "DOCS_ONLY" ]; then\n',
+        ),
+    )
+    for current, predecessor in replacements:
+        if projected.count(current) != 1:
+            raise ValueError(
+                "current PM-sync workflow projection is unavailable or ambiguous"
+            )
+        projected = projected.replace(current, predecessor, 1)
+    return projected
+
+
 def _arch147_current_batch_workflow_is_reviewed(workflow: str) -> bool:
     """Project the current route onto the frozen R3M predecessor predicate."""
     from scripts.distributed_full import predecessor_workflow
@@ -29411,7 +29766,9 @@ def _arch147_current_batch_workflow_is_reviewed(workflow: str) -> bool:
         return False
     try:
         predecessor = _project_current_hosted_route_to_predecessor(
-            predecessor_workflow(workflow)
+            predecessor_workflow(
+                _project_current_pm_sync_workflow_to_predecessor(workflow)
+            )
         )
     except ValueError:
         return False

@@ -12,9 +12,186 @@ import pytest
 
 from scripts import checkpoint_runner as runner
 from scripts import current_source_authority as current
+from scripts import develop_reuse_successor as reuse_successor
 from scripts import source_authority as ownership
 
 ROOT = Path(runner.__file__).resolve().parents[1]
+
+
+def _pm_sync_context_fixture(tmp_path, monkeypatch, mutation=None):
+    spec = runner._checkpoint_specs()[runner.ARCH152_PM_PAR2_NAME]
+    branch = spec.remote_branch
+    head, tree, base = "a" * 40, "b" * 40, "c" * 40
+    event = {
+        "before": base,
+        "after": head,
+        "ref": f"refs/heads/{branch}",
+        "created": False,
+        "deleted": False,
+        "forced": False,
+        "commits": [{"id": head}],
+        "head_commit": {"id": head, "tree_id": tree},
+    }
+    path = tmp_path / "pm-sync-event.json"
+    path.write_text(json.dumps(event), encoding="utf-8")
+    state = {"head": head, "tree": tree, "branch": branch, "porcelain": ""}
+    origin = sorted(runner.SOURCE_ORIGIN_URLS)[0]
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(path))
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.setenv("GITHUB_REF", f"refs/heads/{branch}")
+    monkeypatch.setenv("GITHUB_REF_NAME", branch)
+    monkeypatch.setenv("GITHUB_SHA", head)
+    monkeypatch.setenv("GITHUB_REPOSITORY", runner.SOURCE_REPOSITORY)
+    monkeypatch.setenv("GITHUB_REPOSITORY_ID", "321")
+    monkeypatch.setenv("GITHUB_SERVER_URL", "https://github.com")
+    monkeypatch.setenv("GITHUB_WORKFLOW", "Checkpoint Source Gates")
+    monkeypatch.setenv(
+        "GITHUB_WORKFLOW_REF",
+        f"{runner.SOURCE_REPOSITORY}/.github/workflows/checkpoint-source-gates.yml@refs/heads/{branch}",
+    )
+    monkeypatch.setenv("GITHUB_RUN_ID", "9000")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    if mutation == "pr":
+        monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    elif mutation == "wrong_ref":
+        monkeypatch.setenv("GITHUB_REF", "refs/heads/develop")
+    elif mutation == "wrong_ref_name":
+        monkeypatch.setenv("GITHUB_REF_NAME", "develop")
+    elif mutation == "wrong_repo":
+        monkeypatch.setenv("GITHUB_REPOSITORY", "example/wrong")
+    elif mutation == "wrong_workflow":
+        monkeypatch.setenv("GITHUB_WORKFLOW", "Other Workflow")
+    elif mutation == "wrong_attempt":
+        monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    elif mutation == "wrong_sha":
+        monkeypatch.setenv("GITHUB_SHA", "d" * 40)
+    elif mutation == "forced":
+        event["forced"] = True
+    elif mutation == "new_branch":
+        event["created"] = True
+    elif mutation == "deleted":
+        event["deleted"] = True
+    elif mutation == "wrong_tree":
+        event["head_commit"]["tree_id"] = "d" * 40
+    elif mutation == "truncated_payload":
+        event["commits"] = []
+    elif mutation == "duplicate_payload":
+        event["commits"].append({"id": head})
+    elif mutation == "unknown_branch":
+        event["ref"] = "refs/heads/feature/unknown"
+    elif mutation == "malformed_event":
+        path.write_text(json.dumps([]), encoding="utf-8")
+    elif mutation in {"dirty", "changing_state"}:
+        state["porcelain"] = " M source.py" if mutation == "dirty" else ""
+    if mutation in {
+        "forced",
+        "new_branch",
+        "deleted",
+        "wrong_tree",
+        "truncated_payload",
+        "duplicate_payload",
+        "unknown_branch",
+    }:
+        path.write_text(json.dumps(event), encoding="utf-8")
+    state_reads = 0
+
+    def read_state(_repo):
+        nonlocal state_reads
+        state_reads += 1
+        value = dict(state)
+        if mutation == "changing_state" and state_reads > 1:
+            value["tree"] = "d" * 40
+        return value
+
+    def git_output(_repo, *args):
+        if args == ("remote", "get-url", "origin"):
+            return origin
+        if args == ("rev-parse", "--is-shallow-repository"):
+            return "false"
+        if args[0] == "rev-list":
+            return head
+        raise AssertionError(f"unexpected fixture Git call: {args}")
+
+    def push_range(
+        _repo,
+        *,
+        event,
+        event_name,
+        github_ref,
+        github_ref_name,
+        github_sha,
+        allowed_origins,
+    ):
+        assert event == expected_event
+        assert event_name == "push"
+        assert allowed_origins == runner.SOURCE_ORIGIN_URLS
+        if event.get("head_commit", {}).get("tree_id") != tree:
+            raise current.PublicationRangeError("fixture tree mismatch")
+        return current.PublicationRange(
+            base=base,
+            head=head,
+            tree=tree,
+            branch=branch,
+            source="GITHUB_PUSH",
+            changed_paths=(
+                runner.ARCH152_PM_PAR2_SOURCE_PATHS[0]
+                if mutation == "wrong_route"
+                else "src/trading_bot/experiments/"
+                "arch149_monthly_defensive_rotation_confirmation.py",
+            ),
+        )
+
+    expected_event = json.loads(path.read_text(encoding="utf-8"))
+
+    monkeypatch.setattr(runner, "_git_state", read_state)
+    monkeypatch.setattr(runner, "_git_output", git_output)
+    monkeypatch.setattr(runner, "hosted_push_range", push_range)
+    return reuse_successor._pm_sync_context(tmp_path, "FULL", runner)
+
+
+def test_pm_sync_context_accepts_only_complete_ordinary_registered_push(
+    tmp_path, monkeypatch
+):
+    context = _pm_sync_context_fixture(tmp_path, monkeypatch)
+
+    assert context is not None
+    assert context["branch"] == runner.ARCH152_PM2D_B1_BRANCH
+    assert context["checkpoint"] == runner.ARCH152_PM_PAR2_NAME
+    assert context["range"].source == "GITHUB_PUSH"
+    assert context["raw_checkpoint"] is None
+    assert context["range"].changed_paths == (
+        "src/trading_bot/experiments/"
+        "arch149_monthly_defensive_rotation_confirmation.py",
+    )
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "pr",
+        "wrong_ref",
+        "wrong_ref_name",
+        "wrong_repo",
+        "wrong_workflow",
+        "wrong_attempt",
+        "wrong_sha",
+        "forced",
+        "new_branch",
+        "deleted",
+        "wrong_tree",
+        "truncated_payload",
+        "duplicate_payload",
+        "unknown_branch",
+        "malformed_event",
+        "dirty",
+        "changing_state",
+        "wrong_route",
+    ],
+)
+def test_pm_sync_context_rejects_wrong_or_unstable_push_evidence(
+    tmp_path, monkeypatch, mutation
+):
+    assert _pm_sync_context_fixture(tmp_path, monkeypatch, mutation) is None
 
 
 def test_classification_has_one_current_owner_and_preserves_security_evidence():

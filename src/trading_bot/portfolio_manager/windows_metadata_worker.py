@@ -9,22 +9,43 @@ can occur.
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final, Protocol
+from urllib.parse import urlsplit
 
 from trading_bot.portfolio_manager.qualification_attempt import (
+    _METADATA_OUTCOME_REASONS,
+    READ_TOOLS,
     PM2AMetadataAttemptOutcome,
     PM2AMetadataAttemptReservation,
+    PM2AMetadataToolClassification,
+    _claim_pm2a_metadata_worker_attempt_from_parent_witness,
+    _valid_metadata_reservation,
     claim_pm2a_metadata_worker_attempt,
+    pm2a_metadata_worker_claim_sha256,
+)
+from trading_bot.robinhood_mcp.current_read_schema_qualification import (
+    ArgumentSchemaFact,
+    CurrentReadSchemaQualification,
+    OrderScopeQualification,
+    ReadToolSchemaFact,
+    SchemaFieldStatus,
+    SchemaQualificationStatus,
 )
 
 WORKER_REQUEST_SCHEMA: Final = "arch152-pm2a-metadata-worker-request/v1"
-_MAX_REQUEST_BYTES: Final = 4096
+WORKER_REPLY_SCHEMA: Final = "arch152-pm2a-metadata-worker-reply/v1"
+MAX_REQUEST_FRAME_BYTES: Final = 4096
+MAX_REPLY_FRAME_BYTES: Final = 16_384
+_MAX_REQUEST_BYTES: Final = MAX_REQUEST_FRAME_BYTES
+_MAX_REPLY_BYTES: Final = MAX_REPLY_FRAME_BYTES
 _ATTEMPT_ID = re.compile(r"[0-9a-f]{32}\Z")
 _OBJECT_ID = re.compile(r"[0-9a-f]{40}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+_WORKER_WITNESS_ISSUER = object()
 
 
 class MetadataWorkerProtocolError(ValueError):
@@ -39,6 +60,7 @@ class MetadataWorkerRequest:
     source_certification_run_id: int
     attempt_record_sha256: str
     deadline_monotonic_ns: int
+    loopback_redirect_uri: str
 
     def __post_init__(self) -> None:
         if (
@@ -54,6 +76,7 @@ class MetadataWorkerRequest:
             or _SHA256.fullmatch(self.attempt_record_sha256) is None
             or type(self.deadline_monotonic_ns) is not int
             or self.deadline_monotonic_ns <= 0
+            or not _valid_loopback_redirect_uri(self.loopback_redirect_uri)
         ):
             raise MetadataWorkerProtocolError("worker request rejected")
 
@@ -61,9 +84,150 @@ class MetadataWorkerRequest:
 @dataclass(frozen=True, slots=True)
 class MetadataWorkerReply:
     attempt_id: str
+    expected_source_head: str
+    expected_source_tree: str
+    source_certification_run_id: int
     attempt_record_sha256: str
     worker_claim_sha256: str
     outcome: PM2AMetadataAttemptOutcome
+
+
+@dataclass(frozen=True, slots=True)
+class _MetadataWorkerSourceWitness:
+    """Private source/runtime identity carried from the suspended parent."""
+
+    attempt_id: str
+    expected_source_head: str
+    expected_source_tree: str
+    source_certification_run_id: int
+    attempt_record_sha256: str
+    worker_claim_sha256: str
+    deadline_monotonic_ns: int
+    loopback_redirect_uri: str
+    source_root: str
+    runtime_fingerprint: str
+    entry_sha256: str
+    executable_sha256: str
+    parent_source_verified: bool
+    _issuer: object
+
+
+def _valid_worker_source_witness(
+    reservation: PM2AMetadataAttemptReservation,
+    witness: object,
+) -> bool:
+    return (
+        type(witness) is _MetadataWorkerSourceWitness
+        and witness._issuer is _WORKER_WITNESS_ISSUER
+        and witness.parent_source_verified is True
+        and _valid_metadata_reservation(reservation)
+        and witness.attempt_id == reservation.attempt_id
+        and witness.expected_source_head == reservation.expected_source_head
+        and witness.expected_source_tree == reservation.expected_source_tree
+        and witness.source_certification_run_id
+        == reservation.source.source_certification_run_id
+        and witness.attempt_record_sha256 == reservation.attempt_record_sha256
+        and witness.worker_claim_sha256
+        == pm2a_metadata_worker_claim_sha256(reservation)
+        and type(witness.deadline_monotonic_ns) is int
+        and witness.deadline_monotonic_ns > 0
+        and _valid_loopback_redirect_uri(witness.loopback_redirect_uri)
+        and type(witness.source_root) is str
+        and os.path.normcase(witness.source_root)
+        == os.path.normcase(str(reservation.source.repository))
+        and type(witness.runtime_fingerprint) is str
+        and _SHA256.fullmatch(witness.runtime_fingerprint) is not None
+        and type(witness.entry_sha256) is str
+        and _SHA256.fullmatch(witness.entry_sha256) is not None
+        and type(witness.executable_sha256) is str
+        and _SHA256.fullmatch(witness.executable_sha256) is not None
+    )
+
+
+def encode_metadata_worker_reply(reply: MetadataWorkerReply) -> bytes:
+    if type(reply) is not MetadataWorkerReply:
+        raise MetadataWorkerProtocolError("worker reply type rejected")
+    _validate_reply_identity(reply)
+    outcome = reply.outcome
+    if (
+        type(outcome) is not PM2AMetadataAttemptOutcome
+        or outcome.containment is not None
+    ):
+        raise MetadataWorkerProtocolError("worker reply outcome rejected")
+    if (
+        type(outcome.status) is not str
+        or outcome.status not in _METADATA_OUTCOME_REASONS
+        or type(outcome.reason) is not str
+        or outcome.reason not in _METADATA_OUTCOME_REASONS[outcome.status]
+        or not _safe_reply_outcome(outcome)
+    ):
+        raise MetadataWorkerProtocolError("worker reply outcome is not sanitized")
+    material = {
+        "schema": WORKER_REPLY_SCHEMA,
+        "attempt_id": reply.attempt_id,
+        "expected_source_head": reply.expected_source_head,
+        "expected_source_tree": reply.expected_source_tree,
+        "source_certification_run_id": reply.source_certification_run_id,
+        "attempt_record_sha256": reply.attempt_record_sha256,
+        "worker_claim_sha256": reply.worker_claim_sha256,
+        "outcome": _outcome_material(outcome),
+    }
+    raw = (
+        json.dumps(
+            material,
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        + "\n"
+    ).encode("ascii")
+    if len(raw) > _MAX_REPLY_BYTES:
+        raise MetadataWorkerProtocolError("worker reply exceeds its byte bound")
+    return raw
+
+
+def decode_metadata_worker_reply(raw: bytes) -> MetadataWorkerReply:
+    if (
+        type(raw) is not bytes
+        or not raw
+        or len(raw) > _MAX_REPLY_BYTES
+        or not raw.endswith(b"\n")
+        or b"\n" in raw[:-1]
+    ):
+        raise MetadataWorkerProtocolError("worker reply frame rejected")
+    try:
+        material = json.loads(
+            raw[:-1].decode("ascii"), object_pairs_hook=_unique_object
+        )
+        expected = {
+            "schema",
+            "attempt_id",
+            "expected_source_head",
+            "expected_source_tree",
+            "source_certification_run_id",
+            "attempt_record_sha256",
+            "worker_claim_sha256",
+            "outcome",
+        }
+        if type(material) is not dict or set(material) != expected:
+            raise ValueError
+        if material["schema"] != WORKER_REPLY_SCHEMA:
+            raise ValueError
+        reply = MetadataWorkerReply(
+            attempt_id=material["attempt_id"],
+            expected_source_head=material["expected_source_head"],
+            expected_source_tree=material["expected_source_tree"],
+            source_certification_run_id=material["source_certification_run_id"],
+            attempt_record_sha256=material["attempt_record_sha256"],
+            worker_claim_sha256=material["worker_claim_sha256"],
+            outcome=_outcome_from_material(material["outcome"]),
+        )
+    except (KeyError, TypeError, ValueError, MetadataWorkerProtocolError):
+        raise MetadataWorkerProtocolError("worker reply fields rejected") from None
+    if encode_metadata_worker_reply(reply) != raw:
+        raise MetadataWorkerProtocolError("worker reply is not canonical")
+    return reply
 
 
 class MetadataWorkerOperation(Protocol):
@@ -85,6 +249,7 @@ def encode_metadata_worker_request(request: MetadataWorkerRequest) -> bytes:
         "source_certification_run_id": request.source_certification_run_id,
         "attempt_record_sha256": request.attempt_record_sha256,
         "deadline_monotonic_ns": request.deadline_monotonic_ns,
+        "loopback_redirect_uri": request.loopback_redirect_uri,
     }
     encoded = (
         json.dumps(
@@ -116,6 +281,7 @@ def decode_metadata_worker_request(raw: bytes) -> MetadataWorkerRequest:
         "source_certification_run_id",
         "attempt_record_sha256",
         "deadline_monotonic_ns",
+        "loopback_redirect_uri",
     }
     if (
         type(material) is not dict
@@ -131,6 +297,7 @@ def decode_metadata_worker_request(raw: bytes) -> MetadataWorkerRequest:
             source_certification_run_id=material["source_certification_run_id"],
             attempt_record_sha256=material["attempt_record_sha256"],
             deadline_monotonic_ns=material["deadline_monotonic_ns"],
+            loopback_redirect_uri=material["loopback_redirect_uri"],
         )
     except (KeyError, TypeError, MetadataWorkerProtocolError):
         raise MetadataWorkerProtocolError("worker request values rejected") from None
@@ -173,10 +340,80 @@ def execute_metadata_worker_request(
     ):
         return None
     return MetadataWorkerReply(
-        request.attempt_id,
-        request.attempt_record_sha256,
-        claim_digest,
-        outcome,
+        attempt_id=request.attempt_id,
+        expected_source_head=request.expected_source_head,
+        expected_source_tree=request.expected_source_tree,
+        source_certification_run_id=request.source_certification_run_id,
+        attempt_record_sha256=request.attempt_record_sha256,
+        worker_claim_sha256=claim_digest,
+        outcome=outcome,
+    )
+
+
+def _execute_metadata_worker_request_from_parent_witness(
+    request: MetadataWorkerRequest,
+    *,
+    operation,
+    monotonic_ns: Callable[[], int],
+    source_root: str,
+    runtime_fingerprint: str,
+    entry_sha256: str,
+    executable_sha256: str,
+) -> MetadataWorkerReply | None:
+    """Private bootstrap path; parent owns live Git/GitHub source reproof."""
+    if (
+        type(request) is not MetadataWorkerRequest
+        or not callable(operation)
+        or not callable(monotonic_ns)
+    ):
+        raise MetadataWorkerProtocolError("worker witness dependencies rejected")
+    if _remaining(monotonic_ns, request.deadline_monotonic_ns) <= 0:
+        return None
+    claimed = _claim_pm2a_metadata_worker_attempt_from_parent_witness(
+        attempt_id=request.attempt_id,
+        expected_source_head=request.expected_source_head,
+        expected_source_tree=request.expected_source_tree,
+        source_certification_run_id=request.source_certification_run_id,
+        attempt_record_sha256=request.attempt_record_sha256,
+    )
+    if claimed is None:
+        return None
+    reservation, claim_digest = claimed
+    witness = _MetadataWorkerSourceWitness(
+        attempt_id=request.attempt_id,
+        expected_source_head=request.expected_source_head,
+        expected_source_tree=request.expected_source_tree,
+        source_certification_run_id=request.source_certification_run_id,
+        attempt_record_sha256=request.attempt_record_sha256,
+        worker_claim_sha256=claim_digest,
+        deadline_monotonic_ns=request.deadline_monotonic_ns,
+        loopback_redirect_uri=request.loopback_redirect_uri,
+        source_root=source_root,
+        runtime_fingerprint=runtime_fingerprint,
+        entry_sha256=entry_sha256,
+        executable_sha256=executable_sha256,
+        parent_source_verified=True,
+        _issuer=_WORKER_WITNESS_ISSUER,
+    )
+    if (
+        not _valid_worker_source_witness(reservation, witness)
+        or _remaining(monotonic_ns, request.deadline_monotonic_ns) <= 0
+    ):
+        return None
+    outcome = operation(reservation, request.deadline_monotonic_ns, witness)
+    if (
+        type(outcome) is not PM2AMetadataAttemptOutcome
+        or _remaining(monotonic_ns, request.deadline_monotonic_ns) <= 0
+    ):
+        return None
+    return MetadataWorkerReply(
+        attempt_id=request.attempt_id,
+        expected_source_head=request.expected_source_head,
+        expected_source_tree=request.expected_source_tree,
+        source_certification_run_id=request.source_certification_run_id,
+        attempt_record_sha256=request.attempt_record_sha256,
+        worker_claim_sha256=claim_digest,
+        outcome=outcome,
     )
 
 
@@ -185,3 +422,312 @@ def _remaining(monotonic_ns: Callable[[], int], deadline_ns: int) -> int:
     if type(now) is not int:
         return 0
     return deadline_ns - now
+
+
+def _valid_loopback_redirect_uri(value: object) -> bool:
+    if type(value) is not str or len(value) > 2048:
+        return False
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme == "http"
+        and parsed.hostname == "127.0.0.1"
+        and port is not None
+        and 1024 <= port <= 65535
+        and parsed.username is None
+        and parsed.password is None
+        and parsed.path == "/robinhood/callback"
+        and not parsed.query
+        and not parsed.fragment
+        and value == f"http://127.0.0.1:{port}/robinhood/callback"
+    )
+
+
+def _validate_reply_identity(reply: MetadataWorkerReply) -> None:
+    if (
+        type(reply.attempt_id) is not str
+        or _ATTEMPT_ID.fullmatch(reply.attempt_id) is None
+        or type(reply.expected_source_head) is not str
+        or _OBJECT_ID.fullmatch(reply.expected_source_head) is None
+        or type(reply.expected_source_tree) is not str
+        or _OBJECT_ID.fullmatch(reply.expected_source_tree) is None
+        or type(reply.source_certification_run_id) is not int
+        or reply.source_certification_run_id <= 0
+        or type(reply.attempt_record_sha256) is not str
+        or _SHA256.fullmatch(reply.attempt_record_sha256) is None
+        or type(reply.worker_claim_sha256) is not str
+        or _SHA256.fullmatch(reply.worker_claim_sha256) is None
+    ):
+        raise MetadataWorkerProtocolError("worker reply identity rejected")
+
+
+def _safe_reply_outcome(outcome: PM2AMetadataAttemptOutcome) -> bool:
+    if (
+        type(outcome.source_stable) is not bool
+        or type(outcome.provider_attempts_complete) is not bool
+        or any(
+            type(value) is not int or value < 0
+            for value in (
+                outcome.oauth_factory_invocation_attempts,
+                outcome.session_context_attempts,
+                outcome.session_contexts_opened,
+                outcome.tools_list_call_attempts,
+                outcome.tools_list_pages_received,
+            )
+        )
+        or outcome.oauth_factory_invocation_attempts > 1
+        or outcome.session_context_attempts > 1
+        or outcome.session_contexts_opened > 1
+        or outcome.session_contexts_opened > outcome.session_context_attempts
+        or outcome.oauth_factory_invocation_attempts > outcome.session_context_attempts
+        or outcome.tools_list_call_attempts > 20
+        or outcome.tools_list_pages_received > outcome.tools_list_call_attempts
+        or (
+            outcome.tools_list_call_attempts > 0
+            and outcome.session_contexts_opened != 1
+        )
+        or type(outcome.total_deadline_seconds) not in {int, float}
+        or type(outcome.per_request_deadline_seconds) not in {int, float}
+        or outcome.total_deadline_seconds != 60.0
+        or outcome.per_request_deadline_seconds != 10.0
+        or type(outcome.tool_classifications) is not tuple
+        or any(
+            type(item) is not PM2AMetadataToolClassification
+            or type(item.tool_name) is not str
+            or item.tool_name not in READ_TOOLS
+            for item in outcome.tool_classifications
+        )
+        or (
+            outcome.schema_qualification is not None
+            and type(outcome.schema_qualification) is not CurrentReadSchemaQualification
+        )
+    ):
+        return False
+    return True
+
+
+def _outcome_material(outcome: PM2AMetadataAttemptOutcome) -> dict[str, object]:
+    schema = outcome.schema_qualification
+    return {
+        "status": outcome.status,
+        "reason": outcome.reason,
+        "source_stable": outcome.source_stable,
+        "oauth_factory_invocation_attempts": outcome.oauth_factory_invocation_attempts,
+        "session_context_attempts": outcome.session_context_attempts,
+        "session_contexts_opened": outcome.session_contexts_opened,
+        "tools_list_call_attempts": outcome.tools_list_call_attempts,
+        "tools_list_pages_received": outcome.tools_list_pages_received,
+        "total_deadline_seconds": outcome.total_deadline_seconds,
+        "per_request_deadline_seconds": outcome.per_request_deadline_seconds,
+        "schema_qualification": None if schema is None else _schema_material(schema),
+        "tool_classifications": [
+            {
+                "tool_name": item.tool_name,
+                "input_schema_shape": item.input_schema_shape,
+                "output_schema_shape": item.output_schema_shape,
+                "account_argument_status": item.account_argument_status,
+                "account_echo_status": item.account_echo_status,
+                "cursor_argument_status": item.cursor_argument_status,
+                "cursor_response_status": item.cursor_response_status,
+            }
+            for item in outcome.tool_classifications
+        ],
+        "provider_attempts_complete": outcome.provider_attempts_complete,
+    }
+
+
+def _schema_material(schema: CurrentReadSchemaQualification) -> dict[str, object]:
+    return {
+        "status": schema.status.value,
+        "read_tools": [
+            {
+                "name": fact.name,
+                "advertised": fact.advertised,
+                "input_schema_sha256": fact.input_schema_sha256,
+                "output_schema_sha256": fact.output_schema_sha256,
+                "input_arguments_complete": fact.input_arguments_complete,
+                "arguments": [
+                    {
+                        "name": item.name,
+                        "required": item.required,
+                        "types": None if item.types is None else list(item.types),
+                    }
+                    for item in fact.arguments
+                ],
+                "account_argument_status": fact.account_argument_status.value,
+                "pagination_arguments": list(fact.pagination_arguments),
+                "order_filter_arguments": list(fact.order_filter_arguments),
+                "result_schema_shape_complete": fact.result_schema_shape_complete,
+                "result_account_binding_paths": (
+                    None
+                    if fact.result_account_binding_paths is None
+                    else list(fact.result_account_binding_paths)
+                ),
+                "result_pagination_paths": (
+                    None
+                    if fact.result_pagination_paths is None
+                    else list(fact.result_pagination_paths)
+                ),
+            }
+            for fact in schema.read_tools
+        ],
+        "tools_list_pages": schema.tools_list_pages,
+        "pagination_complete": schema.pagination_complete,
+        "quarantined_tool_count": schema.quarantined_tool_count,
+        "order_scope": schema.order_scope.value,
+    }
+
+
+def _outcome_from_material(material: object) -> PM2AMetadataAttemptOutcome:
+    expected = {
+        "status",
+        "reason",
+        "source_stable",
+        "oauth_factory_invocation_attempts",
+        "session_context_attempts",
+        "session_contexts_opened",
+        "tools_list_call_attempts",
+        "tools_list_pages_received",
+        "total_deadline_seconds",
+        "per_request_deadline_seconds",
+        "schema_qualification",
+        "tool_classifications",
+        "provider_attempts_complete",
+    }
+    if type(material) is not dict or set(material) != expected:
+        raise ValueError("outcome shape rejected")
+    classifications_raw = material["tool_classifications"]
+    if type(classifications_raw) is not list:
+        raise ValueError("classification shape rejected")
+    classifications: list[PM2AMetadataToolClassification] = []
+    for item in classifications_raw:
+        item_expected = {
+            "tool_name",
+            "input_schema_shape",
+            "output_schema_shape",
+            "account_argument_status",
+            "account_echo_status",
+            "cursor_argument_status",
+            "cursor_response_status",
+        }
+        if type(item) is not dict or set(item) != item_expected:
+            raise ValueError("classification fields rejected")
+        classifications.append(PM2AMetadataToolClassification(**item))
+    schema_raw = material["schema_qualification"]
+    schema = None if schema_raw is None else _schema_from_material(schema_raw)
+    return PM2AMetadataAttemptOutcome(
+        status=material["status"],
+        reason=material["reason"],
+        source_stable=material["source_stable"],
+        oauth_factory_invocation_attempts=material["oauth_factory_invocation_attempts"],
+        session_context_attempts=material["session_context_attempts"],
+        session_contexts_opened=material["session_contexts_opened"],
+        tools_list_call_attempts=material["tools_list_call_attempts"],
+        tools_list_pages_received=material["tools_list_pages_received"],
+        total_deadline_seconds=material["total_deadline_seconds"],
+        per_request_deadline_seconds=material["per_request_deadline_seconds"],
+        schema_qualification=schema,
+        tool_classifications=tuple(classifications),
+        provider_attempts_complete=material["provider_attempts_complete"],
+    )
+
+
+def _schema_from_material(material: object) -> CurrentReadSchemaQualification:
+    expected = {
+        "status",
+        "read_tools",
+        "tools_list_pages",
+        "pagination_complete",
+        "quarantined_tool_count",
+        "order_scope",
+    }
+    if type(material) is not dict or set(material) != expected:
+        raise ValueError("schema shape rejected")
+    facts_raw = material["read_tools"]
+    if type(facts_raw) is not list:
+        raise ValueError("schema fact list rejected")
+    facts: list[ReadToolSchemaFact] = []
+    for item in facts_raw:
+        fact_fields = {
+            "name",
+            "advertised",
+            "input_schema_sha256",
+            "output_schema_sha256",
+            "input_arguments_complete",
+            "arguments",
+            "account_argument_status",
+            "pagination_arguments",
+            "order_filter_arguments",
+            "result_schema_shape_complete",
+            "result_account_binding_paths",
+            "result_pagination_paths",
+        }
+        if type(item) is not dict or set(item) != fact_fields:
+            raise ValueError("schema fact fields rejected")
+        arguments_raw = item["arguments"]
+        if type(arguments_raw) is not list:
+            raise ValueError("argument list rejected")
+        arguments: list[ArgumentSchemaFact] = []
+        for argument in arguments_raw:
+            if type(argument) is not dict or set(argument) != {
+                "name",
+                "required",
+                "types",
+            }:
+                raise ValueError("argument fields rejected")
+            types = argument["types"]
+            if types is not None and type(types) is not list:
+                raise ValueError("argument type list rejected")
+            arguments.append(
+                ArgumentSchemaFact(
+                    name=argument["name"],
+                    required=argument["required"],
+                    types=None if types is None else tuple(types),
+                )
+            )
+        facts.append(
+            ReadToolSchemaFact(
+                name=item["name"],
+                advertised=item["advertised"],
+                input_schema_sha256=item["input_schema_sha256"],
+                output_schema_sha256=item["output_schema_sha256"],
+                input_arguments_complete=item["input_arguments_complete"],
+                arguments=tuple(arguments),
+                account_argument_status=SchemaFieldStatus(
+                    item["account_argument_status"]
+                ),
+                pagination_arguments=tuple(item["pagination_arguments"]),
+                order_filter_arguments=tuple(item["order_filter_arguments"]),
+                result_schema_shape_complete=item["result_schema_shape_complete"],
+                result_account_binding_paths=(
+                    None
+                    if item["result_account_binding_paths"] is None
+                    else tuple(item["result_account_binding_paths"])
+                ),
+                result_pagination_paths=(
+                    None
+                    if item["result_pagination_paths"] is None
+                    else tuple(item["result_pagination_paths"])
+                ),
+            )
+        )
+    return CurrentReadSchemaQualification(
+        status=SchemaQualificationStatus(material["status"]),
+        read_tools=tuple(facts),
+        tools_list_pages=material["tools_list_pages"],
+        pagination_complete=material["pagination_complete"],
+        quarantined_tool_count=material["quarantined_tool_count"],
+        order_scope=OrderScopeQualification(material["order_scope"]),
+    )
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON field")
+        result[key] = value
+    return result

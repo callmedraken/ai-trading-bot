@@ -13,6 +13,7 @@ from trading_bot.portfolio_manager.qualification_attempt import (
     PM2AMetadataAttemptOutcome,
     PM2AMetadataLoopbackCleanupStatus,
 )
+from trading_bot.portfolio_manager.windows_metadata_transport import LoopbackEndpoint
 from trading_bot.portfolio_manager.windows_metadata_worker import (
     MetadataWorkerReply,
     MetadataWorkerRequest,
@@ -133,6 +134,9 @@ class _FakeNativeApi:
         self.events = events
         self.clock = clock
         self.loopback = loopback
+        self.loopback_endpoint = LoopbackEndpoint(
+            "127.0.0.1", 48765, "/robinhood/callback"
+        )
         self.exit_mode = exit_mode
         self.worker = object()
         self.job = object()
@@ -220,14 +224,16 @@ class _FakeNativeApi:
         assert self.clock.now < deadline_monotonic_ns
         return self.loopback
 
-    def terminate_process(self, worker: object) -> None:
+    def terminate_process(self, worker: object, *, deadline_monotonic_ns: int) -> None:
         self.events.append("terminate_process")
         assert worker is self.worker
+        assert self.clock.now < deadline_monotonic_ns
         self.termination_calls += 1
 
-    def terminate_job(self, job: object) -> None:
+    def terminate_job(self, job: object, *, deadline_monotonic_ns: int) -> None:
         self.events.append("terminate_job")
         assert job is self.job
+        assert self.clock.now < deadline_monotonic_ns
         self.termination_calls += 1
 
     def wait_for_process_exit(
@@ -284,6 +290,10 @@ def test_supervisor_reserves_assigns_and_delivers_before_one_release(
     result, events, api, _clock = _run(tmp_path, monkeypatch)
 
     assert result.status is metadata.MetadataObservationStatus.SCHEMA_INCOMPLETE
+    assert result.resume_qualified is False
+    assert result.completion_receipt_file is not None
+    assert result.completion_receipt_file.is_file()
+    assert result.completion_receipt_sha256 is not None
     assert api.operation_calls == 1
     assert api.termination_calls == 0
     assert events.index("reservation_durable") < events.index("create_job")
@@ -333,6 +343,9 @@ def test_worker_cannot_claim_capture_without_complete_schema_facts(
     _claimed_reservation, claim_digest = claim
     reply = MetadataWorkerReply(
         reservation.attempt_id,
+        reservation.expected_source_head,
+        reservation.expected_source_tree,
+        _SOURCE_RUN_ID,
         reservation.attempt_record_sha256,
         claim_digest,
         _outcome("CAPTURED_FOR_REVIEW", "SCHEMAS_CAPTURED_FOR_REVIEW_ONLY"),
@@ -367,15 +380,44 @@ def test_deadline_after_durable_reservation_starts_no_worker(
         monotonic_ns=clock,
     )
 
-    assert result.status is metadata.MetadataObservationStatus.CONTAINMENT_BLOCKED
+    assert result.status is metadata.MetadataObservationStatus.AMBIGUOUS
     assert api.operation_calls == 0
     assert "create_suspended" not in events
     reservation_path = tmp_path / f"arch152-pm2a-metadata-attempt-{_ATTEMPT_ID}"
     assert (reservation_path / "attempt.json").is_file()
     evidence = json.loads(result.evidence_file.read_text(encoding="ascii"))
     assert evidence["attempt_consumption"] == "CONSUMED_ON_RESERVATION"
-    assert evidence["reason"] == "SUPERVISOR_DEADLINE_BEFORE_RELEASE"
+    assert evidence["reason"] == "SUPERVISOR_DEADLINE_EXCEEDED"
     assert evidence["provider_attempts"]["count_basis"] == "EXACT"
+
+
+def test_deadline_after_source_proof_before_directory_creation_is_unconsumed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events = _install_custody(tmp_path, monkeypatch)
+    clock = _Clock()
+
+    def source_proof_expires(*_args, **_kwargs):
+        clock.now += supervisor.SUPERVISOR_TOTAL_NS
+        return _source()
+
+    monkeypatch.setattr(custody, "_capture_source_identity", source_proof_expires)
+    api = _FakeNativeApi(events, clock)
+
+    result = supervisor.supervise_pm2a_metadata_observation(
+        attempt_id=_ATTEMPT_ID,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        native_api=api,
+        monotonic_ns=clock,
+    )
+
+    assert result.status is metadata.MetadataObservationStatus.RESERVATION_FAILED
+    assert result.reason == "SUPERVISOR_DEADLINE_BEFORE_RESERVATION"
+    assert api.operation_calls == 0
+    assert events == []
+    assert not (tmp_path / f"arch152-pm2a-metadata-attempt-{_ATTEMPT_ID}").exists()
 
 
 def test_unconfirmed_exit_is_ambiguous_consumed_and_nonretryable(
@@ -560,6 +602,7 @@ def test_supervisor_rejects_a_second_worker_claim_for_consumed_reservation(
         source_certification_run_id=_SOURCE_RUN_ID,
         attempt_record_sha256=reservation.attempt_record_sha256,
         deadline_monotonic_ns=9_000_000_000,
+        loopback_redirect_uri="http://127.0.0.1:48765/robinhood/callback",
     )
     operation_calls: list[int] = []
 

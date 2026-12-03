@@ -4,6 +4,8 @@ import asyncio
 import hashlib
 import json
 from contextlib import asynccontextmanager
+from dataclasses import replace
+from pathlib import Path
 from time import sleep
 from types import SimpleNamespace
 
@@ -11,7 +13,9 @@ import pytest
 
 from trading_bot.portfolio_manager import metadata_observation as metadata
 from trading_bot.portfolio_manager import qualification_attempt as custody
+from trading_bot.portfolio_manager import windows_metadata_worker as worker_contract
 from trading_bot.robinhood_mcp.current_read_transport import READ_TOOLS
+from trading_bot.robinhood_mcp.sdk_transport import ROBINHOOD_TRADING_MCP_URL
 
 _HEAD = "a" * 40
 _TREE = "b" * 40
@@ -934,3 +938,227 @@ def test_parent_persistence_rejects_capture_without_parent_facts(
     assert evidence["status"] == "AMBIGUOUS"
     assert evidence["reason"] == "WORKER_RESULT_INVALID"
     assert evidence["provider_attempts"]["count_basis"] == "LOWER_BOUND"
+
+
+def test_receipt_write_error_after_deadline_is_consumed_ambiguous(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fake_custody(tmp_path, monkeypatch)
+    prepared = custody.prepare_pm2a_metadata_attempt(
+        attempt_id="a" * 32,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+    )
+    reservation = prepared.reservation
+    assert reservation is not None
+
+    class Clock:
+        now = 100
+
+        def __call__(self) -> int:
+            return self.now
+
+    clock = Clock()
+    deadline_ns = 1_000
+    evidence_path = reservation.attempt_directory / "evidence.json"
+    receipt_path = reservation.attempt_directory / "completion-receipt.json"
+    monkeypatch.setattr(
+        metadata,
+        "write_pm2a_metadata_evidence",
+        lambda *_args, **_kwargs: (evidence_path, "b" * 64),
+    )
+
+    def receipt_write_expires(*_args, **_kwargs):
+        clock.now = deadline_ns
+        raise OSError("simulated late receipt flush")
+
+    monkeypatch.setattr(
+        metadata, "write_pm2a_metadata_completion_receipt", receipt_write_expires
+    )
+    outcome = custody.PM2AMetadataAttemptOutcome(
+        status="SCHEMA_INCOMPLETE",
+        reason="PROVIDER_SCHEMA_INCOMPLETE",
+        source_stable=True,
+        oauth_factory_invocation_attempts=1,
+        session_context_attempts=1,
+        session_contexts_opened=1,
+        tools_list_call_attempts=1,
+        tools_list_pages_received=1,
+        total_deadline_seconds=60.0,
+        per_request_deadline_seconds=10.0,
+        schema_qualification=None,
+        tool_classifications=(),
+    )
+
+    result = metadata.persist_pm2a_metadata_outcome(
+        reservation,
+        outcome,
+        deadline_monotonic_ns=deadline_ns,
+        monotonic_ns=clock,
+    )
+
+    assert result.status is metadata.MetadataObservationStatus.AMBIGUOUS
+    assert result.reason == "SUPERVISOR_DEADLINE_EXCEEDED"
+    assert result.evidence_file == evidence_path
+    assert result.completion_receipt_file is None
+    assert result.resume_qualified is False
+    disk_only = metadata.MetadataObservationResult(
+        metadata.MetadataObservationStatus.CAPTURED_FOR_REVIEW,
+        "SCHEMAS_CAPTURED_FOR_REVIEW_ONLY",
+        evidence_path,
+        "b" * 64,
+        receipt_path,
+        "c" * 64,
+    )
+    assert disk_only.resume_qualified is False
+    assert (reservation.attempt_directory / "attempt.json").is_file()
+
+
+def test_worker_operation_uses_parent_source_witness_without_git_or_network_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fake_custody(tmp_path, monkeypatch)
+    prepared = custody.prepare_pm2a_metadata_attempt(
+        attempt_id="e" * 32,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+    )
+    reservation = prepared.reservation
+    assert reservation is not None
+    claimed = custody._claim_pm2a_metadata_worker_attempt_from_parent_witness(
+        attempt_id=reservation.attempt_id,
+        expected_source_head=reservation.expected_source_head,
+        expected_source_tree=reservation.expected_source_tree,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        attempt_record_sha256=reservation.attempt_record_sha256,
+    )
+    assert claimed is not None
+    _claimed_reservation, claim_digest = claimed
+    deadline_ns = 10**12
+    endpoint = "http://127.0.0.1:48765/robinhood/callback"
+    witness = worker_contract._MetadataWorkerSourceWitness(
+        attempt_id=reservation.attempt_id,
+        expected_source_head=reservation.expected_source_head,
+        expected_source_tree=reservation.expected_source_tree,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        attempt_record_sha256=reservation.attempt_record_sha256,
+        worker_claim_sha256=claim_digest,
+        deadline_monotonic_ns=deadline_ns,
+        loopback_redirect_uri=endpoint,
+        source_root=reservation.source.repository,
+        runtime_fingerprint="d" * 64,
+        entry_sha256="e" * 64,
+        executable_sha256="f" * 64,
+        parent_source_verified=True,
+        _issuer=worker_contract._WORKER_WITNESS_ISSUER,
+    )
+
+    def forbidden_subprocess(*_args, **_kwargs):
+        pytest.fail("worker source witness validation must be subprocess-free")
+
+    monkeypatch.setattr(custody.subprocess, "run", forbidden_subprocess)
+    monkeypatch.setattr(
+        custody,
+        "pm2a_metadata_source_is_current",
+        lambda *_args: pytest.fail("worker must not repeat parent GitHub proof"),
+    )
+    monkeypatch.setattr(
+        metadata,
+        "pm2a_metadata_source_is_current",
+        lambda *_args: pytest.fail("worker operation must trust parent proof"),
+    )
+    oauth_calls: list[object] = []
+    session_calls: list[object] = []
+
+    class FakeClient:
+        def __init__(self, guard) -> None:
+            self.guard = guard
+
+        async def list_tools(self, *, cursor: str | None) -> object:
+            self.guard.validate_wire_request(
+                "POST",
+                ROBINHOOD_TRADING_MCP_URL,
+                b'{"id":2,"jsonrpc":"2.0","method":"tools/list","params":{}}',
+            )
+            return SimpleNamespace(tools=[], next_cursor=None)
+
+    @asynccontextmanager
+    async def session_opener(oauth: object, guard):
+        session_calls.append((oauth, guard))
+        guard.begin_session()
+        guard.validate_wire_request(
+            "POST",
+            ROBINHOOD_TRADING_MCP_URL,
+            b'{"id":1,"jsonrpc":"2.0","method":"initialize","params":{}}',
+        )
+        guard.validate_wire_request(
+            "POST",
+            ROBINHOOD_TRADING_MCP_URL,
+            b'{"jsonrpc":"2.0","method":"notifications/initialized"}',
+        )
+        try:
+            yield FakeClient(guard)
+        finally:
+            guard.close_session()
+
+    outcome = metadata.run_pm2a_metadata_worker_operation(
+        reservation,
+        deadline_ns,
+        loopback_redirect_uri=endpoint,
+        source_witness=witness,
+        oauth_factory=lambda: oauth_calls.append(object()) or oauth_calls[-1],
+        session_opener=session_opener,
+        monotonic_ns=lambda: 100,
+    )
+
+    assert outcome.status == "SCHEMA_INCOMPLETE"
+    assert outcome.source_stable is True
+    assert outcome.oauth_factory_invocation_attempts == 1
+    assert outcome.session_contexts_opened == 1
+    assert outcome.tools_list_call_attempts == 1
+    assert oauth_calls
+    assert len(session_calls) == 1
+
+
+def test_verified_acceptance_is_bound_to_exact_digests_paths_and_deadline(
+    tmp_path: Path,
+) -> None:
+    attempt_id = "f" * 32
+    attempt_directory = tmp_path / f"arch152-pm2a-metadata-attempt-{attempt_id}"
+    evidence_path = attempt_directory / "evidence.json"
+    receipt_path = attempt_directory / "completion-receipt.json"
+    evidence_digest = "a" * 64
+    receipt_digest = "b" * 64
+    acceptance = metadata.VerifiedContemporaneousAcceptance(
+        attempt_id=attempt_id,
+        evidence_sha256=evidence_digest,
+        completion_receipt_sha256=receipt_digest,
+        deadline_monotonic_ns=1_000,
+        evidence_return_monotonic_ns=400,
+        receipt_return_monotonic_ns=400,
+        evidence_file=evidence_path,
+        completion_receipt_file=receipt_path,
+        _issuer=metadata._ACCEPTANCE_ISSUER,
+    )
+    result = metadata.MetadataObservationResult(
+        metadata.MetadataObservationStatus.CAPTURED_FOR_REVIEW,
+        "SCHEMAS_CAPTURED_FOR_REVIEW_ONLY",
+        evidence_path,
+        evidence_digest,
+        receipt_path,
+        receipt_digest,
+        acceptance,
+    )
+
+    assert result.resume_qualified
+    assert not replace(result, evidence_sha256="c" * 64).resume_qualified
+    assert not replace(result, completion_receipt_sha256="c" * 64).resume_qualified
+    assert not replace(
+        result, evidence_file=tmp_path / "other" / "evidence.json"
+    ).resume_qualified
+    assert not replace(
+        result,
+        verified_acceptance=replace(acceptance, receipt_return_monotonic_ns=1_000),
+    ).resume_qualified

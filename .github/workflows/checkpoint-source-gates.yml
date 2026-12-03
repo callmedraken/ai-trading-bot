@@ -129,10 +129,11 @@ jobs:
     timeout-minutes: 10
     outputs:
       mode: ${{ steps.changes.outputs.mode }}
-      route: ${{ steps.route.outputs.route }}
-      checkpoint: ${{ steps.route.outputs.checkpoint }}
-      certification_profile: ${{ steps.route.outputs.certification_profile }}
+      route: ${{ steps.final-route.outputs.route }}
+      checkpoint: ${{ steps.final-route.outputs.checkpoint }}
+      certification_profile: ${{ steps.final-route.outputs.certification_profile }}
       reuse_certification: ${{ steps.reuse.outputs.reuse_certification }}
+      reuse_evidence_class: ${{ steps.reuse.outputs.reuse_evidence_class }}
 
     steps:
       - name: Check out repository
@@ -196,7 +197,33 @@ jobs:
           )
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               output.write(f"reuse_certification={str(evidence['reuse']).lower()}\n")
+              output.write(f"reuse_evidence_class={evidence.get('reuse_evidence_class', '')}\n")
           print(f"DEVELOP_CERTIFICATION_REUSE={evidence['reuse']} REASON={evidence['reason']}")
+          '@
+          $Code | python -B -
+          exit $LASTEXITCODE
+
+      - name: Resolve source gate route after reuse proof
+        id: final-route
+        env:
+          SOURCE_GATE_REPORT: ${{ steps.changes.outputs.evidence }}
+          REUSE_EVIDENCE: ${{ runner.temp }}/develop-integration-reuse.json
+        shell: powershell
+        run: |
+          $Code = @'
+          import json
+          import os
+          from pathlib import Path
+          from scripts import checkpoint_runner as runner
+
+          evidence = json.loads(Path(os.environ["REUSE_EVIDENCE"]).read_text(encoding="utf-8"))
+          decision = runner.resolve_hosted_source_gate_route(
+              Path.cwd(), Path(os.environ["SOURCE_GATE_REPORT"]), reuse_evidence=evidence
+          )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"route={decision['route']}\n")
+              handle.write(f"checkpoint={decision['checkpoint'] or ''}\n")
+              handle.write(f"certification_profile={decision['profile'] or ''}\n")
           '@
           $Code | python -B -
           exit $LASTEXITCODE
@@ -226,17 +253,17 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\ops.ps1 status
 
       - name: Verify active checkpoint static authority
-        if: steps.changes.outputs.mode != 'DOCS_ONLY' && steps.route.outputs.route == 'ACTIVE'
+        if: steps.changes.outputs.mode != 'DOCS_ONLY' && steps.final-route.outputs.route == 'ACTIVE'
         env:
           AI_TRADING_BOT_SOURCE_GATE_PHASE: static
           AI_TRADING_BOT_CHECKPOINT_EVIDENCE_ROOT: ${{ runner.temp }}/ai-trading-bot-checkpoints
         shell: powershell
         run: |
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\ops.ps1 verify "${{ steps.route.outputs.checkpoint }}"
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\ops.ps1 verify "${{ steps.final-route.outputs.checkpoint }}"
           exit $LASTEXITCODE
 
       - name: Verify full batch static authority
-        if: steps.changes.outputs.mode != 'DOCS_ONLY' && steps.route.outputs.route == 'FULL'
+        if: steps.changes.outputs.mode != 'DOCS_ONLY' && (steps.final-route.outputs.route == 'FULL' || steps.reuse.outputs.reuse_evidence_class == 'pm_feature_synchronization')
         env:
           AI_TRADING_BOT_SOURCE_GATE_PHASE: static
           AI_TRADING_BOT_CHECKPOINT_EVIDENCE_ROOT: ${{ runner.temp }}/ai-trading-bot-checkpoints
@@ -263,7 +290,7 @@ jobs:
 
   active-tests:
     needs: source-static
-    if: needs.source-static.outputs.mode != 'DOCS_ONLY' && needs.source-static.outputs.route == 'ACTIVE'
+    if: needs.source-static.outputs.mode != 'DOCS_ONLY' && needs.source-static.outputs.route == 'ACTIVE' && needs.source-static.outputs.reuse_evidence_class != 'pm_feature_synchronization'
     runs-on: windows-latest
     timeout-minutes: 20
 
@@ -515,7 +542,7 @@ jobs:
   certification-full:
     name: certification-full (broad-${{ matrix.lane }})
     needs: source-static
-    if: needs.source-static.outputs.mode != 'DOCS_ONLY' && needs.source-static.outputs.certification_profile == 'full'
+    if: needs.source-static.outputs.mode != 'DOCS_ONLY' && needs.source-static.outputs.certification_profile == 'full' && needs.source-static.outputs.reuse_evidence_class != 'pm_feature_synchronization'
     runs-on: windows-latest
     timeout-minutes: 20
 
@@ -677,16 +704,30 @@ jobs:
           CERT_RESULT: ${{ needs.certification-tests.result }}
           FULL_CERT_RESULT: ${{ needs.certification-full.result }}
           REUSE: ${{ needs.source-static.outputs.reuse_certification }}
+          REUSE_CLASS: ${{ needs.source-static.outputs.reuse_evidence_class }}
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
           MODE: ${{ needs.source-static.outputs.mode }}
           ROUTE: ${{ needs.source-static.outputs.route }}
+          CHECKPOINT: ${{ needs.source-static.outputs.checkpoint }}
           CERT_PROFILE: ${{ needs.source-static.outputs.certification_profile }}
         run: |
           set -euo pipefail
           test "$STATIC_RESULT" = "success"
 
-          if [ "$MODE" = "DOCS_ONLY" ]; then
+          if [ "$REUSE_CLASS" = "pm_feature_synchronization" ]; then
+            test "$REUSE" = "true"
+            test "$EVENT" = "push"
+            test "$REF" = "refs/heads/feature/robinhood-portfolio-manager-current"
+            test "$MODE" != "DOCS_ONLY"
+            test "$ROUTE" = "ACTIVE"
+            test "$CHECKPOINT" = "arch152-pm-parallel-portfolio-manager-completion"
+            test "$CERT_PROFILE" = "full"
+            test "$ACTIVE_RESULT" = "skipped"
+            test "$FULL_RESULT" = "skipped"
+            test "$CERT_RESULT" = "skipped"
+            test "$FULL_CERT_RESULT" = "skipped"
+          elif [ "$MODE" = "DOCS_ONLY" ]; then
             test "$ACTIVE_RESULT" = "skipped"
             test "$FULL_RESULT" = "skipped"
             test "$CERT_RESULT" = "skipped"

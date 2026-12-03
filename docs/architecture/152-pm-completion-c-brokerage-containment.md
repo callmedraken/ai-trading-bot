@@ -1,97 +1,105 @@
 # Architecture 152-PM-C — Brokerage Metadata Worker Containment
 
-**Status:** source-only, injected-boundary and fake-tested. No native Windows
-worker, OAuth factory, provider session, browser callback, account/order read,
-or order operation is bound or qualified. This checkpoint grants no runtime or
-live authority.
+**Status:** unpublished source preparation with focused fake-only coverage. The
+source now contains a concrete Win32 adapter and a bounded worker wire format,
+but no application composition or default provider operation is enabled. No
+Windows worker, OAuth, credential-store, browser, provider, account, order, or
+trading operation has been run or qualified.
 
 ## Ownership and entry points
 
-The adapter is confined to the Portfolio Manager package. The parent owns one
-metadata attempt and terminal evidence; the inert worker module owns request
-validation, the create-once worker claim, and one explicitly injected operation.
-The supervisor accepts a `MetadataWorkerNativeApi` protocol so tests can model
-the Windows lifecycle without making OS calls. It does not import the C3 native
-runtime, construct a provider factory, expose a CLI, or bind an application
-entry point.
+The implementation is confined to the Portfolio Manager package and its
+focused tests. `windows_metadata_supervisor.py` owns the one parent attempt and
+terminal evidence. `windows_metadata_native.py` supplies a concrete ctypes
+Win32 implementation behind the supervisor protocol; the supervisor does not
+instantiate it automatically or bind it to the application. `windows_metadata_worker_entry.py`
+is a private bootstrap, not a public CLI or application entry point.
 
-`execute_metadata_worker_request` has no default operation. The worker cannot
-open OAuth or a provider session unless a separately reviewed composition
-supplies that callback. The reply currently is an in-process typed value; a
-cross-process reply codec and native backend are not part of this source-only
-contract.
+The private bootstrap validates the direct interpreter, source entry file,
+runtime fingerprint, and explicit import roots. Its default `main` has no
+operation composition and exits before reading inherited handles. An explicitly
+injected worker operation is available for source tests only. It receives one
+bounded request, validates the consumed reservation from disk, creates the
+one-shot worker claim, and returns a bounded reply. That worker-only validation
+uses the exact parent request, local reservation, claim, and runtime identity;
+it does not launch Git or contact GitHub. The standalone claim helper retains
+its full live source reproof behavior. The parent remains responsible for live
+source proof before and after the worker lifecycle.
 
-## Reservation and release order
+The metadata operation has no default OAuth or provider factory. It requires
+explicit auth and session callbacks. Tests inject fake callbacks only. No
+Windows Credential Manager, browser, OAuth, or provider composition is
+currently bound, and the direct interpreter/import-root choices still require
+native-owner review before any real invocation.
 
-The supervisor starts one monotonic 60-second deadline before the existing
-source-bound create-once metadata reservation. The reservation remains
-`CONSUMED_ON_RESERVATION` once its durable attempt record exists, including
-when later work or evidence fails. A source-authority failure before
-reservation does not consume an attempt.
-Before the injected worker operation is entered, the worker validates the
-reservation and writes a create-once `worker-claim.json`. A second worker claim
-for that reservation is rejected. The parent independently checks the claim
-file and its digest before accepting a worker reply. Loopback cleanup is a
-separate parent `verify_loopback_cleanup` call after confirmed worker exit;
-the parent does not accept a cleanup assertion from the worker reply.
+## Runtime containment and wire boundary
 
-The fake-verifiable parent order is:
+The native source selects the reviewed direct interpreter identity (including
+the venv's configured base executable), hashes the executable and private
+bootstrap, and binds explicit trusted import roots. It launches with isolated
+Python flags, a controlled environment without inherited `PATH` or
+`PYTHONPATH`, `CREATE_SUSPENDED`, and a two-handle inheritance list containing
+only the worker request reader and reply writer. The Job Object is configured
+for one active process and kill-on-close. Job assignment, request delivery, and
+durable attempt reservation must precede the single `ResumeThread`; its previous
+suspend count must be exactly one.
 
-1. Reserve the exact source-bound metadata attempt.
-2. Create/configure a job for one active process with kill-on-close requested.
-3. Create the worker suspended and assign it to the job.
-4. Deliver the canonical bounded request containing the reservation identity
-   and the original absolute monotonic deadline.
-5. Recheck source identity and the deadline, then resume once.
-6. Read the reply, verify the durable claim, observe process exit, obtain an
-   independent loopback-cleanup witness, and close parent handles within the
-   same deadline.
-7. Persist one sanitized terminal outcome in the parent.
+The request is one newline-terminated frame capped at 4 KiB. The reply is one
+strict sanitized frame capped at 16 KiB and bound to the attempt ID, source
+HEAD/tree, source certification run, attempt-record digest, and worker-claim
+digest. Trailing frames, overlong frames, wrong identity, incomplete results,
+and unresolved overlapped I/O fail closed. Pending I/O retains its event,
+buffer, `OVERLAPPED`, and adapter for process lifetime until completion is
+observed; uncertain cancellation or handle cleanup remains ambiguous.
 
-The worker callback contract is one metadata session at most, no more than 20
-list attempts, no more than 10 seconds per list request, and no retries. The
-supervisor fixes the 60-second overall and 10-second request values, and the
-evidence writer rejects out-of-profile counters. Because no provider callback
-or native implementation is bound here, these are compatibility constraints
-for a future composition, not a claim that current OAuth or provider work is
-bounded.
+The wire guard is closed by default. It admits the exact pinned MCP origin and
+path, the initialize handshake, one initial SSE GET without a resume header,
+and caller-reserved `tools/list` requests only. It rejects redirects or
+alternate targets, `tools/call`, duplicate/retried requests, cursor replay,
+resume/reconnect, and SDK terminal DELETE. One session is allowed, with at most
+20 list attempts and at most 10 seconds per request. No OAuth/setup endpoint is
+allowed by this already-configured session seam.
 
-## Ambiguity and effect boundary
+The parent resolves one exact IPv4 loopback callback endpoint independently of
+the worker reply. A parent TCP-table baseline is taken before resume and a
+post-exit table is checked against that endpoint and the exact worker process
+ID. Unknown, conflicting, mismatched, or late attribution is unresolved. The
+adjacent `127.0.0.1:8765/robinhood/callback` convention is only a fixture; it
+does not establish a live PM provider binding.
 
-Any worker creation, assignment, delivery, resume, result, process-exit, or
-cleanup uncertainty is preserved as a consumed terminal outcome. A reply is
-not clean unless the worker was created suspended, assigned, given the request,
-resumed once, reported a valid result, exited zero before the original
-deadline, and parent handles closed. If a provider callback ran, an independent
-loopback cleanup witness must say `VERIFIED_CLOSED`; missing, `NOT_REQUIRED`,
-or unresolved cleanup is ambiguous. Cleanup consumes the original 60-second
-budget. A late return cannot pass cleanly.
+## Attempt, deadline, and evidence semantics
 
-Evidence always records browser termination as `NOT_CLAIMED`. This adapter
-cannot terminate or verify an external browser. It cannot roll back a consumed
-reservation or provider activity. The 60-second monotonic budget checks late
-returns, checks the deadline before initiating release, and makes a late
-lifecycle return ambiguous. The injected API cannot prove that a native or
-filesystem call is interruptible; a native resume call that itself stalls may
-release the worker before its late return is observed. The terminal evidence
-write also uses synchronous filesystem calls, so this source-only seam does not
-prove an end-to-end 60-second wall-clock return. A real Windows backend, its
-handle ownership, loopback witness, late-call behavior, and provider composition
-need separate exact-source review and host qualification before any real
-invocation.
+One parent monotonic 60-second deadline begins before source proof and
+create-once reservation and covers worker setup, release, IPC, exit observation,
+cleanup, both evidence writes, and receipt persistence. The deadline is checked
+after synchronous source proof and immediately before the reservation
+directory is created; once directory creation begins, any uncertainty consumes
+the attempt. The native path also rechecks after the synchronous TCP baseline
+immediately before `ResumeThread`. Every late or ambiguous path retains the
+consumed slot; there is no retry or late-success upgrade.
 
-A later concrete backend would need a separately reviewed `CreateJobObjectW` /
-`SetInformationJobObject` implementation for active-process limit one and
-kill-on-close, followed by `CreateProcessW(CREATE_SUSPENDED)`,
-`AssignProcessToJobObject`, a restricted one-use IPC handle/request, and one
-`ResumeThread`. The parent would wait with the remaining deadline, obtain the
-process exit code, terminate the job on timeout, verify exit, then close every
-owned handle. The exact executable and worker entry point, inherited-handle
-list, and all late-return paths must be frozen before implementing that
-backend. The current Windows OAuth callback/listener seam has not been bound to
-this PM worker, so an independently verifiable loopback-close witness is still
-unresolved. Real browser termination remains outside the claim.
+The parent writes the sanitized evidence and a completion receipt separately.
+Each write returns only after its own flush/fsync calls. The receipt names the
+evidence digest and says that contemporaneous parent acceptance is required;
+it cannot attest to its own durability. Resume/evidence consumers require an
+in-memory acceptance issued only after the parent independently observes both
+write returns before the same deadline and checks their exact attempt-bound
+paths and digests. A disk-only reread cannot recreate that acceptance. A late
+write or flush error is ambiguous and remains consumed. Synchronous calls are
+checked when they return; the code does not claim a physical 60-second return
+bound or prove that Windows/filesystem calls are interruptible.
 
-The C3 path and its authority are not inherited. C is only a PM-owned seam with
-fake tests. Real OAuth/provider/browser/account operations and all trading
-effects remain NO-GO.
+The evidence records browser termination as `NOT_CLAIMED`. This adapter cannot
+terminate or verify an external browser, roll back a consumed reservation, or
+reverse provider activity. A clean local fake result is not brokerage, order,
+account, or live authority.
+
+## Qualification boundary
+
+All verification is source-only and fake-only. Win32 calls are mocked at the
+low-level boundary; tests never call `CreateProcessW`, create a real worker,
+read credentials, open a browser, contact the network/provider, or perform a
+broker effect. The source does not claim native-owner review, Windows runtime
+qualification, live endpoint attribution, real OAuth/provider bounds, or
+end-to-end physical deadline enforcement. C3 native dispatch mechanics and
+authority are not reused.

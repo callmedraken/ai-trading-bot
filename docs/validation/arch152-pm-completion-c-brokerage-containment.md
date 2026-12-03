@@ -1,97 +1,65 @@
 # Architecture 152-PM-C — Brokerage Metadata Containment Validation
 
-**Status:** source-only fake validation on base commit
-`7c4e6e0c13ef9d5939ed115a1e52e6b9943bfbb6` / tree
-`a39a8d7535c6495b64f65a3e25c1f0ce85d63271`. No real native process, OAuth,
-provider, browser, account/order operation, or mutation was performed.
+**State:** unpublished source preparation on base commit
+`5f6ff6c489ad946f19f94aabd5d4c7277bfc42b3` / tree
+`97f579fe5a42aee9d3b2c5b308ca1916739ae99f`. This is not source acceptance,
+publication, hosted certification, Windows qualification, or provider evidence.
 
-## Contract covered by fakes
+## Fake coverage
 
-The focused tests model reservation-before-worker order, suspended creation,
-job assignment before request delivery, a single resume, the source-bound
-create-once worker claim, and parent-owned terminal evidence. Failure cases
-cover expiration after durable reservation, an expired worker request, a late
-suspended-worker return, unconfirmed or deadline-late exit, late parent cleanup,
-unverified loopback cleanup, a second claim, and a partial reservation failure.
-They verify consumed/nonretryable evidence and that unresolved cleanup cannot
-be represented as a clean capture.
+Focused tests cover source-proof deadline checks before reservation, reservation
+consumption, one-process Job setup, suspended creation, assignment and request
+delivery before one release, previous suspend count, direct-interpreter and
+controlled-environment arguments, bounded request/reply codecs, worker claim
+identity, and parent-owned outcome persistence. They also cover late baseline
+and release prevention, uncertain exit/cleanup, endpoint conflicts, exact MCP
+scope, retry/reconnect and cursor rejection, worker-only disk validation with
+no Git subprocess, inert default worker entry, strict acceptance-token binding,
+late evidence/receipt writes, and pending `ConnectNamedPipe` cancellation with
+retained overlapped ownership until completion is observed.
 
-They also reject a worker capture reply without complete schema facts and a
-parent capture outcome without containment facts.
+All Win32 behavior is exercised through fakes at the low-level API seam. Tests
+do not call `CreateProcessW` or any other real Win32 process/job/pipe function.
+Auth and session seams are fake. No GitHub source proof is run from the worker,
+and no real provider, OAuth, Windows Credential Manager, browser, account,
+order, network, broker, or trading operation is invoked.
 
-Loopback cleanup is supplied by a separate parent-side fake API call after the
-process exit signal. The worker reply contains no cleanup claim, so the test
-assertion comes from the parent boundary rather than worker-reported data.
+## Focused verification
 
-The fakes verify protocol and state transitions only. They do not prove Windows
-Job Object configuration, process assignment/suspension/resume semantics,
-native call interruption, loopback closure, OAuth/browser termination, or a
-60-second wall-clock upper bound. The worker has no default provider operation
-and no application/CLI binding. Its injected callback contract requires one
-metadata session at most, <=20 list attempts, <=10 seconds per request, and no
-retries; this source-only checkpoint does not invoke that callback against a
-real provider.
+The implementation-focused suite passed **74 tests in 1.81 seconds** with the
+canonical test interpreter from the prep checkout root. No `PYTHONPATH` override
+was used; pytest used the repository's `pythonpath = ["src"]` setting. Fresh
+external basetemp was
+`F:\AI\temp\pytest\pm-windows-backend-f7020d5436b04ade8dbe18730c0fa26b\basetemp`,
+and JUnit was written to the adjacent `junit.xml`. Ruff 0.17.3 check and format
+checks pass on the 12 changed Python files, and `git diff --check` passes on the
+final tracked diff. No full project suite, hosted CI, or native/runtime gate was
+run for this unpublished preparation.
 
-## Focused checks
-
-Run the four affected Portfolio Manager modules:
-
-The canonical F: interpreter run completed with 54 passed tests in 1.82
-seconds, using
-`F:\AI\temp\pm-c-containment-4e7e7ea4808e4d489c36098ea0751cf8\pytest` as its
-pytest basetemp and the adjacent `junit.xml`. Ruff check and format checks over
-the eight affected Python files passed. No FULL suite or native/provider
-operation was run.
+Use a fresh external pytest root for a repeat focused run:
 
 ```powershell
-$previousPythonPath = $env:PYTHONPATH
-$evidenceRoot = "F:\AI\temp\pm-c-containment-$([Guid]::NewGuid().ToString('N'))"
-$pytestRoot = Join-Path $evidenceRoot 'pytest'
+$repo = 'F:\AI\worktrees\ai-trading-bot-pm-windows-backend-prep'
+$python = 'F:\AI\ai-trading-bot\.venv\Scripts\python.exe'
+$evidenceRoot = 'F:\AI\temp\pytest\pm-windows-backend-' + [Guid]::NewGuid().ToString('N')
+$pytestRoot = Join-Path $evidenceRoot 'basetemp'
 $junitPath = Join-Path $evidenceRoot 'junit.xml'
-New-Item -ItemType Directory -Path $pytestRoot | Out-Null
+New-Item -ItemType Directory -Path $evidenceRoot | Out-Null
+Push-Location $repo
 try {
-  $env:PYTHONPATH = 'F:\AI\worktrees\ai-trading-bot-pm-completion-remaining-containment\src'
-  & 'F:\AI\ai-trading-bot\.venv\Scripts\python.exe' -B -u -m pytest `
-  -p no:cacheprovider --basetemp $pytestRoot --junitxml $junitPath -q `
-  tests/portfolio_manager/test_windows_metadata_supervisor.py `
-  tests/portfolio_manager/test_windows_metadata_worker.py `
-  tests/portfolio_manager/test_metadata_observation.py `
-  tests/portfolio_manager/test_qualification_attempt.py
-  if ($LASTEXITCODE -ne 0) { throw 'Focused pytest failed' }
+  & $python -B -m pytest -q -p no:cacheprovider --basetemp $pytestRoot --junitxml $junitPath `
+    tests/portfolio_manager/test_windows_metadata_native.py `
+    tests/portfolio_manager/test_windows_metadata_transport.py `
+    tests/portfolio_manager/test_windows_metadata_worker.py `
+    tests/portfolio_manager/test_windows_metadata_supervisor.py `
+    tests/portfolio_manager/test_metadata_observation.py `
+    tests/portfolio_manager/test_qualification_attempt.py
+  if ($LASTEXITCODE -ne 0) { throw 'Focused PM C tests failed' }
 }
-finally {
-  if ($null -eq $previousPythonPath) {
-    Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
-  } else {
-    $env:PYTHONPATH = $previousPythonPath
-  }
-}
+finally { Pop-Location }
 ```
 
-Run focused lint and formatting checks over the eight changed Python files:
-
-```powershell
-& 'F:\AI\ai-trading-bot\.venv\Scripts\python.exe' -B -m ruff check `
-  src/trading_bot/portfolio_manager/metadata_observation.py `
-  src/trading_bot/portfolio_manager/qualification_attempt.py `
-  src/trading_bot/portfolio_manager/windows_metadata_supervisor.py `
-  src/trading_bot/portfolio_manager/windows_metadata_worker.py `
-  tests/portfolio_manager/test_metadata_observation.py `
-  tests/portfolio_manager/test_qualification_attempt.py `
-  tests/portfolio_manager/test_windows_metadata_supervisor.py `
-  tests/portfolio_manager/test_windows_metadata_worker.py
-& 'F:\AI\ai-trading-bot\.venv\Scripts\python.exe' -B -m ruff format --check `
-  src/trading_bot/portfolio_manager/metadata_observation.py `
-  src/trading_bot/portfolio_manager/qualification_attempt.py `
-  src/trading_bot/portfolio_manager/windows_metadata_supervisor.py `
-  src/trading_bot/portfolio_manager/windows_metadata_worker.py `
-  tests/portfolio_manager/test_metadata_observation.py `
-  tests/portfolio_manager/test_qualification_attempt.py `
-  tests/portfolio_manager/test_windows_metadata_supervisor.py `
-  tests/portfolio_manager/test_windows_metadata_worker.py
-```
-
-Full certification remains a separate mapped CI responsibility. Independent
-review must inspect the exact diff before publication. Any real native/provider
-composition requires a later reviewed implementation and Windows host evidence;
-this checkpoint does not qualify or authorize it.
+Fake coverage does not qualify actual interpreter selection, Job Object or
+handle behavior, OAuth/provider containment, callback attribution, external
+browser cleanup, or a physical 60-second return bound. The worker default
+remains inert until a separate reviewed composition is provided.

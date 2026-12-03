@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -24,7 +25,16 @@ from trading_bot.portfolio_manager.qualification_attempt import (
     PM2AMetadataToolClassification,
     pm2a_metadata_source_is_current,
     prepare_pm2a_metadata_attempt,
+    write_pm2a_metadata_completion_receipt,
     write_pm2a_metadata_evidence,
+)
+from trading_bot.portfolio_manager.windows_metadata_transport import (
+    LoopbackEndpoint,
+    MetadataWireGuard,
+)
+from trading_bot.portfolio_manager.windows_metadata_worker import (
+    _MetadataWorkerSourceWitness,
+    _valid_worker_source_witness,
 )
 from trading_bot.robinhood_mcp.current_live_transport import open_robinhood_client
 from trading_bot.robinhood_mcp.current_read_schema_qualification import (
@@ -60,6 +70,62 @@ class MetadataObservationResult:
     reason: str
     evidence_file: Path | None
     evidence_sha256: str | None
+    completion_receipt_file: Path | None = None
+    completion_receipt_sha256: str | None = None
+    verified_acceptance: VerifiedContemporaneousAcceptance | None = None
+
+    @property
+    def resume_qualified(self) -> bool:
+        return has_verified_contemporaneous_acceptance(self)
+
+
+_ACCEPTANCE_ISSUER = object()
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedContemporaneousAcceptance:
+    """In-memory parent observation of both write returns before the deadline."""
+
+    attempt_id: str
+    evidence_sha256: str
+    completion_receipt_sha256: str
+    deadline_monotonic_ns: int
+    evidence_return_monotonic_ns: int
+    receipt_return_monotonic_ns: int
+    evidence_file: Path
+    completion_receipt_file: Path
+    _issuer: object
+
+
+def has_verified_contemporaneous_acceptance(
+    result: MetadataObservationResult,
+) -> bool:
+    if type(result) is not MetadataObservationResult:
+        return False
+    acceptance = result.verified_acceptance
+    return (
+        result.status is MetadataObservationStatus.CAPTURED_FOR_REVIEW
+        and type(acceptance) is VerifiedContemporaneousAcceptance
+        and acceptance._issuer is _ACCEPTANCE_ISSUER
+        and result.evidence_sha256 == acceptance.evidence_sha256
+        and result.completion_receipt_sha256 == acceptance.completion_receipt_sha256
+        and result.evidence_file == acceptance.evidence_file
+        and result.completion_receipt_file == acceptance.completion_receipt_file
+        and result.evidence_file is not None
+        and result.completion_receipt_file is not None
+        and result.evidence_file.name == "evidence.json"
+        and result.completion_receipt_file.name == "completion-receipt.json"
+        and result.evidence_file.parent == result.completion_receipt_file.parent
+        and result.evidence_file.parent.name
+        == f"arch152-pm2a-metadata-attempt-{acceptance.attempt_id}"
+        and acceptance.attempt_id
+        and type(acceptance.evidence_return_monotonic_ns) is int
+        and type(acceptance.receipt_return_monotonic_ns) is int
+        and acceptance.evidence_return_monotonic_ns
+        <= acceptance.receipt_return_monotonic_ns
+        and acceptance.evidence_return_monotonic_ns < acceptance.deadline_monotonic_ns
+        and acceptance.receipt_return_monotonic_ns < acceptance.deadline_monotonic_ns
+    )
 
 
 @dataclass(slots=True)
@@ -100,7 +166,13 @@ class _SessionDeadlineExceeded(Exception):
 class _ToolsListOnly:
     """Expose one awaited, deadline-bound list method and nothing else."""
 
-    __slots__ = ("_list_method", "_trace", "_total_scope", "_deadline")
+    __slots__ = (
+        "_list_method",
+        "_trace",
+        "_total_scope",
+        "_deadline",
+        "_list_reserver",
+    )
 
     def __init__(
         self,
@@ -108,11 +180,13 @@ class _ToolsListOnly:
         trace: _ProviderTrace,
         total_scope: asyncio.Timeout,
         deadline: float,
+        list_reserver: Callable[[str | None], float] | None = None,
     ) -> None:
         self._list_method = list_method
         self._trace = trace
         self._total_scope = total_scope
         self._deadline = deadline
+        self._list_reserver = list_reserver
 
     async def list_tools(self, *, cursor: str | None) -> object:
         if self._trace.counters.tools_list_call_attempts >= MAX_METADATA_LIST_PAGES:
@@ -124,13 +198,18 @@ class _ToolsListOnly:
             self._trace.list_operation_failed = True
             raise _ListPageStopped from None
 
-        self._trace.counters.tools_list_call_attempts += 1
         loop = asyncio.get_running_loop()
         remaining = self._deadline - loop.time()
         if remaining <= 0:
             self._trace.total_deadline_exceeded = True
             raise _ListPageStopped from None
-        request_budget = min(METADATA_REQUEST_DEADLINE_SECONDS, remaining)
+        wire_budget = (
+            METADATA_REQUEST_DEADLINE_SECONDS
+            if self._list_reserver is None
+            else self._list_reserver(cursor)
+        )
+        self._trace.counters.tools_list_call_attempts += 1
+        request_budget = min(METADATA_REQUEST_DEADLINE_SECONDS, remaining, wire_budget)
         request_scope = asyncio.timeout(request_budget)
         try:
             async with request_scope:
@@ -374,11 +453,8 @@ def persist_pm2a_metadata_outcome(
     except Exception:
         now_ns = None
     if (
-        outcome.containment is not None
-        and outcome.containment.resume_attempts > 0
-        and (type(now_ns) is not int or now_ns >= deadline_monotonic_ns)
-        and outcome.status != MetadataObservationStatus.AMBIGUOUS.value
-    ):
+        type(now_ns) is not int or now_ns >= deadline_monotonic_ns
+    ) and outcome.status != MetadataObservationStatus.AMBIGUOUS.value:
         outcome = replace(
             outcome,
             status=MetadataObservationStatus.AMBIGUOUS.value,
@@ -387,30 +463,156 @@ def persist_pm2a_metadata_outcome(
     try:
         evidence_file, digest = write_pm2a_metadata_evidence(reservation, outcome)
     except Exception:
+        if _deadline_expired(monotonic_ns, deadline_monotonic_ns):
+            return MetadataObservationResult(
+                MetadataObservationStatus.AMBIGUOUS,
+                "SUPERVISOR_DEADLINE_EXCEEDED",
+                None,
+                None,
+            )
         return MetadataObservationResult(
             MetadataObservationStatus.EVIDENCE_WRITE_FAILURE,
             "EVIDENCE_WRITE_FAILURE",
             None,
             None,
         )
-    return MetadataObservationResult(
-        MetadataObservationStatus(outcome.status),
+    evidence_return_ns = _clock_ns(monotonic_ns)
+    if evidence_return_ns is None or evidence_return_ns >= deadline_monotonic_ns:
+        return MetadataObservationResult(
+            MetadataObservationStatus.AMBIGUOUS,
+            "SUPERVISOR_DEADLINE_EXCEEDED",
+            evidence_file,
+            digest,
+        )
+    claim_sha256 = (
+        outcome.containment.worker_claim_sha256
+        if outcome.containment is not None
+        else None
+    )
+    if _deadline_expired(monotonic_ns, deadline_monotonic_ns):
+        return MetadataObservationResult(
+            MetadataObservationStatus.AMBIGUOUS,
+            "SUPERVISOR_DEADLINE_EXCEEDED",
+            evidence_file,
+            digest,
+        )
+    try:
+        receipt_file, receipt_sha256 = write_pm2a_metadata_completion_receipt(
+            reservation,
+            evidence_sha256=digest,
+            worker_claim_sha256=claim_sha256,
+        )
+    except Exception:
+        if _deadline_expired(monotonic_ns, deadline_monotonic_ns):
+            return MetadataObservationResult(
+                MetadataObservationStatus.AMBIGUOUS,
+                "SUPERVISOR_DEADLINE_EXCEEDED",
+                evidence_file,
+                digest,
+            )
+        return MetadataObservationResult(
+            MetadataObservationStatus.EVIDENCE_WRITE_FAILURE,
+            "EVIDENCE_WRITE_FAILURE",
+            evidence_file,
+            digest,
+        )
+    receipt_return_ns = _clock_ns(monotonic_ns)
+    if receipt_return_ns is None or receipt_return_ns >= deadline_monotonic_ns:
+        return MetadataObservationResult(
+            MetadataObservationStatus.AMBIGUOUS,
+            "SUPERVISOR_DEADLINE_EXCEEDED",
+            evidence_file,
+            digest,
+            receipt_file,
+            receipt_sha256,
+        )
+    result_status = MetadataObservationStatus(outcome.status)
+    acceptance = None
+    if result_status is MetadataObservationStatus.CAPTURED_FOR_REVIEW:
+        acceptance = VerifiedContemporaneousAcceptance(
+            reservation.attempt_id,
+            digest,
+            receipt_sha256,
+            deadline_monotonic_ns,
+            evidence_return_ns,
+            receipt_return_ns,
+            evidence_file,
+            receipt_file,
+            _ACCEPTANCE_ISSUER,
+        )
+    result = MetadataObservationResult(
+        result_status,
         outcome.reason,
         evidence_file,
         digest,
+        receipt_file,
+        receipt_sha256,
+        acceptance,
     )
+    if _deadline_expired(monotonic_ns, deadline_monotonic_ns):
+        return replace(
+            result,
+            status=MetadataObservationStatus.AMBIGUOUS,
+            reason="SUPERVISOR_DEADLINE_EXCEEDED",
+            verified_acceptance=None,
+        )
+    return result
+
+
+def _clock_ns(monotonic_ns: Callable[[], int]) -> int | None:
+    try:
+        value = monotonic_ns()
+    except Exception:
+        return None
+    return value if type(value) is int and value >= 0 else None
+
+
+def _deadline_expired(
+    monotonic_ns: Callable[[], int], deadline_monotonic_ns: int
+) -> bool:
+    now = _clock_ns(monotonic_ns)
+    return now is None or now >= deadline_monotonic_ns
 
 
 async def _observe_metadata_session(
     oauth_factory: Callable[[], object] | None,
     async_oauth_factory: Callable[[], Awaitable[object]] | None,
     trace: _ProviderTrace,
+    *,
+    total_timeout_seconds: float | None = None,
+    session_opener: Callable[[object], object] | None = None,
+    list_reserver: Callable[[str | None], float] | None = None,
+    absolute_deadline_monotonic_ns: int | None = None,
+    monotonic_ns: Callable[[], int] = time.monotonic_ns,
 ) -> _SessionOutcome:
-    total_scope = asyncio.timeout(METADATA_TOTAL_DEADLINE_SECONDS)
-    deadline = asyncio.get_running_loop().time() + METADATA_TOTAL_DEADLINE_SECONDS
+    if total_timeout_seconds is None:
+        total_timeout_seconds = METADATA_TOTAL_DEADLINE_SECONDS
+    if (
+        type(total_timeout_seconds) not in {int, float}
+        or not 0 < total_timeout_seconds <= METADATA_TOTAL_DEADLINE_SECONDS
+        or (
+            absolute_deadline_monotonic_ns is not None
+            and (
+                type(absolute_deadline_monotonic_ns) is not int
+                or absolute_deadline_monotonic_ns <= 0
+            )
+        )
+        or not callable(monotonic_ns)
+    ):
+        raise ValueError("metadata total timeout rejected")
+    total_scope = asyncio.timeout(total_timeout_seconds)
+    deadline = asyncio.get_running_loop().time() + total_timeout_seconds
+
+    def require_absolute_time() -> None:
+        if absolute_deadline_monotonic_ns is not None and _deadline_expired(
+            monotonic_ns, absolute_deadline_monotonic_ns
+        ):
+            trace.total_deadline_exceeded = True
+            raise _SessionDeadlineExceeded
 
     async def resolve_oauth() -> object:
         loop = asyncio.get_running_loop()
+        require_absolute_time()
         if total_scope.expired() or loop.time() >= deadline:
             trace.total_deadline_exceeded = True
             raise _SessionDeadlineExceeded
@@ -431,6 +633,7 @@ async def _observe_metadata_session(
         if total_scope.expired() or loop.time() >= deadline:
             trace.total_deadline_exceeded = True
             raise _SessionDeadlineExceeded
+        require_absolute_time()
         if task is not None and task.cancelling():
             trace.externally_cancelled = True
             raise asyncio.CancelledError
@@ -440,13 +643,26 @@ async def _observe_metadata_session(
         async with total_scope:
             trace.counters.session_context_attempts += 1
             oauth = await resolve_oauth()
-            async with open_robinhood_client(lambda: oauth) as client:
+            require_absolute_time()
+            session_context = (
+                open_robinhood_client(lambda: oauth)
+                if session_opener is None
+                else session_opener(oauth)
+            )
+            require_absolute_time()
+            async with session_context as client:
                 trace.counters.session_contexts_opened += 1
                 list_method = getattr(client, "list_tools", None)
                 if not callable(list_method):
                     trace.list_operation_failed = True
                     raise _ListPageStopped from None
-                list_only = _ToolsListOnly(list_method, trace, total_scope, deadline)
+                list_only = _ToolsListOnly(
+                    list_method,
+                    trace,
+                    total_scope,
+                    deadline,
+                    list_reserver,
+                )
                 result = await qualify_current_read_schemas(list_only.list_tools)
                 trace.schema_qualification = result
                 if trace.externally_cancelled:
@@ -511,6 +727,90 @@ async def _observe_metadata_session(
             "PROVIDER_SESSION_OR_LIST_FAILED",
             trace.schema_qualification,
         )
+
+
+def run_pm2a_metadata_worker_operation(
+    reservation: PM2AMetadataAttemptReservation,
+    deadline_monotonic_ns: int,
+    *,
+    loopback_redirect_uri: str,
+    source_witness: _MetadataWorkerSourceWitness,
+    oauth_factory: Callable[[], object],
+    session_opener: Callable[[object, MetadataWireGuard], object],
+    monotonic_ns: Callable[[], int] = time.monotonic_ns,
+) -> PM2AMetadataAttemptOutcome:
+    """Run one guarded phase through explicitly supplied auth/session seams.
+
+    No production provider or credential composition is supplied here. Tests
+    inject only fake auth and session objects; an owner must review any real
+    composition separately.
+    """
+    if (
+        type(reservation) is not PM2AMetadataAttemptReservation
+        or type(deadline_monotonic_ns) is not int
+        or deadline_monotonic_ns <= 0
+        or not _valid_worker_source_witness(reservation, source_witness)
+        or source_witness.deadline_monotonic_ns != deadline_monotonic_ns
+        or source_witness.loopback_redirect_uri != loopback_redirect_uri
+        or not callable(oauth_factory)
+        or not callable(session_opener)
+        or not callable(monotonic_ns)
+    ):
+        raise TypeError("metadata worker operation dependencies rejected")
+    LoopbackEndpoint.from_redirect_uri(loopback_redirect_uri)
+    now = _clock_ns(monotonic_ns)
+    if now is None or now >= deadline_monotonic_ns:
+        return _make_evidence_outcome(
+            _ProviderTrace(_AttemptCounters()),
+            status=MetadataObservationStatus.AMBIGUOUS,
+            reason="SUPERVISOR_DEADLINE_EXCEEDED",
+            source_stable=False,
+        )
+    trace = _ProviderTrace(_AttemptCounters())
+    guard = MetadataWireGuard(
+        deadline_monotonic_ns=deadline_monotonic_ns,
+        monotonic_ns=monotonic_ns,
+    )
+
+    remaining_seconds = min(
+        METADATA_TOTAL_DEADLINE_SECONDS,
+        max(0.0, (deadline_monotonic_ns - now) / 1_000_000_000),
+    )
+    try:
+        session_outcome = asyncio.run(
+            _observe_metadata_session(
+                oauth_factory,
+                None,
+                trace,
+                total_timeout_seconds=remaining_seconds,
+                session_opener=lambda oauth: session_opener(oauth, guard),
+                list_reserver=guard.bounded_list_call,
+                absolute_deadline_monotonic_ns=deadline_monotonic_ns,
+                monotonic_ns=monotonic_ns,
+            )
+        )
+    except Exception:
+        session_outcome = _SessionOutcome(
+            MetadataObservationStatus.AMBIGUOUS,
+            "PROVIDER_SESSION_OR_LIST_FAILED",
+            trace.schema_qualification,
+        )
+    trace.counters.tools_list_call_attempts = guard.tools_list_attempts
+    outcome = _make_evidence_outcome(
+        trace,
+        status=session_outcome.status,
+        reason=session_outcome.reason,
+        source_stable=source_witness.parent_source_verified,
+        schema_qualification=session_outcome.schema_qualification,
+    )
+    final_now = _clock_ns(monotonic_ns)
+    provider_complete = (
+        not guard.failed
+        and trace.counters.tools_list_call_attempts == guard.tools_list_attempts
+        and final_now is not None
+        and final_now < deadline_monotonic_ns
+    )
+    return replace(outcome, provider_attempts_complete=provider_complete)
 
 
 def _schema_outcome(

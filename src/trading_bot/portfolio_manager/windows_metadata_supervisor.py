@@ -31,6 +31,7 @@ from trading_bot.portfolio_manager.qualification_attempt import (
     pm2a_metadata_worker_claim_sha256,
     prepare_pm2a_metadata_attempt,
 )
+from trading_bot.portfolio_manager.windows_metadata_transport import LoopbackEndpoint
 from trading_bot.portfolio_manager.windows_metadata_worker import (
     MetadataWorkerReply,
     MetadataWorkerRequest,
@@ -55,6 +56,9 @@ class MetadataWorkerNativeApi(Protocol):
     A real backend needs separate Windows host qualification before it can claim
     bounded native or provider termination.
     """
+
+    @property
+    def loopback_endpoint(self) -> LoopbackEndpoint: ...
 
     def create_job(self, *, deadline_monotonic_ns: int) -> object: ...
 
@@ -89,9 +93,11 @@ class MetadataWorkerNativeApi(Protocol):
         self, worker: object, *, deadline_monotonic_ns: int
     ) -> PM2AMetadataLoopbackCleanupStatus: ...
 
-    def terminate_process(self, worker: object) -> None: ...
+    def terminate_process(
+        self, worker: object, *, deadline_monotonic_ns: int
+    ) -> None: ...
 
-    def terminate_job(self, job: object) -> None: ...
+    def terminate_job(self, job: object, *, deadline_monotonic_ns: int) -> None: ...
 
     def wait_for_process_exit(
         self, worker: object, *, deadline_monotonic_ns: int
@@ -129,6 +135,8 @@ def supervise_pm2a_metadata_observation(
         expected_source_head=expected_source_head,
         expected_source_tree=expected_source_tree,
         source_certification_run_id=source_certification_run_id,
+        deadline_monotonic_ns=deadline_ns,
+        monotonic_ns=monotonic_ns,
     )
     if prepared.reservation is None:
         return _preparation_result(prepared)
@@ -149,7 +157,10 @@ def supervise_pm2a_metadata_observation(
     resume_call_returned = False
     orphaned_job_outcome = False
 
-    if not source_stable:
+    if _remaining(monotonic_ns, deadline_ns) <= 0:
+        status = "AMBIGUOUS"
+        reason = "SUPERVISOR_DEADLINE_EXCEEDED"
+    elif not source_stable:
         status = metadata.MetadataObservationStatus.SOURCE_CHANGED_BEFORE_PROVIDER.value
         reason = "SOURCE_CHANGED_BEFORE_PROVIDER"
     else:
@@ -212,6 +223,9 @@ def supervise_pm2a_metadata_observation(
                                         reservation.attempt_record_sha256
                                     ),
                                     deadline_monotonic_ns=deadline_ns,
+                                    loopback_redirect_uri=(
+                                        native_api.loopback_endpoint.redirect_uri
+                                    ),
                                 )
                                 state.request_delivery = (
                                     PM2AMetadataRequestDeliveryStatus.UNKNOWN
@@ -299,9 +313,11 @@ def supervise_pm2a_metadata_observation(
             try:
                 if state.job_assignment is PM2AMetadataJobAssignmentStatus.ASSIGNED:
                     if job is not None:
-                        native_api.terminate_job(job)
+                        native_api.terminate_job(job, deadline_monotonic_ns=deadline_ns)
                 else:
-                    native_api.terminate_process(worker)
+                    native_api.terminate_process(
+                        worker, deadline_monotonic_ns=deadline_ns
+                    )
             except Exception:
                 pass
         if process_exit_code is None:
@@ -312,9 +328,11 @@ def supervise_pm2a_metadata_observation(
             try:
                 if state.job_assignment is PM2AMetadataJobAssignmentStatus.ASSIGNED:
                     if job is not None:
-                        native_api.terminate_job(job)
+                        native_api.terminate_job(job, deadline_monotonic_ns=deadline_ns)
                 else:
-                    native_api.terminate_process(worker)
+                    native_api.terminate_process(
+                        worker, deadline_monotonic_ns=deadline_ns
+                    )
             except Exception:
                 pass
             process_exit_code = _wait_for_exit(
@@ -613,7 +631,13 @@ def _has_native_api(value: object) -> bool:
         "close_worker",
         "close_job",
     )
-    return all(callable(getattr(value, name, None)) for name in required)
+    try:
+        endpoint = getattr(value, "loopback_endpoint", None)
+    except Exception:
+        return False
+    return type(endpoint) is LoopbackEndpoint and all(
+        callable(getattr(value, name, None)) for name in required
+    )
 
 
 def _preparation_result(

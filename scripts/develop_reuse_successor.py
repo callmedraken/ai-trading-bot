@@ -8,15 +8,19 @@ part of the source and CI lineage is independently proven.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import re
+import zipfile
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import quote
 
 from scripts.distributed_full import FULL_JOB_NAMES
 
 REASON = "certified_feature_source_with_docs_only_descendant"
+PM_SYNC_EVIDENCE_CLASS = "pm_feature_synchronization"
 FEATURE_PREFIXES = (
     "feature/robinhood-",
     "feature/research-",
@@ -477,6 +481,927 @@ def _docs_suffix(
     return suffix, digest
 
 
+def _strict_docs_suffix(
+    repo_root: Path,
+    runner: Any,
+    *,
+    candidate: str,
+    head: str,
+) -> tuple[list[dict[str, Any]], str]:
+    """Prove a complete first-parent suffix has only single-parent docs commits."""
+    runner._git_output(repo_root, "merge-base", "--is-ancestor", candidate, head)
+    commits = runner._git_output(
+        repo_root,
+        "rev-list",
+        "--first-parent",
+        "--reverse",
+        f"{candidate}..{head}",
+    ).splitlines()
+    all_commits = runner._git_output(
+        repo_root,
+        "rev-list",
+        "--ancestry-path",
+        "--reverse",
+        f"{candidate}..{head}",
+    ).splitlines()
+    _require(
+        bool(commits)
+        and commits[-1] == head
+        and len(commits) == len(set(commits))
+        and commits == all_commits
+        and all(re.fullmatch(r"[0-9a-f]{40}", commit) for commit in commits)
+    )
+    suffix: list[dict[str, Any]] = []
+    parent = candidate
+    for commit in commits:
+        parents = runner._git_output(
+            repo_root, "rev-list", "--parents", "-n", "1", commit
+        ).split()
+        _require(parents == [commit, parent])
+        result = runner.subprocess.run(
+            (
+                "git",
+                "diff",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                parent,
+                commit,
+                "--",
+            ),
+            cwd=repo_root,
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+        _require(result.returncode == 0 and result.stdout.endswith(b"\x00"))
+        try:
+            raw_paths = result.stdout.decode("utf-8", errors="strict")
+        except UnicodeError:
+            raise ValueError("incomplete docs-descendant reuse proof") from None
+        paths = raw_paths[:-1].split("\x00")
+        _require(
+            bool(paths)
+            and all(paths)
+            and len(paths) == len(set(paths))
+            and runner.classify_changed_paths(paths) == "DOCS_ONLY"
+        )
+        suffix.append({"commit": commit, "parent": parent, "paths": paths})
+        parent = commit
+    digest = hashlib.sha256(
+        json.dumps(suffix, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    return suffix, digest
+
+
+def _source_static_report(
+    lookup: Callable[[str], object],
+    *,
+    prefix: str,
+    repository_id: int,
+    run: Mapping[str, Any],
+    branch: str,
+    repo_root: Path,
+    runner: Any,
+    expected_mode: str,
+    expected_checkpoint: str | None = None,
+    allow_develop_full_route: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Bind one run to its unique source-static classification artifact."""
+    run_id = run.get("id")
+    head = run.get("head_sha")
+    _require(type(run_id) is int and run_id > 0)
+    _require(type(head) is str and re.fullmatch(r"[0-9a-f]{40}", head))
+    artifacts = _page(
+        lookup(f"{prefix}/actions/runs/{run_id}/artifacts?per_page=100"),
+        "artifacts",
+    )
+    selected = [
+        artifact
+        for artifact in artifacts
+        if artifact.get("name") == "checkpoint-source-gate-static"
+    ]
+    _require(len(selected) == 1)
+    artifact = selected[0]
+    artifact_id = artifact.get("id")
+    artifact_digest = artifact.get("digest")
+    artifact_size = artifact.get("size_in_bytes")
+    workflow_run = artifact.get("workflow_run")
+    _require(
+        type(artifact_id) is int
+        and artifact_id > 0
+        and artifact.get("name") == "checkpoint-source-gate-static"
+        and type(artifact_digest) is str
+        and re.fullmatch(r"sha256:[0-9a-f]{64}", artifact_digest)
+        and type(artifact_size) is int
+        and artifact_size > 0
+        and artifact.get("expired") is False
+        and type(workflow_run) is dict
+        and workflow_run.get("id") == run_id
+        and workflow_run.get("repository_id") == repository_id
+        and workflow_run.get("head_repository_id") == repository_id
+        and workflow_run.get("head_sha") == head
+        and workflow_run.get("head_branch") == branch
+    )
+    archive = lookup(f"{prefix}/actions/artifacts/{artifact_id}/zip")
+    _require(
+        type(archive) is bytes
+        and 0 < len(archive) <= 50_000_000
+        and len(archive) == artifact_size
+        and hashlib.sha256(archive).hexdigest()
+        == artifact_digest.removeprefix("sha256:")
+    )
+    classifications: list[dict[str, Any]] = []
+    docs_reports: list[dict[str, Any]] = []
+    with io.BytesIO(archive) as stream, zipfile.ZipFile(stream) as zipped:
+        entries = zipped.infolist()
+        _require(
+            len(entries) <= 2_000
+            and sum(entry.file_size for entry in entries) <= 100_000_000
+        )
+        names: set[str] = set()
+        for entry in entries:
+            name = entry.filename
+            path = PurePosixPath(name)
+            _require(
+                name not in names
+                and not path.is_absolute()
+                and not any(part in {"", ".", ".."} for part in path.parts)
+            )
+            names.add(name)
+            if entry.is_dir() or path.name != "report.json":
+                continue
+            _require(entry.file_size <= 2_000_000)
+            value = json.loads(zipped.read(entry).decode("utf-8", errors="strict"))
+            if type(value) is dict:
+                if value.get("kind") == "ci_change_classification":
+                    classifications.append(value)
+                elif value.get("kind") == "docs_only_gate":
+                    docs_reports.append(value)
+    _require(len(classifications) == 1)
+    report = classifications[0]
+    before = report.get("source_before")
+    after = report.get("source_after")
+    _require(
+        report.get("schema") == runner.SCHEMA
+        and report.get("status") == "PASS"
+        and report.get("identity_stable") is True
+        and type(before) is dict
+        and before == after
+        and before.get("head") == head
+        and before.get("tree")
+        == runner._git_output(
+            repo_root, "rev-parse", "--verify", f"{head}^{{tree}}"
+        ).lower()
+        and before.get("branch") == branch
+        and before.get("porcelain") == ""
+        and type(report.get("base")) is str
+        and re.fullmatch(r"[0-9a-f]{40}", report["base"])
+        and type(report.get("changed_paths")) is list
+        and report["changed_paths"]
+        and all(type(path) is str and path for path in report["changed_paths"])
+        and len(report["changed_paths"]) == len(set(report["changed_paths"]))
+    )
+    record = {
+        "base": report["base"],
+        "head": head,
+        "tree": before["tree"],
+        "branch": branch,
+        "source": "GITHUB_PUSH",
+        "changed_paths": report["changed_paths"],
+    }
+    verified = runner.range_from_git_objects(repo_root, record)
+    mode = runner.classify_changed_paths(verified.changed_paths)
+    _require(
+        verified.to_record() == record and report.get("mode") == mode == expected_mode
+    )
+    if expected_mode == "DOCS_ONLY":
+        _require(len(docs_reports) == 1)
+        docs = docs_reports[0]
+        _require(
+            docs.get("schema") == runner.SCHEMA
+            and docs.get("kind") == "docs_only_gate"
+            and docs.get("status") == "PASS"
+            and docs.get("identity_stable") is True
+            and docs.get("source_before") == before
+            and docs.get("source_after") == before
+            and docs.get("base") == verified.base
+            and docs.get("changed_paths") == list(verified.changed_paths)
+            and runner.classify_changed_paths(docs.get("changed_paths", ()))
+            == "DOCS_ONLY"
+        )
+    else:
+        _require(not docs_reports)
+        specs = runner._checkpoint_specs()
+        checkpoint = runner.resolve_ci_checkpoint(
+            specs,
+            branch,
+            "push",
+            changed_paths=verified.changed_paths,
+            publication_range=verified,
+            repo_root=repo_root,
+        )
+        if allow_develop_full_route:
+            _require(
+                branch == "develop"
+                and expected_checkpoint is None
+                and checkpoint is None
+                and runner.resolve_ci_certification_profile(checkpoint) is None
+            )
+        else:
+            _require(
+                checkpoint is not None
+                and runner.resolve_ci_certification_profile(checkpoint) == "full"
+                and (expected_checkpoint is None or checkpoint == expected_checkpoint)
+            )
+    return (
+        report,
+        verified.to_record(),
+        {
+            "id": artifact_id,
+            "name": "checkpoint-source-gate-static",
+            "digest": artifact_digest,
+            "size_in_bytes": artifact_size,
+        },
+    )
+
+
+def _integration_reuse_document(
+    lookup: Callable[[str], object], *, prefix: str, artifact: Mapping[str, Any]
+) -> dict[str, Any]:
+    artifact_id = artifact.get("id")
+    archive = lookup(f"{prefix}/actions/artifacts/{artifact_id}/zip")
+    digest = artifact.get("digest")
+    size = artifact.get("size_in_bytes")
+    _require(
+        type(artifact_id) is int
+        and type(archive) is bytes
+        and 0 < len(archive) <= 50_000_000
+        and len(archive) == size
+        and type(digest) is str
+        and re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+        and hashlib.sha256(archive).hexdigest() == digest.removeprefix("sha256:")
+    )
+    documents: list[dict[str, Any]] = []
+    with io.BytesIO(archive) as stream, zipfile.ZipFile(stream) as zipped:
+        entries = zipped.infolist()
+        _require(
+            len(entries) <= 2_000
+            and sum(entry.file_size for entry in entries) <= 100_000_000
+        )
+        names: set[str] = set()
+        for entry in entries:
+            path = PurePosixPath(entry.filename)
+            _require(
+                entry.filename not in names
+                and not path.is_absolute()
+                and not any(part in {"", ".", ".."} for part in path.parts)
+            )
+            names.add(entry.filename)
+            if path.name == "develop-integration-reuse.json":
+                _require(entry.file_size <= 2_000_000)
+                value = json.loads(zipped.read(entry).decode("utf-8", errors="strict"))
+                _require(type(value) is dict)
+                documents.append(value)
+    _require(len(documents) == 1)
+    return documents[0]
+
+
+def _prove_docs_run(
+    lookup: Callable[[str], object],
+    *,
+    prefix: str,
+    workflow: Mapping[str, Any],
+    repository: str,
+    repository_id: int,
+    run: Mapping[str, Any],
+    branch: str,
+    current_run_id: int,
+    runner: Any,
+    repo_root: Path,
+) -> dict[str, Any]:
+    run_id = run.get("id")
+    head = run.get("head_sha")
+    _run_identity(
+        run,
+        repository=repository,
+        repository_id=repository_id,
+        workflow=workflow,
+        head=head,
+        branch=branch,
+        run_id=run_id,
+    )
+    _require(run_id < current_run_id)
+    jobs = _jobs_for_run(lookup, prefix=prefix, run_id=run_id, head=head)
+    from scripts.distributed_full import SKIPPED_FULL_JOB
+
+    expected = {
+        "source-static",
+        "active-tests",
+        "full-tests",
+        runner.REVIEWED_SKIPPED_CERTIFICATION_JOB,
+        SKIPPED_FULL_JOB,
+        "source-gates",
+    }
+    _require(set(jobs) == expected)
+    _job_success(
+        jobs,
+        "source-static",
+        run_id=run_id,
+        head=head,
+        steps=("Classify changed paths", "Validate docs-only range"),
+    )
+    _job_success(
+        jobs,
+        "source-gates",
+        run_id=run_id,
+        head=head,
+        steps=("Require source gate success",),
+    )
+    for name in expected - {"source-static", "source-gates"}:
+        job = jobs[name]
+        _require(
+            job.get("status") == "completed"
+            and job.get("conclusion") == "skipped"
+            and job.get("steps") == []
+        )
+    report, record, artifact = _source_static_report(
+        lookup,
+        prefix=prefix,
+        repository_id=repository_id,
+        run=run,
+        branch=branch,
+        repo_root=repo_root,
+        runner=runner,
+        expected_mode="DOCS_ONLY",
+    )
+    suffix, digest = _strict_docs_suffix(
+        repo_root, runner, candidate=record["base"], head=record["head"]
+    )
+    return {
+        "run_id": run_id,
+        "run_attempt": 1,
+        "branch": branch,
+        "head": head,
+        "base": record["base"],
+        "suffix": suffix,
+        "suffix_digest": digest,
+        "artifact": artifact,
+        "classification": report,
+    }
+
+
+def _prove_docs_suffix_gates(
+    lookup: Callable[[str], object],
+    *,
+    prefix: str,
+    workflow: Mapping[str, Any],
+    repository: str,
+    repository_id: int,
+    source_branch: str,
+    suffix: Sequence[Mapping[str, Any]],
+    current_run_id: int,
+    runner: Any,
+    repo_root: Path,
+) -> list[dict[str, Any]]:
+    """Require successful docs-only push ranges to cover the full suffix once."""
+    commits = [item["commit"] for item in suffix]
+    commit_set = set(commits)
+    branches = tuple(dict.fromkeys((source_branch, "develop")))
+    candidates: list[tuple[dict[str, Any], str]] = []
+    for branch in branches:
+        page = _page(
+            lookup(
+                f"{prefix}/actions/workflows/{workflow['id']}/runs"
+                f"?branch={quote(branch, safe='')}&event=push&per_page=100"
+            ),
+            "workflow_runs",
+        )
+        for run in page:
+            if run.get("head_branch") != branch:
+                continue
+            if run.get("head_sha") in commit_set:
+                candidates.append((run, branch))
+    by_branch_head: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for run, branch in candidates:
+        by_branch_head.setdefault((branch, run.get("head_sha")), []).append(run)
+    proved: list[dict[str, Any]] = []
+    covered: dict[str, set[str]] = {branch: set() for branch in branches}
+    for (branch, _head), runs in by_branch_head.items():
+        _require(len(runs) == 1)
+        run = runs[0]
+        proof = _prove_docs_run(
+            lookup,
+            prefix=prefix,
+            workflow=workflow,
+            repository=repository,
+            repository_id=repository_id,
+            run=run,
+            branch=branch,
+            current_run_id=current_run_id,
+            runner=runner,
+            repo_root=repo_root,
+        )
+        range_commits = [item["commit"] for item in proof["suffix"]]
+        _require(
+            set(range_commits) <= commit_set
+            and not (covered[branch] & set(range_commits))
+        )
+        covered[branch].update(range_commits)
+        proved.append(proof)
+    _require(all(covered[branch] == commit_set for branch in branches) and proved)
+    return proved
+
+
+def _prove_develop_source_acceptance(
+    lookup: Callable[[str], object],
+    *,
+    prefix: str,
+    workflow: Mapping[str, Any],
+    repository: str,
+    repository_id: int,
+    candidate: str,
+    candidate_tree: str,
+    feature_run_id: int,
+    current_run_id: int,
+    repo_root: Path,
+    runner: Any,
+) -> dict[str, Any]:
+    runs = _page(
+        lookup(
+            f"{prefix}/actions/workflows/{workflow['id']}/runs"
+            f"?head_sha={candidate}&event=push&per_page=100"
+        ),
+        "workflow_runs",
+    )
+    matches = [
+        run
+        for run in runs
+        if run.get("head_branch") == "develop" and run.get("head_sha") == candidate
+    ]
+    _require(len(matches) == 1)
+    run = matches[0]
+    run_id = run.get("id")
+    _require(type(run_id) is int and 0 < run_id < current_run_id)
+    _run_identity(
+        run,
+        repository=repository,
+        repository_id=repository_id,
+        workflow=workflow,
+        head=candidate,
+        branch="develop",
+        run_id=run_id,
+    )
+    detail = lookup(f"{prefix}/actions/runs/{run_id}")
+    _require(type(detail) is dict)
+    _run_identity(
+        detail,
+        repository=repository,
+        repository_id=repository_id,
+        workflow=workflow,
+        head=candidate,
+        branch="develop",
+        run_id=run_id,
+    )
+    jobs = _jobs_for_run(lookup, prefix=prefix, run_id=run_id, head=candidate)
+    from scripts.distributed_full import SKIPPED_FULL_JOB
+
+    expected = {
+        "source-static",
+        "active-tests",
+        "full-tests",
+        runner.REVIEWED_SKIPPED_CERTIFICATION_JOB,
+        SKIPPED_FULL_JOB,
+        "source-gates",
+    }
+    _require(set(jobs) == expected)
+    _job_success(
+        jobs,
+        "source-static",
+        run_id=run_id,
+        head=candidate,
+        steps=(
+            "Resolve source gate route",
+            "Prove exact develop certification reuse",
+            "Verify full batch static authority",
+        ),
+    )
+    _job_success(
+        jobs,
+        "source-gates",
+        run_id=run_id,
+        head=candidate,
+        steps=("Require source gate success",),
+    )
+    for name in expected - {"source-static", "source-gates"}:
+        _require(
+            jobs[name].get("status") == "completed"
+            and jobs[name].get("conclusion") == "skipped"
+            and jobs[name].get("steps") == []
+        )
+    report, source_range, artifact = _source_static_report(
+        lookup,
+        prefix=prefix,
+        repository_id=repository_id,
+        run=run,
+        branch="develop",
+        repo_root=repo_root,
+        runner=runner,
+        expected_mode="FULL",
+        allow_develop_full_route=True,
+    )
+    reuse = _integration_reuse_document(lookup, prefix=prefix, artifact=artifact)
+    _require(
+        reuse.get("reuse") is True
+        and reuse.get("reason") == "exact_feature_certification"
+        and reuse.get("reuse_kind") == "mapped_certification"
+        and reuse.get("repository") == repository
+        and reuse.get("repository_id") == repository_id
+        and reuse.get("head") == candidate
+        and reuse.get("tree") == candidate_tree
+        and reuse.get("run_id") == feature_run_id
+        and reuse.get("run_attempt") == 1
+        and reuse.get("branch")
+        == runner.ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_BRANCH
+        and reuse.get("checkpoint")
+        == runner.ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_NAME
+        and reuse.get("profile") == "full"
+    )
+    return {
+        "run_id": run_id,
+        "run_attempt": 1,
+        "artifact": artifact,
+        "source_range": source_range,
+        "source_report": report,
+        "reuse_evidence": reuse,
+    }
+
+
+def _pm_sync_context(repo_root: Path, mode: str, runner: Any) -> dict[str, Any] | None:
+    specs = runner._checkpoint_specs()
+    checkpoint = runner.ARCH152_PM_PAR2_NAME
+    spec = specs.get(checkpoint)
+    if spec is None:
+        return None
+    branch = spec.remote_branch
+    repository = runner.SOURCE_REPOSITORY
+    env = runner.os.environ
+    if not (
+        type(branch) is str
+        and branch
+        and mode == "FULL"
+        and env.get("GITHUB_EVENT_NAME") == "push"
+        and env.get("GITHUB_REF") == f"refs/heads/{branch}"
+        and env.get("GITHUB_REF_NAME") == branch
+        and env.get("GITHUB_REPOSITORY") == repository
+        and env.get("GITHUB_SERVER_URL") == "https://github.com"
+        and env.get("GITHUB_WORKFLOW") == "Checkpoint Source Gates"
+        and env.get("GITHUB_WORKFLOW_REF")
+        == f"{repository}/{WORKFLOW_PATH}@refs/heads/{branch}"
+        and env.get("GITHUB_RUN_ATTEMPT") == "1"
+    ):
+        return None
+    try:
+        before = runner._git_state(repo_root)
+        if (
+            before["porcelain"]
+            or before["branch"] != branch
+            or before["head"] != env.get("GITHUB_SHA")
+            or runner._git_output(repo_root, "remote", "get-url", "origin")
+            not in runner.SOURCE_ORIGIN_URLS
+            or runner._git_output(repo_root, "rev-parse", "--is-shallow-repository")
+            != "false"
+        ):
+            return None
+        event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+        if type(event) is not dict:
+            return None
+        base = event.get("before")
+        if (
+            type(base) is not str
+            or not re.fullmatch(r"[0-9a-f]{40}", base)
+            or base == "0" * 40
+            or event.get("ref") != f"refs/heads/{branch}"
+            or event.get("after") != before["head"]
+            or event.get("created") is not False
+            or event.get("forced") is not False
+            or event.get("deleted") is not False
+        ):
+            return None
+        event_range = runner.hosted_push_range(
+            repo_root,
+            event=event,
+            event_name="push",
+            github_ref=env["GITHUB_REF"],
+            github_ref_name=branch,
+            github_sha=env["GITHUB_SHA"],
+            allowed_origins=runner.SOURCE_ORIGIN_URLS,
+        )
+        commits = runner._git_output(
+            repo_root, "rev-list", "--reverse", f"{base}..{before['head']}"
+        ).splitlines()
+        payload = event.get("commits")
+        payload_ids = (
+            [item.get("id") for item in payload]
+            if type(payload) is list and all(type(item) is dict for item in payload)
+            else []
+        )
+        raw_checkpoint = runner.resolve_ci_checkpoint(
+            specs,
+            branch,
+            "push",
+            changed_paths=event_range.changed_paths,
+            publication_range=event_range,
+            repo_root=repo_root,
+        )
+        if not (
+            event_range.base == base
+            and event_range.head == before["head"]
+            and event_range.tree == before["tree"]
+            and event_range.branch == branch
+            and 0 < len(payload_ids) < 2048
+            and all(
+                type(item) is str and re.fullmatch(r"[0-9a-f]{40}", item)
+                for item in payload_ids
+            )
+            and len(payload_ids) == len(set(payload_ids)) == len(commits)
+            and set(payload_ids) == set(commits)
+            and runner.classify_changed_paths(event_range.changed_paths) == "FULL"
+            and raw_checkpoint is None
+            and runner.resolve_ci_certification_profile(checkpoint) == "full"
+        ):
+            return None
+        if runner._git_state(repo_root) != before:
+            return None
+        return {
+            "repository": repository,
+            "repository_id": int(env["GITHUB_REPOSITORY_ID"]),
+            "branch": branch,
+            "checkpoint": checkpoint,
+            "before": before,
+            "event": event,
+            "range": event_range,
+            "current_run_id": int(env["GITHUB_RUN_ID"]),
+            "workflow_path": WORKFLOW_PATH,
+            "raw_checkpoint": raw_checkpoint,
+        }
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _prove_pm_feature_synchronization(
+    repo_root: Path, mode: str, runner: Any
+) -> dict[str, Any] | None:
+    context = _pm_sync_context(repo_root, mode, runner)
+    if context is None:
+        return None
+    try:
+        repository = context["repository"]
+        branch = context["branch"]
+        checkpoint = context["checkpoint"]
+        current_run_id = context["current_run_id"]
+        prefix = f"repos/{repository}"
+        lookup = runner._github_ci_source_static_lookup
+        repository_detail = lookup(prefix)
+        _require(
+            type(repository_detail) is dict
+            and repository_detail.get("full_name") == repository
+            and type(repository_detail.get("id")) is int
+            and repository_detail["id"] > 0
+        )
+        repository_id = repository_detail["id"]
+        _require(repository_id == context["repository_id"])
+        workflow = lookup(f"{prefix}/actions/workflows/checkpoint-source-gates.yml")
+        _require(
+            type(workflow) is dict
+            and type(workflow.get("id")) is int
+            and workflow["id"] > 0
+            and workflow.get("name") == "Checkpoint Source Gates"
+            and workflow.get("path") == WORKFLOW_PATH
+            and workflow.get("state") == "active"
+        )
+        specs = runner._checkpoint_specs()
+        source_checkpoint = runner.ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_NAME
+        source_spec = specs.get(source_checkpoint)
+        source_branch = runner.ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_BRANCH
+        _require(
+            source_spec is not None
+            and source_branch != "develop"
+            and source_spec.remote_branch == source_branch
+            and runner.resolve_ci_checkpoint(specs, source_branch, "push")
+            == source_checkpoint
+            and runner.resolve_ci_certification_profile(source_checkpoint) == "full"
+        )
+
+        def live_ref(ref_branch: str) -> dict[str, Any]:
+            value = lookup(f"{prefix}/git/ref/heads/{quote(ref_branch, safe='')}")
+            _require(
+                type(value) is dict
+                and value.get("ref") == f"refs/heads/{ref_branch}"
+                and type(value.get("object")) is dict
+                and value["object"].get("type") == "commit"
+                and value["object"].get("sha") == context["before"]["head"]
+            )
+            return value
+
+        refs_before = {
+            "develop": live_ref("develop"),
+            "pm": live_ref(branch),
+            "a149": live_ref(source_branch),
+        }
+        for ref_branch in ("develop", branch, source_branch):
+            ref = f"refs/remotes/origin/{ref_branch}"
+            _require(
+                runner._git_output(repo_root, "rev-parse", "--verify", ref)
+                == context["before"]["head"]
+            )
+
+        source_runs = _page(
+            lookup(
+                f"{prefix}/actions/workflows/{workflow['id']}/runs"
+                f"?branch={quote(source_branch, safe='')}&event=push&per_page=100"
+            ),
+            "workflow_runs",
+        )
+        ancestors = set(
+            runner._git_output(
+                repo_root,
+                "rev-list",
+                "--first-parent",
+                context["before"]["head"],
+            ).splitlines()
+        )
+        by_head: dict[str, list[dict[str, Any]]] = {}
+        for run in source_runs:
+            head = run.get("head_sha")
+            if (
+                run.get("head_branch") == source_branch
+                and type(head) is str
+                and head in ancestors
+                and head != context["before"]["head"]
+            ):
+                by_head.setdefault(head, []).append(run)
+        candidates: list[dict[str, Any]] = []
+        for head, runs in by_head.items():
+            if len(runs) != 1:
+                continue
+            run = runs[0]
+            try:
+                candidate_tree = runner._git_output(
+                    repo_root, "rev-parse", "--verify", f"{head}^{{tree}}"
+                ).lower()
+                _require(re.fullmatch(r"[0-9a-f]{40}", candidate_tree))
+                proof = _prove_feature_full(
+                    lookup,
+                    prefix=prefix,
+                    workflow=workflow,
+                    repository=repository,
+                    repository_id=repository_id,
+                    specs=specs,
+                    head=head,
+                    tree=candidate_tree,
+                    branch=source_branch,
+                    run=run,
+                    current_run_id=current_run_id,
+                    runner=runner,
+                    repo_root=repo_root,
+                )
+                if proof is None:
+                    continue
+                proof["tree"] = candidate_tree
+                report, source_range, artifact = _source_static_report(
+                    lookup,
+                    prefix=prefix,
+                    repository_id=repository_id,
+                    run=run,
+                    branch=source_branch,
+                    repo_root=repo_root,
+                    runner=runner,
+                    expected_mode="FULL",
+                    expected_checkpoint=source_checkpoint,
+                )
+                suffix, digest = _strict_docs_suffix(
+                    repo_root, runner, candidate=head, head=context["before"]["head"]
+                )
+                develop_acceptance = _prove_develop_source_acceptance(
+                    lookup,
+                    prefix=prefix,
+                    workflow=workflow,
+                    repository=repository,
+                    repository_id=repository_id,
+                    candidate=head,
+                    candidate_tree=candidate_tree,
+                    feature_run_id=proof["run_id"],
+                    current_run_id=current_run_id,
+                    repo_root=repo_root,
+                    runner=runner,
+                )
+                gates = _prove_docs_suffix_gates(
+                    lookup,
+                    prefix=prefix,
+                    workflow=workflow,
+                    repository=repository,
+                    repository_id=repository_id,
+                    source_branch=source_branch,
+                    suffix=suffix,
+                    current_run_id=current_run_id,
+                    runner=runner,
+                    repo_root=repo_root,
+                )
+            except (
+                OSError,
+                RuntimeError,
+                ValueError,
+                KeyError,
+                TypeError,
+                zipfile.BadZipFile,
+            ):
+                continue
+            candidates.append(
+                {
+                    "head": head,
+                    "tree": proof["tree"],
+                    "proof": proof,
+                    "source_range": source_range,
+                    "source_report": report,
+                    "artifact": artifact,
+                    "develop_acceptance": develop_acceptance,
+                    "suffix": suffix,
+                    "suffix_digest": digest,
+                    "docs_gates": gates,
+                }
+            )
+        _require(len(candidates) == 1)
+        accepted = candidates[0]
+        refs_after = {
+            "develop": live_ref("develop"),
+            "pm": live_ref(branch),
+            "a149": live_ref(source_branch),
+        }
+        _require(
+            refs_after == refs_before
+            and all(
+                runner._git_output(
+                    repo_root,
+                    "rev-parse",
+                    "--verify",
+                    f"refs/remotes/origin/{ref_branch}",
+                )
+                == context["before"]["head"]
+                for ref_branch in ("develop", branch, source_branch)
+            )
+            and runner._git_state(repo_root) == context["before"]
+        )
+        run_ids = {
+            accepted["proof"]["run_id"],
+            accepted["develop_acceptance"]["run_id"],
+            *(gate["run_id"] for gate in accepted["docs_gates"]),
+        }
+        _require(
+            len(run_ids) == 2 + len(accepted["docs_gates"])
+            and current_run_id not in run_ids
+        )
+        return {
+            "reuse": True,
+            "reason": PM_SYNC_EVIDENCE_CLASS,
+            "reuse_kind": PM_SYNC_EVIDENCE_CLASS,
+            "reuse_evidence_class": PM_SYNC_EVIDENCE_CLASS,
+            "repository": repository,
+            "repository_id": repository_id,
+            "current_run_id": current_run_id,
+            "head": context["before"]["head"],
+            "tree": context["before"]["tree"],
+            "branch": branch,
+            "route": "ACTIVE",
+            "checkpoint": checkpoint,
+            "profile": "full",
+            "push_range": context["range"].to_record(),
+            "raw_checkpoint": context["raw_checkpoint"],
+            "accepted_source_head": accepted["head"],
+            "accepted_source_tree": accepted["tree"],
+            "accepted_feature_branch": source_branch,
+            "accepted_checkpoint": source_checkpoint,
+            "accepted_feature_run_id": accepted["proof"]["run_id"],
+            "accepted_feature_run_attempt": accepted["proof"]["run_attempt"],
+            "accepted_source_static_artifact": accepted["artifact"],
+            "accepted_source_static_range": accepted["source_range"],
+            "develop_source_acceptance": accepted["develop_acceptance"],
+            "docs_only_descendants": accepted["suffix"],
+            "docs_only_path_digest": accepted["suffix_digest"],
+            "docs_only_gate_runs": accepted["docs_gates"],
+            "live_refs": {
+                name: {
+                    "branch": ref["ref"].removeprefix("refs/heads/"),
+                    "head": ref["object"]["sha"],
+                }
+                for name, ref in refs_after.items()
+            },
+            "live_refs_stable": True,
+        }
+    except Exception:
+        return None
+
+
 def _develop_context(repo_root: Path, mode: str, runner: Any) -> dict[str, Any] | None:
     repository = runner.SOURCE_REPOSITORY
     if not (
@@ -541,9 +1466,16 @@ def resolve_develop_ci_reuse(
     try:
         exact = exact_resolver(repo_root, mode)
         if exact.get("reuse"):
+            exact.setdefault(
+                "reuse_evidence_class",
+                str(exact.get("reason", "exact_feature_certification")),
+            )
             return exact
         from scripts import checkpoint_runner as runner
 
+        synchronization = _prove_pm_feature_synchronization(repo_root, mode, runner)
+        if synchronization is not None:
+            return synchronization
         context = _develop_context(repo_root, mode, runner)
         if context is None:
             return exact
@@ -640,6 +1572,7 @@ def resolve_develop_ci_reuse(
             "reuse": True,
             "reason": REASON,
             "reuse_kind": REASON,
+            "reuse_evidence_class": "develop_docs_successor",
             "repository": repository,
             "repository_id": repository_id,
             "current_develop_head": context["head"],

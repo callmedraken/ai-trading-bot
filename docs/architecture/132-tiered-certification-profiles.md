@@ -94,6 +94,37 @@ It grants no Q62, provider, broker, order or live authority. The accepted
 source/run identities and preserved incident details are in the
 [Architecture 147 validation ledger](../validation/arch147-live-prototype.md).
 
+## Current PM feature synchronization reuse
+
+The distinct `pm_feature_synchronization` evidence class is restricted to the
+registry-owned PM secondary feature branch and checkpoint on an ordinary,
+complete push. When ordinary path routing yields conservative `FULL` with no
+checkpoint, only the fully validated class projects the final route to PM
+`ACTIVE`/`full`; all other ranges keep their original route. The synchronized
+push candidate is the current live develop/PM HEAD; it is not claimed to have
+an A149 FULL source-acceptance run. Its executable source is anchored at the
+accepted A149 feature FULL source, whose matching terminal successful develop
+source-acceptance run proves that source. The candidate advances from that
+source only through a complete single-parent `DOCS_ONLY` suffix covered by
+successful docs gates for both the registered A149 feature branch and develop.
+Runtime discovery must establish those unique runs and gate records from the
+current repository/workflow metadata.
+
+Each selected run, job topology, source-static artifact, artifact digest/size,
+source range, event range, and live-ref observation is validated before its
+identity is included in evidence. Missing, duplicate, malformed, unsuccessful,
+stale, changing, circular, self-referential, or executable evidence rejects
+this reuse class and retains ordinary PM `ACTIVE`/`full` execution. The current
+authority discovers these mutable identities from the live validated API
+responses; it does not carry exact current SHA, run-ID, or artifact pins.
+
+The workflow still runs whole-source-static and required FULL batch-static
+checks. Only the redundant active/full functional test jobs and FULL
+certification jobs are skipped for this exact typed class. The ordinary PM
+executable publication after synchronization remains `ACTIVE`/`full`. Exact
+head certification reuse and develop docs-successor reuse retain their own
+evidence classes and unchanged contracts.
+
 ## Current canonical FULL execution — Architecture 146-B1-C5
 
 Canonical FULL executes the seven existing lanes on seven independent hosted

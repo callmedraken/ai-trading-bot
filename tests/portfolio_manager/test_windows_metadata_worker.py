@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from trading_bot.portfolio_manager import qualification_attempt as custody
+from trading_bot.portfolio_manager import windows_metadata_worker as worker_contract
 from trading_bot.portfolio_manager.qualification_attempt import (
     PM2AMetadataAttemptOutcome,
     PM2AMetadataPreparationStatus,
@@ -15,9 +16,14 @@ from trading_bot.portfolio_manager.qualification_attempt import (
     prepare_pm2a_metadata_attempt,
 )
 from trading_bot.portfolio_manager.windows_metadata_worker import (
+    MAX_REPLY_FRAME_BYTES,
+    MAX_REQUEST_FRAME_BYTES,
     MetadataWorkerProtocolError,
+    MetadataWorkerReply,
     MetadataWorkerRequest,
+    decode_metadata_worker_reply,
     decode_metadata_worker_request,
+    encode_metadata_worker_reply,
     encode_metadata_worker_request,
     execute_metadata_worker_request,
 )
@@ -99,6 +105,7 @@ def _request(reservation, deadline: int) -> MetadataWorkerRequest:
         source_certification_run_id=_SOURCE_RUN_ID,
         attempt_record_sha256=reservation.attempt_record_sha256,
         deadline_monotonic_ns=deadline,
+        loopback_redirect_uri="http://127.0.0.1:48765/robinhood/callback",
     )
 
 
@@ -142,6 +149,10 @@ def test_worker_request_round_trips_only_canonical_bounded_fields(
     with pytest.raises(MetadataWorkerProtocolError):
         decode_metadata_worker_request(encoded[:-1])
     with pytest.raises(MetadataWorkerProtocolError):
+        decode_metadata_worker_request(encoded + b"\n")
+    with pytest.raises(MetadataWorkerProtocolError):
+        decode_metadata_worker_request(b"x" * (MAX_REQUEST_FRAME_BYTES + 1))
+    with pytest.raises(MetadataWorkerProtocolError):
         MetadataWorkerRequest(
             request.attempt_id,
             request.expected_source_head,
@@ -149,7 +160,36 @@ def test_worker_request_round_trips_only_canonical_bounded_fields(
             request.source_certification_run_id,
             request.attempt_record_sha256,
             True,
+            request.loopback_redirect_uri,
         )
+
+
+def test_worker_reply_is_one_bounded_sanitized_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prepared = _prepare(tmp_path, monkeypatch)
+    reservation = prepared.reservation
+    assert reservation is not None
+    reply = MetadataWorkerReply(
+        attempt_id=reservation.attempt_id,
+        expected_source_head=reservation.expected_source_head,
+        expected_source_tree=reservation.expected_source_tree,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        attempt_record_sha256=reservation.attempt_record_sha256,
+        worker_claim_sha256="d" * 64,
+        outcome=_outcome(),
+    )
+
+    encoded = encode_metadata_worker_reply(reply)
+
+    assert len(encoded) <= MAX_REPLY_FRAME_BYTES
+    assert decode_metadata_worker_reply(encoded) == reply
+    for invalid in (
+        encoded + b"\n",
+        b"x" * (MAX_REPLY_FRAME_BYTES + 1),
+    ):
+        with pytest.raises(MetadataWorkerProtocolError):
+            decode_metadata_worker_reply(invalid)
 
 
 def test_worker_claim_is_durable_before_injected_operation_and_create_once(
@@ -245,3 +285,50 @@ def test_late_operation_keeps_reservation_consumed_and_nonretryable(
         )
         is None
     )
+
+
+def test_private_parent_witness_claim_is_disk_only_and_create_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prepared = _prepare(tmp_path, monkeypatch)
+    reservation = prepared.reservation
+    assert reservation is not None
+    request = _request(reservation, 70_000)
+    calls: list[object] = []
+
+    def forbidden_subprocess(*_args, **_kwargs):
+        pytest.fail("private worker claim must not start Git or another subprocess")
+
+    monkeypatch.setattr(custody.subprocess, "run", forbidden_subprocess)
+    monkeypatch.setattr(
+        custody,
+        "pm2a_metadata_source_is_current",
+        lambda *_args: pytest.fail("private worker claim must trust parent witness"),
+    )
+
+    def operation(claimed_reservation, deadline, witness):
+        calls.append((claimed_reservation, deadline, witness))
+        return _outcome()
+
+    kwargs = {
+        "operation": operation,
+        "monotonic_ns": _Clock(),
+        "source_root": reservation.source.repository,
+        "runtime_fingerprint": "d" * 64,
+        "entry_sha256": "e" * 64,
+        "executable_sha256": "f" * 64,
+    }
+    reply = worker_contract._execute_metadata_worker_request_from_parent_witness(
+        request, **kwargs
+    )
+    second = worker_contract._execute_metadata_worker_request_from_parent_witness(
+        request, **kwargs
+    )
+
+    assert reply is not None
+    assert second is None
+    assert len(calls) == 1
+    witness = calls[0][2]
+    assert witness.parent_source_verified is True
+    assert witness.worker_claim_sha256 == reply.worker_claim_sha256
+    assert (reservation.attempt_directory / "worker-claim.json").is_file()

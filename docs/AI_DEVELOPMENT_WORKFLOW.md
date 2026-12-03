@@ -290,6 +290,39 @@ The docs-descendant proof is separately attempt-1-only; it does not change the
 current canonical same-SHA attempt policy. The incident involved no
 provider or protected effect, and no Q62 authority follows from the correction.
 
+### PM feature synchronization certification reuse
+
+The PM synchronization route is a separately typed current evidence class,
+`pm_feature_synchronization`. It applies only to an ordinary, complete push on
+the exact PM secondary feature branch and registered checkpoint, when the
+candidate is already the accepted develop source and all live branch refs are
+stable at that exact SHA and tree. When ordinary path routing returns the
+conservative `FULL`/no-checkpoint result for that synchronization range, the
+post-proof route step projects only this validated class to the PM `ACTIVE`
+route and `full` profile. Other unregistered ranges retain ordinary FULL
+fallback.
+
+The synchronized push candidate is the current live develop/PM HEAD; it is not
+claimed to have an A149 FULL source-acceptance run. Its executable source is
+anchored at the accepted A149 feature FULL source, with the matching terminal
+successful develop source-acceptance run proving that source. The candidate
+advances from that source only through a complete single-parent
+documentation-only suffix covered by both the registered feature and develop
+docs-gate runs. The resolver discovers those unique runs from current
+repository/workflow metadata. Each source artifact must match its API-reported
+size and SHA-256 digest. Event-range, source, workflow, job topology, artifact,
+ancestry, and before/after ref checks fail closed on missing, duplicate,
+malformed, stale, changing, or unsuccessful evidence. Run, SHA, tree, and
+artifact identities are bound from the validated responses rather than
+maintained as current-path pins.
+
+Source-static and the required FULL batch-static checks still run for this
+class. Only redundant active/full functional test jobs and FULL certification
+jobs are skipped after the typed proof succeeds. A later PM executable head
+that differs from accepted develop follows ordinary `ACTIVE`/`full` execution.
+Regular exact-head reuse and develop docs-successor reuse remain separately
+classified and retain their existing rules.
+
 ### Worktree discovery and guarded operator dispatch
 
 All auxiliary worktrees remain under `F:\AI\worktrees`. Never invent or derive a

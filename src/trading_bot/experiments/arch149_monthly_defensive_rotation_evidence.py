@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import date, datetime
 from decimal import Decimal, localcontext
 from enum import StrEnum
-from typing import Final
+from typing import Final, TypedDict
 from zoneinfo import ZoneInfo
 
 from trading_bot.domain import Bar
@@ -101,6 +101,36 @@ _PARTITIONS: Final = (
     ),
 )
 _STRESS_MAX_DRAWDOWN_LIMIT: Final = Decimal("0.35")
+
+
+class _PartitionStatisticsFields(TypedDict):
+    label: str
+    start: date
+    end_exclusive: date
+    opening_equity: Decimal
+    final_equity: Decimal
+    net_return: Decimal
+    cagr: Decimal
+    maximum_drawdown: Decimal
+    annualized_volatility: Decimal | None
+    sharpe_ratio: Decimal | None
+    annual_returns: tuple[tuple[str, Decimal], ...]
+    month_end_signal_count: int
+    missing_input_no_rebalance_count: int
+    executable_rebalance_count: int
+    unchanged_target_count: int
+    cash_target_count: int
+    etf_switch_count: int
+    insufficient_whole_shares_count: int
+    fill_count: int
+    turnover_notional: Decimal
+    turnover: Decimal
+    time_invested: Decimal
+    months_held: tuple[tuple[str, int], ...]
+    entry_count_by_symbol: tuple[tuple[str, int], ...]
+    target_sequence_identity: str
+    trade_audit_identity: str
+    daily_equity_identity: str
 
 
 class MonthlyDefensiveRotationEvidenceError(ValueError):
@@ -880,15 +910,44 @@ def _build_partition(
     *,
     annual_returns: tuple[tuple[str, Decimal], ...] | None = None,
 ) -> PartitionDiagnostics:
+    if not any(
+        _date_in_window(mark.session_date, start, end_exclusive)
+        for mark in replay.daily_marks
+    ):
+        raise MonthlyDefensiveRotationEvidenceError(
+            "every frozen report partition must contain scoring marks"
+        )
+    return PartitionDiagnostics(
+        **_partition_statistics_fields(
+            replay,
+            label,
+            start,
+            end_exclusive,
+            calendar_years,
+            annual_returns=annual_returns,
+            full_partition_label="EXPLORATORY_FULL",
+            identity_namespace="partition",
+        )
+    )
+
+
+def _partition_statistics_fields(
+    replay: RotationReplay,
+    label: str,
+    start: date,
+    end_exclusive: date,
+    calendar_years: int,
+    *,
+    annual_returns: tuple[tuple[str, Decimal], ...] | None,
+    full_partition_label: str,
+    identity_namespace: str,
+) -> _PartitionStatisticsFields:
+    """Build shared descriptive fields before a strict partition constructor."""
     marks = tuple(
         mark
         for mark in replay.daily_marks
         if _date_in_window(mark.session_date, start, end_exclusive)
     )
-    if not marks:
-        raise MonthlyDefensiveRotationEvidenceError(
-            "every frozen report partition must contain scoring marks"
-        )
     prior = tuple(mark for mark in replay.daily_marks if mark.session_date < start)
     opening_equity = replay.initial_equity if not prior else prior[-1].equity
     targets = tuple(
@@ -973,13 +1032,13 @@ def _build_partition(
     trade_identity = monthly_rotation_identity(
         "trade-audit", tuple(fill.identity for fill in fills)
     )
-    if label == "EXPLORATORY_FULL":
+    if label == full_partition_label:
         daily_identity = replay.daily_equity_identity
         target_identity = replay.target_sequence_identity
         trade_identity = replay.trade_audit_identity
     else:
         daily_identity = monthly_rotation_identity(
-            "partition-daily-equity-series",
+            f"{identity_namespace}-daily-equity-series",
             (
                 label,
                 start,
@@ -988,7 +1047,7 @@ def _build_partition(
                 tuple(mark.identity_material for mark in marks),
             ),
         )
-    return PartitionDiagnostics(
+    return _PartitionStatisticsFields(
         label=label,
         start=start,
         end_exclusive=end_exclusive,

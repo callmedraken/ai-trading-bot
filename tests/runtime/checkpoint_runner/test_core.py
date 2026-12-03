@@ -360,6 +360,75 @@ def test_arch149_monthly_defensive_rotation_route_help_is_effect_free(
     assert runner.ARCH149_MONTHLY_DEFENSIVE_ROTATION_NAME in capsys.readouterr().out
 
 
+def test_arch149_confirmation_checkpoint_is_source_only_and_mapped():
+    repo = Path(runner.__file__).resolve().parents[1]
+    specs = runner._checkpoint_specs()
+    name = runner.ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_NAME
+    branch = runner.ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_BRANCH
+    spec = specs[name]
+
+    assert name == "arch149-monthly-defensive-rotation-confirmation"
+    assert branch == (
+        "feature/research-arch149-monthly-defensive-rotation-confirmation-current"
+    )
+    assert spec.tests == runner.ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_TESTS
+    assert (
+        spec.ruff_paths == runner.ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_RUFF
+    )
+    assert spec.remote_branch == branch
+    assert (
+        spec.authority_check
+        is runner._arch149_monthly_defensive_rotation_confirmation_authority_check
+    )
+    assert spec.preflight is spec.execute is spec.remote_head_env is None
+    assert name not in runner.ACTIVE_CI_CHECKPOINTS
+    assert runner.CURRENT_ACTIVE_CI_CHECKPOINTS.count(name) == 1
+    assert runner.CI_CERTIFICATION_PROFILES[name] == "full"
+    assert runner.resolve_ci_checkpoint(specs, branch, "push") == name
+    assert runner.resolve_ci_checkpoint(specs, branch, "pull_request") is None
+    assert runner.resolve_ci_checkpoint(specs, branch, "workflow_dispatch") is None
+    assert runner.resolve_ci_checkpoint(specs, branch, "schedule") is None
+    assert runner.resolve_ci_checkpoint(specs, branch, "unknown") is None
+    assert (
+        runner.resolve_ci_checkpoint(
+            specs,
+            runner.ARCH149_MONTHLY_DEFENSIVE_ROTATION_BRANCH,
+            "push",
+        )
+        == runner.ARCH149_MONTHLY_DEFENSIVE_ROTATION_NAME
+    )
+    assert (
+        runner._arch149_monthly_defensive_rotation_confirmation_authority_check(repo)
+        == ()
+    )
+
+
+def test_arch149_confirmation_route_help_is_effect_free(monkeypatch, capsys):
+    def forbidden(*args, **kwargs):
+        pytest.fail("route help dispatched a protected runner effect")
+
+    monkeypatch.setattr(runner.subprocess, "run", forbidden)
+    monkeypatch.setattr(runner, "_git_state", forbidden)
+    monkeypatch.setattr(runner, "_default_evidence_root", forbidden)
+    monkeypatch.setattr(runner, "verify_checkpoint", forbidden)
+    monkeypatch.setattr(runner, "verify_batch", forbidden)
+
+    with pytest.raises(SystemExit) as exit_info:
+        runner.main(
+            [
+                "verify",
+                runner.ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_NAME,
+                "--help",
+            ]
+        )
+
+    assert exit_info.value.code == 0
+    assert (
+        runner.ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_NAME
+        in capsys.readouterr().out
+    )
+
+
 def test_arch150_intraday_ai_checkpoint_is_source_only_and_mapped():
     repo = Path(runner.__file__).resolve().parents[1]
     specs = runner._checkpoint_specs()

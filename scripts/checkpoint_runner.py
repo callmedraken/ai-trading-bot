@@ -447,6 +447,32 @@ ARCH149_MONTHLY_DEFENSIVE_ROTATION_RUFF: Final = (
     "tests/experiments/test_arch149_monthly_defensive_rotation.py",
     "tests/experiments/test_arch149_monthly_defensive_rotation_evidence.py",
 )
+ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_NAME: Final = (
+    "arch149-monthly-defensive-rotation-confirmation"
+)
+ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_BRANCH: Final = (
+    "feature/research-arch149-monthly-defensive-rotation-confirmation-current"
+)
+ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_TESTS: Final = (
+    *COMMON_TESTS,
+    "tests/runtime/checkpoint_runner/test_source_authority.py",
+    "tests/experiments/test_filtered_trend_data.py",
+    "tests/experiments/test_arch149_monthly_defensive_rotation.py",
+    "tests/experiments/test_arch149_monthly_defensive_rotation_evidence.py",
+    "tests/experiments/test_arch149_monthly_defensive_rotation_confirmation.py",
+)
+ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_RUFF: Final = (
+    *COMMON_RUFF_PATHS,
+    "tests/runtime/checkpoint_runner/test_source_authority.py",
+    "src/trading_bot/experiments/filtered_trend_data.py",
+    "src/trading_bot/experiments/arch149_monthly_defensive_rotation.py",
+    "src/trading_bot/experiments/arch149_monthly_defensive_rotation_evidence.py",
+    "src/trading_bot/experiments/arch149_monthly_defensive_rotation_confirmation.py",
+    "tests/experiments/test_filtered_trend_data.py",
+    "tests/experiments/test_arch149_monthly_defensive_rotation.py",
+    "tests/experiments/test_arch149_monthly_defensive_rotation_evidence.py",
+    "tests/experiments/test_arch149_monthly_defensive_rotation_confirmation.py",
+)
 AI_STRATEGY_DISCOVERY_FOUNDATION_NAME: Final = "arch-ai-strategy-discovery-foundation"
 AI_STRATEGY_DISCOVERY_FOUNDATION_BRANCH: Final = (
     "feature/research-ai-strategy-discovery-current"
@@ -1224,6 +1250,7 @@ CURRENT_ACTIVE_CI_CHECKPOINTS: Final = (
     ARCH148_CHURN_NAME,
     ARCH148_INTRADAY_MOMENTUM_NAME,
     ARCH149_MONTHLY_DEFENSIVE_ROTATION_NAME,
+    ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_NAME,
     ARCH150_INTRADAY_AI_NAME,
     ARCH150_D1_INTRADAY_DATA_CUSTODY_SOURCE_NAME,
     ARCH151_INTRADAY_WALKFORWARD_NAME,
@@ -1247,6 +1274,7 @@ CI_CERTIFICATION_PROFILES: Final = {
     ARCH148_CHURN_NAME: "full",
     ARCH148_INTRADAY_MOMENTUM_NAME: "full",
     ARCH149_MONTHLY_DEFENSIVE_ROTATION_NAME: "full",
+    ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_NAME: "full",
     ARCH150_INTRADAY_AI_NAME: "full",
     ARCH150_D1_INTRADAY_DATA_CUSTODY_SOURCE_NAME: "full",
     ARCH151_INTRADAY_WALKFORWARD_NAME: "full",
@@ -28614,6 +28642,16 @@ def _readonly_checkpoint_specs() -> dict[str, CheckpointSpec]:
         execute=None,
         remote_branch=ARCH149_MONTHLY_DEFENSIVE_ROTATION_BRANCH,
     )
+    values[ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_NAME] = CheckpointSpec(
+        ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_NAME,
+        "Source-only Architecture 149 completed-years confirmation",
+        ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_TESTS,
+        ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_RUFF,
+        _arch149_monthly_defensive_rotation_confirmation_authority_check,
+        preflight=None,
+        execute=None,
+        remote_branch=ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_BRANCH,
+    )
     values[AI_STRATEGY_DISCOVERY_FOUNDATION_NAME] = CheckpointSpec(
         AI_STRATEGY_DISCOVERY_FOUNDATION_NAME,
         "Source-only AI strategy discovery proposal and evidence foundation",
@@ -29415,6 +29453,7 @@ def _arch147_current_batch_workflow_is_reviewed(workflow: str) -> bool:
         ARCH148_CHURN_NAME,
         ARCH148_INTRADAY_MOMENTUM_NAME,
         ARCH149_MONTHLY_DEFENSIVE_ROTATION_NAME,
+        ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_NAME,
         ARCH150_INTRADAY_AI_NAME,
         ARCH150_D1_INTRADAY_DATA_CUSTODY_SOURCE_NAME,
         ARCH151_INTRADAY_WALKFORWARD_NAME,
@@ -29463,6 +29502,7 @@ def _arch147_batch_workflow_is_reviewed(workflow: str) -> bool:
         ARCH148_CHURN_NAME,
         ARCH148_INTRADAY_MOMENTUM_NAME,
         ARCH149_MONTHLY_DEFENSIVE_ROTATION_NAME,
+        ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_NAME,
         ARCH150_INTRADAY_AI_NAME,
         ARCH150_D1_INTRADAY_DATA_CUSTODY_SOURCE_NAME,
         ARCH151_INTRADAY_WALKFORWARD_NAME,
@@ -30602,6 +30642,80 @@ def _arch149_monthly_defensive_rotation_authority_check(
         workflow
     ):
         failures.append("149 monthly defensive rotation active CI projection drift")
+    return tuple(failures)
+
+
+def _arch149_monthly_defensive_rotation_confirmation_authority_check(
+    repo_root: Path,
+) -> tuple[str, ...]:
+    """Register synthetic-only confirmation without data or effect dispatch."""
+    from scripts import run_test_certification as certification
+
+    specs = _checkpoint_specs()
+    spec = specs.get(ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_NAME)
+    failures: list[str] = []
+    if (
+        spec is None
+        or spec.tests != ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_TESTS
+        or spec.ruff_paths != ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_RUFF
+        or spec.authority_check
+        is not _arch149_monthly_defensive_rotation_confirmation_authority_check
+        or spec.remote_branch != ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_BRANCH
+        or spec.preflight is not None
+        or spec.execute is not None
+        or spec.remote_head_env is not None
+        or CI_CERTIFICATION_PROFILES.get(
+            ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_NAME
+        )
+        != "full"
+        or CURRENT_ACTIVE_CI_CHECKPOINTS.count(
+            ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_NAME
+        )
+        != 1
+        or ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_NAME in ACTIVE_CI_CHECKPOINTS
+        or resolve_ci_checkpoint(
+            specs,
+            ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_BRANCH,
+            "push",
+        )
+        != ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_NAME
+        or any(
+            resolve_ci_checkpoint(
+                specs,
+                ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_BRANCH,
+                event,
+            )
+            is not None
+            for event in ("pull_request", "workflow_dispatch", "schedule", "unknown")
+        )
+    ):
+        failures.append(
+            "149 confirmation source-only registration or effect boundary drift"
+        )
+    if "tests/experiments" not in certification.FULL_DIRECTORIES:
+        failures.append("149 confirmation tests are not FULL-owned")
+    required_paths = (
+        "src/trading_bot/experiments/arch149_monthly_defensive_rotation.py",
+        "src/trading_bot/experiments/arch149_monthly_defensive_rotation_evidence.py",
+        "src/trading_bot/experiments/arch149_monthly_defensive_rotation_confirmation.py",
+        "tests/experiments/test_arch149_monthly_defensive_rotation.py",
+        "tests/experiments/test_arch149_monthly_defensive_rotation_evidence.py",
+        "tests/experiments/test_arch149_monthly_defensive_rotation_confirmation.py",
+    )
+    for relative in required_paths:
+        if not (repo_root / relative).is_file():
+            failures.append("149 confirmation route is missing " + relative)
+    workflow = (repo_root / ".github/workflows/checkpoint-source-gates.yml").read_text(
+        encoding="utf-8"
+    )
+    row = (
+        f"              {ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_NAME} "
+        f"{chr(96)}\n"
+    )
+    if workflow.count(row) != 1 or not _arch147_current_batch_workflow_is_reviewed(
+        workflow
+    ):
+        failures.append("149 confirmation active CI projection drift")
     return tuple(failures)
 
 

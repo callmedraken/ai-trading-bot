@@ -1,6 +1,130 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-COMPLETION integrated; reviewed remaining-product scope
+## Current transition — PM-COMPLETION-REMAINING integrated; bounded qualification preparation
+
+Accepted executable HEAD `ab110ca90e9cb7c22edf86e4f4d45f54ff7840eb` / tree
+`2651d602cb601c7d4c14a20878b5029ecf9d3551`. Remote develop and PM feature independently
+verified at this source before closeout. Feature FULL 46993110787 and
+develop 47003606136 terminal SUCCESS attempt 1, repository 1317968317,
+workflow 370646123. Develop static artifact 15671460186 downloaded and
+inspected: reuse=True, reason=exact_feature_certification, selected exact
+feature run 46993110787 attempt 1, static artifact 15666945291, profile full,
+checkpoint arch152-pm-parallel-portfolio-manager-completion, original exact
+24-path GITHUB_PUSH range, clean stable HEAD/tree and full-batch static
+authority PASS with no failures. Active and canonical FULL skipped on develop.
+Feature FULL 19,390 passed, 10 skipped, no failures/errors, max 246.477 s.
+Feature static 15666945291, active 15665807128; lanes 1–7 artifacts
+15667400454, 15666996047, 15665727609, 15665846718, 15665483006, 15665541813,
+15666976280. No repeated local FULL. Local admission FEATURE and
+PROSPECTIVE_DEVELOP PASS, 1,749 tests, both Ruff 0.17.3 phases, diff checks,
+and 17/17 artifact preservation are implementer/operator-reported.
+Admission evidence:
+F:\AI\temp\ai-trading-bot-checkpoints\pm-cb-admit-c533a6bef67c488ab425039bfd082c08\arch132-r3n-prepublication-admission\source-gate-20261202T230834.098172Z\report.json.
+
+Exact three linear commits from 7c4e6e0c13ef9d5939ed115a1e52e6b9943bfbb6:
+01e0c164dcd5b723fac5500cfea88ec098a3af91 (E),
+fbf948bcfa4b90cddd72766af85e417c56181d37 (D/F), ab110ca (B/C).
+B/C prep commits 3b6f092246d2887ce8af131e56bff17d762d05e3 and
+52c23cdc1d5ab57f7daf3a4dbd6796cc190cc83d transferred with blob equality
+per implementer. No remote prep publication claimed. E 44 execution/
+reconciliation and 11 store focused cases, D/F 112 focused cases, C 54
+fake-only, assembled B/C 73 focused cases (implementer-reported).
+
+D/F launches explicit simulation mode with separate fixed state namespace,
+synthetic GLD directive, risk preview, fake callback and durable recovery;
+PM1 default and A149 demo remain. E appends exact-intent late facts and
+reconciliation in one transaction, retains original reservation/response,
+never resends, requires fresh observation/plan after account changes.
+Source-owned state_maintenance.py replaces multiline python -c; Qt scope
+and external pytest temp corrected. Native owner smoke pending, not a live
+qualification. Launch after closeout synchronization:
+F:\AI\ai-trading-bot\.venv\Scripts\python.exe -B
+F:\AI\worktrees\ai-trading-bot-portfolio-manager-current\src\trading_bot\portfolio_manager\application.py --demo simulation
+(use the reviewed PowerShell invocation in desktop validation). Check native
+Start, observation/decision/risk/preview, recovered synthetic status, Stop,
+close, and restart retained status/no resend. Do not restore existing state
+for smoke. See docs/validation/arch152-pm-completion-desktop.md.
+
+A149 confirmation V2 published HEAD
+32bd92048a93ac3cd99ad696332056517d7f5d27 / tree
+d8dd7cd34131e095876afbc73549ef2abb4b80d3, sole parent 7c4e6e0c.
+Branch feature/research-arch149-monthly-defensive-rotation-confirmation-current,
+canonical F:\AI\worktrees\ai-trading-bot-arch149-monthly-defensive-rotation-confirmation-current.
+Separate ten-path range; source-static and active tests passed. Original
+unpublished admission failure preserved under local
+refs/heads/codex/arch149-confirmation-admission-failed-239cba54-36ae3a2254434b4d81718feb59cd1198
+at 239cba54b103b7f4756d56c8e7cf80ab568b9713 /
+3e243da08c9de1e4fd255f009fa082ce5208790c (local custody reported, not
+independently verified). Authorized unpublished replacement corrected missing
+FULL-map assertion in test_ci.py, no remote history rewrite. Replacement
+admission 3,006 passed/1 skipped and 23 focused tests plus map assertion
+reported. Previous patch corrections implemented: strict separate
+confirmation partitions, frozen Decimal context, complete input/comparator
+identity material, legacy byte-for-byte fixture parity, exact 35% boundary
+and registered source-only route. Confirmation remains certification-blocked.
+Run 46983376457 attempt 1 failed broad-1 job 143830865050; artifact
+15662040006, static 15661027849, active 15661173690. 2,103 tests passed,
+child elapsed 302.0 s, wall 305.004 s (>300), no assertion failure.
+Preserve terminal red; no unchanged retry or cosmetic commit. The observed
+slowdown in existing tests relative to PM green run does not prove
+infrastructure-only cause because trees/inventories differ.
+
+Next A149: Sol High read-only coordination to propose exact history-preserving
+consolidation of the published A149 source onto accepted PM develop after
+this closeout, exact parents/branch/range/route/current and historical
+authority and conflict checks. Do not execute merge before independent
+review. No rebase, force push, unpublished replacement of published source,
+or timing threshold relaxation. The diverged branch cannot fast-forward
+current develop by itself. Certify the actual combined candidate once after
+review and required focused/infrastructure admission; no duplicate local FULL.
+Do not presume current registry permits the consolidation topology.
+V2 remains 2024–2025, pinned original A147 warmup, no real confirmation
+access or replay. Source passing is not strategy admission.
+
+B: docs/validation/arch152-pm-completion-market-inputs.md proposes eight
+single-symbol Alpaca SIP daily adjusted=all requests for exactly 2016–2023
+(2,012 sessions per symbol, 16,096 bars); no retry/pagination or 2024+ data.
+Accepted as proposed design only. Need exact private account entitlement,
+internal research/output and retention rights, and authenticated receipt
+or separately reviewed lawful equivalent before any request. Local content
+hash is not provider authentication. Original A147 pin remains; replacement
+cannot be silently substituted. Read-only documentary gap review only.
+
+C: docs/architecture/152-pm-completion-c-brokerage-containment.md and
+corresponding validation record define injected supervisor/worker and
+reservation/claim/one-release/exit/cleanup proof. Concrete Win32 Job/process
+backend, bounded reply codec and independently verifiable OAuth loopback
+witness still absent. Reuse C3 mechanics only, not its dispatch authority.
+Review exact source/test paths, executable/worker and inherited handle
+binding, suspended assignment, reservation before release, original 60 s
+monotonic budget, one session, 20 list attempts, 10 s per list, zero retries,
+termination/exit and parent cleanup. Distinguish hard wall-clock return
+from late-outcome classification: synchronous source checks, filesystem
+writes and native calls remain unresolved. External browser termination
+not claimed. Sol High prepares concrete minimal implementation scope
+and focused fake-only tests; Luna Extra High implements after review.
+
+No further broad implementation campaign. No provider/data/OAuth/account
+or order operations, real replay, production, scheduler, FINAL_HOLDOUT or
+trading authorized. No profitability/SPTR claim. Preserve all prior evidence.
+Do not restart historical cleanup. Only request owner-local evidence that
+cannot be retrieved via GitHub. No additional routine review bundles.
+
+Canonical develop F:\AI\ai-trading-bot; persistent PM
+F:\AI\worktrees\ai-trading-bot-portfolio-manager-current; branch
+feature/robinhood-portfolio-manager-current; origin
+https://github.com/callmedraken/ai-trading-bot.git. Preserve exact 17-entry
+manifest F:\AI\temp\pm-par8-confirmation-v2-integration-9c0565e040934a17875879b6a6d55595\untracked-after.txt
+SHA256 3CE8F854DBDDC660BD8B13A5F77E21C6C0970CD36BF1813E73720CDF98AE86FE.
+No copied hash table or artifact rebaseline. Prior fingerprint STOP cause
+remains unknown. Registry ownership, all fetch/push URLs, exact refs, clean
+tracked/index and all artifact fingerprints before/after. Use reviewed
+mechanism, avoid new giant wrappers. This atomic docs-only closeout needs
+terminal feature docs gate, operator FF/catchup and terminal develop docs
+gate; no recursive closeout. Read-only remaining-scope preparation can
+proceed while gates are pending, no new publication before acceptance.
+
+## Historical transition — PM-COMPLETION integrated; reviewed remaining-product scope
 
 Accepted executable HEAD `8b415ac8b0a52d29c0fe68f0b77234e48d91e2dd` / tree
 `08671b6da63b826e5b88a97575d6f99cfbfff05f`. Both remote branches independently verified at that source

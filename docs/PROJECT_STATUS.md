@@ -1,6 +1,44 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-COMPLETION B/D/E/F integrated; remaining product completion
+## Current milestone — PM-COMPLETION-REMAINING integrated; strategy and brokerage qualification next
+
+The launchable synthetic/disarmed Portfolio Manager is source/certification
+accepted and fast-forward integrated. Feature FULL 46993110787 and develop
+47003606136 both terminal SUCCESS attempt 1; develop reused exact feature
+certification. All seven FULL lanes passed: 19,390 passed, 10 skipped,
+zero failures/errors, maximum wall 246.477 s. No duplicate FULL.
+
+Explicit --demo simulation composes synthetic market input, an injected GLD
+directive (not a discovered strategy), risk, preview, fake execution, durable
+late-fact recovery and restart status. PM1 and A149 diagnostic defaults
+preserved. Tested source-owned stopped-state backup/restore replaces the
+prohibited multiline Python transport. Native owner smoke remains pending;
+no existing state restore is needed for smoke. No real trading authority.
+
+A149 V2 source is separately published at 32bd92048a93ac3cd99ad696332056517d7f5d27
+but its first-attempt FULL run 46983376457 failed the broad-1 elapsed budget
+(305.004 s, 2,103 passing tests, no assertion failures). Preserve the original
+red run and local unpublished-admission evidence ref. Do not retry unchanged
+or cosmetically republish. Its history diverges from integrated PM; review a
+specific history-preserving consolidation and current route/authority before
+any merge or publication. No rebase or force push. The V2 window remains
+2024–2025, original A147 warmup pinned, real inputs unopened. No strategy
+admission, profitability claim or benchmark victory.
+
+B's proposed eight-request 2016–2023 Alpaca SIP adjusted warmup protocol is
+accepted as a qualification design only. Account-specific entitlement,
+research/retention rights and source-authenticated custody (or independently
+reviewed equivalent) remain unresolved. C's supervisor and worker are
+accepted injected fake-only interfaces; actual Win32 Job/process/IPC backend,
+real callback cleanup witness and end-to-end bounded effect behavior remain
+unimplemented/unqualified. Resolve these precise dependencies, not a new
+broad PAR campaign. See handoff for exact next review scope.
+
+No provider acquisition, credentials, OAuth, real replay, account/order reads,
+order effects, FINAL_HOLDOUT, production or trading authorized. Intraday,
+SEC, Sharadar, broad discovery and historical cleanup remain deferred.
+
+## Historical milestone — PM-COMPLETION B/D/E/F integrated; remaining product completion
 
 The disarmed PM candidate is source/certification accepted and fast-forward
 integrated. Feature FULL 46860567591 and develop 46962516593 both completed

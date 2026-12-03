@@ -721,6 +721,7 @@ ARCH152_PM_PAR3_ROUTE_PATHS: Final = (
     "scripts/distributed_full.py",
     "scripts/run_test_certification.py",
     "scripts/source_authority.py",
+    "tests/runtime/checkpoint_runner/helpers.py",
     "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py",
     "tests/runtime/checkpoint_runner/test_ci.py",
     "tests/runtime/checkpoint_runner/test_core.py",

@@ -1234,13 +1234,19 @@ def test_r1_combined_route_and_feature_proof_accept_the_full_reuse_range(
     repo = tmp_path / "combined-r1-range"
     repo.mkdir()
     selection_test = "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py"
-    paths = (*_R1_PM_COMBINED_PATHS, selection_test)
+    helper_path = "tests/runtime/checkpoint_runner/helpers.py"
+    paths = (*_R1_PM_COMBINED_PATHS, selection_test, helper_path)
     route = _par3_range(repo, paths)
     monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", route.base)
 
+    from scripts import source_authority
+
     assert len(_R1_PM_COMBINED_PATHS) == 22
+    assert len(paths) == 24
     assert set(route.changed_paths) == set(paths)
     assert set(_R1_PM_COMBINED_PATHS) <= set(route.changed_paths)
+    assert source_authority.current_owner(helper_path) == "checkpoint_runner"
+    assert helper_path in runner.ARCH152_PM_PAR3_ROUTE_PATHS
     assert selection_test in runner.ARCH152_PM_PAR3_ROUTE_PATHS
 
     specs = runner._checkpoint_specs()
@@ -1347,9 +1353,15 @@ def test_r1_combined_route_and_feature_proof_accept_the_full_reuse_range(
             runner.ARCH152_PM_PAR2_NAME,
         ),
         ("tests/runtime/checkpoint_runner/test_unrelated_runtime.py", None),
+        ("tests/runtime/checkpoint_runner/unrelated_helper.py", None),
         ("scripts/unrelated_helper.py", None),
     ),
-    ids=("ordinary-backend", "unrelated-runtime-test", "arbitrary-script"),
+    ids=(
+        "ordinary-backend",
+        "unrelated-runtime-test",
+        "unrelated-helper",
+        "arbitrary-script",
+    ),
 )
 def test_r1_route_preserves_backend_scope_and_excludes_unrelated_paths(
     monkeypatch, tmp_path: Path, path: str, expected: str | None
@@ -1369,6 +1381,8 @@ def test_r1_route_preserves_backend_scope_and_excludes_unrelated_paths(
     assert checkpoint == expected
     if expected is not None:
         assert runner.resolve_ci_certification_profile(checkpoint) == "full"
+    else:
+        assert path not in runner.ARCH152_PM_PAR3_ROUTE_PATHS
 
 
 def test_pm_docs_only_range_bypasses_unknown_narrow_source_routing(

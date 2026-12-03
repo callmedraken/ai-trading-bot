@@ -2494,6 +2494,7 @@ def test_r3n_prepublication_admission_contract():
     "changed_path",
     (
         "scripts/checkpoint_runner.py",
+        "scripts/develop_reuse_successor.py",
         ".github/workflows/checkpoint-source-gates.yml",
         "scripts/run_test_certification.py",
         "scripts/source_authority.py",
@@ -2547,6 +2548,7 @@ def test_prepublication_admission_selects_infrastructure_coherence_tests(
         ".github/workflows/checkpoint-source-gates.yml",
         "pyproject.toml",
         "scripts/checkpoint_runner.py",
+        "scripts/develop_reuse_successor.py",
         "scripts/run_test_certification.py",
         "scripts/source_authority.py",
         "scripts/current_source_authority.py",
@@ -2570,6 +2572,11 @@ def test_prepublication_admission_selects_infrastructure_coherence_tests(
         # The real Windows native regression below belongs to this required
         # module, so workflow/generator edits cannot omit it from admission.
         assert "tests/runtime/checkpoint_runner/test_ci.py" in selected
+        if path == "scripts/develop_reuse_successor.py":
+            assert (
+                "tests/runtime/checkpoint_runner/test_develop_reuse_successor.py"
+                in selected
+            )
 
     for path in (
         *runner.ARCH152_PM2D_B1_SOURCE_PATHS,

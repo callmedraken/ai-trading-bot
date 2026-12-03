@@ -125,6 +125,30 @@ _PAR5_C2_PUBLICATION_PATHS = (
     "tests/scripts/certification_runner/test_lanes.py",
     "docs/validation/arch152-pm-par5-c2-exact-routing-admission-fixture-portability.md",
 )
+_R1_PM_COMBINED_PATHS = (
+    ".github/workflows/checkpoint-source-gates.yml",
+    "docs/AI_DEVELOPMENT_WORKFLOW.md",
+    "docs/architecture/132-tiered-certification-profiles.md",
+    "docs/architecture/152-pm-completion-c-brokerage-containment.md",
+    "docs/validation/arch152-pm-completion-c-brokerage-containment.md",
+    "scripts/checkpoint_runner.py",
+    "scripts/develop_reuse_successor.py",
+    "src/trading_bot/portfolio_manager/metadata_observation.py",
+    "src/trading_bot/portfolio_manager/qualification_attempt.py",
+    "src/trading_bot/portfolio_manager/windows_metadata_native.py",
+    "src/trading_bot/portfolio_manager/windows_metadata_supervisor.py",
+    "src/trading_bot/portfolio_manager/windows_metadata_transport.py",
+    "src/trading_bot/portfolio_manager/windows_metadata_worker.py",
+    "src/trading_bot/portfolio_manager/windows_metadata_worker_entry.py",
+    "tests/portfolio_manager/test_metadata_observation.py",
+    "tests/portfolio_manager/test_windows_metadata_native.py",
+    "tests/portfolio_manager/test_windows_metadata_supervisor.py",
+    "tests/portfolio_manager/test_windows_metadata_transport.py",
+    "tests/portfolio_manager/test_windows_metadata_worker.py",
+    "tests/runtime/checkpoint_runner/test_ci.py",
+    "tests/runtime/checkpoint_runner/test_develop_reuse_successor.py",
+    "tests/runtime/checkpoint_runner/test_source_authority.py",
+)
 
 
 @pytest.mark.parametrize(
@@ -1202,6 +1226,149 @@ def test_par3_route_owns_exact_reuse_helper_without_allowing_generic_scripts(
         )
         is None
     )
+
+
+def test_r1_combined_route_and_feature_proof_accept_the_full_reuse_range(
+    monkeypatch, tmp_path: Path
+):
+    repo = tmp_path / "combined-r1-range"
+    repo.mkdir()
+    selection_test = "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py"
+    paths = (*_R1_PM_COMBINED_PATHS, selection_test)
+    route = _par3_range(repo, paths)
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", route.base)
+
+    assert len(_R1_PM_COMBINED_PATHS) == 22
+    assert set(route.changed_paths) == set(paths)
+    assert set(_R1_PM_COMBINED_PATHS) <= set(route.changed_paths)
+    assert selection_test in runner.ARCH152_PM_PAR3_ROUTE_PATHS
+
+    specs = runner._checkpoint_specs()
+    checkpoint = runner.resolve_ci_checkpoint(
+        specs,
+        runner.ARCH152_PM_PAR2_BRANCH,
+        "push",
+        changed_paths=route.changed_paths,
+        publication_range=route,
+        repo_root=repo,
+    )
+    assert checkpoint == runner.ARCH152_PM_PAR2_NAME
+    assert runner.resolve_ci_certification_profile(checkpoint) == "full"
+
+    proof = runner._prepublication_pm_route_proof(
+        repo,
+        candidate=runner._git_state(repo),
+        feature_publication_range=route,
+    )
+    assert proof is not None
+    assert proof["status"] == "PASS"
+    assert proof["route"] == "ACTIVE"
+    assert proof["checkpoint"] == checkpoint
+    assert proof["profile"] == "full"
+    assert proof["publication_range"] == route.to_record()
+
+    monkeypatch.setattr(
+        runner,
+        "_ci_changes",
+        lambda _repo, _head: {
+            "base": route.base,
+            "changed_paths": list(route.changed_paths),
+            "publication_route": {
+                "checkpoint": checkpoint,
+                "range": route.to_record(),
+            },
+        },
+    )
+    spec = specs[runner.ARCH152_PM_PAR2_NAME]
+    active = runner._active_checkpoint_tests(spec, repo_root=repo, phase="tests")
+    prepublication = runner._prepublication_admission_tests(
+        route.changed_paths,
+        repo_root=repo,
+        publication_range=route,
+    )
+    reuse_test = "tests/runtime/checkpoint_runner/test_develop_reuse_successor.py"
+    assert reuse_test in runner.ARCH152_PM_PAR2_TESTS
+    assert active.count(reuse_test) == 1
+    assert prepublication.count(reuse_test) == 1
+
+    assert (
+        runner.resolve_ci_checkpoint(
+            specs,
+            runner.ARCH152_PM_PAR2_BRANCH,
+            "push",
+            changed_paths=route.changed_paths,
+            repo_root=repo,
+        )
+        is None
+    )
+    forged = route.to_record()
+    forged["changed_paths"] = [*forged["changed_paths"], "scripts/forged.py"]
+    assert (
+        runner.resolve_ci_checkpoint(
+            specs,
+            runner.ARCH152_PM_PAR2_BRANCH,
+            "push",
+            changed_paths=forged["changed_paths"],
+            publication_range=forged,
+            repo_root=repo,
+        )
+        is None
+    )
+    assert (
+        runner.resolve_ci_checkpoint(
+            specs,
+            runner.ARCH152_PM_PAR2_BRANCH,
+            "push",
+            changed_paths=(*route.changed_paths, "README.md"),
+            publication_range=route,
+            repo_root=repo,
+        )
+        is None
+    )
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", route.head)
+    assert (
+        runner.resolve_ci_checkpoint(
+            specs,
+            runner.ARCH152_PM_PAR2_BRANCH,
+            "push",
+            changed_paths=route.changed_paths,
+            publication_range=route,
+            repo_root=repo,
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    (
+        (
+            "src/trading_bot/portfolio_manager/backend_only.py",
+            runner.ARCH152_PM_PAR2_NAME,
+        ),
+        ("tests/runtime/checkpoint_runner/test_unrelated_runtime.py", None),
+        ("scripts/unrelated_helper.py", None),
+    ),
+    ids=("ordinary-backend", "unrelated-runtime-test", "arbitrary-script"),
+)
+def test_r1_route_preserves_backend_scope_and_excludes_unrelated_paths(
+    monkeypatch, tmp_path: Path, path: str, expected: str | None
+):
+    route = _par3_range(tmp_path, (path,))
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", route.base)
+
+    checkpoint = runner.resolve_ci_checkpoint(
+        runner._checkpoint_specs(),
+        runner.ARCH152_PM_PAR2_BRANCH,
+        "push",
+        changed_paths=route.changed_paths,
+        publication_range=route,
+        repo_root=tmp_path,
+    )
+
+    assert checkpoint == expected
+    if expected is not None:
+        assert runner.resolve_ci_certification_profile(checkpoint) == "full"
 
 
 def test_pm_docs_only_range_bypasses_unknown_narrow_source_routing(

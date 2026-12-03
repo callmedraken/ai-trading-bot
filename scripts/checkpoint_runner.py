@@ -724,6 +724,7 @@ ARCH152_PM_PAR3_ROUTE_PATHS: Final = (
     "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py",
     "tests/runtime/checkpoint_runner/test_ci.py",
     "tests/runtime/checkpoint_runner/test_core.py",
+    "tests/runtime/checkpoint_runner/test_develop_reuse_successor.py",
     "tests/runtime/checkpoint_runner/test_source_authority.py",
     "tests/scripts/certification_runner/fixtures/full_timing_calibration_pm_par5_c1.json",
     "tests/scripts/certification_runner/test_lanes.py",
@@ -868,6 +869,7 @@ ARCH152_PM_PAR2_PATHS: Final = tuple(
 ARCH152_PM_PAR2_TESTS: Final = (
     *COMMON_TESTS,
     "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py",
+    "tests/runtime/checkpoint_runner/test_develop_reuse_successor.py",
     "tests/runtime/checkpoint_runner/test_source_authority.py",
     "tests/scripts/certification_runner/test_profiles.py",
     "tests/scripts/certification_runner/test_lanes.py",
@@ -1422,6 +1424,7 @@ ARCH132_R3N_ADMISSION_RUFF_PATHS: Final = CANONICAL_RUFF_ROOTS
 PREPUBLICATION_INFRASTRUCTURE_COHERENCE_TESTS: Final = (
     "tests/runtime/checkpoint_runner/test_core.py",
     "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py",
+    "tests/runtime/checkpoint_runner/test_develop_reuse_successor.py",
     "tests/review_paper/test_arch134_readonly_deployment_admission_diagnostic.py",
     "tests/experiments/test_research_strategy_production_compatibility.py",
     "tests/scripts/certification_runner/test_results.py",
@@ -1432,6 +1435,7 @@ PREPUBLICATION_INFRASTRUCTURE_PATHS: Final = frozenset(
         ".github/workflows/checkpoint-source-gates.yml",
         "pyproject.toml",
         "scripts/checkpoint_runner.py",
+        "scripts/develop_reuse_successor.py",
         "scripts/run_test_certification.py",
         "scripts/source_authority.py",
         "scripts/current_source_authority.py",

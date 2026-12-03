@@ -1170,7 +1170,7 @@ def test_ci_workflow_fast_route_full_fallback_and_slim_artifacts():
     assert "group: ${{ github.workflow }}-${{ github.ref }}" in workflow
     assert "cancel-in-progress: true" in workflow
     assert workflow.count("verify-batch @Checkpoints") == 2
-    assert workflow.count('verify "${{ steps.route.outputs.checkpoint }}"') == 1
+    assert workflow.count('verify "${{ steps.final-route.outputs.checkpoint }}"') == 1
     assert workflow.count('verify "${{ needs.source-static.outputs.checkpoint }}"') == 1
     assert workflow.count("AI_TRADING_BOT_SOURCE_GATE_PHASE: static") == 2
     assert workflow.count("AI_TRADING_BOT_SOURCE_GATE_PHASE: tests") == 2

@@ -1,8 +1,14 @@
 # Validation — Architecture 149 completed-years confirmation V2
 
-Status: **SOURCE-ONLY IMPLEMENTATION PRESENT ON THE ISOLATED A CHECKPOINT;
-PENDING INDEPENDENT REVIEW; SYNTHETIC INPUTS ONLY; REAL CONFIRMATION DATA
-UNOPENED PER RETAINED REPORTS**.
+Status: **SOURCE-ONLY V2 IMPLEMENTATION ACCEPTED AND INTEGRATED;
+SYNTHETIC INPUTS ONLY; REAL CONFIRMATION DATA UNOPENED PER RETAINED REPORTS**.
+
+Combined source `01b837b6646d443a4bab118d47133be29c2aa5a8` / tree
+`321a25e2279cb5b22e1d7634fe0f76990df12644`. Feature FULL 47016930395 and develop
+47033411788 terminal SUCCESS attempt 1; 19,397 passed, 10 skipped, max
+267.409 s; exact feature certification reused. Original failed timing run
+46983376457 retained. This is software acceptance only, not a confirmed
+strategy or permission to acquire data.
 
 ## Reason and authority
 
@@ -91,10 +97,12 @@ and execution gates; V2 passing is not live authority.
 
 ## Source and protected operations
 
-PAR8 A's source-only/synthetic-only V2 implementation is present on the
-isolated confirmation branch and remains pending independent review and
-acceptance. Use the original evaluator with narrow two-input support, not a
-new strategy engine. Focused tests cover all original confirmation invariants
+PAR8 A's source-only/synthetic-only V2 implementation is accepted in the
+combined source above. It uses a narrowly shared ledger/statistics core with
+separate strict V2 input and partition validation, frozen Decimal context,
+complete input/comparator identity bindings, and byte-for-byte synthetic
+exploratory report parity regression. Preserve the immutable accepted
+exploratory source object and its behavior; no new strategy engine. Focused tests cover all original confirmation invariants
 adapted to 2024-2025, both positive-year classification, exact boundaries,
 terminal December 2025 no-execution and rejection of any 2026+ data. Do not
 weaken exploratory rejection or source/route pins.

@@ -1,6 +1,37 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-COMPLETION-REMAINING integrated; strategy and brokerage qualification next
+## Current milestone — A149 combined source accepted; native brokerage source next
+
+A149 V2 confirmation software and PM source consolidated at
+`01b837b6646d443a4bab118d47133be29c2aa5a8` / tree
+`321a25e2279cb5b22e1d7634fe0f76990df12644`. Feature FULL 47016930395 and develop
+47033411788 terminal SUCCESS attempt 1. 19,397 passed, 10 skipped, zero
+failures/errors, max 267.409 s; exact feature certification reused on develop.
+Two reviewed parents, disjoint 26/10 path ranges, all 36 changed blobs/modes
+match owning parents. Original red run and local failed-admission ref
+preserved (local custody reported). No economic confirmation or real inputs.
+
+Next: finish A149 docs-only closeout; separately synchronize PM feature
+through ordinary FF to accepted closeout before C transfer. Do not include
+incoming A149 paths in the next PM publication. C is reported implemented in
+an unpublished 14-path prep checkout (73 fake-only tests); transfer exactly,
+verify manifest and focused checks, admit and publish via PM-owned route.
+Real Win32 host/callback/provider qualification still pending. No hard
+60-second caller-return claim. No actual OAuth/account/order operation.
+
+Warmup replacement still blocked on rights, entitlement, retention and
+source custody. Original A147 pin and 2024–2025 V2 window unchanged.
+No confirmation replay, economic approval, SPTR outperformance or trading.
+
+PM-UX1 (owner-requested, deferred) — polished Robinhood-inspired desktop:
+light/dark themes, seven sidebar pages (Overview, Holdings, AI Research,
+Activity, Risk & Safety, Settings, Diagnostics), portfolio/benchmark charts,
+persistent bot lifecycle and execution authorization, responsive accessible
+layout, progressive disclosure and distinct synthetic/research/shadow/live
+modes. Reuse existing PySide6 contracts; no invented data or hidden interlocks.
+Implement after core strategy and brokerage paths are established, not now.
+
+## Historical milestone — PM-COMPLETION-REMAINING integrated; strategy and brokerage qualification next
 
 The launchable synthetic/disarmed Portfolio Manager is source/certification
 accepted and fast-forward integrated. Feature FULL 46993110787 and develop

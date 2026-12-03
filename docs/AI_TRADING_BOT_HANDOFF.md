@@ -1,6 +1,118 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-COMPLETION-REMAINING integrated; bounded qualification preparation
+## Current transition — A149 consolidation accepted; PM native backend transfer next
+
+Accepted combined executable HEAD `01b837b6646d443a4bab118d47133be29c2aa5a8` / tree
+`321a25e2279cb5b22e1d7634fe0f76990df12644`. Ordered parents:
+`5f6ff6c489ad946f19f94aabd5d4c7277bfc42b3` (accepted PM closeout),
+`32bd92048a93ac3cd99ad696332056517d7f5d27` (published A149 V2).
+Both develop and A149 feature verified at this exact source before closeout;
+PM feature deliberately remains at 5f6ff6c. Independently compared complete
+recursive Git trees: 26 incoming PM/closeout paths versus the A149 parent,
+ten A149 paths versus the PM parent, zero overlap, all 36 changed blobs
+and modes equal their owning parent, no hand merge edits. Preserve both
+histories and the original red A149 run 46983376457.
+
+A149 combined feature run 47016930395 and develop run 47033411788 both
+terminal SUCCESS attempt 1 (repo 1317968317, workflow 370646123).
+Feature static 15677957357, active 15678376700, broad 1–7 artifacts
+15676622452, 15677656977, 15677231652, 15678386347, 15676672849, 15677396650,
+15676714583. FULL 19,397 passed, 10 skipped, no failures/errors,
+maximum wall 267.409 s. Develop static artifact 15684596545 inspected:
+reuse=True, reason=exact_feature_certification, run 47016930395 attempt 1,
+checkpoint arch149-monthly-defensive-rotation-confirmation, profile full,
+exact combined HEAD/tree; ten-path FULL classification, clean stable
+develop source, batch static PASS, Git diff and both Ruff phases exit 0.
+No duplicate FULL. Local focused 1,208 tests, FEATURE/PROSPECTIVE_DEVELOP
+3,006 passed/1 skipped, 17/17 artifact custody, and failed-admission ref
+custody are operator-reported. Local admission report:
+F:\AI\temp\ai-trading-bot-checkpoints\a149-consolidation-01b837b6646d-20261203T0135Z\arch132-r3n-prepublication-admission\source-gate-20261203T015159.693773Z\report.json.
+
+A149 integration startup initially stopped on missing upstream metadata
+(exit 128); no merge/push occurred before that STOP. Exact-source/remote
+verification preceded bounded local upstream configuration correction.
+Subsequent operator fast-forward and develop push PASS. Future first
+ordinary feature publication must establish/verify exact upstream metadata
+(including authorized consolidation branches), and report it before owner
+integration. No history rewrite or repair of unexpected refs. See workflow.
+Owner reports failed local candidate
+239cba54b103b7f4756d56c8e7cf80ab568b9713 /
+3e243da08c9de1e4fd255f009fa082ce5208790c remains at
+refs/heads/codex/arch149-confirmation-admission-failed-239cba54-36ae3a2254434b4d81718feb59cd1198.
+Original 305.004 s red run retained; no unchanged retry.
+
+Next: publish this atomic docs-only closeout on the A149 feature, accept its
+terminal gate, owner FF both A149 local and develop, accept develop docs gate.
+Then separately synchronize the PM local and remote feature to the exact
+accepted combined closeout via ordinary fast-forward. Do not conflate the
+incoming ten A149 executable paths with PM-native publication; current PM
+closed route does not cover all of them. Require terminal synchronization
+source gate (conservative broader route if selected); do not weaken classifier,
+force a DOCS_ONLY classification or silently expand route authority. No
+recursive closeout solely for known synchronization of already accepted tree.
+
+C concrete Windows backend is implementer-reported uncommitted/unpublished
+in F:\AI\worktrees\ai-trading-bot-pm-windows-backend-prep,
+branch codex/pm-windows-backend-prep, base
+`5f6ff6c489ad946f19f94aabd5d4c7277bfc42b3` / tree
+97f579fe5a42aee9d3b2c5b308ca1916739ae99f.
+14 paths, 73 fake-only focused tests, both Ruff phases and diff check passed
+per implementer. Local JUnit:
+F:\AI\temp\pytest\pm-windows-backend-161a285bd1194598b8c2d52c3a1864dc\junit.xml.
+Not independently source-reviewed; preserve full prepared content (including
+new untracked files) and evidence. After PM synchronization, Luna Extra High
+transfers exact 14 paths with complete content manifest and verifies no
+conflicting changes to owned paths. PM-BROKERAGE-NATIVE: verify exact
+14-path feature and prospective develop range, run affected focused checks,
+both Ruff phases, canonical FEATURE/PROSPECTIVE_DEVELOP admission, and one
+ordinary PM feature push with mapped hosted FULL. No local FULL, no Codex
+develop integration. No premature mutation of dirty prep or deletion.
+Review published native Job/process/IPC, worker identity, restricted handle
+inheritance, parent loopback TCP witness, PM transport no reconnect/resume/
+duplicate/tools-call, observed evidence and receipt return times and
+consumed nonretryable outcomes. Inert default worker entry stays inert.
+60 seconds is clean-outcome acceptance, not hard caller-return guarantee.
+Native host identity/behavior, callback attribution, actual OAuth/session
+binding remain unqualified; separate no-provider native proposal next.
+
+A149 software accepted, not an economic strategy qualification. V2 remains
+2024–2025, pinned A147 warmup remains missing, no actual confirmation input
+opening/replay. Eight-request adjusted SIP replacement proposal awaits exact
+account-specific dated entitlement, internal research/use/output permission,
+retention/deletion rights and acceptable source custody. Provider-correlated
+witnessed capture proposal remains unapproved for acquisition; request IDs
+are correlation, not authentication of response bytes. No credential access
+or actual provider operation, no orders, holdout or live trading authority.
+
+PM-UX1 — deferred Desktop Experience Modernization (owner-requested):
+existing engineering GUI functional but bare/cluttered; plan polished
+Robinhood-inspired, original design with light/dark themes, consistent
+typography/spacing, responsive accessible controls and progressive disclosure.
+Sidebar Overview, Holdings, AI Research, Activity, Risk & Safety, Settings,
+Diagnostics. Prominent portfolio value, performance/benchmark charts backed
+only by admitted evidence, position allocation and P/L, decisions/reasons,
+reconciliation/activity and clear persistent Start/Stop/lifecycle,
+execution-authorization and unresolved-risk status. Distinguish synthetic,
+research, shadow and live; never imply unqualified values or hide safety
+interlocks. Reuse PySide6 service, state, risk and execution contracts; no
+independent broker dispatch or new production authority from UI. Defer until
+core strategy/brokerage paths established. Not implementation authorization.
+Native owner lifecycle/persistence smoke still not independently complete.
+
+Canonical develop F:\AI\ai-trading-bot; A149
+F:\AI\worktrees\ai-trading-bot-arch149-monthly-defensive-rotation-confirmation-current;
+PM F:\AI\worktrees\ai-trading-bot-portfolio-manager-current.
+Origin https://github.com/callmedraken/ai-trading-bot.git.
+Preserve exact 17-entry manifest
+F:\AI\temp\pm-par8-confirmation-v2-integration-9c0565e040934a17875879b6a6d55595\untracked-after.txt
+SHA256 3CE8F854DBDDC660BD8B13A5F77E21C6C0970CD36BF1813E73720CDF98AE86FE.
+Owner commands must be complete ready-to-run blocks, no manual substitutions.
+No rebaseline, cleanup, reset, rebase, amend, force push, protected operation,
+market data acquisition, actual replay, OAuth or trading. Next gate is
+terminal docs closeout and reviewed PM synchronization.
+
+
+## Historical transition — PM-COMPLETION-REMAINING integrated; bounded qualification preparation
 
 Accepted executable HEAD `ab110ca90e9cb7c22edf86e4f4d45f54ff7840eb` / tree
 `2651d602cb601c7d4c14a20878b5029ecf9d3551`. Remote develop and PM feature independently

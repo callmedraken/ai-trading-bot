@@ -1141,6 +1141,15 @@ Report the mismatch and preserve evidence.
 
 After an ordinary push or an approved merge, verify the exact remote/resulting
 HEAD and tree plus the expected clean local state before reporting success.
+For a newly published feature branch, establish and verify the exact
+`origin/<branch>` upstream as part of the first ordinary publication (e.g.
+ordinary `git push -u origin <branch>` after admission), including an authorized
+local consolidation. Report upstream, exact live and tracking identities and
+clean state before owner integration. If a reviewed source was published
+without upstream, STOP and reconcile; only an explicitly approved local
+metadata correction after exact branch/HEAD/tree/clean checkout, origin and
+live/tracking-ref proof may set the missing upstream. Never change an
+unexpected upstream or any remote ref as a configuration repair.
 Post-merge reporting must include the next milestone automatically.
 
 A merge does not require rerunning a broad suite merely because a merge occurred

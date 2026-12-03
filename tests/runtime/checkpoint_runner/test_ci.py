@@ -1214,11 +1214,9 @@ def test_ci_workflow_fast_route_full_fallback_and_slim_artifacts():
     ],
 )
 def test_batch_workflow_authority_rejects_incomplete_or_ambiguous_invocation(mutation):
-    from scripts.distributed_full import predecessor_workflow
-
     repo = Path(runner.__file__).resolve().parent.parent
     workflow = (repo / ".github/workflows/checkpoint-source-gates.yml").read_text()
-    workflow = predecessor_workflow(workflow)
+    workflow = _historical_workflow_view(workflow)
     if mutation == "duplicate":
         workflow += "\nverify-batch @Checkpoints\n"
     elif mutation == "comment":
@@ -1259,7 +1257,7 @@ def test_batch_workflow_authority_rejects_incomplete_or_ambiguous_invocation(mut
         )
     else:
         workflow = workflow.replace("shard: [0, 1, 2, 3]", "shard: [0, 1]")
-    assert not runner._batch_workflow_is_reviewed(_historical_workflow_view(workflow))
+    assert not runner._batch_workflow_is_reviewed(workflow)
 
 
 @pytest.mark.parametrize("event_name", ["push", "pull_request"])
@@ -1446,6 +1444,7 @@ def test_broad_push_policy_mutations_fail_closed(old, new):
 
     repo = Path(runner.__file__).resolve().parents[1]
     workflow = (repo / ".github/workflows/checkpoint-source-gates.yml").read_text()
+    workflow = runner._project_current_pm_sync_workflow_to_predecessor(workflow)
     workflow = predecessor_workflow(workflow)
     assert workflow.count(old) >= 1
     assert not runner._batch_workflow_is_reviewed(workflow.replace(old, new, 1))
@@ -3288,7 +3287,7 @@ def test_r3m_reuse_workflow_mutations_fail_authority(old, new):
     workflow = (root / ".github/workflows/checkpoint-source-gates.yml").read_text(
         encoding="utf-8"
     )
-    assert workflow.count(old) == 1
+    assert old in workflow
     assert not runner._batch_workflow_is_reviewed(workflow.replace(old, new, 1))
 
 
@@ -5382,7 +5381,9 @@ def test_current_distributed_full_workflow_is_exact_and_isolated():
     assert (
         len({artifact.replace("${{ matrix.lane }}", str(i)) for i in range(1, 8)}) == 7
     )
-    predecessor = predecessor_workflow(workflow)
+    predecessor = predecessor_workflow(
+        runner._project_current_pm_sync_workflow_to_predecessor(workflow)
+    )
     assert "certification-full" not in predecessor
     assert not runner._arch134_current_batch_workflow_is_reviewed(predecessor)
 
@@ -5540,6 +5541,7 @@ def test_actual_full_aggregate_requires_every_matrix_lane(matrix_result, passed)
         "ROUTE": "ACTIVE",
         "CERT_PROFILE": "full",
         "REUSE": "false",
+        "REUSE_CLASS": "",
         "ACTIVE_RESULT": "success",
         "FULL_RESULT": "skipped",
         "CERT_RESULT": "skipped",

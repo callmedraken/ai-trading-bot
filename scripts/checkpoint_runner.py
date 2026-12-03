@@ -883,6 +883,7 @@ ARCH152_PM_PAR2_RUFF: Final = tuple(
             "scripts/source_authority.py",
             "scripts/run_test_certification.py",
             "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py",
+            "tests/runtime/checkpoint_runner/test_develop_reuse_successor.py",
             "tests/runtime/checkpoint_runner/test_source_authority.py",
             "tests/scripts/certification_runner/test_profiles.py",
             "tests/scripts/certification_runner/test_lanes.py",

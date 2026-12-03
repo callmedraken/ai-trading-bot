@@ -119,6 +119,18 @@ _PAR5_C1_PUBLICATION_PATHS = (
     "tests/scripts/certification_runner/fixtures/full_timing_calibration_pm_par5_c1.json",
     "tests/scripts/certification_runner/test_lanes.py",
 )
+_PM_SYNC_C1_T1_PUBLICATION_PATHS = (
+    "docs/architecture/132-tiered-certification-profiles.md",
+    "scripts/checkpoint_runner.py",
+    "scripts/run_test_certification.py",
+    "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py",
+    "tests/scripts/certification_runner/fixtures/full_timing_calibration_pm_sync_c1_t1.json",
+    "tests/scripts/certification_runner/test_lanes.py",
+)
+_PM_SYNC_C1_T1_UNRELATED_FIXTURE_PATH = (
+    "tests/scripts/certification_runner/fixtures/"
+    "full_timing_calibration_pm_sync_c1_t2.json"
+)
 _PAR5_C2_PUBLICATION_PATHS = (
     "scripts/checkpoint_runner.py",
     "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py",
@@ -149,6 +161,96 @@ _R1_PM_COMBINED_PATHS = (
     "tests/runtime/checkpoint_runner/test_develop_reuse_successor.py",
     "tests/runtime/checkpoint_runner/test_source_authority.py",
 )
+
+
+def test_pm_sync_c1_t1_exact_range_selects_current_pm_full_and_scope(
+    monkeypatch, tmp_path: Path
+):
+    exact_root = tmp_path / "t1-exact-range"
+    exact_root.mkdir()
+    route = _par3_range(exact_root, _PM_SYNC_C1_T1_PUBLICATION_PATHS)
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", route.base)
+
+    assert set(route.changed_paths) == set(_PM_SYNC_C1_T1_PUBLICATION_PATHS)
+    assert (
+        "tests/scripts/certification_runner/fixtures/"
+        "full_timing_calibration_pm_sync_c1_t1.json"
+        in runner.ARCH152_PM_PAR3_ROUTE_PATHS
+    )
+    assert runner._arch152_pm_par3_completion_range_is_verified(
+        exact_root, route, route.changed_paths
+    )
+    specs = runner._checkpoint_specs()
+    checkpoint = runner.resolve_ci_checkpoint(
+        specs,
+        runner.ARCH152_PM_PAR2_BRANCH,
+        "push",
+        changed_paths=route.changed_paths,
+        publication_range=route,
+        repo_root=exact_root,
+    )
+    assert checkpoint == runner.ARCH152_PM_PAR2_NAME
+    assert runner.resolve_ci_certification_profile(checkpoint) == "full"
+
+    proof = runner._prepublication_pm_route_proof(
+        exact_root,
+        candidate=runner._git_state(exact_root),
+        feature_publication_range=route,
+    )
+    assert proof is not None
+    assert proof["status"] == "PASS"
+    assert proof["route"] == "ACTIVE"
+    assert proof["checkpoint"] == runner.ARCH152_PM_PAR2_NAME
+    assert proof["profile"] == "full"
+    assert proof["changed_paths"] == list(route.changed_paths)
+
+    monkeypatch.setattr(
+        runner,
+        "_ci_changes",
+        lambda _repo, _head: {
+            "base": route.base,
+            "changed_paths": list(route.changed_paths),
+            "publication_route": {
+                "checkpoint": runner.ARCH152_PM_PAR2_NAME,
+                "range": route.to_record(),
+            },
+        },
+    )
+    spec = specs[runner.ARCH152_PM_PAR2_NAME]
+    feature_tests = runner._active_checkpoint_tests(
+        spec, repo_root=exact_root, phase="tests"
+    )
+    prospective_tests = runner._prepublication_admission_tests(
+        route.changed_paths,
+        repo_root=exact_root,
+        publication_range=route,
+    )
+    for selected in (feature_tests, prospective_tests):
+        assert "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py" in selected
+        assert "tests/scripts/certification_runner/test_lanes.py" in selected
+        assert set(runner.ARCH152_PM_PAR2_TEST_PATHS) <= set(selected)
+
+    unrelated_root = tmp_path / "t1-unrelated-fixture-range"
+    unrelated_root.mkdir()
+    unrelated = _par3_range(
+        unrelated_root,
+        (*_PM_SYNC_C1_T1_PUBLICATION_PATHS, _PM_SYNC_C1_T1_UNRELATED_FIXTURE_PATH),
+    )
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", unrelated.base)
+    assert not runner._arch152_pm_par3_completion_range_is_verified(
+        unrelated_root, unrelated, unrelated.changed_paths
+    )
+    assert (
+        runner.resolve_ci_checkpoint(
+            runner._checkpoint_specs(),
+            runner.ARCH152_PM_PAR2_BRANCH,
+            "push",
+            changed_paths=unrelated.changed_paths,
+            publication_range=unrelated,
+            repo_root=unrelated_root,
+        )
+        is None
+    )
 
 
 @pytest.mark.parametrize(

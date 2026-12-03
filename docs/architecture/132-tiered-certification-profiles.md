@@ -6,9 +6,9 @@ R3M/R3N exact overlays below preserve historical evidence; they do not own curre
 mutable test/workflow bytes. General admit uses the shared FEATURE and
 PROSPECTIVE_DEVELOP evaluator before publication. Canonical mapped profiles
 remain GitHub-owned. Required baselines are unchanged; current FULL placement
-uses the unchanged 146-B1-C4 deterministic balancer with the PM-PAR5-C1
-evidence-derived current timing model below. Distributed canonical execution
-remains under C5.
+uses the unchanged 146-B1-C4 deterministic balancer with the additive
+PM-SYNC-C1-T1 timing model below, layered on PM-PAR5-C1. Distributed canonical
+execution remains under C5.
 
 ## Current canonical retry and inventory policy — pre-B2 correction
 
@@ -33,8 +33,8 @@ frozen required baselines, complete/disjoint classification and exactly-once
 lane coverage. No mutable profile count, directory count, lane-size tuple or
 exact modeled-total tuple is an acceptance pin. The frozen C4 timing table's
 209 timings, 1,749,660 ms total and SHA256 remain historical evidence and are
-not current weights. PM-PAR5-C1 owns the current FULL calibrated table. Owned
-modules without a calibrated weight receive FULL_FALLBACK_MS (1000 ms).
+not current weights. PM-SYNC-C1-T1 owns the current FULL calibrated table.
+Owned modules without a calibrated weight receive FULL_FALLBACK_MS (1000 ms).
 FULL requires seven deterministic nonempty broad lanes, no serial lane and a
 modeled maximum <300000 ms. ROBINHOOD keeps four lanes; LEGACY/EXHAUSTIVE retain
 their complete/disjoint classification and reviewed serial policy.
@@ -153,13 +153,61 @@ predecessor evaluator. Old shared-runner FULL, missing/duplicate/extra/malformed
 lane names, attempt 3+, partial or ambiguous evidence cannot authorize reuse.
 Frozen R3M/R3N evidence remains historical. C5 execution retained the then-
 current C4 timing baseline plus measured additions and the 1000-ms fallback;
-PM-PAR5-C1 now owns current FULL weights. #785 remains a contention
-observation, not replacement timing authority. See the
+PM-SYNC-C1-T1 now owns current FULL weights, preserving the C1 table as its
+prior input. #785 remains a contention observation, not replacement timing
+authority. See the
 [C5 validation boundary](../validation/arch146-b-historical-research-acquisition-custody-plan.md#146-b1-c5--distributed-canonical-full-execution).
 
-## Current FULL timing authority — PM-PAR5-C1
+## Current FULL timing authority — PM-SYNC-C1-T1
 
-PM-PAR5-C1 corrects stale current FULL placement weights using exact JUnit
+PM-SYNC-C1-T1 additively recalibrates the current FULL placement table from the
+preserved PM-PAR5-C1 map and the exact JUnit testcase durations in two
+attempt-1 FULL observations. The source fixture is
+tests/scripts/certification_runner/fixtures/full_timing_calibration_pm_sync_c1_t1.json,
+SHA256 4d3cce731cad7b0258c30e98d9ab8b34006368c8b4532ea6ccd92cd19c43d97b.
+Its fourteen lane archives are bound by the verified manifest SHA256
+d3f94cbd94f8fea9e9215ac4c2b0f64c77054f022875efff3e3f356fc686c4b7; the
+individual archive identities remain in that exact fixture.
+
+Feature run 47087594545, attempt 1, is callmedraken/ai-trading-bot
+(repository ID 1317968317), workflow 370646123, branch
+feature/robinhood-portfolio-manager-current, HEAD
+2b37a22e630969cb67dd41ddd8b419c58aa6ab7e, tree
+30d9cab5c320bea1a64d53a88597dbbd81a82a1c, based on develop
+99adabb25a011ec4da23061aa6d5b1baf526a912. Its terminal result failed only
+the unchanged 300-second hygiene ceiling in broad-1 and broad-4; all seven
+lanes exited successfully with 19,486 passed, 10 skipped, and no assertion
+failures. The maximum canonical lane wall was 353.255 seconds.
+
+A149 run 47016930395, attempt 1, is the same repository and workflow on
+branch
+feature/research-arch149-monthly-defensive-rotation-confirmation-current,
+HEAD 01b837b6646d443a4bab118d47133be29c2aa5a8, tree
+321a25e2279cb5b22e1d7634fe0f76990df12644, based on
+5f6ff6c489ad946f19f94aabd5d4c7277bfc42b3. It succeeded with a maximum
+canonical wall of 267.409 seconds. Its per-lane canonical wall_seconds
+values are unavailable; the separately recorded pytest elapsed values are not
+substitutes for hosted job walls.
+
+For each new observation, exact decimal module sums are rounded upward to
+integer milliseconds with a 1 ms floor. The T1 table takes the maximum of the
+prior C1 module weight and either run's rounded observation for each module.
+The T1 map has 395 entries and sums to 1,721,543 ms; sorted compact JSON map
+SHA256 is
+957e22fe2b47e27e5d0528d154cb133775dc4b54887be312be3bb9b30be6c129.
+On the 395-module inventory in the feature run, the unchanged C4 balancer's
+replay with the prior C1 map modeled lanes at
+192242/192393/192322/192322/192322/192322/192330 ms. The additive T1 table
+modeled that same inventory at
+245935/245935/245927/245942/245935/245934/245935 ms, with a 245942 ms
+maximum. These are evidence-derived replay totals, not mutable inventory or
+lane-total acceptance pins. The live contract remains seven deterministic,
+nonempty whole-module lanes with a modeled maximum below 300000 ms, plus the
+unchanged strict hosted per-lane wall limit.
+
+## Previous FULL timing authority — PM-PAR5-C1
+
+PM-PAR5-C1 corrected the then-current FULL placement weights using exact JUnit
 testcase durations from the accepted PAR3-C1 run `46364709298` and failed
 PAR5 run `46397122477`, both attempt 1. The observations are bound to their
 published source heads, trees, identical within-run full inventories, seven
@@ -168,29 +216,30 @@ lane plans, GitHub artifact IDs and SHA256 digests in the
 The failed run's broad-6 functional pass remains timing observation evidence;
 its 316.171-second wall is not a successful certification result.
 
-The current model sums exact decimal testcase durations by uniquely resolved
-module path in each run, takes the maximum per-module duration across the two
-runs (the PAR5-only modules use their PAR5 observation), then rounds upward to
-integer milliseconds with a 1 ms floor. The archived union contains 381
+The C1 model summed exact decimal testcase durations by uniquely resolved
+module path in each run, took the maximum per-module duration across those two
+runs (the PAR5-only modules used their PAR5 observation), then rounded upward
+to integer milliseconds with a 1 ms floor. The archived union contains 381
 calibrated modules, with 1,332,253 ms total and sorted compact JSON timing-map
-SHA256 `fbbb7f14183a707748b22040f17d9622d5007e93f92ca9ed71ff5b4aaa369a2`.
+SHA256 `fbbbb7f14183a707748b22040f17d9622d5007e93f92ca9ed71ff5b4aaa369a2`.
 Replaying the existing C4 balancer on that archived inventory reproduces
 190322/190393/190322/190322/190322/190322/190250 ms. Those totals describe the
 replay only; they are not live inventory or lane-total pins.
 
-The current model replaces the old combined current estimates, whose largest
-modeled lane was 297530 ms, with a 190393 ms maximum on the archived inventory.
-This is an estimate, not a hosted runtime promise. FULL still requires every
+At that checkpoint, the C1 model replaced the old combined estimates,
+whose largest modeled lane was 297530 ms, with a 190393 ms maximum on the
+archived inventory. This was an estimate, not a hosted runtime promise. FULL still requires every
 actual isolated canonical lane wall to finish strictly below 300 seconds.
 Hosted runtime variation remains possible and the PAR5 over-budget lane does
 not establish an exclusively infrastructure-caused failure.
 
 The C4 209-entry table, its
 `a3b23aab842af7bb042c848b58d8aa0f17704d40937b89d85a3e11c524935710` digest
-and all historical observations remain unchanged. Current FULL retains seven
-deterministic nonempty whole-module lanes, no serial lane, complete and
-disjoint exactly-once coverage, basename collision safety, and the 1000-ms
-fallback for future modules without measurements. ROBINHOOD, LEGACY and
+and all historical observations remain unchanged. The then-current FULL
+contract retained seven deterministic nonempty whole-module lanes, no serial
+lane, complete and disjoint exactly-once coverage, basename collision safety,
+and the 1000-ms fallback for future modules without measurements; these
+semantics remain unchanged. ROBINHOOD, LEGACY and
 EXHAUSTIVE semantics and their baselines are unchanged. There are no timing-
 specific manual lane pins or exact current inventory cardinality pins.
 
@@ -240,8 +289,8 @@ Classification: `CERTIFICATION_TOPOLOGY_CAPACITY_DEFECT / STALE_FULL_TIMING_AUTH
 R3L's older six-lane map and 1,231,440-ms total below are frozen historical
 Architecture 132 evidence, superseded as current FULL authority. #782, #783 and
 #784 remain immutable. At C4, #785 failed hygiene with all functional/static
-checks passing; later C5/C6 work corrected hosted execution. PM-PAR5-C1 now
-supplies current weights. No integration or protected effect follows. See the
+checks passing; later C5/C6 work corrected hosted execution. PM-SYNC-C1-T1
+now supplies current weights. No integration or protected effect follows. See the
 [C4 validation boundary](../validation/arch146-b-historical-research-acquisition-custody-plan.md#146-b1-c4--current-full-timing-capacity-correction).
 
 ## Architecture 132-R3M — predecessor exact develop certification reuse
@@ -870,8 +919,8 @@ The older two-broad-plus-one-serial all-repository FULL layout is historical
 provenance. It predates the current/legacy ownership split and must not be
 reintroduced for routine current-product verification.
 
-The latest reviewed current topology is PM-PAR5-C1 calibrated FULL and R3K
-ROBINHOOD, using the 146-B1-C5 distributed execution model:
+The latest reviewed current topology is PM-SYNC-C1-T1 calibrated FULL and
+R3K ROBINHOOD, using the 146-B1-C5 distributed execution model:
 
 - FULL runs seven deterministic nonempty whole-module timing-aware lanes,
   `broad-1` through `broad-7`, with no serial lane;

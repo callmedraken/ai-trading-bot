@@ -728,6 +728,7 @@ ARCH152_PM_PAR3_ROUTE_PATHS: Final = (
     "tests/runtime/checkpoint_runner/test_develop_reuse_successor.py",
     "tests/runtime/checkpoint_runner/test_source_authority.py",
     "tests/scripts/certification_runner/fixtures/full_timing_calibration_pm_par5_c1.json",
+    "tests/scripts/certification_runner/fixtures/full_timing_calibration_pm_sync_c1_t1.json",
     "tests/scripts/certification_runner/test_lanes.py",
     "tests/scripts/certification_runner/test_profiles.py",
 )

@@ -6,9 +6,9 @@ R3M/R3N exact overlays below preserve historical evidence; they do not own curre
 mutable test/workflow bytes. General admit uses the shared FEATURE and
 PROSPECTIVE_DEVELOP evaluator before publication. Canonical mapped profiles
 remain GitHub-owned. Required baselines are unchanged; current FULL placement
-uses the unchanged 146-B1-C4 deterministic balancer with the additive
-PM-SYNC-C1-T1 timing model below, layered on PM-PAR5-C1. Distributed canonical
-execution remains under C5.
+uses the 146-B1-C4 deterministic balancer with the additive PM-SYNC-C1-T2
+timing model below. The distributed workflow runs the source-bound nine-lane
+topology.
 
 ## Current canonical retry and inventory policy — pre-B2 correction
 
@@ -32,12 +32,12 @@ NO_MUTABLE_INVENTORY_CARDINALITY_PINS: live acceptance uses unique discovery,
 frozen required baselines, complete/disjoint classification and exactly-once
 lane coverage. No mutable profile count, directory count, lane-size tuple or
 exact modeled-total tuple is an acceptance pin. The frozen C4 timing table's
-209 timings, 1,749,660 ms total and SHA256 remain historical evidence and are
-not current weights. PM-SYNC-C1-T1 owns the current FULL calibrated table.
+209 timings, 1,749,660 ms total and SHA256 remain historical evidence.
+PM-SYNC-C1-T2 owns the current FULL calibrated table.
 Owned modules without a calibrated weight receive FULL_FALLBACK_MS (1000 ms).
-FULL requires seven deterministic nonempty broad lanes, no serial lane and a
-modeled maximum <300000 ms. ROBINHOOD keeps four lanes; LEGACY/EXHAUSTIVE retain
-their complete/disjoint classification and reviewed serial policy.
+FULL requires nine deterministic nonempty broad lanes, no serial lane and a
+modeled maximum below 300,000 ms. ROBINHOOD keeps four lanes. LEGACY and
+EXHAUSTIVE retain their complete, disjoint classification and reviewed serial policy.
 
 ## Accepted additive extension - develop docs-descendant certification reuse
 
@@ -66,8 +66,9 @@ and is considered only when that resolver declines reuse:
   ROBINHOOD and generic broad-route evidence do not qualify.
 - Its push-triggered run must be terminal-success attempt 1 for the exact
   repository, workflow, branch, checkpoint, profile, source SHA and tree.
-  Source-static, active-tests, all seven uniquely named distributed FULL jobs,
-  and source-gates must succeed with their required functional/hygiene steps.
+  Source-static, active-tests, every uniquely named lane in the certified
+  source's distributed FULL topology, and source-gates must succeed with
+  their required functional and hygiene steps.
   The four-shard full-tests job and skipped certification job must be
   completed/skipped with no steps. Run IDs and artifact names are not proof.
 - The certified source must be an ancestor within the admitted develop event's
@@ -125,42 +126,82 @@ executable publication after synchronization remains `ACTIVE`/`full`. Exact
 head certification reuse and develop docs-successor reuse retain their own
 evidence classes and unchanged contracts.
 
-## Current canonical FULL execution — Architecture 146-B1-C5
+## Current canonical FULL execution — PM-SYNC-C1-T2
 
-Canonical FULL executes the seven existing lanes on seven independent hosted
-Windows jobs, with exact matrix identities 1 through 7 and fail-fast disabled.
+The current distributed FULL topology (`distributed-full-v2`) executes nine
+lanes on nine independent hosted Windows jobs. Its exact matrix identities
+are 1 through 9 with fail-fast disabled.
 Each exact-SHA job reconstructs the full inventory and current plan, then selects one
 lane with `--profile full --lane N --ci-source-static`. Duplicate, empty,
 malformed and out-of-range selectors fail closed; other profiles reject selection.
 `results.json` retains the complete plan/inventory plus its SHA256 identity,
 `executed_lanes`, `executed_modules`, source before/after, JUnit counts and wall.
 The selected lane must pass functionally and finish strictly below 300 seconds.
-Artifacts are unique: `canonical-certification-full-broad-1` through `broad-7`.
+Artifacts are unique: `canonical-certification-full-broad-1` through `canonical-certification-full-broad-9`.
 
 Every lane has a hard dependency on successful same-SHA whole-root source-static.
 The bounded CI-only static inheritance records that dependency and still checks
 exact Ruff 0.17.3 locally in each job. Ordinary/local certification retains all
-whole-root static checks. No sevenfold redundant Ruff pass is required.
+whole-root static checks. Distributed lanes inherit those checks from source-static.
 Source-gates requires the FULL matrix aggregate success for FULL and the existing
 canonical job for ROBINHOOD, with the irrelevant route skipped. ROBINHOOD retains
 its existing four-child execution; LEGACY/EXHAUSTIVE are unchanged.
 
-The current reuse adapter requires all seven uniquely named successful jobs,
-each functional/hygiene step, source-static, active-tests and source-gates in the
-same exact push run, on canonical attempt 1 or reviewed attempt 2. It retains original job metadata in reuse
-evidence and delegates repository/workflow/SHA/tree/branch proof to the unchanged
-predecessor evaluator. Old shared-runner FULL, missing/duplicate/extra/malformed
-lane names, attempt 3+, partial or ambiguous evidence cannot authorize reuse.
-Frozen R3M/R3N evidence remains historical. C5 execution retained the then-
-current C4 timing baseline plus measured additions and the 1000-ms fallback;
-PM-SYNC-C1-T1 now owns current FULL weights, preserving the C1 table as its
-prior input. #785 remains a contention observation, not replacement timing
-authority. See the
-[C5 validation boundary](../validation/arch146-b-historical-research-acquisition-custody-plan.md#146-b1-c5--distributed-canonical-full-execution).
+The current reuse adapter derives the expected job set from the certified
+source's immutable workflow and requires exactly that set of uniquely named
+successful jobs. It verifies the functional and hygiene steps, source-static,
+active-tests and source-gates in the same exact push run on canonical attempt 1
+or reviewed attempt 2. Reuse evidence retains original job metadata and
+repository, workflow, SHA, tree and branch provenance. Docs-descendant and PM
+synchronization reuse require attempt 1. Reviewed seven-lane historical
+C5 evidence remains eligible under its own source topology, including the A149
+certification used in PM synchronization. A current nine-lane source with seven
+jobs, or a historical seven-lane source with nine jobs, fails proof. Frozen
+R3M/R3N evidence stays under its historical contract.
 
-## Current FULL timing authority — PM-SYNC-C1-T1
+## Current FULL timing authority — PM-SYNC-C1-T2
 
-PM-SYNC-C1-T1 additively recalibrates the current FULL placement table from the
+Run `47218136426` attempt 1 is preserved as terminal FAILURE on
+`d7d9f098ca87fbd0c232cccb96f449b170408d82` (tree
+`65b9e6610f72d9af8753beb6c4f64e66f6165683`). All seven FULL children
+exited zero with 19,494 passed, 10 skipped and zero failures or errors.
+Source-static and 2,061 active tests passed. Broad-4 took 372.511 seconds
+against the existing strict 300-second cap. That result exposed a
+certification capacity defect involving stale timing estimates and
+insufficient modeled headroom.
+
+The T2 calibration fixture
+`tests/scripts/certification_runner/fixtures/full_timing_calibration_pm_sync_c1_t2.json`
+has SHA256
+`1d6714efb0f1497204c2f77d32a936dd37b47c670f7b337231a86573ff62a988`.
+It binds artifact identities, exact source, the seven-lane inventory and
+Decimal sums for the predecessor run.
+Its 395 distinct modules contributed 1,759.820 seconds of observed testcase
+work. For each module, round the observed duration up to milliseconds with
+a 1 ms floor, then retain the larger of that result and the T1 weight.
+The conservative map increased 170 weights and totals 1,863,151 ms. Its
+sorted compact JSON SHA256 is
+`ac84ba4d1c6d749b497fe97b09026460784e9411004bdfef672f540a49715aba`.
+
+Replaying the updated map on the observed inventory with deterministic
+whole-module allocation and basename collision repair yielded these modeled
+lane totals in milliseconds:
+
+| Lanes | Modeled lane totals (ms) |
+| --- | --- |
+| 7 | 266174 / 261404 / 266174 / 266163 / 266175 / 266166 / 270895 |
+| 8 | 232907 / 232894 / 232894 / 230953 / 232881 / 232894 / 232894 / 234834 |
+| 9 | 216115 / 205880 / 205867 / 205880 / 205880 / 207820 / 203951 / 205879 / 205879 |
+
+The nine-lane replay leaves 83.885 seconds of modeled headroom at its
+largest lane. These observations describe the retained inventory and
+exclude hosted process and collection overhead. The modeled maximum and
+each actual hosted lane wall must independently remain strictly below
+300 seconds.
+
+## Historical FULL timing authority — PM-SYNC-C1-T1
+
+PM-SYNC-C1-T1 additively recalibrated the then-current FULL placement table from the
 preserved PM-PAR5-C1 map and the exact JUnit testcase durations in two
 attempt-1 FULL observations. The source fixture is
 tests/scripts/certification_runner/fixtures/full_timing_calibration_pm_sync_c1_t1.json,
@@ -201,9 +242,9 @@ replay with the prior C1 map modeled lanes at
 modeled that same inventory at
 245935/245935/245927/245942/245935/245934/245935 ms, with a 245942 ms
 maximum. These are evidence-derived replay totals, not mutable inventory or
-lane-total acceptance pins. The live contract remains seven deterministic,
-nonempty whole-module lanes with a modeled maximum below 300000 ms, plus the
-unchanged strict hosted per-lane wall limit.
+lane-total acceptance pins. T1 used seven deterministic, nonempty whole-module
+lanes and a modeled maximum below 300000 ms, with the strict hosted per-lane
+wall limit.
 
 ## Previous FULL timing authority — PM-PAR5-C1
 
@@ -236,10 +277,10 @@ not establish an exclusively infrastructure-caused failure.
 The C4 209-entry table, its
 `a3b23aab842af7bb042c848b58d8aa0f17704d40937b89d85a3e11c524935710` digest
 and all historical observations remain unchanged. The then-current FULL
-contract retained seven deterministic nonempty whole-module lanes, no serial
-lane, complete and disjoint exactly-once coverage, basename collision safety,
-and the 1000-ms fallback for future modules without measurements; these
-semantics remain unchanged. ROBINHOOD, LEGACY and
+contract used seven deterministic nonempty whole-module lanes. The current
+topology retains complete and disjoint exactly-once coverage, basename
+collision safety, no serial lane and the 1000-ms fallback for future modules
+without measurements. ROBINHOOD, LEGACY and
 EXHAUSTIVE semantics and their baselines are unchanged. There are no timing-
 specific manual lane pins or exact current inventory cardinality pins.
 
@@ -289,8 +330,8 @@ Classification: `CERTIFICATION_TOPOLOGY_CAPACITY_DEFECT / STALE_FULL_TIMING_AUTH
 R3L's older six-lane map and 1,231,440-ms total below are frozen historical
 Architecture 132 evidence, superseded as current FULL authority. #782, #783 and
 #784 remain immutable. At C4, #785 failed hygiene with all functional/static
-checks passing; later C5/C6 work corrected hosted execution. PM-SYNC-C1-T1
-now supplies current weights. No integration or protected effect follows. See the
+checks passing. Later C5/C6 work corrected hosted execution. PM-SYNC-C1-T2
+supplies current weights. See the
 [C4 validation boundary](../validation/arch146-b-historical-research-acquisition-custody-plan.md#146-b1-c4--current-full-timing-capacity-correction).
 
 ## Architecture 132-R3M — predecessor exact develop certification reuse
@@ -919,11 +960,10 @@ The older two-broad-plus-one-serial all-repository FULL layout is historical
 provenance. It predates the current/legacy ownership split and must not be
 reintroduced for routine current-product verification.
 
-The latest reviewed current topology is PM-SYNC-C1-T1 calibrated FULL and
-R3K ROBINHOOD, using the 146-B1-C5 distributed execution model:
+The current topology is PM-SYNC-C1-T2 calibrated FULL and R3K ROBINHOOD:
 
-- FULL runs seven deterministic nonempty whole-module timing-aware lanes,
-  `broad-1` through `broad-7`, with no serial lane;
+- FULL runs nine deterministic nonempty whole-module timing-aware lanes,
+  `broad-1` through `broad-9`, with no serial lane.
 - ROBINHOOD runs exactly four deterministic nonempty timing-aware lanes,
   `robinhood-1` through `robinhood-4`, with accepted R3K and no serial lane;
 - LEGACY and EXHAUSTIVE alone retain the exact five-module serial safety lane.
@@ -2679,8 +2719,8 @@ full union legacy == exhaustive
 exhaustive == complete discovered repository inventory
 ```
 
-FULL uses seven deterministic nonempty whole-module timing-aware lanes as
-specified by 146-B1-C4 above. Robinhood retains four deterministic timing-aware lanes
+FULL uses nine deterministic nonempty whole-module timing-aware lanes as
+specified by PM-SYNC-C1-T2 above. Robinhood retains four deterministic timing-aware lanes
 under accepted R3K. Both have no serial lane. Only the historical
 LEGACY/EXHAUSTIVE broad lanes retain descending-file-size balancing
 with stable path/lane ties and whole-file allocation. LEGACY and EXHAUSTIVE

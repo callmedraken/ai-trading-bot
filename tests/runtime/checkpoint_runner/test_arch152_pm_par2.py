@@ -129,7 +129,31 @@ _PM_SYNC_C1_T1_PUBLICATION_PATHS = (
 )
 _PM_SYNC_C1_T1_UNRELATED_FIXTURE_PATH = (
     "tests/scripts/certification_runner/fixtures/"
-    "full_timing_calibration_pm_sync_c1_t2.json"
+    "full_timing_calibration_unreviewed.json"
+)
+_PM_SYNC_C1_T2_PUBLICATION_PATHS = (
+    "AGENTS.md",
+    ".github/workflows/checkpoint-source-gates.yml",
+    "docs/AI_DEVELOPMENT_WORKFLOW.md",
+    "docs/architecture/132-tiered-certification-profiles.md",
+    "docs/architecture/134-current-authority-historical-decoupling.md",
+    "scripts/checkpoint_runner.py",
+    "scripts/current_source_authority.py",
+    "scripts/develop_reuse_successor.py",
+    "scripts/distributed_full.py",
+    "scripts/run_test_certification.py",
+    "scripts/source_authority.py",
+    "tests/runtime/checkpoint_runner/helpers.py",
+    "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py",
+    "tests/runtime/checkpoint_runner/test_ci.py",
+    "tests/runtime/checkpoint_runner/test_develop_reuse_successor.py",
+    "tests/runtime/checkpoint_runner/test_source_authority.py",
+    "tests/scripts/certification_runner/fixtures/"
+    "full_timing_calibration_pm_sync_c1_t2.json",
+    "tests/scripts/certification_runner/helpers.py",
+    "tests/scripts/certification_runner/test_children.py",
+    "tests/scripts/certification_runner/test_lanes.py",
+    "tests/scripts/certification_runner/test_results.py",
 )
 _PAR5_C2_PUBLICATION_PATHS = (
     "scripts/checkpoint_runner.py",
@@ -251,6 +275,55 @@ def test_pm_sync_c1_t1_exact_range_selects_current_pm_full_and_scope(
         )
         is None
     )
+
+
+def test_pm_sync_c1_t2_exact_range_selects_current_pm_full_and_scope(
+    monkeypatch, tmp_path: Path
+):
+    exact_root = tmp_path / "t2-exact-range"
+    exact_root.mkdir()
+    route = _par3_range(exact_root, _PM_SYNC_C1_T2_PUBLICATION_PATHS)
+    monkeypatch.setattr(runner, "ARCH152_PM_PAR3_BASE", route.base)
+
+    assert set(route.changed_paths) == set(_PM_SYNC_C1_T2_PUBLICATION_PATHS)
+    assert (
+        "tests/scripts/certification_runner/fixtures/"
+        "full_timing_calibration_pm_sync_c1_t2.json"
+        in runner.ARCH152_PM_PAR3_ROUTE_PATHS
+    )
+    assert runner._arch152_pm_par3_completion_range_is_verified(
+        exact_root, route, route.changed_paths
+    )
+    checkpoint = runner.resolve_ci_checkpoint(
+        runner._checkpoint_specs(),
+        runner.ARCH152_PM_PAR2_BRANCH,
+        "push",
+        changed_paths=route.changed_paths,
+        publication_range=route,
+        repo_root=exact_root,
+    )
+    assert checkpoint == runner.ARCH152_PM_PAR2_NAME
+    assert runner.resolve_ci_certification_profile(checkpoint) == "full"
+
+    proof = runner._prepublication_pm_route_proof(
+        exact_root,
+        candidate=runner._git_state(exact_root),
+        feature_publication_range=route,
+    )
+    assert proof is not None
+    assert proof["status"] == "PASS"
+    assert proof["route"] == "ACTIVE"
+    assert proof["checkpoint"] == runner.ARCH152_PM_PAR2_NAME
+    assert proof["profile"] == "full"
+    assert proof["changed_paths"] == list(route.changed_paths)
+
+    specs = runner._checkpoint_specs()
+    selected = runner._active_checkpoint_tests(
+        specs[runner.ARCH152_PM_PAR2_NAME], repo_root=exact_root, phase="tests"
+    )
+    assert "tests/runtime/checkpoint_runner/test_arch152_pm_par2.py" in selected
+    assert "tests/scripts/certification_runner/test_lanes.py" in selected
+    assert set(runner.ARCH152_PM_PAR2_TEST_PATHS) <= set(selected)
 
 
 @pytest.mark.parametrize(

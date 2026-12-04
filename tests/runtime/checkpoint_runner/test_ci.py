@@ -15,7 +15,12 @@ from urllib.parse import unquote
 
 import pytest
 from scripts.current_source_authority import PublicationRange
-from scripts.distributed_full import FULL_JOB_NAMES
+from scripts.distributed_full import (
+    FULL_JOB_NAMES,
+    FULL_LANE_NAMES,
+    FULL_TOPOLOGY_VERSION,
+    HISTORICAL_FULL_JOB_NAMES,
+)
 
 from scripts import checkpoint_runner as runner
 from scripts import current_source_authority
@@ -3649,6 +3654,7 @@ def test_pm_sync_current_workflow_projection_reaches_frozen_predecessor():
 PM_SYNC_A149_SOURCE_PATHS = (
     ".github/workflows/checkpoint-source-gates.yml",
     "scripts/checkpoint_runner.py",
+    "scripts/run_test_certification.py",
     "src/trading_bot/experiments/arch149_monthly_defensive_rotation.py",
     "src/trading_bot/experiments/arch149_monthly_defensive_rotation_confirmation.py",
     "src/trading_bot/experiments/arch149_monthly_defensive_rotation_evidence.py",
@@ -3672,6 +3678,17 @@ def _pm_sync_resolver_fixture(tmp_path, monkeypatch, *, mutation=None, suffix="d
 
     repo = tmp_path / "pm-sync-resolver"
     repo.mkdir()
+    topology_source_head = "01b837b6646d443a4bab118d47133be29c2aa5a8"
+    source_repo_root = Path(runner.__file__).resolve().parents[1]
+    historical_topology_sources = {
+        relative: runner._git_output(
+            source_repo_root, "show", f"{topology_source_head}:{relative}"
+        )
+        for relative in (
+            ".github/workflows/checkpoint-source-gates.yml",
+            "scripts/run_test_certification.py",
+        )
+    }
 
     def git(*args):
         result = subprocess.run(
@@ -3694,7 +3711,12 @@ def _pm_sync_resolver_fixture(tmp_path, monkeypatch, *, mutation=None, suffix="d
     for source_path in PM_SYNC_A149_SOURCE_PATHS:
         source_file = repo / source_path
         source_file.parent.mkdir(parents=True, exist_ok=True)
-        source_file.write_text(f"accepted source: {source_path}\n", encoding="utf-8")
+        source_file.write_text(
+            historical_topology_sources.get(
+                source_path, f"accepted source: {source_path}\n"
+            ),
+            encoding="utf-8",
+        )
     source_path = PM_SYNC_A149_SOURCE_PATHS[2]
     source_file = repo / source_path
     git("add", "--", *PM_SYNC_A149_SOURCE_PATHS)
@@ -3707,7 +3729,10 @@ def _pm_sync_resolver_fixture(tmp_path, monkeypatch, *, mutation=None, suffix="d
             unrelated_file = repo / unrelated_path
             unrelated_file.parent.mkdir(parents=True, exist_ok=True)
             unrelated_file.write_text(
-                f"unrelated source candidate: {unrelated_path}\n", encoding="utf-8"
+                historical_topology_sources.get(
+                    unrelated_path, f"unrelated source candidate: {unrelated_path}\n"
+                ),
+                encoding="utf-8",
             )
         git("add", "--", *PM_SYNC_A149_SOURCE_PATHS)
         git("commit", "-m", "unrelated A149 candidate")
@@ -3841,9 +3866,14 @@ def _pm_sync_resolver_fixture(tmp_path, monkeypatch, *, mutation=None, suffix="d
     def successful_step(name):
         return {"name": name, "status": "completed", "conclusion": "success"}
 
+    job_index = 0
+
     def job(run_id, run_head, name, steps=(), conclusion="success"):
+        nonlocal job_index
+        job_index += 1
         return {
             "name": name,
+            "id": run_id * 100 + job_index,
             "run_id": run_id,
             "run_attempt": 1,
             "head_sha": run_head,
@@ -3882,7 +3912,7 @@ def _pm_sync_resolver_fixture(tmp_path, monkeypatch, *, mutation=None, suffix="d
                             "Enforce canonical certification hygiene budget",
                         ),
                     )
-                    for name in FULL_JOB_NAMES
+                    for name in HISTORICAL_FULL_JOB_NAMES
                 ),
                 job(run_id, run_head, "full-tests", conclusion="skipped"),
                 job(
@@ -4086,10 +4116,9 @@ def _pm_sync_resolver_fixture(tmp_path, monkeypatch, *, mutation=None, suffix="d
                 ]
             if mutation == "truncated_runs" and selected:
                 return {"total_count": len(selected) + 1, "workflow_runs": selected}
-            if (
-                mutation == "duplicate_docs_gate"
-                and target == source_branch
-                and "branch=" in query
+            if mutation == "duplicate_docs_gate" and (
+                (target == source_branch and "branch=" in query)
+                or (target == head and "head_sha=" in query)
             ):
                 selected = [*selected, runs["feature_docs"]]
             if (
@@ -5148,9 +5177,38 @@ def _distributed_reuse_fixture():
     from copy import deepcopy
 
     args, responses, run, jobs, runs_path, jobs_path = _reuse_fixture()
+    old_head = args["head"]
+    historical_head = "01b837b6646d443a4bab118d47133be29c2aa5a8"
+    historical_tree = "321a25e2279cb5b22e1d7634fe0f76990df12644"
+    args["head"] = historical_head
+    args["tree"] = historical_tree
+    args["repo_root"] = Path(runner.__file__).resolve().parents[1]
+    run["head_sha"] = historical_head
+    for job in jobs:
+        job["head_sha"] = historical_head
+    prefix = "repos/callmedraken/ai-trading-bot"
+    responses.pop(f"{prefix}/git/commits/{old_head}", None)
+    responses[f"{prefix}/git/commits/{historical_head}"] = {
+        "sha": historical_head,
+        "tree": {"sha": historical_tree},
+    }
+    response_runs_path = next(
+        key
+        for key in responses
+        if key.startswith(f"{prefix}/actions/workflows/456/runs?")
+    )
+    responses.pop(response_runs_path)
+    runs_path = (
+        f"{prefix}/actions/workflows/456/runs?head_sha={historical_head}"
+        "&event=push&per_page=100"
+    )
+    responses[runs_path] = {"total_count": 1, "workflow_runs": [run]}
+    ref = responses[f"{prefix}/git/ref/heads/develop"]
+    ref["object"]["sha"] = historical_head
+    responses[f"{prefix}/actions/runs/100"]["head_sha"] = historical_head
     canonical = jobs[2]
     lanes = []
-    for index, name in enumerate(FULL_JOB_NAMES, start=1):
+    for index, name in enumerate(HISTORICAL_FULL_JOB_NAMES, start=1):
         job = deepcopy(canonical)
         job["id"] = 1000 + index
         job["name"] = name
@@ -5162,12 +5220,25 @@ def _distributed_reuse_fixture():
     return args, responses, run, jobs, runs_path, jobs_path
 
 
-def test_current_full_reuse_retains_all_seven_original_jobs():
+def test_historical_full_reuse_retains_all_seven_source_proven_jobs():
     args, _, _, jobs, _, _ = _distributed_reuse_fixture()
     result = runner.find_reusable_ci_certification(runner._checkpoint_specs(), **args)
     assert result["reuse"] is True
     assert result["jobs"] == jobs
-    assert result["full_lane_jobs"] == list(FULL_JOB_NAMES)
+    assert result["full_lane_jobs"] == list(HISTORICAL_FULL_JOB_NAMES)
+
+
+@pytest.mark.parametrize("mutation", ["duplicate", "non_positive"])
+def test_exact_full_reuse_requires_distinct_positive_lane_job_ids(mutation):
+    args, _responses, _run, jobs, _runs_path, _jobs_path = _distributed_reuse_fixture()
+    lane_jobs = [job for job in jobs if job["name"] in HISTORICAL_FULL_JOB_NAMES]
+    if mutation == "duplicate":
+        lane_jobs[-1]["id"] = lane_jobs[0]["id"]
+    else:
+        lane_jobs[-1]["id"] = 0
+
+    result = runner.find_reusable_ci_certification(runner._checkpoint_specs(), **args)
+    assert result["reuse"] is False
 
 
 @pytest.mark.parametrize(
@@ -5350,6 +5421,23 @@ def test_current_full_reuse_accepts_exact_literal_skipped_job_name():
     assert result["jobs"] == jobs
 
 
+def test_skipped_full_matrix_does_not_require_topology_source_for_robinhood(
+    monkeypatch,
+):
+    from scripts import distributed_full
+
+    args, _, _, _, _, _ = _reuse_fixture("robinhood")
+    monkeypatch.setattr(
+        distributed_full,
+        "checked_full_topology_for_source",
+        lambda *_args, **_kwargs: pytest.fail(
+            "skipped FULL matrix read source topology"
+        ),
+    )
+    result = runner.find_reusable_ci_certification(runner._checkpoint_specs(), **args)
+    assert result["reuse"] is True
+
+
 def test_current_distributed_full_workflow_is_exact_and_isolated():
     from scripts.distributed_full import (
         FULL_DETACHED_BRANCH_BOOTSTRAP,
@@ -5365,7 +5453,11 @@ def test_current_distributed_full_workflow_is_exact_and_isolated():
     assert "    needs: source-static\n" in matrix
     assert "    runs-on: windows-latest\n" in matrix
     assert "      fail-fast: false\n" in matrix
-    assert "        lane: [1, 2, 3, 4, 5, 6, 7]\n" in matrix
+    assert (
+        "        lane: ["
+        + ", ".join(str(index) for index in range(1, len(FULL_LANE_NAMES) + 1))
+        + "]\n"
+    ) in matrix
     assert "          ref: ${{ github.sha }}" in matrix
     assert (
         "".join(
@@ -5378,9 +5470,14 @@ def test_current_distributed_full_workflow_is_exact_and_isolated():
     assert "              --lane $env:FULL_LANE `" in matrix
     artifact = "canonical-certification-full-broad-${{ matrix.lane }}"
     assert matrix.count("name: " + artifact) == 1
-    assert (
-        len({artifact.replace("${{ matrix.lane }}", str(i)) for i in range(1, 8)}) == 7
-    )
+    assert len(
+        {
+            artifact.replace("${{ matrix.lane }}", str(i))
+            for i in range(1, len(FULL_LANE_NAMES) + 1)
+        }
+    ) == len(FULL_LANE_NAMES)
+    assert FULL_TOPOLOGY_VERSION == "distributed-full-v2"
+    assert "if ($Wall -ge 300) {" in matrix
     predecessor = predecessor_workflow(
         runner._project_current_pm_sync_workflow_to_predecessor(workflow)
     )
@@ -5653,7 +5750,9 @@ def test_full_detached_bootstrap_native_empty_stdout(tmp_path):
 
 def _current_canonical_attempt_fixture(profile, attempt):
     fixture = (
-        _distributed_reuse_fixture() if profile == "full" else _reuse_fixture(profile)
+        _current_distributed_reuse_fixture()
+        if profile == "full"
+        else _reuse_fixture(profile)
     )
     args, responses, run, jobs, runs_path, jobs_path = fixture
     if profile == "robinhood":
@@ -5684,6 +5783,95 @@ def _current_canonical_attempt_fixture(profile, attempt):
     return args, responses, run, jobs, runs_path, jobs_path
 
 
+def _current_distributed_reuse_fixture():
+    from copy import deepcopy
+
+    args, responses, run, jobs, runs_path, jobs_path = _distributed_reuse_fixture()
+    old_head = args["head"]
+    head = "e" * 40
+    tree = "f" * 40
+    args["head"] = head
+    args["tree"] = tree
+    args["_full_topology_git_output"] = _current_topology_git_output(head, tree)
+    run["head_sha"] = head
+    for job in jobs:
+        job["head_sha"] = head
+    prefix = "repos/callmedraken/ai-trading-bot"
+    responses.pop(f"{prefix}/git/commits/{old_head}", None)
+    responses[f"{prefix}/git/commits/{head}"] = {
+        "sha": head,
+        "tree": {"sha": tree},
+    }
+    old_runs_path = next(
+        key
+        for key in responses
+        if key.startswith(f"{prefix}/actions/workflows/456/runs?")
+    )
+    responses.pop(old_runs_path)
+    runs_path = old_runs_path.replace(old_head, head)
+    responses[runs_path] = {"total_count": 1, "workflow_runs": [run]}
+    responses[f"{prefix}/actions/runs/{run['id']}"]["head_sha"] = head
+    responses[f"{prefix}/git/ref/heads/develop"]["object"]["sha"] = head
+
+    canonical = next(
+        job for job in jobs if job["name"].startswith("certification-tests (")
+    )
+    canonical["conclusion"] = "skipped"
+    canonical["steps"] = []
+    jobs[:] = [
+        job for job in jobs if not job["name"].startswith("certification-full (")
+    ]
+    for index, name in enumerate(FULL_JOB_NAMES, start=1):
+        lane = deepcopy(canonical)
+        lane.update(
+            {
+                "id": 2000 + index,
+                "name": name,
+                "conclusion": "success",
+                "steps": [
+                    {
+                        "name": "Run canonical certification profile",
+                        "status": "completed",
+                        "conclusion": "success",
+                    },
+                    {
+                        "name": "Enforce canonical certification hygiene budget",
+                        "status": "completed",
+                        "conclusion": "success",
+                    },
+                ],
+            }
+        )
+        jobs.append(lane)
+    responses[jobs_path]["total_count"] = len(jobs)
+    return args, responses, run, jobs, runs_path, jobs_path
+
+
+def _current_topology_git_output(head, tree):
+    source = (
+        "FULL_TOPOLOGY_VERSION = 'distributed-full-v2'\n"
+        "FULL_LANE_COUNT = 9\n"
+        "FULL_LANE_NAMES = tuple(\n"
+        "    f'broad-{index}' for index in range(1, FULL_LANE_COUNT + 1)\n"
+        ")\n"
+    )
+    root = Path(runner.__file__).resolve().parents[1]
+    workflow = (root / ".github/workflows/checkpoint-source-gates.yml").read_text(
+        encoding="utf-8"
+    )
+
+    def read(_repo, *args):
+        if args == ("show", "-s", "--format=%T", head):
+            return tree
+        if args == ("show", f"{head}:scripts/run_test_certification.py"):
+            return source
+        if args == ("show", f"{head}:.github/workflows/checkpoint-source-gates.yml"):
+            return workflow
+        raise AssertionError(args)
+
+    return read
+
+
 @pytest.mark.parametrize("profile", ["full", "robinhood"])
 @pytest.mark.parametrize("attempt", [1, 2])
 def test_current_canonical_reuse_accepts_original_or_one_reviewed_retry(
@@ -5702,6 +5890,30 @@ def test_current_canonical_reuse_accepts_original_or_one_reviewed_retry(
     assert all(job["run_attempt"] == attempt for job in result["jobs"])
     assert responses == preserved
     assert all(job["started_at"] == "2026-10-28T01:00:00Z" for job in result["jobs"])
+    if profile == "full":
+        assert result["full_lane_jobs"] == list(FULL_JOB_NAMES)
+        assert result["full_topology_version"] == FULL_TOPOLOGY_VERSION
+        assert len(
+            [job for job in result["jobs"] if job["name"] in FULL_JOB_NAMES]
+        ) == len(FULL_JOB_NAMES)
+        assert (
+            next(job for job in result["jobs"] if job["name"] == "full-tests")[
+                "conclusion"
+            ]
+            == "skipped"
+        )
+
+
+def test_current_nine_lane_source_rejects_historical_seven_job_page():
+    args, responses, _run, jobs, _runs_path, jobs_path = (
+        _current_distributed_reuse_fixture()
+    )
+    current_lanes = [job for job in jobs if job["name"] in FULL_JOB_NAMES]
+    for job in current_lanes[-2:]:
+        jobs.remove(job)
+    responses[jobs_path]["total_count"] = len(jobs)
+    result = runner.find_reusable_ci_certification(runner._checkpoint_specs(), **args)
+    assert result["reuse"] is False
 
 
 @pytest.mark.parametrize("profile", ["full", "robinhood"])

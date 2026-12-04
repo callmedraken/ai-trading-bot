@@ -3,7 +3,11 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
-from scripts.distributed_full import FULL_JOB_NAMES, SKIPPED_FULL_JOB
+from scripts.distributed_full import (
+    FULL_JOB_NAMES,
+    HISTORICAL_FULL_JOB_NAMES,
+    SKIPPED_FULL_JOB,
+)
 
 from scripts import checkpoint_runner as runner
 from scripts import develop_reuse_successor as successor
@@ -66,11 +70,13 @@ def _run(run_id: int, head: str, branch: str, *, conclusion: str = "success") ->
     }
 
 
-def _feature_jobs() -> list[dict]:
+def _feature_jobs(
+    *, head: str = CERTIFIED, job_names: tuple[str, ...] = HISTORICAL_FULL_JOB_NAMES
+) -> list[dict]:
     jobs = [
         _job(
             "source-static",
-            head=CERTIFIED,
+            head=head,
             run_id=FEATURE_RUN,
             steps=[
                 _step("Resolve source gate route"),
@@ -79,13 +85,13 @@ def _feature_jobs() -> list[dict]:
         ),
         _job(
             "active-tests",
-            head=CERTIFIED,
+            head=head,
             run_id=FEATURE_RUN,
             steps=[_step("Verify active checkpoint tests")],
         ),
         _job(
             runner.REVIEWED_SKIPPED_CERTIFICATION_JOB,
-            head=CERTIFIED,
+            head=head,
             run_id=FEATURE_RUN,
             steps=[],
             conclusion="skipped",
@@ -94,51 +100,59 @@ def _feature_jobs() -> list[dict]:
     jobs.extend(
         _job(
             name,
-            head=CERTIFIED,
+            head=head,
             run_id=FEATURE_RUN,
             steps=[
                 _step("Run canonical certification profile"),
                 _step("Enforce canonical certification hygiene budget"),
             ],
         )
-        for name in FULL_JOB_NAMES
+        for name in job_names
     )
     jobs.extend(
         [
             _job(
                 "full-tests",
-                head=CERTIFIED,
+                head=head,
                 run_id=FEATURE_RUN,
                 steps=[],
                 conclusion="skipped",
             ),
             _job(
                 "source-gates",
-                head=CERTIFIED,
+                head=head,
                 run_id=FEATURE_RUN,
                 steps=[_step("Require source gate success")],
             ),
         ]
     )
+    for index, job in enumerate(jobs, start=1):
+        job["id"] = FEATURE_RUN * 100 + index
     return jobs
 
 
-def _mutate_feature_jobs(jobs: list[dict], mutation: str) -> list[dict]:
+def _mutate_feature_jobs(
+    jobs: list[dict],
+    mutation: str,
+    *,
+    job_names: tuple[str, ...] = HISTORICAL_FULL_JOB_NAMES,
+) -> list[dict]:
     mutated = deepcopy(jobs)
+    first_lane = job_names[0]
     if mutation == "missing_lane":
-        mutated = [job for job in mutated if job["name"] != FULL_JOB_NAMES[0]]
+        mutated = [job for job in mutated if job["name"] != first_lane]
     elif mutation == "failed_lane":
-        job = next(job for job in mutated if job["name"] == FULL_JOB_NAMES[0])
+        job = next(job for job in mutated if job["name"] == first_lane)
         job["conclusion"] = "failure"
     elif mutation == "missing_execution":
-        job = next(job for job in mutated if job["name"] == FULL_JOB_NAMES[0])
+        job = next(job for job in mutated if job["name"] == first_lane)
         job["steps"] = [
             step
             for step in job["steps"]
             if step["name"] != "Run canonical certification profile"
         ]
     elif mutation == "missing_hygiene":
-        job = next(job for job in mutated if job["name"] == FULL_JOB_NAMES[0])
+        job = next(job for job in mutated if job["name"] == first_lane)
         job["steps"] = [
             step
             for step in job["steps"]
@@ -159,8 +173,8 @@ def _mutate_feature_jobs(jobs: list[dict], mutation: str) -> list[dict]:
     elif mutation == "extra_certification":
         mutated.append(
             _job(
-                "certification-full (broad-8)",
-                head=CERTIFIED,
+                f"certification-full (broad-{len(job_names) + 1})",
+                head=jobs[0]["head_sha"],
                 run_id=FEATURE_RUN,
                 steps=[
                     _step("Run canonical certification profile"),
@@ -170,6 +184,16 @@ def _mutate_feature_jobs(jobs: list[dict], mutation: str) -> list[dict]:
         )
     elif mutation == "duplicate_job":
         mutated.append(deepcopy(mutated[0]))
+    elif mutation == "duplicate_lane":
+        lane = next(job for job in mutated if job["name"] == first_lane)
+        mutated.append(deepcopy(lane))
+    elif mutation == "wrong_job_identity":
+        next(job for job in mutated if job["name"] == first_lane)["head_sha"] = "f" * 40
+    elif mutation == "duplicate_lane_job_id":
+        lane_jobs = [
+            job for job in mutated if job["name"].startswith("certification-full")
+        ]
+        lane_jobs[-1]["id"] = lane_jobs[0]["id"]
     else:
         raise AssertionError(mutation)
     return mutated
@@ -224,7 +248,51 @@ def _context(
     changed_paths=None,
     run_mutation=None,
     job_mutation=None,
+    topology="historical",
+    source_mutation=None,
 ):
+    if topology == "historical":
+        certified_head = CERTIFIED
+        certified_tree = CERTIFIED_TREE
+        job_names = HISTORICAL_FULL_JOB_NAMES
+        source_runner = None
+        source_workflow = None
+    elif topology == "current":
+        certified_head = "e" * 40
+        certified_tree = "f" * 40
+        job_names = FULL_JOB_NAMES
+        source_runner = (
+            "FULL_TOPOLOGY_VERSION = 'distributed-full-v2'\n"
+            "FULL_LANE_COUNT = 9\n"
+            "FULL_LANE_NAMES = tuple(\n"
+            "    f'broad-{index}' for index in range(1, FULL_LANE_COUNT + 1)\n"
+            ")\n"
+        )
+        source_workflow = (
+            Path(runner.__file__).resolve().parents[1]
+            / ".github/workflows/checkpoint-source-gates.yml"
+        ).read_text(encoding="utf-8")
+        if source_mutation == "wrong_version":
+            source_runner = source_runner.replace(
+                "distributed-full-v2", "distributed-full-v3"
+            )
+        elif source_mutation == "wrong_count":
+            source_runner = source_runner.replace(
+                "FULL_LANE_COUNT = 9", "FULL_LANE_COUNT = 7"
+            )
+        elif source_mutation == "wrong_names":
+            source_runner = source_runner.replace("FULL_LANE_COUNT + 1", "8")
+        elif source_mutation == "wrong_matrix":
+            source_workflow = source_workflow.replace(
+                "lane: [1, 2, 3, 4, 5, 6, 7, 8, 9]",
+                "lane: [1, 2, 3, 4, 5, 6, 7]",
+            )
+        elif source_mutation not in (None, "wrong_tree"):
+            raise AssertionError(source_mutation)
+        if source_mutation == "wrong_tree":
+            certified_tree = "0" * 40
+    else:
+        raise AssertionError(topology)
     event_path = tmp_path / "event.json"
     event_path.write_text(
         json.dumps(
@@ -291,23 +359,42 @@ def _context(
         )
     monkeypatch.setattr(runner, "_git_state", lambda _root: next(states))
 
+    original_git = runner._git_output
+
     def git(_root, *args):
         if args[:3] == ("remote", "get-url", "origin"):
             return f"https://github.com/{REPOSITORY}.git"
         if args[:2] == ("merge-base", "--is-ancestor"):
             return ""
         if args[:3] == ("rev-list", "--ancestry-path", "--reverse"):
-            return f"{CERTIFIED}\n{CURRENT}"
+            return f"{certified_head}\n{CURRENT}"
         if args[:3] == ("rev-list", "--parents", "-n"):
             commit = args[4]
-            return f"{commit} {BASE if commit == CERTIFIED else CERTIFIED}"
+            return f"{commit} {BASE if commit == certified_head else certified_head}"
         if args[:2] == ("diff", "--name-only"):
             return (
                 "docs/PROJECT_STATUS.md"
                 if changed_paths is None
                 else "\n".join(changed_paths)
             )
-        raise AssertionError(args)
+        if topology == "current" and args == (
+            "show",
+            "-s",
+            "--format=%T",
+            certified_head,
+        ):
+            return "f" * 40
+        if topology == "current" and args == (
+            "show",
+            f"{certified_head}:scripts/run_test_certification.py",
+        ):
+            return source_runner
+        if topology == "current" and args == (
+            "show",
+            f"{certified_head}:.github/workflows/checkpoint-source-gates.yml",
+        ):
+            return source_workflow
+        return original_git(_root, *args)
 
     monkeypatch.setattr(runner, "_git_output", git)
     workflow = {
@@ -316,7 +403,7 @@ def _context(
         "path": ".github/workflows/checkpoint-source-gates.yml",
         "state": "active",
     }
-    feature_run = _run(FEATURE_RUN, CERTIFIED, FEATURE, conclusion="success")
+    feature_run = _run(FEATURE_RUN, certified_head, FEATURE, conclusion="success")
     docs_run = _run(DOCS_RUN, CURRENT, FEATURE, conclusion="success")
     if run_mutation == "attempt2":
         feature_run["run_attempt"] = 2
@@ -324,19 +411,21 @@ def _context(
         feature_run["conclusion"] = "failure"
     if run_mutation == "docs_failed":
         docs_run["conclusion"] = "failure"
-    feature_jobs = _feature_jobs()
+    feature_jobs = _feature_jobs(head=certified_head, job_names=job_names)
     if job_mutation is not None:
-        feature_jobs = _mutate_feature_jobs(feature_jobs, job_mutation)
+        feature_jobs = _mutate_feature_jobs(
+            feature_jobs, job_mutation, job_names=job_names
+        )
     responses = {
         f"repos/{REPOSITORY}": {"full_name": REPOSITORY, "id": 7},
         f"repos/{REPOSITORY}/actions/workflows/checkpoint-source-gates.yml": workflow,
-        f"repos/{REPOSITORY}/git/commits/{CERTIFIED}": {
-            "sha": CERTIFIED,
-            "tree": {"sha": CERTIFIED_TREE},
+        f"repos/{REPOSITORY}/git/commits/{certified_head}": {
+            "sha": certified_head,
+            "tree": {"sha": certified_tree},
         },
         (
             f"repos/{REPOSITORY}/actions/workflows/{WORKFLOW_ID}/runs?"
-            f"head_sha={CERTIFIED}&event=push&per_page=100"
+            f"head_sha={certified_head}&event=push&per_page=100"
         ): {
             "total_count": 1,
             "workflow_runs": [feature_run],
@@ -494,7 +583,7 @@ def test_b1_feature_full_missing_source_static_route_is_ineligible(monkeypatch):
 def test_run_42358983502_reuses_real_distributed_full_with_docs_only_descendant(
     tmp_path, monkeypatch
 ):
-    """Run 42358983502 uses seven concrete FULL lane jobs, not a monolith."""
+    """Historical source proves its own seven concrete FULL lane jobs."""
     _context(tmp_path, monkeypatch)
     result = _resolve(tmp_path, monkeypatch)
     assert result["reuse"] is True, result
@@ -518,6 +607,9 @@ def test_run_42358983502_reuses_real_distributed_full_with_docs_only_descendant(
         "full_tests_executes",
         "extra_certification",
         "duplicate_job",
+        "duplicate_lane",
+        "wrong_job_identity",
+        "duplicate_lane_job_id",
     ],
 )
 def test_real_distributed_full_topology_rejects_adversarial_mutations(
@@ -547,6 +639,56 @@ def test_non_docs_suffix_blocks_reuse(tmp_path, monkeypatch, paths):
 @pytest.mark.parametrize("mutation", ["attempt2", "failed", "docs_failed"])
 def test_failed_or_non_original_gate_blocks_reuse(tmp_path, monkeypatch, mutation):
     _context(tmp_path, monkeypatch, run_mutation=mutation)
+    assert _resolve(tmp_path, monkeypatch)["reuse"] is False
+
+
+def test_current_nine_lane_feature_full_is_reused_without_reexecution(
+    tmp_path, monkeypatch
+):
+    from scripts.distributed_full import FULL_LANE_NAMES, FULL_TOPOLOGY_VERSION
+
+    _context(tmp_path, monkeypatch, topology="current")
+    checked = []
+    original = successor.checked_full_topology_for_source
+
+    def check_source(*args, **kwargs):
+        result = original(*args, **kwargs)
+        checked.append(result)
+        return result
+
+    monkeypatch.setattr(successor, "checked_full_topology_for_source", check_source)
+    result = _resolve(tmp_path, monkeypatch)
+    assert result["reuse"] is True, (result, checked)
+    assert checked == [FULL_LANE_NAMES]
+    assert FULL_TOPOLOGY_VERSION == "distributed-full-v2"
+    jobs = _feature_jobs(head="e" * 40, job_names=FULL_JOB_NAMES)
+    assert {
+        job["name"] for job in jobs if job["name"].startswith("certification-full")
+    } == set(FULL_JOB_NAMES)
+    assert all(
+        job["conclusion"] == "success"
+        for job in jobs
+        if job["name"].startswith("certification-full")
+    )
+    assert (
+        next(job for job in jobs if job["name"] == "full-tests")["conclusion"]
+        == "skipped"
+    )
+
+
+@pytest.mark.parametrize(
+    "source_mutation",
+    ["wrong_version", "wrong_count", "wrong_names", "wrong_matrix", "wrong_tree"],
+)
+def test_current_nine_lane_reuse_rejects_unproven_source_topology(
+    tmp_path, monkeypatch, source_mutation
+):
+    _context(
+        tmp_path,
+        monkeypatch,
+        topology="current",
+        source_mutation=source_mutation,
+    )
     assert _resolve(tmp_path, monkeypatch)["reuse"] is False
 
 

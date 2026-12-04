@@ -1,13 +1,28 @@
 "Current distributed FULL workflow and exact integration-reuse adapter."
 
+import ast
+import re
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-FULL_JOB_NAMES = tuple(f"certification-full (broad-{index})" for index in range(1, 8))
+from scripts.run_test_certification import (
+    FULL_LANE_COUNT,
+    FULL_LANE_NAMES,
+    FULL_TOPOLOGY_VERSION,
+)
+
+FULL_JOB_NAMES = tuple(f"certification-full ({lane})" for lane in FULL_LANE_NAMES)
+HISTORICAL_FULL_TOPOLOGY_VERSION = "unversioned-seven-lane"
+HISTORICAL_FULL_LANE_NAMES = tuple(f"broad-{index}" for index in range(1, 8))
+HISTORICAL_FULL_JOB_NAMES = tuple(
+    f"certification-full ({lane})" for lane in HISTORICAL_FULL_LANE_NAMES
+)
 SKIPPED_FULL_JOB = "certification-full (broad-${{ matrix.lane }})"
+WORKFLOW_PATH = ".github/workflows/checkpoint-source-gates.yml"
+CERTIFICATION_SOURCE_PATH = "scripts/run_test_certification.py"
 
 # Windows PowerShell 5.1 represents zero native stdout lines as $null. Capture
 # the line vector explicitly and keep the detached-only condition in this owner.
@@ -30,7 +45,9 @@ if ($CurrentBranch -ne '') {
 """
 
 
-def full_matrix_job(predecessor: str) -> str:
+def full_matrix_job(
+    predecessor: str, *, lane_names: tuple[str, ...] = FULL_LANE_NAMES
+) -> str:
     "Derive isolated FULL execution from the shared canonical toolchain/steps."
     job = predecessor.replace(
         (
@@ -47,7 +64,9 @@ def full_matrix_job(predecessor: str) -> str:
         "    steps:\n",
         (
             "    strategy:\n      fail-fast: false\n      matrix:\n    "
-            "    lane: [1, 2, 3, 4, 5, 6, 7]\n\n    steps:\n"
+            "    lane: ["
+            + ", ".join(str(index) for index in range(1, len(lane_names) + 1))
+            + "]\n\n    steps:\n"
         ),
         1,
     )
@@ -147,8 +166,8 @@ def full_aggregate(predecessor: str) -> str:
     return result
 
 
-def predecessor_workflow(workflow: str) -> str:
-    "Validate the additive matrix then reconstruct input to the older owner."
+def _predecessor_workflow(workflow: str, *, lane_names: tuple[str, ...]) -> str:
+    "Validate one exact FULL matrix then reconstruct input to the older owner."
     if "  certification-full:\n" not in workflow:
         return workflow
     before, _, rest = workflow.partition("  certification-tests:\n")
@@ -183,17 +202,233 @@ def predecessor_workflow(workflow: str) -> str:
             + original[end + len("            fi\n") :]
         )
     if "  certification-full:\n" + matrix != full_matrix_job(
-        old
+        old, lane_names=lane_names
     ) or "  source-gates:\n" + aggregate != full_aggregate(original):
         raise ValueError("Distributed FULL topology drift")
     return before + "  certification-tests:\n" + old + original
 
 
+def predecessor_workflow(workflow: str) -> str:
+    """Project the current v2 FULL workflow to its frozen predecessor owner."""
+    return _predecessor_workflow(workflow, lane_names=FULL_LANE_NAMES)
+
+
+def historical_predecessor_workflow(workflow: str) -> str:
+    """Project an independently proven historical seven-lane workflow."""
+    return _predecessor_workflow(workflow, lane_names=HISTORICAL_FULL_LANE_NAMES)
+
+
+def _top_level_assignment(tree: ast.Module, name: str) -> ast.expr | None:
+    matches: list[ast.expr] = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            if any(
+                isinstance(target, ast.Name) and target.id == name
+                for target in node.targets
+            ):
+                matches.append(node.value)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if node.target.id == name and node.value is not None:
+                matches.append(node.value)
+    if len(matches) > 1:
+        raise ValueError("duplicate certification topology declaration")
+    return matches[0] if matches else None
+
+
+def _lane_names_from_source(
+    node: ast.expr | None, lane_count: int
+) -> tuple[str, ...] | None:
+    if node is None:
+        return None
+    try:
+        value = ast.literal_eval(node)
+    except (ValueError, TypeError):
+        value = None
+    if type(value) in (tuple, list) and all(type(item) is str for item in value):
+        return tuple(value)
+
+    # The current runner declares its lane keys from the frozen count. Parse
+    # only that small expression shape; never execute source from a candidate.
+    expected = (
+        ast.parse("tuple(f'broad-{index}' for index in range(1, FULL_LANE_COUNT + 1))")
+        .body[0]
+        .value
+    )
+    if ast.dump(node, include_attributes=False) == ast.dump(
+        expected, include_attributes=False
+    ):
+        return tuple(f"broad-{index}" for index in range(1, lane_count + 1))
+    return None
+
+
+def _legacy_runner_proves_seven(tree: ast.Module, source: str) -> bool:
+    """Recognize the immutable pre-count runner's explicit seven-lane contract."""
+    has_seven_range = any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "range"
+        and len(node.args) == 2
+        and all(isinstance(arg, ast.Constant) for arg in node.args)
+        and node.args[0].value == 1
+        and node.args[1].value == 8
+        for node in ast.walk(tree)
+    )
+    return has_seven_range and "1..7" in source
+
+
+def _source_full_topology(
+    runner_source: str, workflow_source: str
+) -> tuple[str, ...] | None:
+    """Return lanes only when source stamp and the same-source workflow agree."""
+    try:
+        runner_tree = ast.parse(runner_source)
+        version_node = _top_level_assignment(runner_tree, "FULL_TOPOLOGY_VERSION")
+        count_node = _top_level_assignment(runner_tree, "FULL_LANE_COUNT")
+        names_node = _top_level_assignment(runner_tree, "FULL_LANE_NAMES")
+        if count_node is None:
+            if (
+                version_node is not None
+                or names_node is not None
+                or not _legacy_runner_proves_seven(runner_tree, runner_source)
+            ):
+                return None
+            lane_count = len(HISTORICAL_FULL_LANE_NAMES)
+        else:
+            lane_count = ast.literal_eval(count_node)
+        if type(lane_count) is not int or lane_count < 1:
+            return None
+        lane_names = _lane_names_from_source(names_node, lane_count)
+        matrix = re.findall(r"(?m)^        lane: \[([0-9, ]+)\]$", workflow_source)
+        if len(matrix) != 1:
+            return None
+        matrix_lanes = tuple(f"broad-{value.strip()}" for value in matrix[0].split(","))
+        if matrix[0] != ", ".join(str(index) for index in range(1, lane_count + 1)):
+            return None
+        projected_workflow = _project_pm_sync_route_for_topology(workflow_source)
+        if version_node is not None:
+            version = ast.literal_eval(version_node)
+            if (
+                type(version) is str
+                and version == FULL_TOPOLOGY_VERSION
+                and lane_count == FULL_LANE_COUNT
+                and lane_names == FULL_LANE_NAMES
+                and matrix_lanes == FULL_LANE_NAMES
+                and _workflow_full_matrix_matches(
+                    projected_workflow, lane_names=FULL_LANE_NAMES
+                )
+            ):
+                return FULL_LANE_NAMES
+            return None
+        # Before v2, immutable source has no topology stamp. Accept that shape
+        # only when its own runner explicitly says seven and its own workflow
+        # has the matching reviewed seven-lane matrix.
+        if (
+            lane_count == len(HISTORICAL_FULL_LANE_NAMES)
+            and (
+                count_node is None
+                or lane_names is None
+                or lane_names == HISTORICAL_FULL_LANE_NAMES
+            )
+            and matrix_lanes == HISTORICAL_FULL_LANE_NAMES
+            and _workflow_full_matrix_matches(
+                projected_workflow, lane_names=HISTORICAL_FULL_LANE_NAMES
+            )
+        ):
+            return HISTORICAL_FULL_LANE_NAMES
+        return None
+    except (SyntaxError, ValueError, TypeError):
+        return None
+
+
+def _project_pm_sync_route_for_topology(workflow: str) -> str:
+    """Strip the current PM adapter before checking its shared FULL job block."""
+    try:
+        from scripts.checkpoint_runner import (
+            _project_current_pm_sync_workflow_to_predecessor,
+        )
+
+        return _project_current_pm_sync_workflow_to_predecessor(workflow)
+    except (ValueError, ImportError):
+        # Immutable sources before the PM adapter retain their own exact matrix.
+        return workflow
+
+
+def _workflow_full_matrix_matches(
+    workflow: str, *, lane_names: tuple[str, ...]
+) -> bool:
+    """Check the exact distributed job and aggregate after the route projection."""
+    try:
+        _predecessor_workflow(workflow, lane_names=lane_names)
+    except (IndexError, ValueError, TypeError):
+        return False
+    return True
+
+
+def checked_full_topology_for_source(
+    repo_root: Path,
+    source_head: str,
+    *,
+    expected_tree: str | None = None,
+    git_output: Callable[..., str] | None = None,
+) -> tuple[str, ...] | None:
+    """Read topology provenance from the certified commit, not the live tree."""
+    if (
+        type(source_head) is not str
+        or re.fullmatch(r"[0-9a-f]{40}", source_head) is None
+    ):
+        return None
+    if git_output is None:
+        from scripts.checkpoint_runner import _git_output
+
+        git_output = _git_output
+    try:
+        source_tree = git_output(repo_root, "show", "-s", "--format=%T", source_head)
+        if re.fullmatch(r"[0-9a-f]{40}", source_tree) is None or (
+            expected_tree is not None and expected_tree != source_tree
+        ):
+            return None
+        runner_source = git_output(
+            repo_root, "show", f"{source_head}:{CERTIFICATION_SOURCE_PATH}"
+        )
+        workflow_source = git_output(
+            repo_root, "show", f"{source_head}:{WORKFLOW_PATH}"
+        )
+        return _source_full_topology(runner_source, workflow_source)
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return None
+
+
+def current_source_topology_failures(
+    repo_root: Path, *, workflow: str | None = None
+) -> tuple[str, ...]:
+    """Validate the current source stamp and exact nine-lane workflow matrix."""
+    try:
+        runner_source = (repo_root / CERTIFICATION_SOURCE_PATH).read_text(
+            encoding="utf-8"
+        )
+        workflow_source = (
+            workflow
+            if workflow is not None
+            else (repo_root / WORKFLOW_PATH).read_text(encoding="utf-8")
+        )
+        if _source_full_topology(runner_source, workflow_source) != FULL_LANE_NAMES:
+            return ("current FULL source/workflow topology drift",)
+        predecessor_workflow(_project_pm_sync_route_for_topology(workflow_source))
+    except (OSError, UnicodeError, ValueError, TypeError):
+        return ("current FULL source/workflow topology drift",)
+    return ()
+
+
 def _find_reusable_topology(predecessor: Callable, specs: Any, **kwargs: Any) -> dict:
-    "Prove all seven jobs before applying the unchanged run/repository proof."
+    "Prove source-bound FULL jobs before the unchanged run/repository proof."
     lookup = kwargs["lookup"]
+    repo_root = kwargs.pop("_full_topology_repo_root", None)
+    topology_git_output = kwargs.pop("_full_topology_git_output", None)
+    if repo_root is None:
+        repo_root = Path(__file__).resolve().parents[1]
     originals = {}
     runs = {}
+    topology_by_run: dict[int, tuple[str, ...]] = {}
 
     def adapted(path: str) -> object:
         value = lookup(path)
@@ -213,16 +448,68 @@ def _find_reusable_topology(predecessor: Callable, specs: Any, **kwargs: Any) ->
             job for job in jobs if job["name"].startswith("certification-full")
         ]
         if not canonical:
-            # Historical ROBINHOOD/broad evidence remains valid; old FULL cannot
-            # prove current distributed FULL execution.
+            # ROBINHOOD/broad evidence remains on its existing projection.
             if any(
                 name.startswith("certification-tests (") and name.endswith(" / full)")
                 for name in names
             ):
                 raise ValueError("Missing distributed FULL jobs")
             return value
+        if len(canonical) == 1 and canonical[0]["name"] == SKIPPED_FULL_JOB:
+            job = canonical[0]
+            if (
+                job["status"] != "completed"
+                or job["conclusion"] != "skipped"
+                or job.get("steps") not in (None, [])
+                or any(name.endswith(" / full)") for name in names)
+            ):
+                raise ValueError("Skipped FULL matrix provenance drift")
+            bindings = [value for value in jobs if value is not job]
+            if not bindings or not all(
+                job[key] == bindings[0][key]
+                for key in ("run_id", "run_attempt", "head_sha")
+            ):
+                raise ValueError("Skipped FULL matrix identity mismatch")
+            originals[path] = jobs
+            normalized = [value for value in jobs if value is not job]
+            return {**value, "jobs": normalized, "total_count": len(normalized)}
+        run_ids = {job.get("run_id") for job in jobs if type(job) is dict}
+        if len(run_ids) != 1 or type(next(iter(run_ids))) is not int:
+            raise ValueError("FULL job page has mixed run identities")
+        run_id = next(iter(run_ids))
+        source_run = runs.get(run_id)
+        if type(source_run) is not dict or type(source_run.get("head_sha")) is not str:
+            raise ValueError("FULL job source identity is unavailable")
+        from scripts.checkpoint_runner import SOURCE_REPOSITORY
+
+        source_commit = lookup(
+            f"repos/{SOURCE_REPOSITORY}/git/commits/{source_run['head_sha']}"
+        )
+        source_tree = (
+            source_commit.get("tree", {}).get("sha")
+            if type(source_commit) is dict and type(source_commit.get("tree")) is dict
+            else None
+        )
+        if (
+            type(source_commit) is not dict
+            or source_commit.get("sha") != source_run["head_sha"]
+            or type(source_tree) is not str
+        ):
+            raise ValueError("FULL source commit tree is unavailable")
+        lane_names = checked_full_topology_for_source(
+            repo_root,
+            source_run["head_sha"],
+            expected_tree=source_tree,
+            git_output=topology_git_output,
+        )
+        if lane_names is None:
+            raise ValueError("FULL source/workflow topology is unproven")
+        topology_by_run[run_id] = lane_names
+        expected_full_jobs = tuple(
+            f"certification-full ({lane})" for lane in lane_names
+        )
         normalized = [deepcopy(job) for job in jobs if job not in canonical]
-        if set(job["name"] for job in canonical) == set(FULL_JOB_NAMES):
+        if set(job["name"] for job in canonical) == set(expected_full_jobs):
             skipped = [
                 job
                 for job in normalized
@@ -257,8 +544,10 @@ def _find_reusable_topology(predecessor: Callable, specs: Any, **kwargs: Any) ->
             ] not in {expected, REVIEWED_SKIPPED_CERTIFICATION_JOB}:
                 raise ValueError("Wrong canonical profile")
             ids = [job.get("id") for job in canonical]
-            if len(set(ids)) != 7 or any(type(value) is not int for value in ids):
-                raise ValueError("FULL lanes require seven distinct job IDs")
+            if any(type(value) is not int or value <= 0 for value in ids) or len(
+                set(ids)
+            ) != len(expected_full_jobs):
+                raise ValueError("FULL lanes require distinct job IDs")
             for job in canonical:
                 if not (
                     job["status"] == "completed"
@@ -285,22 +574,6 @@ def _find_reusable_topology(predecessor: Callable, specs: Any, **kwargs: Any) ->
             combined["name"] = expected
             normalized.remove(binding)
             normalized.append(combined)
-        elif len(canonical) == 1 and canonical[0]["name"] == SKIPPED_FULL_JOB:
-            job = canonical[0]
-            if (
-                job["status"] != "completed"
-                or job["conclusion"] != "skipped"
-                or job.get("steps") not in (None, [])
-            ):
-                raise ValueError("Unexpected distributed FULL execution")
-            if any(name.endswith(" / full)") for name in names):
-                raise ValueError("Skipped required FULL lanes")
-            # Bind the skipped matrix to the same original run as every other job.
-            if not all(
-                job[key] == normalized[0][key]
-                for key in ("run_id", "run_attempt", "head_sha")
-            ):
-                raise ValueError("Skipped matrix provenance drift")
         else:
             raise ValueError("Missing, malformed or extra FULL lane identity")
         originals[path] = jobs
@@ -315,7 +588,16 @@ def _find_reusable_topology(predecessor: Callable, specs: Any, **kwargs: Any) ->
         if path in originals:
             result["jobs"] = originals[path]
             if result.get("profile") == "full":
-                result["full_lane_jobs"] = list(FULL_JOB_NAMES)
+                lane_names = topology_by_run.get(result["run_id"])
+                if lane_names is not None:
+                    result["full_lane_jobs"] = [
+                        f"certification-full ({lane})" for lane in lane_names
+                    ]
+                    result["full_topology_version"] = (
+                        FULL_TOPOLOGY_VERSION
+                        if lane_names == FULL_LANE_NAMES
+                        else HISTORICAL_FULL_TOPOLOGY_VERSION
+                    )
     return result
 
 
@@ -493,7 +775,11 @@ def find_reusable(predecessor: Callable, specs: Any, **kwargs: Any) -> dict:
         result = _find_reusable_topology(
             predecessor,
             route_aware_specs,
-            **{**predecessor_kwargs, "lookup": current_attempt_view},
+            **{
+                **predecessor_kwargs,
+                "lookup": current_attempt_view,
+                "_full_topology_repo_root": repo_root,
+            },
         )
     except (KeyError, ValueError, TypeError, IndexError):
         return {"reuse": False, "reason": "provenance_not_proven"}

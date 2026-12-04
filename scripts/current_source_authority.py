@@ -659,6 +659,7 @@ def current_preflight_dispatch_failures(repo_root: Path) -> tuple[str, ...]:
 def current_authority_check(repo_root: Path) -> tuple[str, ...]:
     """Compose canonical current owners, independently of historical blobs."""
     from scripts import checkpoint_runner as runner
+    from scripts import distributed_full
     from scripts import run_test_certification as certification
 
     failures = list(ownership.ownership_failures(repo_root))
@@ -699,6 +700,9 @@ def current_authority_check(repo_root: Path) -> tuple[str, ...]:
     )
     if not runner._arch134_current_batch_workflow_is_reviewed(workflow):
         failures.append("current CI workflow topology drift")
+    failures.extend(
+        distributed_full.current_source_topology_failures(repo_root, workflow=workflow)
+    )
     develop_static_checkpoints(repo_root)
     inventory = certification.discover_inventory(repo_root)
     profiles = {

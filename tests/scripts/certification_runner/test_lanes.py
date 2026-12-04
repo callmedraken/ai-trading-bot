@@ -137,6 +137,116 @@ _PM_SYNC_C1_T1_RUNS = {
         "max_canonical_wall_seconds": 267.409,
     },
 }
+_PM_SYNC_C1_T2_CALIBRATION_FIXTURE_SHA256 = (
+    "1d6714efb0f1497204c2f77d32a936dd37b47c670f7b337231a86573ff62a988"
+)
+_PM_SYNC_C1_T2_RUN = {
+    "run_id": 47218136426,
+    "attempt": 1,
+    "conclusion": "failure",
+    "repository": "callmedraken/ai-trading-bot",
+    "repository_id": 1317968317,
+    "workflow_id": 370646123,
+    "branch": "feature/robinhood-portfolio-manager-current",
+    "head_sha": "d7d9f098ca87fbd0c232cccb96f449b170408d82",
+    "tree_sha": "65b9e6610f72d9af8753beb6c4f64e66f6165683",
+    "base_head": "99adabb25a011ec4da23061aa6d5b1baf526a912",
+    "inventory_sha256": (
+        "f22e132454d9030a8c49d30d691b196af9badbff385c8398ef60a7a20fa97118"
+    ),
+    "max_canonical_wall_seconds": 372.511,
+}
+_PM_SYNC_C1_T2_HISTORICAL_LANES = tuple(f"broad-{i}" for i in range(1, 8))
+_PM_SYNC_C1_T1_HISTORICAL_LANE_COUNT = 7
+_PM_SYNC_C1_T2_SOURCE_ARTIFACTS = {
+    "source-static": {
+        "artifact_id": 15780900307,
+        "artifact_name": "checkpoint-source-gate-static",
+        "archive_sha256": (
+            "41bd0a6eb13eda2fa0e05c5f96858bd103fe9fe3b790614e8858a3b6cc87f4e9"
+        ),
+    },
+    "active-tests": {
+        "artifact_id": 15781051786,
+        "artifact_name": "checkpoint-source-gate-active-tests",
+        "archive_sha256": (
+            "527e00eb9bc5d6b5c06954860cc3a3b71e020f022fd892b6b1175cbf5853dfac"
+        ),
+    },
+}
+_PM_SYNC_C1_T2_SOURCE_REPORTS = {
+    "source-static": {
+        "report_path": (
+            "ai-trading-bot-checkpoints/arch152-pm-parallel-portfolio-manager-"
+            "completion/source-gate-20261203T223127.386225Z/report.json"
+        ),
+        "report_sha256": (
+            "d8cdc0941e3f91c2dbe82d02329db2672ff3bcff8cec0bd2800a60051408bee4"
+        ),
+        "phase": "static",
+    },
+    "active-tests": {
+        "report_path": (
+            "arch152-pm-parallel-portfolio-manager-completion/source-gate-"
+            "20261203T223226.274607Z/report.json"
+        ),
+        "report_sha256": (
+            "9f66a36281e2b1c27ea33c0235aca9c9ad7bc59c79b62ea517aa75208bc562f0"
+        ),
+        "phase": "tests",
+    },
+}
+_PM_SYNC_C1_T2_LANE_ARTIFACTS = {
+    "broad-1": (
+        15781430723,
+        "1b93722f91de733117bff5ae2ee39f1d1ab8914fbc3f95b1680f5f4ec26d11ab",
+        144653451039,
+        "success",
+        256.989,
+    ),
+    "broad-2": (
+        15781186953,
+        "b4253f082f62d69507f8ace994f4f84e9ae707f9db65f564c0fc970c5c642e53",
+        144653451284,
+        "success",
+        274.607,
+    ),
+    "broad-3": (
+        15781380773,
+        "2b02fe601f6f27a6f7e37817b619b8df57d5b13cbd8ebba9154ba5cbb2518178",
+        144653451081,
+        "success",
+        265.999,
+    ),
+    "broad-4": (
+        15782515304,
+        "be0c9cfdd33c01ff7fe4cf2c8573d37bfbd261979a2875a724bd53d41bb0e66c",
+        144653450912,
+        "failure",
+        372.511,
+    ),
+    "broad-5": (
+        15780292787,
+        "989dfb2931304305cee2358a642462801c9f3a601aaf2fb589b8a235073e5033",
+        144653451139,
+        "success",
+        193.974,
+    ),
+    "broad-6": (
+        15780451404,
+        "89c21cbd28efd0f273b859701f5b266e19995b54b730f1f2918b993e45987e1a",
+        144653451128,
+        "success",
+        261.063,
+    ),
+    "broad-7": (
+        15781006022,
+        "175051e926d7af23e4a4c6666bce9915ae1d5cb7c91dc5bfc6e1380f8b4b03d3",
+        144653451046,
+        "success",
+        257.990,
+    ),
+}
 
 
 def _full_timing_calibration_from_bytes(
@@ -209,6 +319,30 @@ def _mock_t1_fixture_checkout_bytes(
     fixture_path = (
         Path(__file__).with_name("fixtures")
         / "full_timing_calibration_pm_sync_c1_t1.json"
+    ).resolve()
+    raw = Path.read_bytes(fixture_path)
+    canonical = raw.replace(bytes((13, 10)), bytes((10,)))
+    checkout = (
+        canonical
+        if line_ending == bytes((10,))
+        else canonical.replace(bytes((10,)), bytes((13, 10)))
+    )
+    read_bytes = Path.read_bytes
+
+    def read_fixture_bytes(path: Path) -> bytes:
+        if path.resolve() == fixture_path:
+            return checkout
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_fixture_bytes)
+
+
+def _mock_t2_fixture_checkout_bytes(
+    monkeypatch: pytest.MonkeyPatch, line_ending: bytes
+) -> None:
+    fixture_path = (
+        Path(__file__).with_name("fixtures")
+        / "full_timing_calibration_pm_sync_c1_t2.json"
     ).resolve()
     raw = Path.read_bytes(fixture_path)
     canonical = raw.replace(bytes((13, 10)), bytes((10,)))
@@ -829,6 +963,299 @@ def _derive_pm_sync_c1_t1_timing_model(
     return calibrated
 
 
+def _pm_sync_c1_t2_timing_calibration_fixture() -> dict:
+    path = Path(__file__).with_name("fixtures") / (
+        "full_timing_calibration_pm_sync_c1_t2.json"
+    )
+    return _full_timing_calibration_from_bytes(
+        path.read_bytes(), _PM_SYNC_C1_T2_CALIBRATION_FIXTURE_SHA256
+    )
+
+
+def _derive_pm_sync_c1_t2_timing_model(
+    evidence: dict, prior_timings_ms: dict[str, int]
+) -> dict[str, int]:
+    if (
+        evidence.get("schema_version") != 1
+        or evidence.get("calibration_id") != "pm-sync-c1-t2"
+    ):
+        raise ValueError("Unsupported PM-SYNC-C1-T2 timing evidence")
+    expected_prior = {
+        "fixture_path": (
+            "tests/scripts/certification_runner/fixtures/"
+            "full_timing_calibration_pm_sync_c1_t1.json"
+        ),
+        "fixture_sha256": _PM_SYNC_C1_T1_CALIBRATION_FIXTURE_SHA256,
+        "timing_map_sha256": (
+            "957e22fe2b47e27e5d0528d154cb133775dc4b54887be312be3bb9b30be6c129"
+        ),
+    }
+    if evidence.get("previous_calibration") != expected_prior:
+        raise ValueError("PM-SYNC-C1-T2 prior calibration identity mismatch")
+    if any(
+        not isinstance(module, str) or type(weight) is not int or weight <= 0
+        for module, weight in prior_timings_ms.items()
+    ):
+        raise ValueError("Malformed prior FULL calibration map")
+
+    runs = evidence.get("runs")
+    if not isinstance(runs, list) or len(runs) != 1:
+        raise ValueError("PM-SYNC-C1-T2 requires one historical run")
+    run = runs[0]
+    for field, value in _PM_SYNC_C1_T2_RUN.items():
+        if run.get(field) != value:
+            raise ValueError(f"PM-SYNC-C1-T2 run identity mismatch: {field}")
+
+    if run.get("source_artifacts") != _PM_SYNC_C1_T2_SOURCE_ARTIFACTS:
+        raise ValueError("PM-SYNC-C1-T2 source artifact identity mismatch")
+    source_links = run.get("source_identity_links")
+    if not isinstance(source_links, dict) or set(source_links) != set(
+        _PM_SYNC_C1_T2_SOURCE_REPORTS
+    ):
+        raise ValueError("PM-SYNC-C1-T2 source identity link inventory mismatch")
+    identity = {
+        "branch": run["branch"],
+        "head": run["head_sha"],
+        "porcelain": "",
+        "tree": run["tree_sha"],
+    }
+    for name, expected in _PM_SYNC_C1_T2_SOURCE_REPORTS.items():
+        link = source_links[name]
+        if (
+            not isinstance(link, dict)
+            or link.get("report_path") != expected["report_path"]
+            or link.get("report_sha256") != expected["report_sha256"]
+            or link.get("phase") != expected["phase"]
+            or link.get("checkpoint")
+            != "arch152-pm-parallel-portfolio-manager-completion"
+            or link.get("status") != "PASS"
+            or link.get("identity_stable") is not True
+            or link.get("started_from") != identity
+            or link.get("finished_at") != identity
+        ):
+            raise ValueError(f"PM-SYNC-C1-T2 source identity link mismatch: {name}")
+
+    expected_lanes = set(_PM_SYNC_C1_T2_LANE_ARTIFACTS)
+    artifacts = run.get("artifacts")
+    if not isinstance(artifacts, dict) or set(artifacts) != expected_lanes:
+        raise ValueError("PM-SYNC-C1-T2 lane archive inventory mismatch")
+    artifact_ids = set()
+    for lane, expected in _PM_SYNC_C1_T2_LANE_ARTIFACTS.items():
+        artifact = artifacts[lane]
+        if (
+            not isinstance(artifact, dict)
+            or artifact.get("artifact_id") != expected[0]
+            or artifact.get("archive_sha256") != expected[1]
+            or expected[0] in artifact_ids
+        ):
+            raise ValueError(f"PM-SYNC-C1-T2 lane archive identity mismatch: {lane}")
+        artifact_ids.add(expected[0])
+
+    lane_results = run.get("lane_results")
+    if not isinstance(lane_results, list):
+        raise ValueError("Missing PM-SYNC-C1-T2 lane results")
+    result_by_lane = {}
+    workflow_job_ids = set()
+    for result in lane_results:
+        lane = result.get("lane") if isinstance(result, dict) else None
+        if lane in result_by_lane:
+            raise ValueError("Duplicate or ambiguous PM-SYNC-C1-T2 lane result")
+        result_by_lane[lane] = result
+    if set(result_by_lane) != expected_lanes:
+        raise ValueError("Incomplete PM-SYNC-C1-T2 lane result inventory")
+
+    aggregate = Counter()
+    walls = []
+    for lane in _PM_SYNC_C1_T2_HISTORICAL_LANES:
+        artifact_id, archive_sha256, job_id, job_conclusion, expected_wall = (
+            _PM_SYNC_C1_T2_LANE_ARTIFACTS[lane]
+        )
+        result = result_by_lane[lane]
+        if (
+            result.get("artifact_id") != artifact_id
+            or result.get("artifact_name") != f"canonical-certification-full-{lane}"
+            or result.get("archive_sha256") != archive_sha256
+            or result.get("workflow_job_id") != job_id
+            or result.get("workflow_job_conclusion") != job_conclusion
+        ):
+            raise ValueError(f"PM-SYNC-C1-T2 lane result identity mismatch: {lane}")
+        for digest_field in (
+            "junit_sha256",
+            "results_sha256",
+            "inventory_json_sha256",
+        ):
+            digest = result.get(digest_field)
+            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError(f"Malformed {digest_field}: {lane}")
+        actual_wall = result.get("wall_seconds")
+        if (
+            isinstance(actual_wall, bool)
+            or not isinstance(actual_wall, (int, float))
+            or not Decimal(str(actual_wall)).is_finite()
+            or Decimal(str(actual_wall)) != Decimal(str(expected_wall))
+        ):
+            raise ValueError(f"Malformed or mismatched hosted wall: {lane}")
+        walls.append(Decimal(str(actual_wall)))
+        pytest_elapsed = result.get("pytest_elapsed_seconds")
+        if (
+            isinstance(pytest_elapsed, bool)
+            or not isinstance(pytest_elapsed, (int, float))
+            or not Decimal(str(pytest_elapsed)).is_finite()
+            or Decimal(str(pytest_elapsed)) <= 0
+        ):
+            raise ValueError(f"Malformed pytest elapsed time: {lane}")
+        expected_hygiene = Decimal(str(actual_wall)) < Decimal(
+            runner.FULL_LANE_MAX_MS
+        ) / Decimal(1000)
+        if (
+            result.get("exit_code") != 0
+            or result.get("failed") != 0
+            or result.get("errors") != 0
+            or result.get("hygiene_passed") is not expected_hygiene
+            or result.get("runner_status")
+            != ("passed" if expected_hygiene else "failed")
+            or job_conclusion != ("success" if expected_hygiene else "failure")
+        ):
+            raise ValueError(f"Nonfunctional PM-SYNC-C1-T2 timing evidence: {lane}")
+        for field in ("cases", "passed", "skipped", "failed", "errors"):
+            value = result.get(field)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"Malformed JUnit {field}: {lane}")
+        if result["passed"] + result["skipped"] != result["cases"]:
+            raise ValueError(f"JUnit case accounting mismatch: {lane}")
+        aggregate.update(
+            cases=result["cases"],
+            passed=result["passed"],
+            skipped=result["skipped"],
+            failed=result["failed"],
+            errors=result["errors"],
+        )
+        workflow_job_ids.add(job_id)
+    if len(workflow_job_ids) != len(expected_lanes):
+        raise ValueError("Duplicate PM-SYNC-C1-T2 workflow job")
+    if max(walls) != Decimal(str(run["max_canonical_wall_seconds"])):
+        raise ValueError("PM-SYNC-C1-T2 maximum hosted wall mismatch")
+
+    selected = run.get("selected_modules")
+    lane_modules = run.get("lane_modules")
+    if (
+        not isinstance(selected, list)
+        or selected != sorted(set(selected))
+        or not isinstance(lane_modules, dict)
+        or set(lane_modules) != expected_lanes
+    ):
+        raise ValueError("Malformed PM-SYNC-C1-T2 FULL inventory")
+    assigned = []
+    for lane, modules in lane_modules.items():
+        if (
+            not isinstance(modules, list)
+            or modules != sorted(set(modules))
+            or max(Counter(Path(module).name.casefold() for module in modules).values())
+            != 1
+        ):
+            raise ValueError(f"Malformed PM-SYNC-C1-T2 lane modules: {lane}")
+        assigned.extend(modules)
+    if len(assigned) != len(set(assigned)) or set(assigned) != set(selected):
+        raise ValueError("Incomplete or overlapping PM-SYNC-C1-T2 lane inventory")
+    testcase_count_pairs = run.get("module_testcase_counts")
+    if not isinstance(testcase_count_pairs, list) or len(testcase_count_pairs) != len(
+        selected
+    ):
+        raise ValueError("Missing PM-SYNC-C1-T2 module testcase attribution")
+    testcase_counts = {}
+    for pair in testcase_count_pairs:
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise ValueError("Malformed PM-SYNC-C1-T2 module testcase attribution")
+        module, count = pair
+        if (
+            not isinstance(module, str)
+            or type(count) is not int
+            or count <= 0
+            or module in testcase_counts
+        ):
+            raise ValueError("Malformed PM-SYNC-C1-T2 module testcase attribution")
+        testcase_counts[module] = count
+    if list(testcase_counts) != selected:
+        raise ValueError("PM-SYNC-C1-T2 testcase attribution inventory mismatch")
+    inventory_sha256 = hashlib.sha256(
+        json.dumps(selected, separators=(",", ":")).encode()
+    ).hexdigest()
+    if inventory_sha256 != run["inventory_sha256"]:
+        raise ValueError("PM-SYNC-C1-T2 inventory digest mismatch")
+    if set(prior_timings_ms) != set(selected):
+        raise ValueError("PM-SYNC-C1-T2 inventory differs from prior T1 map")
+
+    module_pairs = run.get("module_durations_seconds")
+    if not isinstance(module_pairs, list):
+        raise ValueError("Missing PM-SYNC-C1-T2 module durations")
+    durations = {}
+    for pair in module_pairs:
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise ValueError("Malformed PM-SYNC-C1-T2 module duration entry")
+        module, raw_seconds = pair
+        if (
+            not isinstance(module, str)
+            or not re.fullmatch(r"tests/(?:[a-z0-9_]+/)*test_[a-z0-9_]+\.py", module)
+            or module in durations
+            or not isinstance(raw_seconds, str)
+        ):
+            raise ValueError("Malformed PM-SYNC-C1-T2 module duration identity")
+        try:
+            seconds = Decimal(raw_seconds)
+        except InvalidOperation as error:
+            raise ValueError("Malformed PM-SYNC-C1-T2 module duration") from error
+        if (
+            not seconds.is_finite()
+            or seconds < 0
+            or format(seconds, "f") != raw_seconds
+        ):
+            raise ValueError("Malformed PM-SYNC-C1-T2 module duration")
+        durations[module] = seconds
+    if set(durations) != set(selected):
+        raise ValueError("Incomplete or duplicate PM-SYNC-C1-T2 module duration map")
+    total_raw = run.get("total_testcase_seconds")
+    if not isinstance(total_raw, str):
+        raise ValueError("Malformed PM-SYNC-C1-T2 testcase duration total")
+    total = Decimal(total_raw)
+    if (
+        not total.is_finite()
+        or total < 0
+        or format(total, "f") != total_raw
+        or _sum_exact_decimals(durations.values()) != total
+    ):
+        raise ValueError("PM-SYNC-C1-T2 testcase duration total mismatch")
+    if (
+        run.get("testcase_count") != aggregate["cases"]
+        or sum(testcase_counts.values()) != aggregate["cases"]
+        or run.get("counts")
+        != {key: aggregate[key] for key in ("passed", "skipped", "failed", "errors")}
+    ):
+        raise ValueError("PM-SYNC-C1-T2 JUnit aggregate count mismatch")
+
+    observed_weights = {}
+    for module, seconds in durations.items():
+        numerator, denominator = seconds.as_integer_ratio()
+        observed_weights[module] = max(
+            1, (numerator * 1000 + denominator - 1) // denominator
+        )
+    if run.get("observed_module_weight_total_ms") != sum(observed_weights.values()):
+        raise ValueError("PM-SYNC-C1-T2 observed module weight total mismatch")
+
+    calibrated = {
+        module: max(prior_timings_ms[module], observed_weights[module])
+        for module in sorted(set(prior_timings_ms) | set(observed_weights))
+    }
+    recorded = evidence.get("calibrated_module_timings_ms")
+    if recorded != [[module, value] for module, value in calibrated.items()]:
+        raise ValueError("T2 calibration does not equal conservative observed maxima")
+    digest = hashlib.sha256(
+        json.dumps(calibrated, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    if evidence.get("calibrated_timing_map_sha256") != digest:
+        raise ValueError("T2 calibrated timing map digest mismatch")
+    return calibrated
+
+
 def test_inventory_partition_is_complete_disjoint_and_deterministic(
     tmp_path: Path,
 ) -> None:
@@ -1050,11 +1477,16 @@ def test_pm_sync_c1_t1_full_model_matches_prior_and_both_runs(
     prior = _derive_full_timing_model(_full_timing_calibration_fixture())
     evidence = _pm_sync_c1_t1_timing_calibration_fixture()
     calibrated = _derive_pm_sync_c1_t1_timing_model(evidence, prior)
-    table = runner.FULL_MODULE_TIMINGS_MS
+    t1_table = tuple(calibrated.items())
     historical = runner.FULL_C4_MODULE_TIMINGS_MS
-    assert tuple(calibrated.items()) == table
-    assert tuple(module for module, _ in table) == tuple(
-        sorted(module for module, _ in table)
+    assert tuple(module for module, _ in t1_table) == tuple(
+        sorted(module for module, _ in t1_table)
+    )
+    assert sum(calibrated.values()) == 1721543
+    assert hashlib.sha256(
+        json.dumps(calibrated, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest() == (
+        "957e22fe2b47e27e5d0528d154cb133775dc4b54887be312be3bb9b30be6c129"
     )
     assert len(historical) == len(dict(historical)) == 209
     assert sum(dict(historical).values()) == 1749660
@@ -1064,32 +1496,161 @@ def test_pm_sync_c1_t1_full_model_matches_prior_and_both_runs(
         ).hexdigest()
         == "a3b23aab842af7bb042c848b58d8aa0f17704d40937b89d85a3e11c524935710"
     )
-    paths = tuple(module for module, _ in table)
+    paths = tuple(module for module, _ in t1_table)
     assert len(paths) == len(set(paths))
     assert len(inventory) == len(set(inventory))
-    assert set(paths) <= set(inventory)
-    assert all(type(ms) is int and ms > 0 for _, ms in table)
+    t1_inventory = tuple(evidence["runs"][0]["selected_modules"])
+    assert set(paths) == set(inventory) == set(t1_inventory)
+    assert all(type(ms) is int and ms > 0 for _, ms in t1_table)
     assert set(prior) <= set(calibrated)
-    weights = runner.full_module_weights(inventory)
-    assert weights == {
-        **dict(table),
-        **{module: runner.FULL_FALLBACK_MS for module in set(inventory) - set(paths)},
-    }
     assert runner.FULL_FALLBACK_MS == 1000
-    lanes = runner.build_lanes(root, inventory, "full")
-    assert tuple(lanes) == tuple(f"broad-{index}" for index in range(1, 8))
-    assert all(lanes.values()) and "serial" not in lanes
-    repeated = runner.build_lanes(root, tuple(reversed(inventory)), "full")
-    assert tuple(lanes.items()) == tuple(repeated.items())
-    assert json.dumps(lanes).encode() == json.dumps(repeated).encode()
-    runner.validate_partitions(inventory, tuple(lanes.values()))
-    assert sum(len(lane) for lane in lanes.values()) == len(inventory)
+    historical_weights = {
+        module: calibrated.get(module, runner.FULL_FALLBACK_MS)
+        for module in t1_inventory
+    }
+    historical_lanes = runner._balance_full_with_contract(
+        t1_inventory,
+        historical_weights,
+        lane_count=_PM_SYNC_C1_T1_HISTORICAL_LANE_COUNT,
+    )
+    assert len(historical_lanes) == _PM_SYNC_C1_T1_HISTORICAL_LANE_COUNT
+    assert all(historical_lanes)
+    runner.validate_partitions(t1_inventory, historical_lanes)
+    assert sum(len(lane) for lane in historical_lanes) == len(t1_inventory)
     assert all(
         max(Counter(Path(module).name.casefold() for module in lane).values()) == 1
-        for lane in lanes.values()
+        for lane in historical_lanes
     )
-    totals = tuple(sum(weights[module] for module in lane) for lane in lanes.values())
-    assert max(totals) < 300000
+    historical_totals = tuple(
+        sum(historical_weights[module] for module in lane) for lane in historical_lanes
+    )
+    assert historical_totals == (
+        245935,
+        245935,
+        245927,
+        245942,
+        245935,
+        245934,
+        245935,
+    )
+    assert max(historical_totals) < runner.FULL_LANE_MAX_MS
+
+
+@pytest.mark.parametrize(
+    "line_ending", (bytes((10,)), bytes((13, 10))), ids=("lf", "crlf")
+)
+def test_pm_sync_c1_t2_model_and_current_full_v2_plan(
+    monkeypatch: pytest.MonkeyPatch, line_ending: bytes
+) -> None:
+    _mock_fixture_checkout_bytes(monkeypatch, line_ending)
+    _mock_t1_fixture_checkout_bytes(monkeypatch, line_ending)
+    _mock_t2_fixture_checkout_bytes(monkeypatch, line_ending)
+    prior = _derive_full_timing_model(_full_timing_calibration_fixture())
+    t1 = _derive_pm_sync_c1_t1_timing_model(
+        _pm_sync_c1_t1_timing_calibration_fixture(), prior
+    )
+    evidence = _pm_sync_c1_t2_timing_calibration_fixture()
+    calibrated = _derive_pm_sync_c1_t2_timing_model(evidence, t1)
+
+    assert calibrated == dict(runner.FULL_MODULE_TIMINGS_MS)
+    assert len(calibrated) == 395
+    assert sum(calibrated.values()) == 1863151
+    assert sum(calibrated[module] > t1[module] for module in calibrated) == 170
+    assert evidence["calibrated_timing_map_sha256"] == (
+        "ac84ba4d1c6d749b497fe97b09026460784e9411004bdfef672f540a49715aba"
+    )
+    archived_run = evidence["runs"][0]
+    assert archived_run["testcase_count"] == 19504
+    assert archived_run["counts"] == {
+        "passed": 19494,
+        "skipped": 10,
+        "failed": 0,
+        "errors": 0,
+    }
+    assert archived_run["total_testcase_seconds"] == "1759.820"
+    assert sum(count for _, count in archived_run["module_testcase_counts"]) == 19504
+
+    root = Path(runner.__file__).resolve().parents[1]
+    inventory = runner.select_inventory(runner.discover_inventory(root), "full")
+    assert inventory == tuple(archived_run["selected_modules"])
+    assert runner.FULL_TOPOLOGY_VERSION == "distributed-full-v2"
+    assert runner.FULL_LANE_COUNT == 9
+    assert runner.FULL_LANE_NAMES == tuple(f"broad-{i}" for i in range(1, 10))
+
+    lanes = runner.build_lanes(root, inventory, "full")
+    assert tuple(lanes) == runner.FULL_LANE_NAMES
+    assert all(lanes.values()) and "serial" not in lanes
+    assert lanes == runner.build_lanes(root, tuple(reversed(inventory)), "full")
+    runner.validate_partitions(inventory, tuple(lanes.values()))
+    flattened = [module for modules in lanes.values() for module in modules]
+    assert len(flattened) == len(set(flattened)) == len(inventory)
+    assert all(
+        len({Path(module).name.casefold() for module in modules}) == len(modules)
+        for modules in lanes.values()
+    )
+    weights = runner.full_module_weights(inventory)
+    modeled_totals = tuple(
+        sum(weights[module] for module in modules) for modules in lanes.values()
+    )
+    assert len(modeled_totals) == runner.FULL_LANE_COUNT
+    assert all(total > 0 for total in modeled_totals)
+    assert max(modeled_totals) < runner.FULL_LANE_MAX_MS
+
+    selections = [
+        runner.select_full_lane(inventory, lanes, "full", [str(index)])
+        for index in range(1, runner.FULL_LANE_COUNT + 1)
+    ]
+    assert [tuple(selection) for selection in selections] == [
+        (name,) for name in runner.FULL_LANE_NAMES
+    ]
+    selected_modules = [
+        module
+        for selection in selections
+        for modules in selection.values()
+        for module in modules
+    ]
+    assert sorted(selected_modules) == sorted(inventory)
+    assert len(selected_modules) == len(set(selected_modules)) == len(inventory)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "prior",
+        "source_link",
+        "artifact",
+        "inventory",
+        "attribution",
+        "duration",
+        "total",
+        "map",
+    ],
+)
+def test_pm_sync_c1_t2_fixture_rejects_evidence_drift(mutation: str) -> None:
+    prior = _derive_pm_sync_c1_t1_timing_model(
+        _pm_sync_c1_t1_timing_calibration_fixture(),
+        _derive_full_timing_model(_full_timing_calibration_fixture()),
+    )
+    evidence = copy.deepcopy(_pm_sync_c1_t2_timing_calibration_fixture())
+    run = evidence["runs"][0]
+    if mutation == "prior":
+        evidence["previous_calibration"]["timing_map_sha256"] = "0" * 64
+    elif mutation == "source_link":
+        run["source_identity_links"]["active-tests"]["finished_at"]["tree"] = "0" * 40
+    elif mutation == "artifact":
+        run["artifacts"]["broad-4"]["archive_sha256"] = "0" * 64
+    elif mutation == "inventory":
+        run["lane_modules"]["broad-1"].pop()
+    elif mutation == "attribution":
+        run["module_testcase_counts"][0][1] += 1
+    elif mutation == "duration":
+        run["module_durations_seconds"][0][1] = "NaN"
+    elif mutation == "total":
+        run["total_testcase_seconds"] = "Infinity"
+    else:
+        evidence["calibrated_timing_map_sha256"] = "0" * 64
+    with pytest.raises(ValueError):
+        _derive_pm_sync_c1_t2_timing_model(evidence, prior)
 
 
 @pytest.mark.parametrize(
@@ -1231,7 +1792,7 @@ def test_full_duplicate_basenames_are_separated_deterministically(monkeypatch) -
     monkeypatch.setattr(runner, "FULL_MODULE_TIMINGS_MS", ())
     pair = ("tests/a/test_shared.py", "tests/z/test_shared.py")
     inventory = tuple(
-        sorted((*pair, *(f"tests/m{index}/test_module.py" for index in range(6))))
+        sorted((*pair, *(f"tests/m{index}/test_module.py" for index in range(8))))
     )
     lanes = runner.balance_full(inventory)
     assert lanes == runner.balance_full(tuple(reversed(inventory)))
@@ -1250,7 +1811,7 @@ def test_full_resolver_separates_multiple_basename_collisions(monkeypatch) -> No
         "tests/z/test_shared_beta.py",
     )
     inventory = tuple(
-        sorted((*collisions, *(f"tests/m{index}/test_module.py" for index in range(5))))
+        sorted((*collisions, *(f"tests/m{index}/test_module.py" for index in range(7))))
     )
     lanes = runner.balance_full(inventory)
     for lane in lanes:
@@ -1262,13 +1823,18 @@ def test_full_resolver_separates_multiple_basename_collisions(monkeypatch) -> No
 
 def test_full_impossible_basename_placement_fails_closed(monkeypatch) -> None:
     monkeypatch.setattr(runner, "FULL_MODULE_TIMINGS_MS", ())
-    inventory = tuple(f"tests/future_{index}/test_unplaceable.py" for index in range(8))
+    inventory = tuple(
+        f"tests/future_{index}/test_unplaceable.py"
+        for index in range(runner.FULL_LANE_COUNT + 1)
+    )
     with pytest.raises(runner.CertificationError, match="FULL_LANE_DUPLICATE_BASENAME"):
         runner.balance_full(inventory)
 
 
 def test_full_invalid_pin_target_fails_closed() -> None:
-    lanes = tuple((f"tests/a/test_{index}.py",) for index in range(7))
+    lanes = tuple(
+        (f"tests/a/test_{index}.py",) for index in range(runner.FULL_LANE_COUNT)
+    )
     with pytest.raises(runner.CertificationError, match="Unknown FULL lane pin"):
         runner.apply_full_lane_pins(lanes, {"tests/not_current/test_missing.py": 0})
 
@@ -1348,7 +1914,7 @@ def test_r3l_full_timing_evidence_remains_historical_and_frozen() -> None:
     )
 
 
-def test_full_fixture_byte_size_cannot_change_seven_lane_placement(tmp_path) -> None:
+def test_full_fixture_byte_size_cannot_change_nine_lane_placement(tmp_path) -> None:
     root = Path(runner.__file__).resolve().parents[1]
     selected = runner.select_inventory(runner.discover_inventory(root), "full")
     fixture = tmp_path / selected[0]
@@ -1387,17 +1953,19 @@ def test_synthetic_fixture_contains_timing_membership_and_future_fallback() -> N
 
 def test_full_path_and_lane_ties_and_future_supported_fallback(monkeypatch) -> None:
     original = runner.FULL_MODULE_TIMINGS_MS
-    modules = tuple(f"tests/domain/test_{letter}.py" for letter in "abcdefgh")
+    modules = tuple(f"tests/domain/test_{letter}.py" for letter in "abcdefghij")
     monkeypatch.setattr(runner, "FULL_MODULE_TIMINGS_MS", ((modules[1], 1000),))
     assert runner.full_module_weights(modules) == dict.fromkeys(modules, 1000)
     expected = (
-        (modules[0], modules[7]),
+        (modules[0], modules[9]),
         (modules[1],),
         (modules[2],),
         (modules[3],),
         (modules[4],),
         (modules[5],),
         (modules[6],),
+        (modules[7],),
+        (modules[8],),
     )
     assert runner.balance_full(tuple(reversed(modules))) == expected
     monkeypatch.setattr(runner, "FULL_MODULE_TIMINGS_MS", original)
@@ -1901,15 +2469,16 @@ def test_r3l_preserves_r4_product_and_predecessor_topology_contracts() -> None:
             assert after_nodes[name] == node
 
 
-def test_distributed_selectors_cover_the_exact_c4_plan_once():
+def test_distributed_selectors_cover_the_current_full_plan_once():
     root = Path(runner.__file__).resolve().parents[1]
     inventory = runner.select_inventory(runner.discover_inventory(root), "full")
     lanes = runner.build_lanes(root, inventory, "full")
     selections = [
-        runner.select_full_lane(inventory, lanes, "full", [str(i)]) for i in range(1, 8)
+        runner.select_full_lane(inventory, lanes, "full", [str(i)])
+        for i in range(1, runner.FULL_LANE_COUNT + 1)
     ]
     assert [tuple(selected) for selected in selections] == [
-        (f"broad-{i}",) for i in range(1, 8)
+        (name,) for name in runner.FULL_LANE_NAMES
     ]
     modules = [
         module
@@ -1927,7 +2496,7 @@ def test_distributed_selectors_cover_the_exact_c4_plan_once():
         [],
         [""],
         ["0"],
-        ["8"],
+        [str(runner.FULL_LANE_COUNT + 1)],
         ["01"],
         ["-1"],
         ["1.0"],
@@ -1943,16 +2512,20 @@ def test_distributed_selector_rejects_invalid_or_multiple_selection(selection):
 
 @pytest.mark.parametrize("mutation", ["missing", "duplicate", "empty", "extra"])
 def test_distributed_selector_rejects_incomplete_plan(mutation):
-    inventory = tuple(f"tests/a/test_{i}.py" for i in range(1, 8))
-    lanes = {f"broad-{i}": (inventory[i - 1],) for i in range(1, 8)}
+    inventory = tuple(
+        f"tests/a/test_{i}.py" for i in range(1, runner.FULL_LANE_COUNT + 1)
+    )
+    lanes = {
+        f"broad-{i}": (inventory[i - 1],) for i in range(1, runner.FULL_LANE_COUNT + 1)
+    }
     if mutation == "missing":
-        lanes.pop("broad-7")
+        lanes.pop(runner.FULL_LANE_NAMES[-1])
     elif mutation == "duplicate":
-        lanes["broad-7"] = lanes["broad-1"]
+        lanes[runner.FULL_LANE_NAMES[-1]] = lanes[runner.FULL_LANE_NAMES[0]]
     elif mutation == "empty":
-        lanes["broad-7"] = ()
+        lanes[runner.FULL_LANE_NAMES[-1]] = ()
     else:
-        lanes["broad-8"] = ("tests/a/test_8.py",)
+        lanes[f"broad-{runner.FULL_LANE_COUNT + 1}"] = ("tests/a/test_extra.py",)
     with pytest.raises(runner.CertificationError):
         runner.select_full_lane(inventory, lanes, "full", ["1"])
 
@@ -2013,7 +2586,7 @@ def test_supported_future_modules_grow_without_current_inventory_repins(
     assert all(weights[module] == runner.FULL_FALLBACK_MS for module in additions)
     assert all(weights[module] == ms for module, ms in original_table)
     lanes = runner.build_lanes(tmp_path, profiles["full"], "full")
-    assert tuple(lanes) == tuple(f"broad-{index}" for index in range(1, 8))
+    assert tuple(lanes) == runner.FULL_LANE_NAMES
     assert all(lanes.values()) and "serial" not in lanes
     runner.validate_partitions(profiles["full"], tuple(lanes.values()))
     assert lanes == runner.build_lanes(
@@ -2030,7 +2603,7 @@ def test_supported_future_modules_grow_without_current_inventory_repins(
     assert all(not (duplicate_basename_modules <= set(lane)) for lane in lanes.values())
     selections = [
         runner.select_full_lane(profiles["full"], lanes, "full", [str(index)])
-        for index in range(1, 8)
+        for index in range(1, runner.FULL_LANE_COUNT + 1)
     ]
     assert sorted(
         module

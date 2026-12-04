@@ -273,7 +273,9 @@ FULL_FALLBACK_MS = 1000  # Placement estimate only; never an ownership/exclusion
 # without explicitly documenting that exact placement as semantic.
 FULL_LANE_PINS: dict[str, int] = {}
 FULL_LANE_PIN_CLASSIFICATIONS: dict[str, str] = {}
-FULL_LANE_COUNT = 7
+FULL_TOPOLOGY_VERSION = "distributed-full-v2"
+FULL_LANE_COUNT = 9
+FULL_LANE_NAMES = tuple(f"broad-{index}" for index in range(1, FULL_LANE_COUNT + 1))
 FULL_LANE_MAX_MS = 300000
 
 FULL_C4_MODULE_TIMINGS_MS = (
@@ -522,129 +524,134 @@ FULL_C4_MODULE_TIMINGS_MS = (
 # PM-PAR5-C1 weights. Per-run Decimal module sums round upward to ms with a
 # 1-ms floor; the T1 map uses the maximum of each observation and its C1 weight.
 # The frozen C4 timing table above remains historical.
+# PM-SYNC-C1-T2 takes the maximum of preserved T1 weights and exact
+# Decimal module sums from run 47218136426, rounded upward to ms with a
+# 1-ms floor. Sorted compact JSON timing-map SHA256:
+# ac84ba4d1c6d749b497fe97b09026460784e9411004bdfef672f540a49715aba.
+# The frozen C4 and T1 calibration fixtures remain historical.
 FULL_MODULE_TIMINGS_MS = (
     ("tests/analytics/test_analyzer.py", 12),
     ("tests/backtesting/test_backtest_engine.py", 18),
     ("tests/backtesting/test_backtest_models.py", 5),
     ("tests/cli/test_create_research_session_bundle.py", 24),
     ("tests/cli/test_historical_experiment.py", 2785),
-    ("tests/cli/test_historical_experiment_pairwise_config.py", 18),
+    ("tests/cli/test_historical_experiment_pairwise_config.py", 20),
     ("tests/cli/test_historical_experiment_pairwise_serialization.py", 55),
     ("tests/cli/test_historical_experiment_pareto_config.py", 7),
-    ("tests/cli/test_historical_experiment_pareto_serialization.py", 49),
-    ("tests/cli/test_historical_experiment_report_serialization.py", 74),
-    ("tests/cli/test_optimized_simulation.py", 6565),
+    ("tests/cli/test_historical_experiment_pareto_serialization.py", 55),
+    ("tests/cli/test_historical_experiment_report_serialization.py", 88),
+    ("tests/cli/test_optimized_simulation.py", 6936),
     ("tests/cli/test_research_session_archive.py", 222),
-    ("tests/cli/test_research_session_archive_cli.py", 45),
+    ("tests/cli/test_research_session_archive_cli.py", 49),
     ("tests/cli/test_research_session_bundle.py", 97),
     ("tests/cli/test_research_session_manifest.py", 19),
-    ("tests/cli/test_research_session_restore.py", 167),
+    ("tests/cli/test_research_session_restore.py", 203),
     ("tests/cli/test_restore_research_session_archive.py", 49),
     ("tests/cli/test_rolling_historical.py", 887),
-    ("tests/cli/test_verify_research_session_manifest.py", 106),
+    ("tests/cli/test_verify_research_session_manifest.py", 107),
     ("tests/cli/test_walk_forward_aggregate_config.py", 7),
     ("tests/cli/test_walk_forward_aggregate_serialization.py", 128),
     ("tests/cli/test_walk_forward_experiment.py", 1039),
     ("tests/cli/test_walk_forward_experiment_config.py", 9),
     ("tests/cli/test_walk_forward_experiment_serialization.py", 83),
     ("tests/cli/test_walk_forward_stability_config.py", 15),
-    ("tests/cli/test_walk_forward_stability_serialization.py", 190),
+    ("tests/cli/test_walk_forward_stability_serialization.py", 205),
     ("tests/desktop_live/test_configuration.py", 5),
     ("tests/desktop_live/test_execution.py", 915),
-    ("tests/desktop_live/test_live_models.py", 21),
-    ("tests/desktop_live/test_preflight.py", 2759),
-    ("tests/desktop_live/test_strategy.py", 113),
-    ("tests/desktop_paper/test_composition.py", 1025),
+    ("tests/desktop_live/test_live_models.py", 23),
+    ("tests/desktop_live/test_preflight.py", 3699),
+    ("tests/desktop_live/test_strategy.py", 114),
+    ("tests/desktop_paper/test_composition.py", 1033),
     ("tests/desktop_paper/test_configuration.py", 12),
     ("tests/desktop_paper/test_engine.py", 8),
     ("tests/desktop_paper/test_evaluator.py", 5),
-    ("tests/desktop_paper/test_gui.py", 362),
+    ("tests/desktop_paper/test_gui.py", 404),
     ("tests/desktop_paper/test_observations.py", 18),
     ("tests/desktop_paper/test_research_binding.py", 68),
-    ("tests/desktop_paper/test_robinhood_gui.py", 126),
+    ("tests/desktop_paper/test_robinhood_gui.py", 130),
     ("tests/desktop_paper/test_robinhood_preflight.py", 97),
-    ("tests/desktop_paper/test_robinhood_read.py", 42),
+    ("tests/desktop_paper/test_robinhood_read.py", 46),
     ("tests/desktop_paper/test_store.py", 639),
     ("tests/desktop_paper/test_worker.py", 2307),
-    ("tests/domain/test_market.py", 17),
-    ("tests/domain/test_orders.py", 16),
+    ("tests/domain/test_market.py", 28),
+    ("tests/domain/test_orders.py", 27),
     ("tests/domain/test_positions.py", 6),
-    ("tests/domain/test_proposals.py", 4),
-    ("tests/execution/test_execution_models.py", 2),
+    ("tests/domain/test_proposals.py", 6),
+    ("tests/execution/test_execution_models.py", 8),
     ("tests/execution/test_order_engine.py", 21),
-    ("tests/execution/test_paper_fill_application.py", 25),
+    ("tests/execution/test_paper_fill_application.py", 29),
     ("tests/execution/test_paper_fills.py", 20),
     ("tests/execution/test_paper_submission.py", 26),
-    ("tests/execution/test_portfolio_orders.py", 18),
+    ("tests/execution/test_portfolio_orders.py", 19),
     ("tests/experiments/test_ai_strategy_discovery.py", 63),
-    ("tests/experiments/test_ai_strategy_discovery_evidence.py", 501),
-    ("tests/experiments/test_ai_strategy_discovery_generation1.py", 12078),
+    ("tests/experiments/test_ai_strategy_discovery_evidence.py", 620),
+    ("tests/experiments/test_ai_strategy_discovery_generation1.py", 22446),
     ("tests/experiments/test_ai_strategy_discovery_generation1_analysis.py", 837),
-    ("tests/experiments/test_ai_strategy_discovery_generation1_plan.py", 15),
+    ("tests/experiments/test_ai_strategy_discovery_generation1_plan.py", 17),
     ("tests/experiments/test_ai_strategy_discovery_generation2.py", 4744),
-    ("tests/experiments/test_ai_strategy_discovery_generation2_analysis.py", 14316),
-    ("tests/experiments/test_ai_strategy_discovery_generation2_plan.py", 63),
+    ("tests/experiments/test_ai_strategy_discovery_generation2_analysis.py", 26043),
+    ("tests/experiments/test_ai_strategy_discovery_generation2_plan.py", 69),
     ("tests/experiments/test_ai_strategy_discovery_selection_bias.py", 5578),
-    ("tests/experiments/test_ai_strategy_discovery_selection_equity.py", 6),
-    ("tests/experiments/test_ai_strategy_discovery_selection_statistics.py", 436),
-    ("tests/experiments/test_arch148_b2_operator.py", 8553),
-    ("tests/experiments/test_arch148_b2_requalify.py", 201),
-    ("tests/experiments/test_arch148_churn_policy.py", 1),
-    ("tests/experiments/test_arch148_churn_research.py", 1518),
-    ("tests/experiments/test_arch148_intraday.py", 2958),
+    ("tests/experiments/test_ai_strategy_discovery_selection_equity.py", 9),
+    ("tests/experiments/test_ai_strategy_discovery_selection_statistics.py", 459),
+    ("tests/experiments/test_arch148_b2_operator.py", 8606),
+    ("tests/experiments/test_arch148_b2_requalify.py", 531),
+    ("tests/experiments/test_arch148_churn_policy.py", 10),
+    ("tests/experiments/test_arch148_churn_research.py", 1635),
+    ("tests/experiments/test_arch148_intraday.py", 2960),
     ("tests/experiments/test_arch148_intraday_momentum_evidence.py", 532),
     ("tests/experiments/test_arch148_intraday_momentum_replay.py", 1566),
-    ("tests/experiments/test_arch148_sparse_backtest.py", 1612),
-    ("tests/experiments/test_arch149_monthly_defensive_rotation.py", 10330),
+    ("tests/experiments/test_arch148_sparse_backtest.py", 1660),
+    ("tests/experiments/test_arch149_monthly_defensive_rotation.py", 10594),
     ("tests/experiments/test_arch149_monthly_defensive_rotation_confirmation.py", 3166),
-    ("tests/experiments/test_arch149_monthly_defensive_rotation_evidence.py", 4586),
+    ("tests/experiments/test_arch149_monthly_defensive_rotation_evidence.py", 5636),
     ("tests/experiments/test_arch150_d1_requalify.py", 5180),
     ("tests/experiments/test_arch150_data_operator.py", 17515),
     ("tests/experiments/test_arch150_g1_discovery.py", 512),
     ("tests/experiments/test_arch150_g1_validation.py", 7706),
     ("tests/experiments/test_arch150_intraday_ai.py", 5143),
-    ("tests/experiments/test_arch150_intraday_data.py", 931),
+    ("tests/experiments/test_arch150_intraday_data.py", 1190),
     ("tests/experiments/test_arch151_intraday_walkforward.py", 67311),
-    ("tests/experiments/test_arch151_intraday_walkforward_evaluator.py", 166286),
-    ("tests/experiments/test_arch151_intraday_walkforward_operator.py", 314),
+    ("tests/experiments/test_arch151_intraday_walkforward_evaluator.py", 172089),
+    ("tests/experiments/test_arch151_intraday_walkforward_operator.py", 328),
     ("tests/experiments/test_comparison.py", 58),
     ("tests/experiments/test_desktop_research_campaign.py", 49992),
     ("tests/experiments/test_desktop_research_campaign_gui.py", 9076),
     ("tests/experiments/test_filtered_trend_bundle.py", 106872),
     ("tests/experiments/test_filtered_trend_campaign.py", 1065),
-    ("tests/experiments/test_filtered_trend_comparison_bundle_v2.py", 8984),
-    ("tests/experiments/test_filtered_trend_comparison_campaign_v2.py", 4801),
-    ("tests/experiments/test_filtered_trend_comparison_v2.py", 54),
+    ("tests/experiments/test_filtered_trend_comparison_bundle_v2.py", 11887),
+    ("tests/experiments/test_filtered_trend_comparison_campaign_v2.py", 4807),
+    ("tests/experiments/test_filtered_trend_comparison_v2.py", 72),
     ("tests/experiments/test_filtered_trend_data.py", 9126),
     ("tests/experiments/test_filtered_trend_strategies.py", 131),
-    ("tests/experiments/test_grid.py", 49),
+    ("tests/experiments/test_grid.py", 54),
     ("tests/experiments/test_historical.py", 1567),
-    ("tests/experiments/test_historical_research_acquisition_custody.py", 5445),
-    ("tests/experiments/test_historical_research_dataset.py", 2331),
+    ("tests/experiments/test_historical_research_acquisition_custody.py", 7374),
+    ("tests/experiments/test_historical_research_dataset.py", 2444),
     ("tests/experiments/test_historical_research_desktop.py", 2473),
     ("tests/experiments/test_historical_research_desktop_acquisition.py", 8318),
     ("tests/experiments/test_historical_research_partial_state.py", 6117),
-    ("tests/experiments/test_historical_research_pre_b2.py", 7610),
+    ("tests/experiments/test_historical_research_pre_b2.py", 9800),
     ("tests/experiments/test_pairwise.py", 1475),
     ("tests/experiments/test_pareto.py", 680),
     ("tests/experiments/test_report.py", 940),
     ("tests/experiments/test_research_candidate.py", 495),
-    ("tests/experiments/test_research_candidate_shadow_binding.py", 21212),
-    ("tests/experiments/test_research_candidate_shadow_observation.py", 2944),
+    ("tests/experiments/test_research_candidate_shadow_binding.py", 46986),
+    ("tests/experiments/test_research_candidate_shadow_observation.py", 3302),
     ("tests/experiments/test_research_candidate_shadow_qualification.py", 28118),
     ("tests/experiments/test_research_candidate_walk_forward.py", 894),
     ("tests/experiments/test_research_strategy_backtest.py", 59),
-    ("tests/experiments/test_research_strategy_definition.py", 38),
+    ("tests/experiments/test_research_strategy_definition.py", 39),
     (
         "tests/experiments/test_research_strategy_f1_paper_evidence_verification.py",
         4005,
     ),
-    ("tests/experiments/test_research_strategy_paper_candidate_eligibility.py", 2973),
+    ("tests/experiments/test_research_strategy_paper_candidate_eligibility.py", 2983),
     ("tests/experiments/test_research_strategy_paper_candidate_eligibility_v2.py", 82),
     ("tests/experiments/test_research_strategy_production_compatibility.py", 5992),
     ("tests/experiments/test_research_strategy_robustness.py", 111),
     ("tests/experiments/test_research_strategy_walk_forward.py", 608),
-    ("tests/experiments/test_walk_forward.py", 124),
+    ("tests/experiments/test_walk_forward.py", 137),
     ("tests/experiments/test_walk_forward_analytics.py", 311),
     ("tests/experiments/test_walk_forward_stability.py", 868),
     ("tests/gui/test_live_state.py", 12),
@@ -653,74 +660,74 @@ FULL_MODULE_TIMINGS_MS = (
     ("tests/gui/test_prototype_research_page.py", 57),
     ("tests/gui/test_prototype_session_page.py", 56),
     ("tests/gui/test_prototype_strategy_page.py", 33),
-    ("tests/gui/test_research_comparison_service.py", 28),
+    ("tests/gui/test_research_comparison_service.py", 40),
     ("tests/integration/test_walk_forward_e2e.py", 12800),
-    ("tests/integration/test_walk_forward_research_archive_e2e.py", 27),
+    ("tests/integration/test_walk_forward_research_archive_e2e.py", 31),
     ("tests/integration/test_walk_forward_research_bundle_e2e.py", 2917),
     ("tests/integration/test_walk_forward_research_restore_e2e.py", 33),
-    ("tests/integration/test_walk_forward_research_transport_e2e.py", 126),
-    ("tests/ledger/test_checkpoint_state.py", 43),
-    ("tests/ledger/test_initialization.py", 19),
+    ("tests/integration/test_walk_forward_research_transport_e2e.py", 175),
+    ("tests/ledger/test_checkpoint_state.py", 44),
+    ("tests/ledger/test_initialization.py", 26),
     ("tests/ledger/test_ledger.py", 9),
     ("tests/ledger/test_models.py", 6),
     ("tests/live_prototype/test_alpaca_runtime_signal_provider.py", 34),
     ("tests/live_prototype/test_alpaca_signal_inputs.py", 88),
-    ("tests/live_prototype/test_alpaca_signal_recovery.py", 121),
-    ("tests/live_prototype/test_application_acceptance.py", 174),
+    ("tests/live_prototype/test_alpaca_signal_recovery.py", 123),
+    ("tests/live_prototype/test_application_acceptance.py", 274),
     ("tests/live_prototype/test_application_composition.py", 122),
-    ("tests/live_prototype/test_application_service.py", 28),
-    ("tests/live_prototype/test_arch148_application_e2e.py", 4637),
+    ("tests/live_prototype/test_application_service.py", 43),
+    ("tests/live_prototype/test_arch148_application_e2e.py", 4790),
     ("tests/live_prototype/test_arch148_gui_adapter.py", 3),
-    ("tests/live_prototype/test_arch148_order_tracker.py", 86),
-    ("tests/live_prototype/test_arch148_protective_stop.py", 79),
-    ("tests/live_prototype/test_arch148_robinhood_adapter.py", 10),
+    ("tests/live_prototype/test_arch148_order_tracker.py", 105),
+    ("tests/live_prototype/test_arch148_protective_stop.py", 82),
+    ("tests/live_prototype/test_arch148_robinhood_adapter.py", 12),
     ("tests/live_prototype/test_arch148_runtime.py", 468),
     ("tests/live_prototype/test_arch148_signal_sparse_gaps.py", 251),
     ("tests/live_prototype/test_arch148_worker.py", 116),
     ("tests/live_prototype/test_capability_collector.py", 17),
     ("tests/live_prototype/test_capability_observer_adversarial.py", 18),
-    ("tests/live_prototype/test_capability_operator.py", 111),
-    ("tests/live_prototype/test_capability_operator_adversarial.py", 84),
+    ("tests/live_prototype/test_capability_operator.py", 134),
+    ("tests/live_prototype/test_capability_operator_adversarial.py", 87),
     ("tests/live_prototype/test_capability_rule_binding_l41r6.py", 9),
-    ("tests/live_prototype/test_capability_schema_discovery.py", 112),
-    ("tests/live_prototype/test_capability_schema_discovery_interactive.py", 81),
+    ("tests/live_prototype/test_capability_schema_discovery.py", 116),
+    ("tests/live_prototype/test_capability_schema_discovery_interactive.py", 89),
     ("tests/live_prototype/test_capability_schema_discovery_l41r3.py", 145),
-    ("tests/live_prototype/test_capability_schema_discovery_l41r4.py", 213),
-    ("tests/live_prototype/test_capability_schema_discovery_l41r5.py", 386),
+    ("tests/live_prototype/test_capability_schema_discovery_l41r4.py", 278),
+    ("tests/live_prototype/test_capability_schema_discovery_l41r5.py", 431),
     ("tests/live_prototype/test_capability_tiny_live_admission.py", 48),
     ("tests/live_prototype/test_capability_transport.py", 60),
-    ("tests/live_prototype/test_configuration.py", 1),
-    ("tests/live_prototype/test_consumed_l41_evidence_and_rule_binding.py", 34),
+    ("tests/live_prototype/test_configuration.py", 11),
+    ("tests/live_prototype/test_consumed_l41_evidence_and_rule_binding.py", 37),
     ("tests/live_prototype/test_consumed_l41r5_evidence.py", 42),
-    ("tests/live_prototype/test_delivery_operator.py", 2),
-    ("tests/live_prototype/test_durable_state.py", 93),
-    ("tests/live_prototype/test_durable_state_crash_safety.py", 42),
+    ("tests/live_prototype/test_delivery_operator.py", 11),
+    ("tests/live_prototype/test_durable_state.py", 126),
+    ("tests/live_prototype/test_durable_state_crash_safety.py", 47),
     ("tests/live_prototype/test_emergency_operator.py", 1),
     ("tests/live_prototype/test_l43_effect_operator.py", 417),
-    ("tests/live_prototype/test_l43_post_effect_reconciler.py", 296),
+    ("tests/live_prototype/test_l43_post_effect_reconciler.py", 484),
     ("tests/live_prototype/test_l43_pre_effect_observation.py", 768),
     ("tests/live_prototype/test_l43_production_owner.py", 59),
     ("tests/live_prototype/test_l43_runtime.py", 329),
-    ("tests/live_prototype/test_l43_source_boundaries.py", 8),
+    ("tests/live_prototype/test_l43_source_boundaries.py", 9),
     ("tests/live_prototype/test_l43_state.py", 171),
     ("tests/live_prototype/test_launcher.py", 215),
     ("tests/live_prototype/test_live_contract.py", 53),
     ("tests/live_prototype/test_live_controller.py", 17),
-    ("tests/live_prototype/test_readiness_operator.py", 7),
+    ("tests/live_prototype/test_readiness_operator.py", 9),
     ("tests/live_prototype/test_recovery_operator.py", 4),
     ("tests/live_prototype/test_restricted_live_application.py", 366),
     ("tests/live_prototype/test_synthetic_service.py", 22),
     ("tests/live_prototype/test_tiny_live_policy.py", 25),
     ("tests/live_prototype/test_tiny_live_readiness_observer.py", 106),
-    ("tests/live_prototype/test_tiny_live_readiness_operator.py", 40),
+    ("tests/live_prototype/test_tiny_live_readiness_operator.py", 60),
     ("tests/live_prototype/test_window_shutdown_disarmed.py", 376),
     ("tests/market_calendar/test_calendar_models.py", 9),
-    ("tests/market_calendar/test_nyse_calendar.py", 14),
+    ("tests/market_calendar/test_nyse_calendar.py", 16),
     ("tests/market_data/test_csv_historical_provider.py", 79),
     ("tests/market_data/test_historical_models.py", 9),
-    ("tests/market_data/test_multi_symbol_models.py", 4),
-    ("tests/market_data/test_multi_symbol_provider.py", 10),
-    ("tests/multi_backtesting/test_engine.py", 14),
+    ("tests/market_data/test_multi_symbol_models.py", 5),
+    ("tests/market_data/test_multi_symbol_provider.py", 12),
+    ("tests/multi_backtesting/test_engine.py", 27),
     ("tests/multi_backtesting/test_models.py", 11),
     ("tests/multi_backtesting/test_strategy_contract.py", 9),
     ("tests/optimization/test_cpu_mean_cvar.py", 22),
@@ -730,84 +737,84 @@ FULL_MODULE_TIMINGS_MS = (
     ("tests/portfolio/test_optimized_targets.py", 23),
     ("tests/portfolio/test_optimizer_protocol.py", 13),
     ("tests/portfolio/test_scenarios.py", 23),
-    ("tests/portfolio_analytics/test_analyzer.py", 13),
+    ("tests/portfolio_analytics/test_analyzer.py", 19),
     ("tests/portfolio_analytics/test_models.py", 9),
     ("tests/portfolio_analytics/test_optimized_simulation.py", 4740),
-    ("tests/portfolio_manager/test_account_reconciliation.py", 218),
-    ("tests/portfolio_manager/test_adapters.py", 5),
+    ("tests/portfolio_manager/test_account_reconciliation.py", 220),
+    ("tests/portfolio_manager/test_adapters.py", 19),
     ("tests/portfolio_manager/test_ai_strategy.py", 20),
-    ("tests/portfolio_manager/test_application_service.py", 1626),
+    ("tests/portfolio_manager/test_application_service.py", 1941),
     ("tests/portfolio_manager/test_arch149_adapter.py", 2928),
     ("tests/portfolio_manager/test_arch149_market_inputs.py", 2505),
     ("tests/portfolio_manager/test_brokerage.py", 17),
     ("tests/portfolio_manager/test_campaign_simulation.py", 796),
     ("tests/portfolio_manager/test_certification_ownership.py", 37),
-    ("tests/portfolio_manager/test_decision.py", 10),
+    ("tests/portfolio_manager/test_decision.py", 13),
     ("tests/portfolio_manager/test_decision_composition.py", 206),
-    ("tests/portfolio_manager/test_execution_simulation.py", 607),
-    ("tests/portfolio_manager/test_historical_research.py", 3361),
+    ("tests/portfolio_manager/test_execution_simulation.py", 679),
+    ("tests/portfolio_manager/test_historical_research.py", 4072),
     ("tests/portfolio_manager/test_historical_research_custody.py", 8639),
-    ("tests/portfolio_manager/test_historical_signal_binding.py", 4045),
+    ("tests/portfolio_manager/test_historical_signal_binding.py", 4100),
     ("tests/portfolio_manager/test_market_data.py", 65),
-    ("tests/portfolio_manager/test_metadata_observation.py", 504),
+    ("tests/portfolio_manager/test_metadata_observation.py", 534),
     ("tests/portfolio_manager/test_observation.py", 25),
-    ("tests/portfolio_manager/test_qualification_attempt.py", 91),
+    ("tests/portfolio_manager/test_qualification_attempt.py", 138),
     ("tests/portfolio_manager/test_research_catalog.py", 16),
     ("tests/portfolio_manager/test_research_evidence.py", 21),
     ("tests/portfolio_manager/test_research_features.py", 14),
     ("tests/portfolio_manager/test_research_snapshot.py", 37),
     ("tests/portfolio_manager/test_risk_planning.py", 31),
-    ("tests/portfolio_manager/test_sec_authority_comparative.py", 6),
+    ("tests/portfolio_manager/test_sec_authority_comparative.py", 8),
     ("tests/portfolio_manager/test_sec_document_acquisition.py", 737),
     ("tests/portfolio_manager/test_sec_document_evidence.py", 289),
     ("tests/portfolio_manager/test_sec_financial_evidence.py", 340),
     ("tests/portfolio_manager/test_sec_financial_statements.py", 43),
     ("tests/portfolio_manager/test_sec_native_observation.py", 98),
     ("tests/portfolio_manager/test_sec_offline_timing.py", 10),
-    ("tests/portfolio_manager/test_sec_runtime_ingestion.py", 58),
+    ("tests/portfolio_manager/test_sec_runtime_ingestion.py", 59),
     ("tests/portfolio_manager/test_sec_sharadar_qualification.py", 35),
     ("tests/portfolio_manager/test_simulated_pilot.py", 3464),
     ("tests/portfolio_manager/test_source_qualification.py", 157),
-    ("tests/portfolio_manager/test_state_maintenance.py", 436),
+    ("tests/portfolio_manager/test_state_maintenance.py", 597),
     ("tests/portfolio_manager/test_store.py", 128),
     ("tests/portfolio_manager/test_vertical_slice.py", 1798),
     ("tests/portfolio_manager/test_window.py", 1360),
-    ("tests/portfolio_manager/test_windows_metadata_native.py", 14),
+    ("tests/portfolio_manager/test_windows_metadata_native.py", 26),
     ("tests/portfolio_manager/test_windows_metadata_supervisor.py", 91),
     ("tests/portfolio_manager/test_windows_metadata_transport.py", 7),
-    ("tests/portfolio_manager/test_windows_metadata_worker.py", 21),
-    ("tests/rebalancing/test_models.py", 6),
+    ("tests/portfolio_manager/test_windows_metadata_worker.py", 36),
+    ("tests/rebalancing/test_models.py", 13),
     ("tests/rebalancing/test_planner.py", 12),
-    ("tests/rebalancing/test_proposals.py", 22),
-    ("tests/review_paper/test_alpaca_authentication_qualification.py", 5988),
+    ("tests/rebalancing/test_proposals.py", 25),
+    ("tests/review_paper/test_alpaca_authentication_qualification.py", 7054),
     ("tests/review_paper/test_alpaca_credential_generation.py", 5345),
     ("tests/review_paper/test_alpaca_credential_staging_cleanup.py", 2672),
     (
         "tests/review_paper/test_arch133_closed_descendant_rename_qualification.py",
-        27549,
+        33717,
     ),
-    ("tests/review_paper/test_arch133_fresh_activation_reprovision.py", 4795),
+    ("tests/review_paper/test_arch133_fresh_activation_reprovision.py", 4856),
     ("tests/review_paper/test_arch133_fresh_activation_reprovision_corrected.py", 5361),
-    ("tests/review_paper/test_arch133_parent_policy_diagnostic.py", 1047),
-    ("tests/review_paper/test_arch133_parent_security_diagnostic.py", 509),
-    ("tests/review_paper/test_arch133_reprovision_admission_diagnostic.py", 218),
+    ("tests/review_paper/test_arch133_parent_policy_diagnostic.py", 1071),
+    ("tests/review_paper/test_arch133_parent_security_diagnostic.py", 630),
+    ("tests/review_paper/test_arch133_reprovision_admission_diagnostic.py", 267),
     ("tests/review_paper/test_arch133_reprovision_reconciliation.py", 3863),
-    ("tests/review_paper/test_arch133_reprovision_recovery.py", 11700),
-    ("tests/review_paper/test_arch133_reprovision_recovery_reconciliation.py", 3710),
+    ("tests/review_paper/test_arch133_reprovision_recovery.py", 12600),
+    ("tests/review_paper/test_arch133_reprovision_recovery_reconciliation.py", 3777),
     ("tests/review_paper/test_arch133_scheduler_installation.py", 14183),
-    ("tests/review_paper/test_arch133_windows_rename_qualification.py", 8241),
-    ("tests/review_paper/test_arch134_f1r1_a_runtime_isolation.py", 31),
+    ("tests/review_paper/test_arch133_windows_rename_qualification.py", 9794),
+    ("tests/review_paper/test_arch134_f1r1_a_runtime_isolation.py", 32),
     ("tests/review_paper/test_arch134_f1r1_b_host_qualification.py", 243),
-    ("tests/review_paper/test_arch134_f1r1_c1_qualification_operator.py", 19482),
+    ("tests/review_paper/test_arch134_f1r1_c1_qualification_operator.py", 22124),
     ("tests/review_paper/test_arch134_f1r1_d1s1_successor_soak.py", 21569),
-    ("tests/review_paper/test_arch134_f1r1_d1s2_successor_readiness.py", 2676),
+    ("tests/review_paper/test_arch134_f1r1_d1s2_successor_readiness.py", 2733),
     (
         "tests/review_paper/test_arch134_f1r1_d1s3_successor_installation_operator.py",
         15820,
     ),
     (
         "tests/review_paper/test_arch134_f1r1_d1s4_r1_shared_namespace_acl_recovery.py",
-        3616,
+        3721,
     ),
     (
         "tests/review_paper/test_arch134_f1r1_d1s4_rename_free_direct_installation.py",
@@ -819,7 +826,7 @@ FULL_MODULE_TIMINGS_MS = (
     ),
     (
         "tests/review_paper/test_arch134_readonly_deployment_admission_diagnostic_r1.py",
-        5063,
+        6301,
     ),
     (
         "tests/review_paper/test_arch134_readonly_deployment_admission_diagnostic_r2.py",
@@ -834,106 +841,106 @@ FULL_MODULE_TIMINGS_MS = (
     ("tests/review_paper/test_d1_session_authorization.py", 8216),
     ("tests/review_paper/test_d1_session_execution.py", 25487),
     ("tests/review_paper/test_five_session_soak.py", 43414),
-    ("tests/review_paper/test_five_session_soak_child.py", 11448),
-    ("tests/review_paper/test_forward_preview.py", 430),
+    ("tests/review_paper/test_five_session_soak_child.py", 12526),
+    ("tests/review_paper/test_forward_preview.py", 463),
     ("tests/review_paper/test_history_qualification.py", 639),
-    ("tests/review_paper/test_intent_bridge.py", 37),
+    ("tests/review_paper/test_intent_bridge.py", 40),
     ("tests/review_paper/test_nyse_published_regular_sessions.py", 83),
     ("tests/review_paper/test_performance.py", 122),
-    ("tests/review_paper/test_post_publication_stage_diagnostic.py", 1283),
+    ("tests/review_paper/test_post_publication_stage_diagnostic.py", 1738),
     ("tests/review_paper/test_post_publication_verifier.py", 1906),
     ("tests/review_paper/test_pre_market_wake_overnight.py", 7914),
-    ("tests/review_paper/test_pre_market_wake_qualification.py", 1482),
-    ("tests/review_paper/test_prepare_qualification.py", 358),
+    ("tests/review_paper/test_pre_market_wake_qualification.py", 1534),
+    ("tests/review_paper/test_prepare_qualification.py", 393),
     ("tests/review_paper/test_production_paper_runtime.py", 2792),
     ("tests/review_paper/test_production_paper_runtime_acl.py", 4625),
-    ("tests/review_paper/test_production_strategy_cycle.py", 58),
-    ("tests/review_paper/test_production_strategy_prepare_operator.py", 1809),
-    ("tests/review_paper/test_publication_state_paper_corrected.py", 2404),
-    ("tests/review_paper/test_publication_state_paper_diagnostic.py", 2134),
-    ("tests/review_paper/test_published_session_prepare.py", 267),
-    ("tests/review_paper/test_retained_root_acl_recovery.py", 185),
-    ("tests/review_paper/test_retained_root_diagnostic.py", 189),
+    ("tests/review_paper/test_production_strategy_cycle.py", 59),
+    ("tests/review_paper/test_production_strategy_prepare_operator.py", 2643),
+    ("tests/review_paper/test_publication_state_paper_corrected.py", 2549),
+    ("tests/review_paper/test_publication_state_paper_diagnostic.py", 2440),
+    ("tests/review_paper/test_published_session_prepare.py", 343),
+    ("tests/review_paper/test_retained_root_acl_recovery.py", 265),
+    ("tests/review_paper/test_retained_root_diagnostic.py", 190),
     ("tests/review_paper/test_risk_context.py", 279),
-    ("tests/review_paper/test_risk_price_acquisition.py", 204),
-    ("tests/review_paper/test_risk_prices.py", 168),
+    ("tests/review_paper/test_risk_price_acquisition.py", 806),
+    ("tests/review_paper/test_risk_prices.py", 178),
     ("tests/review_paper/test_scratch_root_acl.py", 349),
     ("tests/review_paper/test_session_admission.py", 130),
     ("tests/review_paper/test_store.py", 116),
     ("tests/review_paper/test_strategy_market_history.py", 730),
     ("tests/review_paper/test_successor_publication_recovery.py", 4053),
     ("tests/review_paper/test_supervised_deployment_qualification.py", 9338),
-    ("tests/review_paper/test_supervised_forward_paper.py", 355),
-    ("tests/review_paper/test_supervised_maintenance_rebind.py", 4063),
-    ("tests/review_paper/test_supervised_release_bundle.py", 26248),
-    ("tests/review_paper/test_supervised_release_foundation.py", 565),
+    ("tests/review_paper/test_supervised_forward_paper.py", 410),
+    ("tests/review_paper/test_supervised_maintenance_rebind.py", 5435),
+    ("tests/review_paper/test_supervised_release_bundle.py", 28696),
+    ("tests/review_paper/test_supervised_release_foundation.py", 619),
     ("tests/review_paper/test_supervised_release_installation.py", 1790),
     ("tests/review_paper/test_supervised_release_installation_operator.py", 16927),
-    ("tests/review_paper/test_supervised_release_installation_reconciliation.py", 124),
-    ("tests/review_paper/test_supervised_release_publication_recovery.py", 2059),
+    ("tests/review_paper/test_supervised_release_installation_reconciliation.py", 164),
+    ("tests/review_paper/test_supervised_release_publication_recovery.py", 2170),
     ("tests/review_paper/test_supervised_runtime_host_admission.py", 2046),
-    ("tests/review_paper/test_unattended_activation.py", 180),
-    ("tests/review_paper/test_unattended_execution.py", 2185),
-    ("tests/review_paper/test_unattended_host.py", 1048),
+    ("tests/review_paper/test_unattended_activation.py", 270),
+    ("tests/review_paper/test_unattended_execution.py", 2442),
+    ("tests/review_paper/test_unattended_host.py", 1158),
     ("tests/review_paper/test_unattended_one_wake.py", 1790),
     ("tests/review_paper/test_unattended_publication.py", 1148),
     ("tests/review_paper/test_unattended_state_store.py", 1703),
     ("tests/risk/test_manager.py", 14),
-    ("tests/risk/test_orchestration.py", 14),
+    ("tests/risk/test_orchestration.py", 16),
     ("tests/risk/test_risk_models.py", 12),
     ("tests/robinhood_mcp/test_account_resolution.py", 53),
     ("tests/robinhood_mcp/test_adapter.py", 9),
     ("tests/robinhood_mcp/test_agent_initiated_partition_schema_observer.py", 501),
-    ("tests/robinhood_mcp/test_agent_initiated_partition_schema_qualifier.py", 2758),
-    ("tests/robinhood_mcp/test_agent_initiated_runtime_partition_observer.py", 186),
+    ("tests/robinhood_mcp/test_agent_initiated_partition_schema_qualifier.py", 3004),
+    ("tests/robinhood_mcp/test_agent_initiated_runtime_partition_observer.py", 230),
     ("tests/robinhood_mcp/test_agent_initiated_runtime_partition_proof.py", 313),
-    ("tests/robinhood_mcp/test_agent_initiated_runtime_partition_schema.py", 3600),
+    ("tests/robinhood_mcp/test_agent_initiated_runtime_partition_schema.py", 3916),
     ("tests/robinhood_mcp/test_current_live_transport.py", 201),
     ("tests/robinhood_mcp/test_current_read_schema_qualification.py", 14),
-    ("tests/robinhood_mcp/test_current_read_transport.py", 33),
+    ("tests/robinhood_mcp/test_current_read_transport.py", 44),
     ("tests/robinhood_mcp/test_historical.py", 78),
-    ("tests/robinhood_mcp/test_l43_production_composition.py", 9),
-    ("tests/robinhood_mcp/test_l43_read_adapter.py", 4),
+    ("tests/robinhood_mcp/test_l43_production_composition.py", 11),
+    ("tests/robinhood_mcp/test_l43_read_adapter.py", 20),
     ("tests/robinhood_mcp/test_l43_transport.py", 46),
     ("tests/robinhood_mcp/test_order_scope_evidence_admission.py", 332),
-    ("tests/robinhood_mcp/test_order_scope_schema_observer.py", 665),
-    ("tests/robinhood_mcp/test_order_scope_schema_qualifier.py", 1728),
+    ("tests/robinhood_mcp/test_order_scope_schema_observer.py", 972),
+    ("tests/robinhood_mcp/test_order_scope_schema_qualifier.py", 5243),
     ("tests/robinhood_mcp/test_sdk_transport.py", 30),
-    ("tests/robinhood_mcp/test_windows_oauth.py", 596),
+    ("tests/robinhood_mcp/test_windows_oauth.py", 614),
     ("tests/runtime/checkpoint_runner/test_arch131.py", 25621),
-    ("tests/runtime/checkpoint_runner/test_arch133_a_g.py", 6517),
-    ("tests/runtime/checkpoint_runner/test_arch133_h_k.py", 5076),
-    ("tests/runtime/checkpoint_runner/test_arch133_l_m.py", 12645),
+    ("tests/runtime/checkpoint_runner/test_arch133_a_g.py", 6910),
+    ("tests/runtime/checkpoint_runner/test_arch133_h_k.py", 5328),
+    ("tests/runtime/checkpoint_runner/test_arch133_l_m.py", 12971),
     ("tests/runtime/checkpoint_runner/test_arch147.py", 4612),
-    ("tests/runtime/checkpoint_runner/test_arch147_filtered_trend.py", 47),
+    ("tests/runtime/checkpoint_runner/test_arch147_filtered_trend.py", 50),
     ("tests/runtime/checkpoint_runner/test_arch147_p5a.py", 304),
-    ("tests/runtime/checkpoint_runner/test_arch147_p5b.py", 435),
-    ("tests/runtime/checkpoint_runner/test_arch147_p6.py", 245),
-    ("tests/runtime/checkpoint_runner/test_arch147_prototype.py", 2112),
+    ("tests/runtime/checkpoint_runner/test_arch147_p5b.py", 535),
+    ("tests/runtime/checkpoint_runner/test_arch147_p6.py", 282),
+    ("tests/runtime/checkpoint_runner/test_arch147_prototype.py", 2653),
     ("tests/runtime/checkpoint_runner/test_arch152_pm_par2.py", 86399),
     ("tests/runtime/checkpoint_runner/test_ci.py", 216115),
-    ("tests/runtime/checkpoint_runner/test_core.py", 102551),
+    ("tests/runtime/checkpoint_runner/test_core.py", 136396),
     ("tests/runtime/checkpoint_runner/test_develop_reuse_successor.py", 143),
-    ("tests/runtime/checkpoint_runner/test_r3m_c2.py", 4165),
-    ("tests/runtime/checkpoint_runner/test_source_authority.py", 43870),
-    ("tests/runtime/test_desktop_runtime.py", 1701),
-    ("tests/runtime/test_desktop_runtime_gui.py", 654),
+    ("tests/runtime/checkpoint_runner/test_r3m_c2.py", 5603),
+    ("tests/runtime/checkpoint_runner/test_source_authority.py", 47046),
+    ("tests/runtime/test_desktop_runtime.py", 1807),
+    ("tests/runtime/test_desktop_runtime_gui.py", 699),
     ("tests/scripts/certification_runner/test_children.py", 92),
-    ("tests/scripts/certification_runner/test_lanes.py", 8986),
+    ("tests/scripts/certification_runner/test_lanes.py", 13398),
     ("tests/scripts/certification_runner/test_profiles.py", 4387),
-    ("tests/scripts/certification_runner/test_results.py", 13042),
-    ("tests/scripts/certification_runner/test_source.py", 701),
-    ("tests/scripts/test_archive_project_history.py", 8260),
-    ("tests/scripts/test_create_walk_forward_research_bundle.py", 4),
-    ("tests/scripts/test_research_session_archive_scripts.py", 29),
+    ("tests/scripts/certification_runner/test_results.py", 13743),
+    ("tests/scripts/certification_runner/test_source.py", 832),
+    ("tests/scripts/test_archive_project_history.py", 9353),
+    ("tests/scripts/test_create_walk_forward_research_bundle.py", 7),
+    ("tests/scripts/test_research_session_archive_scripts.py", 55),
     ("tests/scripts/test_run_backtest.py", 932),
-    ("tests/scripts/test_run_historical_experiment.py", 8986),
+    ("tests/scripts/test_run_historical_experiment.py", 8997),
     ("tests/scripts/test_run_rolling_historical_simulation.py", 2114),
     ("tests/scripts/test_run_walk_forward_experiment.py", 33),
     ("tests/simulation/test_optimized_paper_portfolio.py", 97),
-    ("tests/simulation/test_paper_portfolio.py", 84),
+    ("tests/simulation/test_paper_portfolio.py", 92),
     ("tests/simulation/test_rolling_historical.py", 100),
-    ("tests/strategies/test_moving_average.py", 10),
+    ("tests/strategies/test_moving_average.py", 22),
     ("tests/strategies/test_production_strategy_contract.py", 5680),
     ("tests/strategies/test_production_strategy_decision.py", 649),
     ("tests/test_config.py", 6),
@@ -942,9 +949,9 @@ FULL_MODULE_TIMINGS_MS = (
     ("tests/test_robinhood_paper_cycle.py", 305),
     ("tests/test_robinhood_paper_operator.py", 416),
     ("tests/test_robinhood_paper_pipeline.py", 64),
-    ("tests/test_robinhood_prepare_operator.py", 104),
+    ("tests/test_robinhood_prepare_operator.py", 111),
     ("tests/test_robinhood_prepare_qualification_verifier.py", 1027),
-    ("tests/test_robinhood_supervised_qualification.py", 3835),
+    ("tests/test_robinhood_supervised_qualification.py", 4738),
 )
 ROBINHOOD_INFRASTRUCTURE_MODULES = (
     "tests/runtime/checkpoint_runner/test_arch131.py",
@@ -1426,20 +1433,39 @@ def balance_robinhood(
 
 
 def balance_full(inventory: tuple[str, ...]) -> tuple[tuple[str, ...], ...]:
-    """Place whole FULL modules into seven timing-aware collision-free lanes."""
+    """Place whole FULL modules into the current nine timing-aware lanes."""
     weights = full_module_weights(inventory)
-    lanes: list[list[str]] = [[] for _ in range(FULL_LANE_COUNT)]
-    totals = [0] * FULL_LANE_COUNT
+    return _balance_full_with_contract(inventory, weights, lane_count=FULL_LANE_COUNT)
+
+
+def _balance_full_with_contract(
+    inventory: tuple[str, ...], weights: dict[str, int], *, lane_count: int
+) -> tuple[tuple[str, ...], ...]:
+    """Balance with an explicit FULL topology for current or historical replay."""
+    if type(lane_count) is not int or lane_count <= 0:
+        raise CertificationError("FULL lane count must be a positive integer")
+    if len(inventory) != len(set(inventory)) or set(weights) != set(inventory):
+        raise CertificationError("FULL lane planner inventory and weights disagree")
+    if any(type(weight) is not int or weight <= 0 for weight in weights.values()):
+        raise CertificationError("FULL lane planner weights must be positive integers")
+    lanes: list[list[str]] = [[] for _ in range(lane_count)]
+    totals = [0] * lane_count
     for module in sorted(inventory, key=lambda name: (-weights[name], name)):
-        index = min(range(FULL_LANE_COUNT), key=lambda lane: (totals[lane], lane))
+        index = min(range(lane_count), key=lambda lane: (totals[lane], lane))
         lanes[index].append(module)
         totals[index] += weights[module]
-    pins = _validate_full_lane_pins(inventory)
-    balanced = apply_full_lane_pins(tuple(tuple(lane) for lane in lanes), pins)
-    return _resolve_full_basename_collisions(balanced, weights, pins, inventory)
+    pins = _validate_full_lane_pins(inventory, lane_count=lane_count)
+    balanced = _apply_full_lane_pins(
+        tuple(tuple(lane) for lane in lanes), pins, lane_count=lane_count
+    )
+    return _resolve_full_basename_collisions(
+        balanced, weights, pins, inventory, lane_count=lane_count
+    )
 
 
-def _validate_full_lane_pins(inventory: tuple[str, ...]) -> dict[str, int]:
+def _validate_full_lane_pins(
+    inventory: tuple[str, ...], *, lane_count: int
+) -> dict[str, int]:
     """Validate the current FULL pin registry and return only semantic pins."""
     if set(FULL_LANE_PINS) != set(FULL_LANE_PIN_CLASSIFICATIONS):
         raise CertificationError(
@@ -1451,9 +1477,9 @@ def _validate_full_lane_pins(inventory: tuple[str, ...]) -> dict[str, int]:
     for module, lane in sorted(FULL_LANE_PINS.items()):
         if module not in inventory:
             raise CertificationError(f"Stale FULL lane pin: {module}")
-        if type(lane) is not int or not 0 <= lane < FULL_LANE_COUNT:
+        if type(lane) is not int or not 0 <= lane < lane_count:
             raise CertificationError(
-                f"FULL lane pin must select lane 0 through {FULL_LANE_COUNT - 1}"
+                f"FULL lane pin must select lane 0 through {lane_count - 1}"
             )
     return dict(FULL_LANE_PINS)
 
@@ -1487,6 +1513,8 @@ def _resolve_full_basename_collisions(
     weights: dict[str, int],
     pins: dict[str, int],
     inventory: tuple[str, ...],
+    *,
+    lane_count: int,
 ) -> tuple[tuple[str, ...], ...]:
     """Relocate movable modules until each FULL lane has unique basenames."""
     mutable = [list(lane) for lane in lanes]
@@ -1497,7 +1525,7 @@ def _resolve_full_basename_collisions(
         if collision is None:
             validate_partitions(inventory, current)
             if any(not lane for lane in current):
-                raise CertificationError("FULL requires seven nonempty lanes")
+                raise CertificationError(f"FULL requires {lane_count} nonempty lanes")
             if max(totals) >= FULL_LANE_MAX_MS:
                 raise CertificationError(
                     "FULL predicted lane weight exceeds the 300000 ms ceiling"
@@ -1516,7 +1544,7 @@ def _resolve_full_basename_collisions(
         module = movable[0] if fixed else movable[-1]
         destinations = [
             lane
-            for lane in range(FULL_LANE_COUNT)
+            for lane in range(lane_count)
             if lane != source
             and not any(
                 _full_basename(existing) == basename for existing in mutable[lane]
@@ -1543,14 +1571,19 @@ def apply_full_lane_pins(
     lanes: tuple[tuple[str, ...], ...], pins: dict[str, int]
 ) -> tuple[tuple[str, ...], ...]:
     """Apply reviewed zero-based FULL lane placement without changing coverage."""
-    if len(lanes) != FULL_LANE_COUNT:
-        raise CertificationError("FULL lane pins require seven lanes")
+    return _apply_full_lane_pins(lanes, pins, lane_count=FULL_LANE_COUNT)
+
+
+def _apply_full_lane_pins(
+    lanes: tuple[tuple[str, ...], ...], pins: dict[str, int], *, lane_count: int
+) -> tuple[tuple[str, ...], ...]:
+    if len(lanes) != lane_count:
+        raise CertificationError(f"FULL lane pins require {lane_count} lanes")
     if any(
-        type(lane) is not int or not 0 <= lane < FULL_LANE_COUNT
-        for lane in pins.values()
+        type(lane) is not int or not 0 <= lane < lane_count for lane in pins.values()
     ):
         raise CertificationError(
-            f"FULL lane pins must select lane 0 through {FULL_LANE_COUNT - 1}"
+            f"FULL lane pins must select lane 0 through {lane_count - 1}"
         )
     mutable = [list(lane) for lane in lanes]
     assigned = {module for lane in lanes for module in lane}
@@ -1737,12 +1770,12 @@ def select_full_lane(
     if (
         profile != "full"
         or len(selection) != 1
-        or selection[0] not in {str(index) for index in range(1, 8)}
+        or selection[0] not in {str(index) for index in range(1, FULL_LANE_COUNT + 1)}
     ):
         raise CertificationError(
-            "Single-lane selection requires exactly one FULL lane 1..7"
+            f"Single-lane selection requires exactly one FULL lane 1..{FULL_LANE_COUNT}"
         )
-    if tuple(lanes) != tuple(f"broad-{index}" for index in range(1, 8)):
+    if tuple(lanes) != FULL_LANE_NAMES:
         raise CertificationError("Incomplete FULL lane plan")
     validate_partitions(inventory, tuple(lanes.values()))
     if any(not modules for modules in lanes.values()):
@@ -1756,7 +1789,8 @@ def inherited_ci_static_checks(
 ) -> dict[str, dict[str, Any]]:
     "Accept only the exact workflow's successful same-SHA static dependency."
     if not (
-        getattr(args, "lane", None) in ([str(index)] for index in range(1, 8))
+        getattr(args, "lane", None)
+        in ([str(index)] for index in range(1, FULL_LANE_COUNT + 1))
         and args.profile == "full"
         and os.environ.get("GITHUB_ACTIONS") == "true"
         and os.environ.get("GITHUB_JOB") == "certification-full"
@@ -2115,7 +2149,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=PROFILES, default="full")
     parser.add_argument(
-        "--lane", action="append", help="Execute exactly one FULL lane (1..7)"
+        "--lane",
+        action="append",
+        help=f"Execute exactly one FULL lane (1..{FULL_LANE_COUNT})",
     )
     parser.add_argument(
         "--ci-source-static",
@@ -2235,19 +2271,24 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         ],
         excluded_inventory=list(excluded),
     )
+    if profile == "full":
+        summary["full_topology_version"] = FULL_TOPOLOGY_VERSION
+    inventory_evidence = {
+        "profile": profile,
+        "classification": classification,
+        "all": list(repository_inventory),
+        "repository": list(repository_inventory),
+        "selected": list(inventory),
+        "excluded": list(excluded),
+        "broad": list(broad),
+        "serial": list(serial),
+        "lanes": {name: list(modules) for name, modules in lanes.items()},
+    }
+    if profile == "full":
+        inventory_evidence["full_topology_version"] = FULL_TOPOLOGY_VERSION
     _save(
         evidence_dir / "inventory.json",
-        {
-            "profile": profile,
-            "classification": classification,
-            "all": list(repository_inventory),
-            "repository": list(repository_inventory),
-            "selected": list(inventory),
-            "excluded": list(excluded),
-            "broad": list(broad),
-            "serial": list(serial),
-            "lanes": {name: list(modules) for name, modules in lanes.items()},
-        },
+        inventory_evidence,
     )
     _save(evidence_dir / "results.json", summary)
     if args.plan:

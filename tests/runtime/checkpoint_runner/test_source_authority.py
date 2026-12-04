@@ -13,6 +13,8 @@ import pytest
 from scripts import checkpoint_runner as runner
 from scripts import current_source_authority as current
 from scripts import develop_reuse_successor as reuse_successor
+from scripts import distributed_full
+from scripts import run_test_certification as certification
 from scripts import source_authority as ownership
 
 ROOT = Path(runner.__file__).resolve().parents[1]
@@ -1301,6 +1303,88 @@ def test_d1r6_reconstructs_historical_workflow_and_checks_current_topology(monke
 
     monkeypatch.setattr(Path, "read_text", read)
     assert "134-D1R6 workflow drift" in runner._arch134_d1r6_authority_check(ROOT)
+
+
+def test_full_topology_reuses_only_same_source_historical_seven_lane_objects():
+    expected = distributed_full.HISTORICAL_FULL_LANE_NAMES
+    for head in (
+        "235118f70b7c7039055e9fea45ccf27df46671a0",
+        "01b837b6646d443a4bab118d47133be29c2aa5a8",
+        "99adabb25a011ec4da23061aa6d5b1baf526a912",
+        "d7d9f098ca87fbd0c232cccb96f449b170408d82",
+    ):
+        assert distributed_full.checked_full_topology_for_source(ROOT, head) == expected
+    assert distributed_full.checked_full_topology_for_source(ROOT, "f" * 40) is None
+
+
+def test_full_topology_requires_version_names_matrix_and_exact_git_tree():
+    head = "a" * 40
+    tree = "b" * 40
+    runner_source = (
+        f"FULL_TOPOLOGY_VERSION = {certification.FULL_TOPOLOGY_VERSION!r}\n"
+        f"FULL_LANE_COUNT = {certification.FULL_LANE_COUNT}\n"
+        f"FULL_LANE_NAMES = {certification.FULL_LANE_NAMES!r}\n"
+    )
+    workflow_source = (ROOT / distributed_full.WORKFLOW_PATH).read_text(
+        encoding="utf-8"
+    )
+
+    def source_reader(*, runner_text=runner_source, workflow_text=workflow_source):
+        def read(_root, *args):
+            if args == ("show", "-s", "--format=%T", head):
+                return tree
+            if args == ("show", f"{head}:{distributed_full.CERTIFICATION_SOURCE_PATH}"):
+                return runner_text
+            if args == ("show", f"{head}:{distributed_full.WORKFLOW_PATH}"):
+                return workflow_text
+            raise AssertionError(args)
+
+        return read
+
+    assert (
+        distributed_full.checked_full_topology_for_source(
+            ROOT, head, expected_tree=tree, git_output=source_reader()
+        )
+        == certification.FULL_LANE_NAMES
+    )
+    assert (
+        distributed_full.checked_full_topology_for_source(
+            ROOT, head, expected_tree="c" * 40, git_output=source_reader()
+        )
+        is None
+    )
+
+    wrong_version = runner_source.replace(
+        certification.FULL_TOPOLOGY_VERSION, "unknown-full-v3"
+    )
+    seven_lane_matrix = workflow_source.replace(
+        "lane: [1, 2, 3, 4, 5, 6, 7, 8, 9]",
+        "lane: [1, 2, 3, 4, 5, 6, 7]",
+    )
+    unstamped = runner_source.replace(
+        f"FULL_TOPOLOGY_VERSION = {certification.FULL_TOPOLOGY_VERSION!r}\n", ""
+    )
+    for mutated_runner, mutated_workflow in (
+        (wrong_version, workflow_source),
+        (
+            runner_source.replace("FULL_LANE_COUNT = 9", "FULL_LANE_COUNT = 7"),
+            workflow_source,
+        ),
+        (runner_source, seven_lane_matrix),
+        (unstamped, workflow_source),
+    ):
+        assert (
+            distributed_full.checked_full_topology_for_source(
+                ROOT,
+                head,
+                expected_tree=tree,
+                git_output=source_reader(
+                    runner_text=mutated_runner,
+                    workflow_text=mutated_workflow,
+                ),
+            )
+            is None
+        )
 
 
 def test_complete_746_failure_families_are_rechecked():

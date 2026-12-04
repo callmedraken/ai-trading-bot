@@ -17,7 +17,12 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import quote
 
-from scripts.distributed_full import FULL_JOB_NAMES
+from scripts.distributed_full import (
+    FULL_LANE_NAMES,
+    FULL_TOPOLOGY_VERSION,
+    HISTORICAL_FULL_TOPOLOGY_VERSION,
+    checked_full_topology_for_source,
+)
 
 REASON = "certified_feature_source_with_docs_only_descendant"
 PM_SYNC_EVIDENCE_CLASS = "pm_feature_synchronization"
@@ -201,16 +206,30 @@ def _prove_feature_full(
         profile = runner.resolve_ci_certification_profile(checkpoint)
     if checkpoint is None or profile != "full":
         return None
+    source_root = (
+        repo_root
+        if repo_root is not None
+        else Path(runner.__file__).resolve().parents[1]
+    )
+    full_lanes = checked_full_topology_for_source(source_root, head, expected_tree=tree)
+    if full_lanes is None:
+        return None
+    full_jobs = tuple(f"certification-full ({lane})" for lane in full_lanes)
     jobs = _jobs_for_run(lookup, prefix=prefix, run_id=run_id, head=head)
     expected = {
         "source-static",
         "active-tests",
-        *FULL_JOB_NAMES,
+        *full_jobs,
         "full-tests",
         runner.REVIEWED_SKIPPED_CERTIFICATION_JOB,
         "source-gates",
     }
     _require(set(jobs) == expected)
+    lane_ids = [jobs[name].get("id") for name in full_jobs]
+    _require(
+        all(type(job_id) is int and job_id > 0 for job_id in lane_ids)
+        and len(lane_ids) == len(set(lane_ids))
+    )
     _job_success(
         jobs,
         "source-static",
@@ -228,7 +247,7 @@ def _prove_feature_full(
         head=head,
         steps=("Verify active checkpoint tests",),
     )
-    for lane in FULL_JOB_NAMES:
+    for lane in full_jobs:
         _job_success(
             jobs,
             lane,
@@ -266,6 +285,12 @@ def _prove_feature_full(
         "run_attempt": 1,
         "checkpoint": checkpoint,
         "profile": "full",
+        "full_topology_version": (
+            FULL_TOPOLOGY_VERSION
+            if full_lanes == FULL_LANE_NAMES
+            else HISTORICAL_FULL_TOPOLOGY_VERSION
+        ),
+        "full_lane_jobs": list(full_jobs),
     }
     if publication_route is not None:
         proof["publication_route"] = publication_route
@@ -869,18 +894,17 @@ def _prove_docs_suffix_gates(
     commit_set = set(commits)
     branches = tuple(dict.fromkeys((source_branch, "develop")))
     candidates: list[tuple[dict[str, Any], str]] = []
-    for branch in branches:
+    for head in commits:
         page = _page(
             lookup(
                 f"{prefix}/actions/workflows/{workflow['id']}/runs"
-                f"?branch={quote(branch, safe='')}&event=push&per_page=100"
+                f"?head_sha={head}&event=push&per_page=100"
             ),
             "workflow_runs",
         )
         for run in page:
-            if run.get("head_branch") != branch:
-                continue
-            if run.get("head_sha") in commit_set:
+            branch = run.get("head_branch")
+            if branch in branches and run.get("head_sha") == head:
                 candidates.append((run, branch))
     by_branch_head: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for run, branch in candidates:

@@ -269,9 +269,9 @@ in [Architecture 132](architecture/132-tiered-certification-profiles.md):
 - The successor considers only one uniquely qualifying, first-attempt,
   terminal-success push certification for an explicitly mapped `full` feature
   checkpoint. Its exact source identity, repository/workflow/branch, active
-  tests, source-static, source-gates, all seven distributed FULL lane jobs and
-  skipped fallback/certification jobs must match the reviewed topology. It does
-  not reuse ROBINHOOD or generic broad-route evidence.
+  tests, source-static, source-gates, the exact source-bound FULL lane jobs and
+  skipped fallback/certification jobs must match the reviewed topology. Reuse
+  is limited to distributed FULL evidence.
 - That certified source must be an ancestor within the admitted develop event's
   base-to-HEAD range. Every commit in the nonempty suffix must have exactly one
   parent and a nonempty strict
@@ -1480,12 +1480,13 @@ current-product testing. That topology predates the Architecture-132 current/
 legacy ownership split.
 
 The latest reviewed current-product certification contract is the
-Architecture-146-B1-C4 FULL / R3K ROBINHOOD selected-profile topology implemented by
+PM-SYNC-C1-T2 FULL / R3K ROBINHOOD selected-profile topology implemented by
 `scripts/run_test_certification.py`:
 
 - `--profile full` selects all CURRENTLY SUPPORTED modules and runs exactly
-  seven deterministic nonempty whole-module timing-aware lanes,
-  `broad-1` through `broad-7`, with **no serial lane**;
+  nine deterministic nonempty whole-module timing-aware lanes,
+  `broad-1` through `broad-9`, with **no serial lane**. Each hosted lane must
+  finish strictly below 300 seconds.
 - `--profile robinhood` selects the reviewed Robinhood/current-product subset
   and runs exactly four deterministic timing-aware lanes,
   `robinhood-1` through `robinhood-4`, with the accepted R3K model
@@ -1663,9 +1664,9 @@ tests/acceptance/test_windows_authority_provisioning_acceptance.py
 ```
 
 Architecture-77 remains serial; unrestricted parallel safety has not been
-established. Current FULL has seven deterministic nonempty whole-module
-timing-aware lanes under 146-B1-C4; Robinhood retains four deterministic timing-aware
-lanes under accepted R3K. Both have no serial lane. LEGACY/EXHAUSTIVE retain their
+established. Current FULL has nine deterministic nonempty whole-module
+timing-aware lanes under PM-SYNC-C1-T2. Robinhood retains four deterministic lanes
+under accepted R3K. Both have no serial lane. LEGACY/EXHAUSTIVE retain their
 historical two-broad-plus-serial topology. Never launch pytest with an empty
 module list.
 

@@ -103,13 +103,12 @@ def test_failed_child_sets_failed_summary(
         runner,
         "run_children",
         lambda *args: {
-            "broad-1": {"error": "Child exited with 1", "exit_code": 1},
-            "broad-2": {"exit_code": 0},
-            "broad-3": {"exit_code": 0},
-            "broad-4": {"exit_code": 0},
-            "broad-5": {"exit_code": 0},
-            "broad-6": {"exit_code": 0},
-            "broad-7": {"exit_code": 0},
+            name: (
+                {"error": "Child exited with 1", "exit_code": 1}
+                if name == runner.FULL_LANE_NAMES[0]
+                else {"exit_code": 0}
+            )
+            for name in runner.FULL_LANE_NAMES
         },
     )
     monkeypatch.setattr(
@@ -136,6 +135,10 @@ def test_failed_child_sets_failed_summary(
 def test_parser_defaults_to_full_and_rejects_unknown_profile() -> None:
     parser = runner.build_parser()
     assert parser.parse_args(_parser_arguments()).profile == "full"
+    assert (
+        f"Execute exactly one FULL lane (1..{runner.FULL_LANE_COUNT})"
+        in parser.format_help()
+    )
     for profile in runner.PROFILES:
         assert (
             parser.parse_args(_parser_arguments() + ["--profile", profile]).profile
@@ -305,6 +308,15 @@ def test_github_actions_runner_temp_descendant_is_allowed(
 
     assert summary["status"] == "passed"
     assert args.temp_root.is_dir()
+    inventory_evidence = json.loads((args.evidence_dir / "inventory.json").read_text())
+    if profile == "full":
+        assert summary["full_topology_version"] == runner.FULL_TOPOLOGY_VERSION
+        assert (
+            inventory_evidence["full_topology_version"] == runner.FULL_TOPOLOGY_VERSION
+        )
+    else:
+        assert "full_topology_version" not in summary
+        assert "full_topology_version" not in inventory_evidence
 
 
 def test_github_actions_temp_root_outside_runner_temp_is_rejected(
@@ -335,7 +347,7 @@ def test_github_actions_temp_root_outside_runner_temp_is_rejected(
     "outcome",
     ["pass", "nonzero", "timeout", "missing_junit", "malformed_junit", "cases"],
 )
-def test_seven_child_totals_and_single_child_failure_fail_certification(
+def test_full_child_totals_and_single_child_failure_fail_certification(
     tmp_path, monkeypatch, outcome
 ):
     _profile_inventory(tmp_path, "full")
@@ -344,19 +356,21 @@ def test_seven_child_totals_and_single_child_failure_fail_certification(
         runner, "verify_source", lambda args: {"head": "h", "tree": "t"}
     )
     children = {
-        f"broad-{i}": {
+        name: {
             "exit_code": 0,
             "counts": dict(cases=i + 2, passed=i, skipped=2, failed=0, errors=0),
         }
-        for i in range(1, 8)
+        for i, name in enumerate(runner.FULL_LANE_NAMES, start=1)
     }
     if outcome != "pass":
-        child = children["broad-7"]
+        child = children[runner.FULL_LANE_NAMES[-1]]
         child["error"] = outcome
         if outcome == "nonzero":
             child["exit_code"] = 1
         if outcome == "cases":
-            child["counts"].update(cases=10, failed=1, errors=1)
+            child["counts"].update(
+                cases=child["counts"]["cases"] + 1, failed=1, errors=1
+            )
         if outcome in {"missing_junit", "malformed_junit"}:
             child.pop("counts")
     monkeypatch.setattr(runner, "run_children", lambda *args: children)
@@ -374,18 +388,29 @@ def test_seven_child_totals_and_single_child_failure_fail_certification(
         expected_feature_ref=None,
         expected_feature_head=None,
         timeout_seconds=1,
-        evidence_dir=tmp_path.parent / f"{tmp_path.name}-seven-child-totals",
+        evidence_dir=tmp_path.parent / f"{tmp_path.name}-full-child-totals",
         temp_root=tmp_path,
         profile="full",
         plan=False,
     )
     summary = runner.run(args)
     assert summary["status"] == ("passed" if outcome == "pass" else "failed")
-    expected = dict(cases=42, passed=28, skipped=14, failed=0, errors=0)
+    lane_count = len(runner.FULL_LANE_NAMES)
+    expected = dict(
+        cases=sum(index + 2 for index in range(1, lane_count + 1)),
+        passed=sum(range(1, lane_count + 1)),
+        skipped=2 * lane_count,
+        failed=0,
+        errors=0,
+    )
     if outcome == "cases":
-        expected.update(cases=43, failed=1, errors=1)
+        expected.update(cases=expected["cases"] + 1, failed=1, errors=1)
     if outcome in {"missing_junit", "malformed_junit"}:
-        expected.update(cases=33, passed=21, skipped=12)
+        expected.update(
+            cases=expected["cases"] - (lane_count + 2),
+            passed=expected["passed"] - lane_count,
+            skipped=expected["skipped"] - 2,
+        )
     assert summary["totals"] == expected
 
 
@@ -579,7 +604,7 @@ def test_current_toolchain_owner_rejects_version_drift(tmp_path, path):
     assert runner.static_toolchain_contract_failures(tmp_path)
 
 
-@pytest.mark.parametrize("selection", range(1, 8))
+@pytest.mark.parametrize("selection", range(1, runner.FULL_LANE_COUNT + 1))
 @pytest.mark.parametrize("outcome", ["pass", "failed", "over_budget", "missing_child"])
 def test_single_lane_execution_keeps_complete_inventory_and_plan(
     tmp_path, monkeypatch, selection, outcome
@@ -636,7 +661,7 @@ def test_single_lane_execution_keeps_complete_inventory_and_plan(
     )
     summary = runner.run(args)
     assert summary["status"] == ("passed" if outcome == "pass" else "failed")
-    assert len(summary["lanes"]) == 7
+    assert len(summary["lanes"]) == runner.FULL_LANE_COUNT
     assert summary["executed_lanes"] == [f"broad-{selection}"]
     assert executed == [
         {f"broad-{selection}": tuple(summary["lanes"][f"broad-{selection}"]["modules"])}
@@ -647,6 +672,13 @@ def test_single_lane_execution_keeps_complete_inventory_and_plan(
     assert json.loads((args.evidence_dir / "inventory.json").read_text())[
         "selected"
     ] == list(inventory)
+    assert summary["full_topology_version"] == runner.FULL_TOPOLOGY_VERSION
+    assert (
+        json.loads((args.evidence_dir / "inventory.json").read_text())[
+            "full_topology_version"
+        ]
+        == runner.FULL_TOPOLOGY_VERSION
+    )
 
 
 @pytest.mark.parametrize(

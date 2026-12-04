@@ -729,8 +729,12 @@ ARCH152_PM_PAR3_ROUTE_PATHS: Final = (
     "tests/runtime/checkpoint_runner/test_source_authority.py",
     "tests/scripts/certification_runner/fixtures/full_timing_calibration_pm_par5_c1.json",
     "tests/scripts/certification_runner/fixtures/full_timing_calibration_pm_sync_c1_t1.json",
+    "tests/scripts/certification_runner/fixtures/full_timing_calibration_pm_sync_c1_t2.json",
+    "tests/scripts/certification_runner/helpers.py",
+    "tests/scripts/certification_runner/test_children.py",
     "tests/scripts/certification_runner/test_lanes.py",
     "tests/scripts/certification_runner/test_profiles.py",
+    "tests/scripts/certification_runner/test_results.py",
 )
 # One reviewed current-test-harness correction is admitted through the existing
 # PM composite only for its exact direct-child publication range. These paths

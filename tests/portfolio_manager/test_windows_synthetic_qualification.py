@@ -123,11 +123,18 @@ class _FakeApi:
     pending_io_resolved = True
     loopback_endpoint = wire.SyntheticLoopbackEndpoint()
 
-    def __init__(self, *, wrong_reply: bool = False, unresolved_exit: bool = False):
+    def __init__(
+        self,
+        *,
+        wrong_reply: bool = False,
+        unresolved_exit: bool = False,
+        resume_error: type[BaseException] | None = None,
+    ):
         self.calls: list[str] = []
         self.payload: bytes | None = None
         self.wrong_reply = wrong_reply
         self.unresolved_exit = unresolved_exit
+        self.resume_error = resume_error
 
     def create_job(self, **_kwargs):
         self.calls.append("job")
@@ -157,6 +164,8 @@ class _FakeApi:
 
     def resume_thread(self, _worker, **_kwargs):
         self.calls.append("resumed")
+        if self.resume_error is not None:
+            raise self.resume_error
         return 1
 
     def verify_active_synthetic_listener(self, _worker, **_kwargs):
@@ -278,6 +287,71 @@ def test_supervisor_consumes_one_attempt_and_requires_full_witness(
         assert outcome["containment"]["listener_pid_matches_worker"] is True
         assert outcome["containment"]["process_exit_code"] == 0
         assert outcome["containment"]["loopback_closed_after_exit"] is True
+
+
+@pytest.mark.parametrize(
+    ("resume_error", "expected_reason"),
+    [
+        (KeyboardInterrupt, "OPERATOR_INTERRUPT_DURING_NATIVE_ATTEMPT"),
+        (RuntimeError, "NATIVE_OUTCOME_UNKNOWN"),
+    ],
+)
+def test_supervisor_distinguishes_interrupt_and_still_runs_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+    resume_error: type[BaseException],
+    expected_reason: str,
+) -> None:
+    reservation = SimpleNamespace(
+        attempt_id=ATTEMPT,
+        expected_source_head=HEAD,
+        expected_source_tree=TREE,
+        attempt_record_sha256=DIGEST,
+        source=SimpleNamespace(source_certification_run_id=42),
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "prepare_pm_operational_native_synthetic_attempt",
+        lambda **_kwargs: SimpleNamespace(reservation=reservation),
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "pm_operational_native_synthetic_source_is_current",
+        lambda _reservation: True,
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "create_pm_operational_native_synthetic_worker_claim",
+        lambda *_args, **_kwargs: (Path("claim.json"), DIGEST),
+    )
+    captured: list[dict[str, object]] = []
+
+    def persist(_reservation, evidence, **_kwargs):
+        captured.append(evidence)
+        return evidence
+
+    monkeypatch.setattr(
+        supervisor, "persist_pm_operational_native_synthetic_outcome", persist
+    )
+    api = _FakeApi(resume_error=resume_error)
+    runtime = WindowsPythonRuntimeIdentity(
+        "python", "launcher", DIGEST, "3.14.0", "root", ("src",)
+    )
+
+    outcome = supervisor.supervise_synthetic_native_qualification(
+        attempt_id=ATTEMPT,
+        expected_source_head=HEAD,
+        expected_source_tree=TREE,
+        source_certification_run_id=42,
+        runtime=runtime,
+        native_api_factory=lambda *_args: api,
+        monotonic_ns=lambda: 100,
+    )
+
+    assert outcome["status"] == "AMBIGUOUS"
+    assert outcome["reason"] == expected_reason
+    assert outcome["containment"]["process_exit_witnessed"] is True
+    assert api.calls[-2:] == ["worker_closed", "job_closed"]
+    assert captured == [outcome]
 
 
 class _InjectedClock:
@@ -436,6 +510,8 @@ def _run_synthetic_with_native_api(
     expire_before_assign: bool = False,
     expire_before_resume: bool = False,
     expire_during_publish: bool = False,
+    persist_real: bool = False,
+    late_publish_boundary: str | None = None,
 ):
     from trading_bot.portfolio_manager import windows_metadata_native as native
 
@@ -455,6 +531,31 @@ def _run_synthetic_with_native_api(
     entry_file.write_text("pass\n", encoding="ascii")
     attempt_dir = tmp_path / f"arch152-pm-operational-native-synthetic-{ATTEMPT}"
     attempt_dir.mkdir()
+    source_proof = {
+        "schema": "arch152-pm-par7-retained-source-proof/v1",
+        "repository": "callmedraken/ai-trading-bot",
+        "repository_id": 7,
+        "artifact_id": 7003,
+        "branch": "feature/robinhood-portfolio-manager-current",
+        "run_id": 42,
+        "run_attempt": 1,
+        "checkpoint": "arch152-pm-parallel-portfolio-manager-completion",
+        "profile": "full",
+        "certified_head": HEAD,
+        "certified_tree": TREE,
+        "publication_range": {
+            "base": "f" * 40,
+            "head": HEAD,
+            "tree": TREE,
+            "branch": "feature/robinhood-portfolio-manager-current",
+            "source": "GITHUB_PUSH",
+            "changed_paths": ["src/example.py"],
+        },
+        "current_head": HEAD,
+        "current_tree": TREE,
+        "docs_only_descendants": [],
+        "docs_only_path_digest": hashlib.sha256(b"[]").hexdigest(),
+    }
     source = custody._SourceIdentity(
         repository=str(tmp_path),
         branch="feature/robinhood-portfolio-manager-current",
@@ -466,15 +567,33 @@ def _run_synthetic_with_native_api(
         feature_authority="PASS",
         prospective_develop_authority="PASS",
         source_certification_run_id=42,
-        retained_source_proof_json="{}",
+        retained_source_proof_json=json.dumps(
+            source_proof, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ),
     )
+    attempt_record = {
+        "schema": "arch152-pm-operational-native-synthetic-reservation/v1",
+        "attempt_id": ATTEMPT,
+        "expected_source_head": HEAD,
+        "expected_source_tree": TREE,
+        "consumption": "CONSUMED_ON_RESERVATION",
+        "source": custody._source_record(source, include_metadata_proof=True),
+        "reserved_at_utc": "2026-12-04T00:00:00+00:00",
+    }
+    attempt_record_raw = (
+        json.dumps(attempt_record, sort_keys=True, separators=(",", ":")) + "\n"
+    ).encode("ascii")
+    attempt_record_sha256 = hashlib.sha256(attempt_record_raw).hexdigest()
+    (attempt_dir / "attempt.json").write_bytes(attempt_record_raw)
+    if persist_real:
+        monkeypatch.setattr(custody, "_resolve_attempt_root", lambda: tmp_path)
     reservation = custody.PMOperationalNativeSyntheticReservation(
         attempt_id=ATTEMPT,
         expected_source_head=HEAD,
         expected_source_tree=TREE,
         source=source,
         attempt_directory=attempt_dir,
-        attempt_record_sha256=DIGEST,
+        attempt_record_sha256=attempt_record_sha256,
     )
     monkeypatch.setattr(
         supervisor,
@@ -499,31 +618,100 @@ def _run_synthetic_with_native_api(
         "validate_pm_operational_native_synthetic_worker_claim",
         lambda **_kwargs: True,
     )
+
+    def create_worker_claim(
+        _reservation,
+        *,
+        runtime_fingerprint,
+        environment_sha256,
+        entry_sha256,
+        executable_sha256,
+        deadline_monotonic_ns,
+    ):
+        claim_material = {
+            "schema": "arch152-pm-operational-native-synthetic-worker-claim/v1",
+            "attempt_id": ATTEMPT,
+            "expected_source_head": HEAD,
+            "expected_source_tree": TREE,
+            "source_certification_run_id": 42,
+            "attempt_record_sha256": attempt_record_sha256,
+            "runtime_fingerprint": runtime_fingerprint,
+            "environment_sha256": environment_sha256,
+            "entry_sha256": entry_sha256,
+            "executable_sha256": executable_sha256,
+            "deadline_monotonic_ns": deadline_monotonic_ns,
+            "loopback_address": "127.0.0.1",
+            "loopback_port": 18765,
+            "consumption": "CONSUMED_ON_CLAIM",
+        }
+        claim_raw = (
+            json.dumps(claim_material, sort_keys=True, separators=(",", ":")) + "\n"
+        ).encode("ascii")
+        claim_path = attempt_dir / "worker-claim.json"
+        claim_path.write_bytes(claim_raw)
+        return claim_path, hashlib.sha256(claim_raw).hexdigest()
+
     monkeypatch.setattr(
         supervisor,
         "create_pm_operational_native_synthetic_worker_claim",
-        lambda *_args, **_kwargs: (attempt_dir / "worker-claim.json", DIGEST),
+        create_worker_claim,
     )
     captured: list[dict[str, object]] = []
 
-    def persist(_reservation, evidence, *, deadline_monotonic_ns, monotonic_ns):
-        if expire_during_publish:
-            clock.now = deadline_monotonic_ns
-        captured.append(evidence)
-        expired = monotonic_ns() >= deadline_monotonic_ns
-        return SimpleNamespace(
-            status=custody.PMOperationalNativeSyntheticResultStatus.CONSUMED_AMBIGUOUS
-            if expired or evidence["status"] != "CLEAN"
-            else custody.PMOperationalNativeSyntheticResultStatus.CLEAN_ACCEPTED,
-            acceptance=None if expired or evidence["status"] != "CLEAN" else object(),
-            evidence=evidence,
+    if persist_real:
+        original_write_once = custody._write_once
+
+        def controlled_write_once(path, material):
+            result = original_write_once(path, material)
+            if late_publish_boundary == Path(path).name:
+                clock.now = win32.deadline_ns
+            return result
+
+        monkeypatch.setattr(custody, "_write_once", controlled_write_once)
+        monkeypatch.setattr(
+            supervisor,
+            "persist_pm_operational_native_synthetic_outcome",
+            custody.persist_pm_operational_native_synthetic_outcome,
+        )
+    else:
+
+        def persist(_reservation, evidence, *, deadline_monotonic_ns, monotonic_ns):
+            if expire_during_publish:
+                clock.now = deadline_monotonic_ns
+            captured.append(evidence)
+            expired = monotonic_ns() >= deadline_monotonic_ns
+            return SimpleNamespace(
+                status=custody.PMOperationalNativeSyntheticResultStatus.CONSUMED_AMBIGUOUS
+                if expired or evidence["status"] != "CLEAN"
+                else custody.PMOperationalNativeSyntheticResultStatus.CLEAN_ACCEPTED,
+                acceptance=None
+                if expired or evidence["status"] != "CLEAN"
+                else object(),
+                evidence=evidence,
+            )
+
+        monkeypatch.setattr(
+            supervisor, "persist_pm_operational_native_synthetic_outcome", persist
         )
 
-    monkeypatch.setattr(
-        supervisor, "persist_pm_operational_native_synthetic_outcome", persist
-    )
-
     class _WrappedNativeApi(native.WindowsSyntheticQualificationNativeApi):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.fake_loopback_handshake_complete = False
+
+        def connect_synthetic_listener(self, worker, *, deadline_monotonic_ns):
+            assert self.worker_process_id(worker) == 500
+            assert self.loopback_endpoint.address == "127.0.0.1"
+            assert self.loopback_endpoint.port == 18765
+            self.fake_loopback_handshake_complete = True
+            return True
+
+        def read_worker_reply(self, worker, *, deadline_monotonic_ns):
+            assert self.fake_loopback_handshake_complete
+            return super().read_worker_reply(
+                worker, deadline_monotonic_ns=deadline_monotonic_ns
+            )
+
         def worker_process_id(self, worker: object) -> int:
             pid = super().worker_process_id(worker)
             if expire_before_assign:
@@ -561,13 +749,15 @@ def _run_synthetic_with_native_api(
         retained_after = list(native._RETAINED_NATIVE_HANDLES[before_retained:])
     finally:
         del native._RETAINED_NATIVE_HANDLES[before_retained:]
-    return result, captured[0], win32, retained_after
+    if not captured:
+        captured.append(json.loads(result.evidence_file.read_text(encoding="ascii")))
+    return result, captured[0], win32, retained_after, reservation
 
 
 def test_expired_before_job_assignment_terminates_unassigned_suspended_worker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    result, evidence, win32, retained = _run_synthetic_with_native_api(
+    result, evidence, win32, retained, _reservation = _run_synthetic_with_native_api(
         tmp_path, monkeypatch, expire_before_assign=True
     )
     assert (
@@ -590,7 +780,7 @@ def test_expired_before_job_assignment_terminates_unassigned_suspended_worker(
 def test_ambiguous_assignment_conservatively_terminates_process_and_job(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    result, evidence, win32, _retained = _run_synthetic_with_native_api(
+    result, evidence, win32, _retained, _reservation = _run_synthetic_with_native_api(
         tmp_path, monkeypatch, ambiguous_assign=True
     )
     assert (
@@ -620,7 +810,7 @@ def test_deadline_expiry_during_containment_phases_never_cleans_or_resumes_late(
     kwargs: dict[str, object],
     expect_terminate_job: bool,
 ) -> None:
-    result, evidence, win32, _retained = _run_synthetic_with_native_api(
+    result, evidence, win32, _retained, _reservation = _run_synthetic_with_native_api(
         tmp_path, monkeypatch, **kwargs
     )
     assert (
@@ -648,7 +838,9 @@ def test_deadline_expiry_during_containment_phases_never_cleans_or_resumes_late(
 def test_unverified_exit_or_failed_termination_retains_process_handles(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kwargs: dict[str, object]
 ) -> None:
-    result, evidence, win32, retained = _run_synthetic_with_native_api(
+    from trading_bot.portfolio_manager import windows_metadata_native as native
+
+    result, evidence, win32, retained, _reservation = _run_synthetic_with_native_api(
         tmp_path, monkeypatch, **kwargs
     )
     assert (
@@ -661,7 +853,12 @@ def test_unverified_exit_or_failed_termination_retains_process_handles(
     assert evidence["containment"]["worker_handles_closed"] is False
     assert 300 not in win32.closed_handles
     assert 301 not in win32.closed_handles
-    assert any(owner is win32 and handles == (301, 300) for owner, handles in retained)
+    assert {
+        (record.handle, record.kind) for record in retained if record.api is win32
+    } == {
+        (300, native._NativeResourceKind.PROCESS),
+        (301, native._NativeResourceKind.PRIMARY_THREAD),
+    }
 
 
 @pytest.mark.parametrize(
@@ -694,7 +891,9 @@ def test_c1a_independent_cleanup_boundaries_never_suppress_sibling_operations(
     wait_result: bool,
     expect_exit_witnessed: bool,
 ) -> None:
-    result, evidence, win32, retained = _run_synthetic_with_native_api(
+    from trading_bot.portfolio_manager import windows_metadata_native as native
+
+    result, evidence, win32, retained, _reservation = _run_synthetic_with_native_api(
         tmp_path,
         monkeypatch,
         ambiguous_assign=True,
@@ -718,9 +917,12 @@ def test_c1a_independent_cleanup_boundaries_never_suppress_sibling_operations(
     else:
         assert evidence["containment"]["worker_handles_closed"] is False
         assert 300 not in win32.closed_handles
-        assert any(
-            owner is win32 and handles == (301, 300) for owner, handles in retained
-        )
+        assert {
+            (record.handle, record.kind) for record in retained if record.api is win32
+        } == {
+            (300, native._NativeResourceKind.PROCESS),
+            (301, native._NativeResourceKind.PRIMARY_THREAD),
+        }
 
 
 def test_c1b_operator_lifecycle_and_unresolved_ownership_hold(
@@ -789,7 +991,7 @@ def test_c1b_operator_lifecycle_and_unresolved_ownership_hold(
         stream=out,
     )
     assert code == 2
-    assert json.loads(out.getvalue().strip())["unresolved_ownership"] is False
+    assert json.loads(out.getvalue().strip())["unresolved_native_resources"] == 0
 
     # 3. Consumed ambiguous outcome with verified cleanup (no hold needed).
     out = io.StringIO()
@@ -813,15 +1015,20 @@ def test_c1b_operator_lifecycle_and_unresolved_ownership_hold(
         stream=out,
     )
     assert code == 2
-    assert "UNRESOLVED_PROCESS_OWNERSHIP_HOLD" not in out.getvalue()
+    assert "UNRESOLVED_NATIVE_OWNERSHIP_HOLD" not in out.getvalue()
 
     # 4. Consumed ambiguous outcome with unresolved process ownership:
     #    reconcile_retained_native_handles retains handle until positive exit proof.
     monkeypatch.setattr(native, "_RETAINED_NATIVE_HANDLES", [])
     clock = _InjectedClock(1_000)
     win32 = _FakeWin32ForSynthetic(clock, wait_result=False, exit_code=259)
-    native._retain_native_handles(win32, (301, 300))
-    assert native.retained_unresolved_handle_count() == 1
+    native._retain_native_process_handles(
+        win32,
+        process_handle=300,
+        primary_thread_handle=301,
+        process_id=500,
+    )
+    assert native.unresolved_native_resource_count() == 2
     polls = 0
 
     def reconcile_then_exit() -> int:
@@ -840,26 +1047,42 @@ def test_c1b_operator_lifecycle_and_unresolved_ownership_hold(
         source_certification_run_id=42,
         runtime=runtime,
         supervisor=lambda **_kw: ambig_clean,
-        unresolved_count=native.retained_unresolved_handle_count,
+        unresolved_count=native.unresolved_native_resource_count,
         reconcile_unresolved=reconcile_then_exit,
         sleep_fn=lambda _s: None,
         stream=out,
     )
     assert code == 2
     assert polls == 2
-    assert native.retained_unresolved_handle_count() == 0
+    assert native.unresolved_native_resource_count() == 0
     assert 300 in win32.closed_handles and 301 in win32.closed_handles
-    assert "UNRESOLVED_PROCESS_OWNERSHIP_HOLD" in out.getvalue()
-    assert "UNRESOLVED_PROCESS_OWNERSHIP_CLEARED" in out.getvalue()
+    assert "UNRESOLVED_NATIVE_OWNERSHIP_HOLD" in out.getvalue()
+    assert "UNRESOLVED_NATIVE_OWNERSHIP_CLEARED" in out.getvalue()
 
     # 5. Failed evidence/receipt publication with unresolved ownership still holds.
     monkeypatch.setattr(native, "_RETAINED_NATIVE_HANDLES", [])
     win32_stuck = _FakeWin32ForSynthetic(clock, wait_result=False, exit_code=259)
-    native._retain_native_handles(win32_stuck, (301, 300))
+    native._retain_native_process_handles(
+        win32_stuck,
+        process_handle=300,
+        primary_thread_handle=301,
+        process_id=500,
+    )
     out = io.StringIO()
 
     def raise_on_publish(**_kw):
         raise OSError("receipt write failed")
+
+    polls = 0
+
+    def interrupt_then_resolve() -> int:
+        nonlocal polls
+        polls += 1
+        if polls == 1:
+            raise KeyboardInterrupt
+        win32_stuck.wait_result = True
+        win32_stuck.exit_code = 1
+        return native.reconcile_retained_native_handles(wait_timeout_ms=10)
 
     code = operator.run_operator(
         attempt_id=ATTEMPT,
@@ -868,22 +1091,135 @@ def test_c1b_operator_lifecycle_and_unresolved_ownership_hold(
         source_certification_run_id=42,
         runtime=runtime,
         supervisor=raise_on_publish,
-        unresolved_count=native.retained_unresolved_handle_count,
-        reconcile_unresolved=lambda: native.reconcile_retained_native_handles(
-            wait_timeout_ms=10
-        ),
+        unresolved_count=native.unresolved_native_resource_count,
+        reconcile_unresolved=interrupt_then_resolve,
         sleep_fn=lambda _s: None,
-        max_hold_polls=2,
         stream=out,
     )
     assert code == 2
-    assert native.retained_unresolved_handle_count() == 1
-    assert 300 not in win32_stuck.closed_handles
-    assert "UNRESOLVED_PROCESS_OWNERSHIP_HELD_ON_LIMIT" in out.getvalue()
+    assert native.unresolved_native_resource_count() == 0
+    assert polls == 2
+    assert 300 in win32_stuck.closed_handles
+    assert "UNRESOLVED_NATIVE_OWNERSHIP_STILL_HELD" in out.getvalue()
 
 
-def test_c1b_timely_clean_to_late_publication_transition_never_accepts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_operator_distinguishes_interrupt_and_holds_through_reporting_failures(
+    tmp_path: Path,
+) -> None:
+    import io
+    import json
+
+    from trading_bot.portfolio_manager import (
+        windows_synthetic_qualification_operator as operator,
+    )
+
+    runtime = WindowsPythonRuntimeIdentity(
+        direct_executable=str(tmp_path / "python.exe"),
+        launcher_executable=str(tmp_path / "python.exe"),
+        executable_sha256="a" * 64,
+        python_version="3.14.0",
+        source_root=str(tmp_path),
+        trusted_import_roots=(str(tmp_path / "src"),),
+    )
+
+    def raise_interrupt(**_kwargs):
+        raise KeyboardInterrupt
+
+    interrupted = io.StringIO()
+    assert (
+        operator.run_operator(
+            attempt_id=ATTEMPT,
+            expected_source_head=HEAD,
+            expected_source_tree=TREE,
+            source_certification_run_id=42,
+            runtime=runtime,
+            supervisor=raise_interrupt,
+            unresolved_count=lambda: 0,
+            stream=interrupted,
+        )
+        == 2
+    )
+    assert json.loads(interrupted.getvalue())["reason"] == (
+        "OPERATOR_INTERRUPT_DURING_SUPERVISION"
+    )
+
+    failed = io.StringIO()
+    assert (
+        operator.run_operator(
+            attempt_id=ATTEMPT,
+            expected_source_head=HEAD,
+            expected_source_tree=TREE,
+            source_certification_run_id=42,
+            runtime=runtime,
+            supervisor=lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("failure")),
+            unresolved_count=lambda: 0,
+            stream=failed,
+        )
+        == 2
+    )
+    assert json.loads(failed.getvalue())["reason"] == (
+        "OPERATOR_PUBLICATION_OR_SUPERVISION_FAILED"
+    )
+
+    class _BrokenStream:
+        def write(self, _value: str) -> int:
+            raise OSError("console output unavailable")
+
+        def flush(self) -> None:
+            raise OSError("console flush unavailable")
+
+    unresolved = 1
+    polls = 0
+
+    def reconcile() -> int:
+        nonlocal polls, unresolved
+        polls += 1
+        if polls == 1:
+            raise OSError("temporary reconciliation failure")
+        unresolved = 0
+        return 0
+
+    ambiguous = custody.PMOperationalNativeSyntheticResult(
+        custody.PMOperationalNativeSyntheticResultStatus.CONSUMED_AMBIGUOUS,
+        "NATIVE_OUTCOME_UNKNOWN",
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    assert (
+        operator.run_operator(
+            attempt_id=ATTEMPT,
+            expected_source_head=HEAD,
+            expected_source_tree=TREE,
+            source_certification_run_id=42,
+            runtime=runtime,
+            supervisor=lambda **_kwargs: ambiguous,
+            unresolved_count=lambda: unresolved,
+            reconcile_unresolved=reconcile,
+            sleep_fn=lambda _seconds: None,
+            stream=_BrokenStream(),  # type: ignore[arg-type]
+        )
+        == 2
+    )
+    assert polls == 2
+    assert unresolved == 0
+
+
+@pytest.mark.parametrize(
+    ("late_publish_boundary", "expected_receipt_status"),
+    [
+        (None, "CLEAN_ACCEPTED"),
+        ("evidence.json", "CONSUMED_AMBIGUOUS"),
+        ("completion-receipt.json", "CLEAN_ACCEPTED"),
+    ],
+)
+def test_c2_timely_acceptance_and_late_persistence_are_distinguished(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    late_publish_boundary: str | None,
+    expected_receipt_status: str,
 ) -> None:
     orig_tcp = _FakeWin32ForSynthetic.tcp_table_ipv4
     called_tcp = 0
@@ -891,17 +1227,48 @@ def test_c1b_timely_clean_to_late_publication_transition_never_accepts(
     def tcp_with_listener(self):
         nonlocal called_tcp
         called_tcp += 1
-        if called_tcp == 1:
+        if called_tcp == 2:
             return (NativeTcpRow("127.0.0.1", 18765, 500, 2),)
         return orig_tcp(self)
 
     monkeypatch.setattr(_FakeWin32ForSynthetic, "tcp_table_ipv4", tcp_with_listener)
-    result, evidence, _win32, _retained = _run_synthetic_with_native_api(
-        tmp_path, monkeypatch, expire_during_publish=True
+    result, evidence, win32, retained, reservation = _run_synthetic_with_native_api(
+        tmp_path,
+        monkeypatch,
+        persist_real=True,
+        late_publish_boundary=late_publish_boundary,
     )
+    receipt = json.loads(result.receipt_file.read_text(encoding="ascii"))
+    assert receipt["status"] == expected_receipt_status
+    assert evidence["containment"]["process_exit_witnessed"] is True
+    assert evidence["containment"]["process_exit_before_deadline"] is True
+    assert evidence["containment"]["loopback_closed_after_exit"] is True
+    assert evidence["completed_before_deadline"] is True
+    assert retained == []
+    assert 300 in win32.closed_handles and 301 in win32.closed_handles
     assert (
-        result.status
-        is custody.PMOperationalNativeSyntheticResultStatus.CONSUMED_AMBIGUOUS
+        custody.has_verified_pm_operational_native_synthetic_acceptance(
+            reservation, None
+        )
+        is False
     )
-    assert result.acceptance is None
-    assert evidence["completed_before_deadline"] is False
+    if late_publish_boundary is None:
+        assert (
+            result.status
+            is custody.PMOperationalNativeSyntheticResultStatus.CLEAN_ACCEPTED
+        )
+        assert result.acceptance is not None
+        assert (
+            custody.has_verified_pm_operational_native_synthetic_acceptance(
+                reservation, result.acceptance
+            )
+            is True
+        )
+    else:
+        assert (
+            result.status
+            is custody.PMOperationalNativeSyntheticResultStatus.CONSUMED_AMBIGUOUS
+        )
+        assert result.acceptance is None
+        assert receipt["parent_acceptance"] == "NOT_ASSERTED_ON_DISK"
+        assert receipt["accepted_before_deadline"] is False

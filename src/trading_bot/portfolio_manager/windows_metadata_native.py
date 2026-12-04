@@ -18,6 +18,7 @@ import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
 
@@ -60,9 +61,47 @@ JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
 _CLEANUP_WAIT_TIMEOUT_MS = 5_000
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+
+
+class _NativeResourceKind(StrEnum):
+    HANDLE = "HANDLE"
+    PIPE = "PIPE"
+    PROCESS = "PROCESS"
+    PRIMARY_THREAD = "PRIMARY_THREAD"
+
+
+@dataclass(slots=True, eq=False)
+class _NativeProcessOwnership:
+    process_handle: int | None
+    process_id: int | None
+    exit_confirmed: bool = False
+    termination_requested: bool = False
+    primary_thread_handle: int | None = None
+    process_handle_released: bool = False
+    primary_thread_handle_released: bool = False
+
+
+@dataclass(slots=True, eq=False)
+class _RetainedNativeResource:
+    api: object
+    handle: int
+    kind: _NativeResourceKind
+    process: _NativeProcessOwnership | None = None
+    release_uncertain: bool = False
+
+
+@dataclass(slots=True, eq=False)
+class _PendingNativeIO:
+    owner: object
+    operation: tuple[object, ...]
+    close_requested: bool = False
+    event_release_uncertain: bool = False
+    handle_release_uncertain: bool = False
+
+
 _PENDING_IO_LOCK = threading.RLock()
-_PENDING_IO: list[tuple[object, tuple[object, ...], bool]] = []
-_RETAINED_NATIVE_HANDLES: list[tuple[object, tuple[int, ...]]] = []
+_PENDING_IO: list[_PendingNativeIO] = []
+_RETAINED_NATIVE_HANDLES: list[_RetainedNativeResource] = []
 
 
 class WindowsMetadataNativeError(RuntimeError):
@@ -321,9 +360,7 @@ class WindowsMetadataNativeApi:
     @property
     def pending_io_resolved(self) -> bool:
         with _PENDING_IO_LOCK:
-            return not any(
-                owner is self._win32 for owner, _operation, _closing in _PENDING_IO
-            )
+            return not any(record.owner is self._win32 for record in _PENDING_IO)
 
     def create_job(self, *, deadline_monotonic_ns: int) -> object | None:
         self._require_deadline(deadline_monotonic_ns)
@@ -486,13 +523,13 @@ class WindowsMetadataNativeApi:
                 (process.primary_thread_handle, process.process_handle)
             )
             for handle in (request_pipe.worker_handle, reply_pipe.worker_handle):
-                try:
-                    self._win32.close_handle(handle)
-                except Exception:
-                    _retain_native_handles(self._win32, (handle,))
-                    owned_handles.discard(handle)
-                    raise
                 owned_handles.discard(handle)
+                if not _close_unique(
+                    self._win32, (handle,), kind=_NativeResourceKind.PIPE
+                ):
+                    raise WindowsMetadataNativeError(
+                        "worker pipe handle cleanup unresolved"
+                    )
             self._require_deadline(deadline_monotonic_ns)
             self._worker = _Worker(
                 process=process,
@@ -503,34 +540,92 @@ class WindowsMetadataNativeApi:
             )
             owned_handles.clear()
             return self._worker
+        except KeyboardInterrupt:
+            if type(process) is NativeProcess:
+                owned_handles.discard(process.process_handle)
+                owned_handles.discard(process.primary_thread_handle)
+                _retain_native_process_handles(
+                    self._win32,
+                    process_handle=process.process_handle,
+                    primary_thread_handle=process.primary_thread_handle,
+                    process_id=process.process_id,
+                )
+            _close_unique(
+                self._win32,
+                tuple(owned_handles),
+                kind=_NativeResourceKind.PIPE,
+            )
+            raise
         except Exception:
+            process_cleanup_complete = True
+            interrupt_during_cleanup = False
             if process is not None:
                 terminated = False
+                termination_attempted = False
                 try:
+                    termination_attempted = True
                     self._win32.terminate_process(process.process_handle)
-                    terminated = self._win32.wait_process(
+                    signaled = self._win32.wait_process(
                         process.process_handle,
                         timeout_ms=_cleanup_wait_ms(
                             self._monotonic_ns, deadline_monotonic_ns
                         ),
                     )
+                    exit_code = (
+                        self._win32.get_exit_code(process.process_handle)
+                        if signaled is True
+                        else None
+                    )
+                    terminated = (
+                        signaled is True and type(exit_code) is int and exit_code != 259
+                    )
+                except KeyboardInterrupt:
+                    terminated = False
+                    interrupt_during_cleanup = True
                 except Exception:
                     terminated = False
-                process_handles = {
+                process_handles = (
                     process.primary_thread_handle,
                     process.process_handle,
-                }
+                )
                 if terminated is True:
                     owned_handles.update(process_handles)
                 else:
                     for handle in process_handles:
                         owned_handles.discard(handle)
-                    _retain_native_handles(self._win32, process_handles)
-            cleanup_complete = _close_unique(self._win32, tuple(owned_handles))
+                    _retain_native_process_handles(
+                        self._win32,
+                        process_handle=process.process_handle,
+                        primary_thread_handle=process.primary_thread_handle,
+                        process_id=process.process_id,
+                        termination_requested=termination_attempted,
+                    )
+                for handle in process_handles:
+                    owned_handles.discard(handle)
+                if terminated is True:
+                    process_cleanup_complete = _close_process_handles(
+                        self._win32,
+                        _NativeProcessOwnership(
+                            process.process_handle,
+                            process.process_id,
+                            exit_confirmed=True,
+                        ),
+                        primary_thread_handle=process.primary_thread_handle,
+                    )
+            cleanup_complete = (
+                _close_unique(
+                    self._win32,
+                    tuple(owned_handles),
+                    kind=_NativeResourceKind.PIPE,
+                )
+                and process_cleanup_complete
+            )
             if not cleanup_complete:
                 raise WindowsMetadataNativeError(
                     "worker creation cleanup unresolved"
                 ) from None
+            if interrupt_during_cleanup:
+                raise KeyboardInterrupt from None
             raise
 
     def assign_process_to_job(
@@ -619,7 +714,8 @@ class WindowsMetadataNativeApi:
             raise WindowsMetadataNativeError("one-shot request write unresolved")
         native_worker.request = request
         native_worker.request_delivered = True
-        self._win32.close_handle(writer)
+        if not _close_unique(self._win32, (writer,), kind=_NativeResourceKind.PIPE):
+            raise WindowsMetadataNativeError("request writer cleanup unresolved")
         native_worker.request_writer = None
         self._require_deadline(deadline_monotonic_ns)
         return True
@@ -804,28 +900,38 @@ class WindowsMetadataNativeApi:
             )
             if handle is not None
         ]
-        process_handles = (
-            native_worker.process.primary_thread_handle,
-            native_worker.process.process_handle,
-        )
         native_worker.request_writer = None
         native_worker.reply_reader = None
         if not (native_worker.process_signaled and native_worker.exit_code is not None):
-            _close_unique(self._win32, pipe_handles)
-            _retain_native_handles(self._win32, process_handles)
+            _retain_native_process_handles(
+                self._win32,
+                process_handle=native_worker.process.process_handle,
+                primary_thread_handle=native_worker.process.primary_thread_handle,
+                process_id=native_worker.process.process_id,
+            )
+            _close_unique(self._win32, pipe_handles, kind=_NativeResourceKind.PIPE)
             return False
-        return _close_unique(self._win32, [*pipe_handles, *process_handles])
+        process_ownership = _retain_native_process_handles(
+            self._win32,
+            process_handle=native_worker.process.process_handle,
+            primary_thread_handle=native_worker.process.primary_thread_handle,
+            process_id=native_worker.process.process_id,
+            exit_confirmed=True,
+        )
+        pipe_closed = _close_unique(
+            self._win32, pipe_handles, kind=_NativeResourceKind.PIPE
+        )
+        process_closed = _close_process_ownership(self._win32, process_ownership)
+        return pipe_closed and process_closed
 
     def close_job(self, job: object) -> bool:
         native_job = self._job_for(job)
         if native_job.closed:
             return False
         native_job.closed = True
-        try:
-            self._win32.close_handle(native_job.handle)
-        except Exception:
-            return False
-        return True
+        return _close_unique(
+            self._win32, (native_job.handle,), kind=_NativeResourceKind.HANDLE
+        )
 
     def _job_for(self, value: object) -> _Job:
         if type(value) is not _Job or value is not self._job or value.closed:
@@ -908,83 +1014,353 @@ def _cleanup_wait_ms(monotonic_ns, deadline_ns: int) -> int:
     return max(_remaining_ms(monotonic_ns, deadline_ns), _CLEANUP_WAIT_TIMEOUT_MS)
 
 
-def _close_unique(api: Win32MetadataCalls, handles: Sequence[int]) -> bool:
+def _close_unique(
+    api: Win32MetadataCalls,
+    handles: Sequence[int],
+    *,
+    kind: _NativeResourceKind = _NativeResourceKind.HANDLE,
+) -> bool:
     success = True
     seen: set[int] = set()
     for handle in handles:
         if type(handle) is not int or handle <= 0 or handle in seen:
             continue
         seen.add(handle)
-        try:
-            api.close_handle(handle)
-        except Exception:
-            success = False
-            _retain_native_handles(api, (handle,))
+        with _PENDING_IO_LOCK:
+            if any(
+                record.owner is api and record.operation[1] == handle
+                for record in _PENDING_IO
+            ):
+                success = False
+                continue
+            pending_record = _pending_io_for_handle(api, handle)
+            retained = (
+                None
+                if pending_record is not None
+                else _retain_native_handle(api, handle, kind)
+            )
+            if retained is not None and retained.release_uncertain:
+                success = False
+                continue
+            try:
+                api.close_handle(handle)
+            except KeyboardInterrupt:
+                if pending_record is not None:
+                    pending_record.handle_release_uncertain = True
+                else:
+                    record = retained or _retain_native_handle(api, handle, kind)
+                    if record is not None:
+                        record.release_uncertain = True
+                raise
+            except Exception:
+                success = False
+                if _pending_io_for_handle(api, handle) is not None:
+                    if retained is not None:
+                        _remove_retained_resource(retained)
+                elif retained is None:
+                    _retain_native_handle(api, handle, kind)
+            else:
+                if retained is not None:
+                    _remove_retained_resource(retained)
     return success
 
 
-def _retain_native_handles(api: object, handles: Sequence[int]) -> None:
-    retained = tuple(
-        dict.fromkeys(
-            handle for handle in handles if type(handle) is int and handle > 0
-        )
+def _pending_io_for_handle(api: object, handle: int) -> _PendingNativeIO | None:
+    return next(
+        (
+            record
+            for record in _PENDING_IO
+            if record.owner is api and record.operation[0] == handle
+        ),
+        None,
     )
-    if not retained:
-        return
+
+
+def _pending_io_for_event(api: object, handle: int) -> _PendingNativeIO | None:
+    return next(
+        (
+            record
+            for record in _PENDING_IO
+            if record.owner is api and record.operation[1] == handle
+        ),
+        None,
+    )
+
+
+def _retain_native_handle(
+    api: object,
+    handle: int,
+    kind: _NativeResourceKind,
+    *,
+    process: _NativeProcessOwnership | None = None,
+) -> _RetainedNativeResource | None:
+    if type(handle) is not int or handle <= 0:
+        return None
     with _PENDING_IO_LOCK:
-        if not any(
-            owner is api and current == retained
-            for owner, current in _RETAINED_NATIVE_HANDLES
+        current = next(
+            (
+                record
+                for record in _RETAINED_NATIVE_HANDLES
+                if record.api is api and record.handle == handle
+            ),
+            None,
+        )
+        if current is not None:
+            if current.process is None and process is not None:
+                current.process = process
+            elif current.process is not process and process is not None:
+                current.release_uncertain = True
+            if current.kind is not kind:
+                current.release_uncertain = True
+            return current
+        record = _RetainedNativeResource(api, handle, kind, process)
+        _RETAINED_NATIVE_HANDLES.append(record)
+        return record
+
+
+def _retain_native_process_handles(
+    api: object,
+    *,
+    process_handle: int | None,
+    primary_thread_handle: int | None,
+    process_id: int | None,
+    exit_confirmed: bool = False,
+    termination_requested: bool = False,
+) -> _NativeProcessOwnership:
+    with _PENDING_IO_LOCK:
+        process = _NativeProcessOwnership(
+            process_handle
+            if type(process_handle) is int and process_handle > 0
+            else None,
+            process_id if type(process_id) is int and process_id > 0 else None,
+            exit_confirmed=exit_confirmed,
+            termination_requested=termination_requested,
+            primary_thread_handle=(
+                primary_thread_handle
+                if type(primary_thread_handle) is int and primary_thread_handle > 0
+                else None
+            ),
+        )
+        if process.process_handle is not None:
+            _retain_native_handle(
+                api,
+                process.process_handle,
+                _NativeResourceKind.PROCESS,
+                process=process,
+            )
+        if type(primary_thread_handle) is int and primary_thread_handle > 0:
+            _retain_native_handle(
+                api,
+                primary_thread_handle,
+                _NativeResourceKind.PRIMARY_THREAD,
+                process=process,
+            )
+        return process
+
+
+def _close_process_handles(
+    api: object,
+    process: _NativeProcessOwnership,
+    *,
+    primary_thread_handle: int | None,
+) -> bool:
+    with _PENDING_IO_LOCK:
+        if not process.exit_confirmed:
+            return False
+        process.primary_thread_handle = (
+            primary_thread_handle
+            if type(primary_thread_handle) is int and primary_thread_handle > 0
+            else None
+        )
+        if process.process_handle is not None:
+            _retain_native_handle(
+                api,
+                process.process_handle,
+                _NativeResourceKind.PROCESS,
+                process=process,
+            )
+        if type(primary_thread_handle) is int and primary_thread_handle > 0:
+            _retain_native_handle(
+                api,
+                primary_thread_handle,
+                _NativeResourceKind.PRIMARY_THREAD,
+                process=process,
+            )
+        return _close_process_ownership(api, process)
+
+
+def _close_process_ownership(api: object, process: _NativeProcessOwnership) -> bool:
+    with _PENDING_IO_LOCK:
+        if not process.exit_confirmed:
+            return False
+        expected: tuple[tuple[int, _NativeResourceKind, bool], ...] = tuple(
+            item
+            for item in (
+                (
+                    process.process_handle,
+                    _NativeResourceKind.PROCESS,
+                    process.process_handle_released,
+                ),
+                (
+                    process.primary_thread_handle,
+                    _NativeResourceKind.PRIMARY_THREAD,
+                    process.primary_thread_handle_released,
+                ),
+            )
+            if item[0] is not None and not item[2]
+        )
+        records = tuple(
+            record
+            for record in _RETAINED_NATIVE_HANDLES
+            if record.api is api and record.process is process
+        )
+        if any(
+            not any(
+                record.handle == handle and record.kind is kind for record in records
+            )
+            for handle, kind, _released in expected
         ):
-            _RETAINED_NATIVE_HANDLES.append((api, retained))
+            return False
+        records = tuple(record for record in records if not record.release_uncertain)
+        success = len(records) == sum(
+            record.api is api and record.process is process
+            for record in _RETAINED_NATIVE_HANDLES
+        )
+        for record in records:
+            if not _close_retained_resource(record):
+                success = False
+        return success
 
 
-def retained_unresolved_handle_count() -> int:
-    """Return the number of unresolved native handle sets retained in-process."""
+def _remove_retained_resource(record: _RetainedNativeResource) -> None:
     with _PENDING_IO_LOCK:
-        return len(_RETAINED_NATIVE_HANDLES)
+        for index, current in enumerate(_RETAINED_NATIVE_HANDLES):
+            if current is record:
+                del _RETAINED_NATIVE_HANDLES[index]
+                if record.process is not None:
+                    if record.kind is _NativeResourceKind.PROCESS:
+                        record.process.process_handle_released = True
+                    elif record.kind is _NativeResourceKind.PRIMARY_THREAD:
+                        record.process.primary_thread_handle_released = True
+                return
+
+
+def _close_retained_resource(record: _RetainedNativeResource) -> bool:
+    if record.release_uncertain:
+        return False
+    try:
+        record.api.close_handle(record.handle)
+    except KeyboardInterrupt:
+        # CloseHandle may have taken effect before the interrupt was delivered.
+        # Retain the identity and never issue a second close for this handle.
+        record.release_uncertain = True
+        raise
+    except Exception:
+        return False
+    _remove_retained_resource(record)
+    return True
+
+
+def _confirm_process_exit(
+    process: _NativeProcessOwnership, api: object, timeout: int
+) -> bool:
+    if process.exit_confirmed:
+        return True
+    handle = process.process_handle
+    if handle is None:
+        return False
+    if not any(
+        record.api is api
+        and record.handle == handle
+        and record.kind is _NativeResourceKind.PROCESS
+        and record.process is process
+        and not record.release_uncertain
+        for record in _RETAINED_NATIVE_HANDLES
+    ):
+        return False
+    terminate_fn = getattr(api, "terminate_process", None)
+    wait_fn = getattr(api, "wait_process", None)
+    exit_code_fn = getattr(api, "get_exit_code", None)
+    if callable(terminate_fn) and not process.termination_requested:
+        process.termination_requested = True
+        try:
+            terminate_fn(handle)
+        except Exception:
+            pass
+    if not callable(wait_fn) or not callable(exit_code_fn):
+        return False
+    try:
+        signaled = wait_fn(handle, timeout_ms=timeout)
+        if signaled is not True:
+            return False
+        exit_code = exit_code_fn(handle)
+    except Exception:
+        return False
+    if type(exit_code) is not int or exit_code == 259:
+        return False
+    process.exit_confirmed = True
+    return True
+
+
+def unresolved_native_resource_count() -> int:
+    """Return retained handle records plus unresolved pending-I/O operations."""
+    with _PENDING_IO_LOCK:
+        return len(_RETAINED_NATIVE_HANDLES) + len(_PENDING_IO)
+
+
+def retained_unresolved_resource_counts() -> tuple[int, int]:
+    """Return (retained handle records, unresolved pending-I/O operations)."""
+    with _PENDING_IO_LOCK:
+        return len(_RETAINED_NATIVE_HANDLES), len(_PENDING_IO)
 
 
 def reconcile_retained_native_handles(*, wait_timeout_ms: int = 500) -> int:
-    """Re-attempt cleanup and exit observation for retained unresolved processes.
-
-    Handles are released only after positive exit proof (signaled and non-STILL_ACTIVE
-    exit code). Returns the count of still-unresolved handle sets.
-    """
+    """Reconcile pending I/O and explicitly typed retained native resources."""
     if type(wait_timeout_ms) is not int or wait_timeout_ms < 0:
         raise ValueError("wait_timeout_ms must be a non-negative integer")
     with _PENDING_IO_LOCK:
-        snapshot = list(_RETAINED_NATIVE_HANDLES)
-    remaining: list[tuple[object, tuple[int, ...]]] = []
-    for owner, handles in snapshot:
-        process_handle = handles[-1]
-        terminate_fn = getattr(owner, "terminate_process", None)
-        wait_fn = getattr(owner, "wait_process", None)
-        exit_code_fn = getattr(owner, "get_exit_code", None)
-        if callable(terminate_fn):
-            try:
-                terminate_fn(process_handle)
-            except Exception:
-                pass
-        exited = False
-        if callable(wait_fn) and callable(exit_code_fn):
-            try:
-                signaled = wait_fn(process_handle, timeout_ms=wait_timeout_ms)
-                if signaled is True:
-                    code = exit_code_fn(process_handle)
-                    if type(code) is int and code != 259:
-                        exited = True
-            except Exception:
-                exited = False
-        if exited:
-            closed = _close_unique(owner, handles)
-            if not closed:
-                remaining.append((owner, handles))
-        else:
-            remaining.append((owner, handles))
-    with _PENDING_IO_LOCK:
-        _RETAINED_NATIVE_HANDLES[:] = remaining
-        return len(_RETAINED_NATIVE_HANDLES)
+        owners: list[object] = []
+        for record in _PENDING_IO:
+            if not any(owner is record.owner for owner in owners):
+                owners.append(record.owner)
+        for owner in owners:
+            settle = getattr(owner, "_settle_quarantined_io", None)
+            if callable(settle):
+                try:
+                    settle()
+                except Exception:
+                    pass
+
+        process_groups: list[tuple[object, _NativeProcessOwnership]] = []
+        for record in tuple(_RETAINED_NATIVE_HANDLES):
+            process = record.process
+            if process is not None and not any(
+                owner is record.api and current is process
+                for owner, current in process_groups
+            ):
+                process_groups.append((record.api, process))
+
+        for owner, process in process_groups:
+            records = [
+                record
+                for record in tuple(_RETAINED_NATIVE_HANDLES)
+                if record.api is owner and record.process is process
+            ]
+            if any(record.release_uncertain for record in records):
+                continue
+            if not _confirm_process_exit(process, owner, wait_timeout_ms):
+                continue
+            for record in records:
+                _close_retained_resource(record)
+
+        for record in tuple(_RETAINED_NATIVE_HANDLES):
+            if (
+                record.process is not None
+                or _pending_io_for_handle(record.api, record.handle) is not None
+            ):
+                continue
+            _close_retained_resource(record)
+        return len(_RETAINED_NATIVE_HANDLES) + len(_PENDING_IO)
 
 
 def _require_handle(value: object, label: str) -> int:
@@ -1411,7 +1787,7 @@ class _CtypesWin32Calls:
         )
         error = ctypes.get_last_error()
         if connected or (not connected and error == 535):
-            self.close_handle(operation[1])
+            self._close_event_handle(operation[1])
         elif error == 997:
             if int(self._k32.WaitForSingleObject(self._w.HANDLE(event), 1000)) == 0:
                 try:
@@ -1424,7 +1800,7 @@ class _CtypesWin32Calls:
                 self._close_unconnected_pipe_pair(client_handle, server_handle)
                 raise WindowsMetadataNativeError("pipe connection unresolved")
         else:
-            self.close_handle(operation[1])
+            self._close_event_handle(operation[1])
             self._close_unconnected_pipe_pair(client_handle, server_handle)
             raise self._error("ConnectNamedPipe", error)
         if direction == "PARENT_WRITE_WORKER_READ":
@@ -1437,16 +1813,7 @@ class _CtypesWin32Calls:
         for handle in (server_handle, client_handle):
             if handle is None:
                 continue
-            try:
-                self.close_handle(handle)
-            except Exception:
-                with _PENDING_IO_LOCK:
-                    pending = any(
-                        owner is self and operation[0] == handle
-                        for owner, operation, _close_requested in _PENDING_IO
-                    )
-                if not pending:
-                    _retain_native_handles(self, (handle,))
+            _close_unique(self, (handle,), kind=_NativeResourceKind.PIPE)
 
     def set_handle_inheritable(self, handle: int, *, inheritable: bool) -> None:
         if type(inheritable) is not bool or not self._k32.SetHandleInformation(
@@ -1581,7 +1948,9 @@ class _CtypesWin32Calls:
                 )
             except Exception:
                 cleanup_complete = self._cleanup_partial_createprocess_handles(
-                    process_handle, thread_handle
+                    process_handle,
+                    thread_handle,
+                    int(process_info.dwProcessId),
                 )
                 if not cleanup_complete:
                     raise WindowsMetadataNativeError(
@@ -1595,35 +1964,66 @@ class _CtypesWin32Calls:
                 self._k32.DeleteProcThreadAttributeList(attributes)
 
     def _cleanup_partial_createprocess_handles(
-        self, process_handle: int | None, thread_handle: int | None
+        self,
+        process_handle: int | None,
+        thread_handle: int | None,
+        process_id: int | None,
     ) -> bool:
-        handles = tuple(
-            handle
-            for handle in (process_handle, thread_handle)
-            if type(handle) is int and handle > 0
+        valid_process_handle = (
+            process_handle
+            if type(process_handle) is int and process_handle > 0
+            else None
         )
-        if process_handle is None:
-            _retain_native_handles(self, handles)
+        valid_thread_handle = (
+            thread_handle if type(thread_handle) is int and thread_handle > 0 else None
+        )
+        ownership = _NativeProcessOwnership(
+            valid_process_handle,
+            process_id if type(process_id) is int and process_id > 0 else None,
+        )
+        if valid_process_handle is None:
+            _retain_native_process_handles(
+                self,
+                process_handle=None,
+                primary_thread_handle=valid_thread_handle,
+                process_id=ownership.process_id,
+            )
             return False
         try:
-            if (
-                not self._k32.TerminateProcess(self._w.HANDLE(process_handle), 1)
-                or int(self._k32.WaitForSingleObject(self._w.HANDLE(process_handle), 0))
-                != 0
-            ):
-                _retain_native_handles(self, handles)
-                return False
+            ownership.termination_requested = True
+            self.terminate_process(valid_process_handle)
+            signaled = self.wait_process(
+                valid_process_handle, timeout_ms=_CLEANUP_WAIT_TIMEOUT_MS
+            )
+            exit_code = self.get_exit_code(valid_process_handle) if signaled else None
+        except KeyboardInterrupt:
+            ownership.termination_requested = True
+            _retain_native_process_handles(
+                self,
+                process_handle=valid_process_handle,
+                primary_thread_handle=valid_thread_handle,
+                process_id=ownership.process_id,
+                termination_requested=True,
+            )
+            raise
         except Exception:
-            _retain_native_handles(self, handles)
-            return False
-        closed = True
-        for handle in handles:
-            try:
-                self._close_raw_handle(handle)
-            except Exception:
-                _retain_native_handles(self, (handle,))
-                closed = False
-        return closed
+            signaled = False
+            exit_code = None
+        if signaled is True and type(exit_code) is int and exit_code != 259:
+            ownership.exit_confirmed = True
+            return _close_process_handles(
+                self,
+                ownership,
+                primary_thread_handle=valid_thread_handle,
+            )
+        _retain_native_process_handles(
+            self,
+            process_handle=valid_process_handle,
+            primary_thread_handle=valid_thread_handle,
+            process_id=ownership.process_id,
+            termination_requested=ownership.termination_requested,
+        )
+        return False
 
     def assign_process_to_job(self, job_handle: int, process_handle: int) -> bool:
         return bool(
@@ -1753,28 +2153,81 @@ class _CtypesWin32Calls:
         return tuple(rows)
 
     def close_handle(self, handle: int) -> None:
-        settled_closed = self._settle_quarantined_io()
-        if handle in settled_closed:
-            return
-        pending_indexes: list[int] = []
         with _PENDING_IO_LOCK:
-            pending_indexes = [
-                index
-                for index, record in enumerate(_PENDING_IO)
-                if record[0] is self and record[1][0] == handle
-            ]
-            for index in pending_indexes:
-                owner, operation, _ = _PENDING_IO[index]
-                _PENDING_IO[index] = (owner, operation, True)
-        if pending_indexes:
-            raise WindowsMetadataNativeError(
-                "handle retained for unresolved overlapped I/O"
+            if any(
+                record.owner is self and record.operation[1] == handle
+                for record in _PENDING_IO
+            ):
+                raise WindowsMetadataNativeError(
+                    "event handle retained for unresolved overlapped I/O"
+                )
+            retained = next(
+                (
+                    record
+                    for record in _RETAINED_NATIVE_HANDLES
+                    if record.api is self and record.handle == handle
+                ),
+                None,
             )
-        self._close_raw_handle(handle)
+            if retained is None:
+                retained = _retain_native_handle(
+                    self, handle, _NativeResourceKind.HANDLE
+                )
+            if retained is None:
+                raise WindowsMetadataNativeError("handle result invalid")
+            if retained.release_uncertain:
+                raise WindowsMetadataNativeError("handle release remains uncertain")
+            settled_closed = self._settle_quarantined_io()
+            if handle in settled_closed:
+                _remove_retained_resource(retained)
+                return
+            pending_records = [
+                record
+                for record in _PENDING_IO
+                if record.owner is self and record.operation[0] == handle
+            ]
+            for record in pending_records:
+                record.close_requested = True
+            if pending_records:
+                _remove_retained_resource(retained)
+                raise WindowsMetadataNativeError(
+                    "handle retained for unresolved overlapped I/O"
+                )
+            try:
+                self._close_raw_handle(handle)
+            except KeyboardInterrupt:
+                retained.release_uncertain = True
+                raise
+            except Exception:
+                raise
+            _remove_retained_resource(retained)
 
     def _close_raw_handle(self, handle: int) -> None:
         if not self._k32.CloseHandle(self._w.HANDLE(handle)):
             raise self._error("CloseHandle")
+
+    def _close_event_handle(self, handle: int) -> None:
+        with _PENDING_IO_LOCK:
+            if any(
+                record.owner is self and record.operation[1] == handle
+                for record in _PENDING_IO
+            ):
+                raise WindowsMetadataNativeError(
+                    "event handle retained for unresolved overlapped I/O"
+                )
+            retained = _retain_native_handle(self, handle, _NativeResourceKind.HANDLE)
+            if retained is None:
+                raise WindowsMetadataNativeError("event handle result invalid")
+            if retained.release_uncertain:
+                raise WindowsMetadataNativeError(
+                    "event handle release remains uncertain"
+                )
+            try:
+                self._close_raw_handle(handle)
+            except KeyboardInterrupt:
+                retained.release_uncertain = True
+                raise
+            _remove_retained_resource(retained)
 
     def _begin_io(
         self, handle: int, kind: str, payload: bytes | None, size: int
@@ -1820,10 +2273,10 @@ class _CtypesWin32Calls:
             operation[6] = True
             return tuple(operation)
         if kind == "READ" and error == 109:
-            self.close_handle(operation[1])
+            self._close_event_handle(operation[1])
             return (handle, 0, overlapped, buffer, "EOF", 0, True)
         if error != 997:
-            self.close_handle(operation[1])
+            self._close_event_handle(operation[1])
             raise self._error(f"{kind.title()}File", error)
         return tuple(operation)
 
@@ -1870,16 +2323,16 @@ class _CtypesWin32Calls:
                 raise WindowsMetadataNativeError(
                     "overlapped completion remains unresolved"
                 )
-            self._close_raw_handle(event)
+            self._close_event_handle(event)
             if error == 109 and kind == "READ" and allow_broken_pipe_eof:
                 return 0, b""
             raise self._error("GetOverlappedResult", error)
         count = int(transferred.value)
         if count > requested:
-            self._close_raw_handle(event)
+            self._close_event_handle(event)
             raise WindowsMetadataNativeError("overlapped transfer count rejected")
         data = bytes(buffer.raw[:count]) if kind == "READ" else b""
-        self._close_raw_handle(event)
+        self._close_event_handle(event)
         return count, data
 
     def _cancel_or_quarantine(self, operation: tuple[object, ...]) -> None:
@@ -1908,36 +2361,41 @@ class _CtypesWin32Calls:
             if completion_error == 996:
                 self._retain_quarantined_io(operation)
                 return
-        self._close_raw_handle(event)
+        self._close_event_handle(event)
 
     def _retain_quarantined_io(self, operation: tuple[object, ...]) -> None:
         # Keep this adapter plus the OVERLAPPED, event and buffer reachable even
         # if the higher-level attempt returns ambiguous cleanup.
         with _PENDING_IO_LOCK:
             if not any(
-                owner is self and current is operation
-                for owner, current, _close_requested in _PENDING_IO
+                record.owner is self and record.operation is operation
+                for record in _PENDING_IO
             ):
-                _PENDING_IO.append((self, operation, False))
+                _PENDING_IO.append(_PendingNativeIO(self, operation))
 
     def _settle_quarantined_io(self) -> set[int]:
         closed_handles: set[int] = set()
         close_failed = False
         with _PENDING_IO_LOCK:
-            retained: list[tuple[object, tuple[object, ...], bool]] = []
-            for owner, operation, close_handle_when_settled in _PENDING_IO:
-                if owner is not self:
-                    retained.append((owner, operation, close_handle_when_settled))
+            settled: list[_PendingNativeIO] = []
+            for record in _PENDING_IO:
+                if record.owner is not self:
                     continue
+                operation = record.operation
+                close_handle_when_settled = record.close_requested
                 handle, event, overlapped, _buffer, _kind, _requested, _settled = (
                     operation
                 )
                 try:
                     if (
+                        record.event_release_uncertain
+                        or record.handle_release_uncertain
+                    ):
+                        continue
+                    if (
                         int(self._k32.WaitForSingleObject(self._w.HANDLE(event), 0))
                         != 0
                     ):
-                        retained.append((owner, operation, close_handle_when_settled))
                         continue
                     transferred = self._w.DWORD()
                     completed = self._k32.GetOverlappedResult(
@@ -1947,19 +2405,31 @@ class _CtypesWin32Calls:
                         False,
                     )
                     if not completed and ctypes.get_last_error() == 996:
-                        retained.append((owner, operation, close_handle_when_settled))
                         continue
-                    self._close_raw_handle(event)
+                    try:
+                        self._close_raw_handle(event)
+                        closed_handles.add(event)
+                    except KeyboardInterrupt:
+                        record.event_release_uncertain = True
+                        raise
                     if close_handle_when_settled:
                         try:
                             self._close_raw_handle(handle)
                             closed_handles.add(handle)
+                        except KeyboardInterrupt:
+                            record.handle_release_uncertain = True
+                            raise
                         except Exception:
-                            _RETAINED_NATIVE_HANDLES.append((self, (handle,)))
+                            _retain_native_handle(
+                                self, handle, _NativeResourceKind.PIPE
+                            )
                             close_failed = True
+                    settled.append(record)
                 except Exception:
-                    retained.append((owner, operation, close_handle_when_settled))
-            _PENDING_IO[:] = retained
+                    continue
+            for record in settled:
+                if record in _PENDING_IO:
+                    _PENDING_IO.remove(record)
         if close_failed:
             raise WindowsMetadataNativeError("quarantined handle cleanup unresolved")
         return closed_handles

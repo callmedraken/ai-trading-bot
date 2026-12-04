@@ -283,12 +283,18 @@ def test_partial_createprocess_cleanup_retains_failed_handle_close() -> None:
     calls._k32.CloseHandle = close
     before = len(native._RETAINED_NATIVE_HANDLES)
     try:
-        assert not calls._cleanup_partial_createprocess_handles(71, failed)
+
+        def get_exit_code(_handle, pointer):
+            ctypes.cast(pointer, ctypes.POINTER(calls._w.DWORD)).contents.value = 0
+            return True
+
+        kernel.GetExitCodeProcess = get_exit_code
+        assert not calls._cleanup_partial_createprocess_handles(71, failed, 5)
         assert closed == [71, failed]
-        assert any(
-            owner is calls and handles == (failed,)
-            for owner, handles in native._RETAINED_NATIVE_HANDLES[before:]
-        )
+        assert [
+            (record.handle, record.kind, record.process.exit_confirmed)
+            for record in native._RETAINED_NATIVE_HANDLES[before:]
+        ] == [(failed, native._NativeResourceKind.PRIMARY_THREAD, True)]
     finally:
         del native._RETAINED_NATIVE_HANDLES[before:]
 
@@ -399,13 +405,14 @@ def test_pending_named_pipe_connect_retains_overlapped_until_settled(
             )
 
         assert len(native._PENDING_IO) == before + 1
-        owner, operation, close_requested = native._PENDING_IO[-1]
-        assert owner is calls
+        pending = native._PENDING_IO[-1]
+        operation = pending.operation
+        assert pending.owner is calls
         assert operation[0] == 41
         assert operation[1] == 43
         assert type(operation[2]) is OVERLAPPED
         assert len(operation[3]) == 1
-        assert close_requested is True
+        assert pending.close_requested is True
         assert calls._k32.close_calls == [42]
 
         calls._k32.wait_signaled = True
@@ -438,8 +445,8 @@ def test_cancelled_overlapped_memory_and_pipe_handle_remain_owned_until_settled(
             calls.close_handle(41)
         assert calls._k32.close_calls == []
         assert len(native._PENDING_IO) == before + 1
-        assert native._PENDING_IO[-1][0] is calls
-        assert native._PENDING_IO[-1][1] is operation
+        assert native._PENDING_IO[-1].owner is calls
+        assert native._PENDING_IO[-1].operation is operation
 
         calls._k32.pending = False
         calls._k32.wait_signaled = True
@@ -638,9 +645,216 @@ def test_close_worker_retains_process_handles_without_exit_proof(
         assert sorted(win32.close_attempts) == [200, 202]
         assert 300 not in win32.close_attempts
         assert 301 not in win32.close_attempts
-        assert any(
-            owner is win32 and handles == (301, 300)
-            for owner, handles in native._RETAINED_NATIVE_HANDLES[before:]
-        )
+        assert {
+            (record.handle, record.kind)
+            for record in native._RETAINED_NATIVE_HANDLES[before:]
+        } == {
+            (300, native._NativeResourceKind.PROCESS),
+            (301, native._NativeResourceKind.PRIMARY_THREAD),
+        }
     finally:
         del native._RETAINED_NATIVE_HANDLES[before:]
+
+
+def test_reconcile_typed_process_handles_uses_process_identity_not_position() -> None:
+    win32 = _FakeWin32()
+    before = len(native._RETAINED_NATIVE_HANDLES)
+    try:
+        native._retain_native_process_handles(
+            win32,
+            process_handle=301,
+            primary_thread_handle=300,
+            process_id=500,
+        )
+
+        assert native.reconcile_retained_native_handles(wait_timeout_ms=10) == 0
+        assert win32.terminate_calls == [301]
+        assert sorted(win32.close_attempts) == [300, 301]
+    finally:
+        del native._RETAINED_NATIVE_HANDLES[before:]
+
+
+def test_partial_process_without_process_handle_retains_thread_only() -> None:
+    calls = object.__new__(native._CtypesWin32Calls)
+    operations: list[tuple[str, int]] = []
+    calls.terminate_process = lambda handle: operations.append(("terminate", handle))
+    calls.wait_process = lambda handle, **_kwargs: operations.append(("wait", handle))
+    calls.get_exit_code = lambda handle: operations.append(("exit", handle))
+    calls.close_handle = lambda handle: operations.append(("close", handle))
+    before = len(native._RETAINED_NATIVE_HANDLES)
+    try:
+        assert calls._cleanup_partial_createprocess_handles(None, 302, 502) is False
+
+        records = native._RETAINED_NATIVE_HANDLES[before:]
+        assert len(records) == 1
+        assert records[0].handle == 302
+        assert records[0].kind is native._NativeResourceKind.PRIMARY_THREAD
+        assert records[0].process is not None
+        assert records[0].process.process_handle is None
+        assert native.reconcile_retained_native_handles(wait_timeout_ms=10) == 1
+        assert operations == []
+    finally:
+        del native._RETAINED_NATIVE_HANDLES[before:]
+
+
+def test_reconcile_generic_handles_close_only_and_preserve_concurrent_additions() -> (
+    None
+):
+    class _AddingApi:
+        def __init__(self) -> None:
+            self.close_calls: list[int] = []
+
+        def close_handle(self, handle: int) -> None:
+            self.close_calls.append(handle)
+            if handle == 410:
+                native._retain_native_handle(self, 411, native._NativeResourceKind.PIPE)
+
+    api = _AddingApi()
+    before = len(native._RETAINED_NATIVE_HANDLES)
+    try:
+        native._retain_native_handle(api, 410, native._NativeResourceKind.PIPE)
+
+        assert native.reconcile_retained_native_handles() == 1
+        assert api.close_calls == [410]
+        assert [
+            (record.handle, record.kind)
+            for record in native._RETAINED_NATIVE_HANDLES[before:]
+        ] == [(411, native._NativeResourceKind.PIPE)]
+        assert native.reconcile_retained_native_handles() == 0
+        assert api.close_calls == [410, 411]
+    finally:
+        del native._RETAINED_NATIVE_HANDLES[before:]
+
+
+def test_ordinary_close_failure_never_requests_process_termination() -> None:
+    class _CloseFailure:
+        def __init__(self) -> None:
+            self.close_calls: list[int] = []
+            self.terminate_calls: list[int] = []
+
+        def close_handle(self, handle: int) -> None:
+            self.close_calls.append(handle)
+            raise OSError("ordinary CloseHandle failure")
+
+        def terminate_process(self, handle: int) -> None:
+            self.terminate_calls.append(handle)
+
+        def wait_process(self, _handle: int, *, timeout_ms: int) -> bool:
+            raise AssertionError("generic handles do not have process waits")
+
+        def get_exit_code(self, _handle: int) -> int:
+            raise AssertionError("generic handles do not have process exit codes")
+
+    api = _CloseFailure()
+    before = len(native._RETAINED_NATIVE_HANDLES)
+    try:
+        native._retain_native_handle(api, 415, native._NativeResourceKind.HANDLE)
+
+        assert native.reconcile_retained_native_handles() == 1
+        assert api.close_calls == [415]
+        assert api.terminate_calls == []
+    finally:
+        del native._RETAINED_NATIVE_HANDLES[before:]
+
+
+def test_direct_handle_close_failures_remain_registered_for_close_only_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(native, "_RETAINED_NATIVE_HANDLES", [])
+    api = object.__new__(native._CtypesWin32Calls)
+    monkeypatch.setattr(api, "_settle_quarantined_io", lambda: set())
+    close_calls: list[int] = []
+
+    failed_once: set[int] = {901, 902}
+
+    def close_raw(handle: int) -> None:
+        close_calls.append(handle)
+        if handle in failed_once:
+            failed_once.remove(handle)
+            raise native.WindowsMetadataNativeError("CloseHandle failed")
+
+    monkeypatch.setattr(api, "_close_raw_handle", close_raw)
+
+    with pytest.raises(native.WindowsMetadataNativeError):
+        api._close_event_handle(901)
+    with pytest.raises(native.WindowsMetadataNativeError):
+        api.close_handle(902)
+
+    assert native.retained_unresolved_resource_counts() == (2, 0)
+    assert all(
+        record.kind is native._NativeResourceKind.HANDLE
+        for record in native._RETAINED_NATIVE_HANDLES
+    )
+    assert native.reconcile_retained_native_handles() == 0
+    assert close_calls == [901, 902, 901, 902]
+
+
+def test_process_close_accounting_rejects_a_conflicting_handle_identity() -> None:
+    win32 = _FakeWin32()
+    before = len(native._RETAINED_NATIVE_HANDLES)
+    try:
+        native._retain_native_handle(win32, 300, native._NativeResourceKind.HANDLE)
+        process = native._retain_native_process_handles(
+            win32,
+            process_handle=300,
+            primary_thread_handle=301,
+            process_id=500,
+            exit_confirmed=True,
+        )
+
+        assert native._close_process_ownership(win32, process) is False
+        assert win32.close_attempts == []
+        assert native.unresolved_native_resource_count() == 2
+    finally:
+        del native._RETAINED_NATIVE_HANDLES[before:]
+
+
+def test_uncertain_close_is_not_retried_after_interrupt() -> None:
+    class _InterruptedClose:
+        def __init__(self) -> None:
+            self.close_calls: list[int] = []
+
+        def close_handle(self, handle: int) -> None:
+            self.close_calls.append(handle)
+            raise KeyboardInterrupt
+
+    api = _InterruptedClose()
+    before = len(native._RETAINED_NATIVE_HANDLES)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            native._close_unique(api, (416,), kind=native._NativeResourceKind.PIPE)
+        assert native.reconcile_retained_native_handles() == 1
+        assert api.close_calls == [416]
+        assert native._RETAINED_NATIVE_HANDLES[before].release_uncertain is True
+    finally:
+        del native._RETAINED_NATIVE_HANDLES[before:]
+
+
+def test_reconcile_keeps_pipe_handle_retained_while_io_owns_it() -> None:
+    class _PendingOwner:
+        def __init__(self) -> None:
+            self.close_calls: list[int] = []
+
+        def _settle_quarantined_io(self) -> None:
+            return None
+
+        def close_handle(self, handle: int) -> None:
+            self.close_calls.append(handle)
+
+    owner = _PendingOwner()
+    pending = native._PendingNativeIO(
+        owner, (420, 421, object(), b"buffer", "READ", 4, True), True
+    )
+    before_handles = len(native._RETAINED_NATIVE_HANDLES)
+    with native._PENDING_IO_LOCK:
+        native._PENDING_IO.append(pending)
+    native._retain_native_handle(owner, 420, native._NativeResourceKind.PIPE)
+    try:
+        assert native.retained_unresolved_resource_counts() == (1, 1)
+        assert native.reconcile_retained_native_handles() == 2
+        assert owner.close_calls == []
+    finally:
+        with native._PENDING_IO_LOCK:
+            if pending in native._PENDING_IO:
+                native._PENDING_IO.remove(pending)
+        del native._RETAINED_NATIVE_HANDLES[before_handles:]

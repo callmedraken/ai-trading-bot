@@ -25,7 +25,7 @@ from trading_bot.portfolio_manager.windows_metadata_native import (
     WindowsPythonRuntimeIdentity,
     WindowsSyntheticQualificationNativeApi,
     reconcile_retained_native_handles,
-    retained_unresolved_handle_count,
+    unresolved_native_resource_count,
 )
 from trading_bot.portfolio_manager.windows_synthetic_qualification_supervisor import (
     supervise_synthetic_native_qualification,
@@ -41,11 +41,10 @@ def run_operator(
     runtime: WindowsPythonRuntimeIdentity,
     supervisor: Callable[..., object] = supervise_synthetic_native_qualification,
     native_api_factory: Callable[..., object] | None = None,
-    unresolved_count: Callable[[], int] = retained_unresolved_handle_count,
+    unresolved_count: Callable[[], int] = unresolved_native_resource_count,
     reconcile_unresolved: Callable[[], int] = reconcile_retained_native_handles,
     sleep_fn: Callable[[float], None] = time.sleep,
     hold_poll_seconds: float = 0.5,
-    max_hold_polls: int | None = None,
     stream: TextIO | None = None,
 ) -> int:
     """Execute one synthetic native attempt and hold unresolved ownership."""
@@ -71,56 +70,65 @@ def run_operator(
             runtime=runtime,
             native_api_factory=factory,
         )
-    except Exception:
-        print(
-            json.dumps(
-                {
-                    "status": "AMBIGUOUS",
-                    "reason": "OPERATOR_PUBLICATION_OR_SUPERVISION_FAILED",
-                    "unresolved_ownership": unresolved_count() > 0,
-                },
-                sort_keys=True,
-            ),
-            file=out,
+    except KeyboardInterrupt:
+        _safe_emit(
+            out,
+            {
+                "status": "AMBIGUOUS",
+                "reason": "OPERATOR_INTERRUPT_DURING_SUPERVISION",
+                "unresolved_native_resources": _read_unresolved_count(unresolved_count),
+            },
         )
         _hold_unresolved_ownership(
             unresolved_count=unresolved_count,
             reconcile_unresolved=reconcile_unresolved,
             sleep_fn=sleep_fn,
             hold_poll_seconds=hold_poll_seconds,
-            max_hold_polls=max_hold_polls,
+            stream=out,
+        )
+        return 2
+    except Exception:
+        _safe_emit(
+            out,
+            {
+                "status": "AMBIGUOUS",
+                "reason": "OPERATOR_PUBLICATION_OR_SUPERVISION_FAILED",
+                "unresolved_native_resources": _read_unresolved_count(unresolved_count),
+            },
+        )
+        _hold_unresolved_ownership(
+            unresolved_count=unresolved_count,
+            reconcile_unresolved=reconcile_unresolved,
+            sleep_fn=sleep_fn,
+            hold_poll_seconds=hold_poll_seconds,
             stream=out,
         )
         return 2
 
-    outstanding = unresolved_count()
-    print(
-        json.dumps(
-            {
-                "status": result.status.value,
-                "reason": result.reason,
-                "evidence_file": str(result.evidence_file)
-                if hasattr(result, "evidence_file") and result.evidence_file
-                else None,
-                "evidence_sha256": result.evidence_sha256
-                if hasattr(result, "evidence_sha256")
-                else None,
-                "receipt_sha256": result.receipt_sha256
-                if hasattr(result, "receipt_sha256")
-                else None,
-                "unresolved_ownership": outstanding > 0,
-            },
-            sort_keys=True,
-        ),
-        file=out,
+    outstanding = _read_unresolved_count(unresolved_count)
+    _safe_emit(
+        out,
+        {
+            "status": result.status.value,
+            "reason": result.reason,
+            "evidence_file": str(result.evidence_file)
+            if hasattr(result, "evidence_file") and result.evidence_file
+            else None,
+            "evidence_sha256": result.evidence_sha256
+            if hasattr(result, "evidence_sha256")
+            else None,
+            "receipt_sha256": result.receipt_sha256
+            if hasattr(result, "receipt_sha256")
+            else None,
+            "unresolved_native_resources": outstanding,
+        },
     )
-    if outstanding > 0:
+    if outstanding is None or outstanding > 0:
         _hold_unresolved_ownership(
             unresolved_count=unresolved_count,
             reconcile_unresolved=reconcile_unresolved,
             sleep_fn=sleep_fn,
             hold_poll_seconds=hold_poll_seconds,
-            max_hold_polls=max_hold_polls,
             stream=out,
         )
         return 2
@@ -138,70 +146,125 @@ def _hold_unresolved_ownership(
     reconcile_unresolved: Callable[[], int],
     sleep_fn: Callable[[float], None],
     hold_poll_seconds: float,
-    max_hold_polls: int | None,
     stream: TextIO,
-) -> int:
-    """Hold foreground process while unresolved native process handles remain."""
-    remaining = unresolved_count()
-    if remaining <= 0:
-        return 0
-    print(
-        json.dumps(
-            {
-                "hold": "UNRESOLVED_PROCESS_OWNERSHIP_HOLD",
-                "unresolved_handle_sets": remaining,
-                "action": (
-                    "Retaining native process handle(s) until positive exit proof; "
-                    "do not retry this consumed attempt. Press Ctrl+C to abort hold."
-                ),
-            },
-            sort_keys=True,
-        ),
-        file=stream,
-    )
-    polls = 0
-    try:
-        while remaining > 0:
-            if max_hold_polls is not None and polls >= max_hold_polls:
-                print(
-                    json.dumps(
+) -> None:
+    """Keep the owner process alive until every retained resource is resolved."""
+    announced = False
+    while True:
+        try:
+            remaining = _read_unresolved_count(unresolved_count)
+            if remaining == 0:
+                if announced:
+                    _safe_emit(
+                        stream,
                         {
-                            "hold": "UNRESOLVED_PROCESS_OWNERSHIP_HELD_ON_LIMIT",
-                            "unresolved_handle_sets": remaining,
+                            "hold": "UNRESOLVED_NATIVE_OWNERSHIP_CLEARED",
+                            "unresolved_native_resources": 0,
                         },
-                        sort_keys=True,
-                    ),
-                    file=stream,
+                    )
+                return
+            if not announced:
+                _safe_emit(
+                    stream,
+                    {
+                        "hold": "UNRESOLVED_NATIVE_OWNERSHIP_HOLD",
+                        "unresolved_native_resources": remaining,
+                        "action": (
+                            "Keeping this process alive until native process "
+                            "resources and pending I/O are reconciled. Do not "
+                            "retry this consumed attempt. Ctrl+C does not "
+                            "release the hold."
+                        ),
+                    },
                 )
-                return remaining
-            polls += 1
-            remaining = reconcile_unresolved()
-            if remaining <= 0:
-                print(
-                    json.dumps(
-                        {
-                            "hold": "UNRESOLVED_PROCESS_OWNERSHIP_CLEARED",
-                            "unresolved_handle_sets": 0,
-                        },
-                        sort_keys=True,
-                    ),
-                    file=stream,
+                announced = True
+            reconciliation_ok = False
+            try:
+                reconcile_unresolved()
+                reconciliation_ok = True
+            except KeyboardInterrupt:
+                _safe_emit(
+                    stream,
+                    {
+                        "hold": "UNRESOLVED_NATIVE_OWNERSHIP_STILL_HELD",
+                        "unresolved_native_resources": _read_unresolved_count(
+                            unresolved_count
+                        ),
+                        "reason": "INTERRUPT_DURING_RECONCILIATION",
+                    },
                 )
-                return 0
-            sleep_fn(hold_poll_seconds)
-    except KeyboardInterrupt:
-        print(
-            json.dumps(
+            except Exception:
+                _safe_emit(
+                    stream,
+                    {
+                        "hold": "UNRESOLVED_NATIVE_OWNERSHIP_STILL_HELD",
+                        "unresolved_native_resources": _read_unresolved_count(
+                            unresolved_count
+                        ),
+                        "reason": "RECONCILIATION_FAILED",
+                    },
+                )
+            remaining = _read_unresolved_count(unresolved_count)
+            if reconciliation_ok and remaining == 0:
+                _safe_emit(
+                    stream,
+                    {
+                        "hold": "UNRESOLVED_NATIVE_OWNERSHIP_CLEARED",
+                        "unresolved_native_resources": 0,
+                    },
+                )
+                return
+            try:
+                sleep_fn(hold_poll_seconds)
+            except KeyboardInterrupt:
+                _safe_emit(
+                    stream,
+                    {
+                        "hold": "UNRESOLVED_NATIVE_OWNERSHIP_STILL_HELD",
+                        "unresolved_native_resources": remaining,
+                        "reason": "INTERRUPT_DURING_HOLD",
+                    },
+                )
+            except Exception:
+                _safe_emit(
+                    stream,
+                    {
+                        "hold": "UNRESOLVED_NATIVE_OWNERSHIP_STILL_HELD",
+                        "unresolved_native_resources": remaining,
+                        "reason": "HOLD_WAIT_FAILED",
+                    },
+                )
+                try:
+                    time.sleep(max(0.05, hold_poll_seconds))
+                except (Exception, KeyboardInterrupt):
+                    continue
+        except KeyboardInterrupt:
+            _safe_emit(
+                stream,
                 {
-                    "hold": "UNRESOLVED_PROCESS_OWNERSHIP_HELD_ON_INTERRUPT",
-                    "unresolved_handle_sets": remaining,
+                    "hold": "UNRESOLVED_NATIVE_OWNERSHIP_STILL_HELD",
+                    "unresolved_native_resources": _read_unresolved_count(
+                        unresolved_count
+                    ),
+                    "reason": "INTERRUPT_DURING_HOLD",
                 },
-                sort_keys=True,
-            ),
-            file=stream,
-        )
-        return remaining
-    return remaining
+            )
+            announced = True
+
+
+def _read_unresolved_count(read_count: Callable[[], int]) -> int | None:
+    try:
+        value = read_count()
+    except (Exception, KeyboardInterrupt):
+        return None
+    return value if type(value) is int and value >= 0 else None
+
+
+def _safe_emit(stream: TextIO, value: dict[str, object]) -> None:
+    try:
+        print(json.dumps(value, sort_keys=True), file=stream, flush=True)
+    except (Exception, KeyboardInterrupt):
+        return
 
 
 def main(argv: list[str] | None = None) -> int:

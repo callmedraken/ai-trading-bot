@@ -848,6 +848,8 @@ def _retained_pm_metadata_source_proof(
         or route.get("checkpoint") != runner.ARCH152_PM_PAR2_NAME
         or route.get("profile") != "full"
         or type(route.get("range")) is not dict
+        or type(route.get("artifact_id")) is not int
+        or route["artifact_id"] <= 0
     ):
         raise _SourceChanged
     publication_range = runner.range_from_git_objects(root, route["range"])
@@ -912,7 +914,7 @@ def _retained_pm_metadata_source_proof(
         "branch": route_proof["branch"],
         "run_id": route_proof["run_id"],
         "run_attempt": route_proof["run_attempt"],
-        "artifact_id": route_proof["artifact_id"],
+        "artifact_id": route["artifact_id"],
         "checkpoint": route_proof["checkpoint"],
         "profile": route_proof["profile"],
         "certified_head": publication_range.head,

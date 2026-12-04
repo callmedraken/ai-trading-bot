@@ -33,23 +33,43 @@ containment cleanup of an already-created Job or process:
   under independent exception boundaries so failure of one applicable
   containment operation never suppresses another applicable containment
   operation or available process-exit observation.
+- The native registry stores each retained handle with an explicit kind and
+  owner. Process and primary-thread handles share a named process-ownership
+  record; pipe and other handles never acquire process semantics from their
+  tuple position. A generic handle close failure is retried as close-only and
+  never causes process termination.
 - `close_worker` closes process and primary-thread handles only after process
   exit is proven (`process_signaled` and a non-`STILL_ACTIVE` exit code). When
   exit is unconfirmed, `close_worker` closes only pipe handles, retains the
-  process handles in unresolved ownership, and returns `False`.
+  process handles in unresolved ownership, and returns `False`. Partial
+  `CreateProcessW` handles are handled by explicit process/thread identity. A
+  missing process handle leaves any primary-thread handle retained because
+  exit cannot be proven.
+- Quarantined overlapped I/O keeps its operation, buffer, event, and pipe handle
+  reachable until completion. Reconciliation settles those operations first,
+  then handles retained resources. An interrupt during a close makes that
+  handle's release uncertain; the registry preserves it without issuing a
+  second close. Concurrent additions remain registered when another record is
+  released.
 - Ambiguous Job assignment outcomes are handled conservatively: the supervisor
   never assumes the worker belongs to the Job and terminates both the process
   and the Job under independent exception boundaries.
 - When unresolved process ownership remains at the operator boundary,
   `windows_synthetic_qualification_operator` does not voluntarily discard
   ownership via normal process exit. It enters an explicit foreground hold
-  (`UNRESOLVED_PROCESS_OWNERSHIP_HOLD`) that polls
-  `reconcile_retained_native_handles` to re-attempt mandatory cleanup and exit
-  observation of the already-created worker (never retrying the consumed
-  attempt) and releases retained handles only after positive exit proof.
-  Arbitrary external parent termination (e.g. `TerminateProcess` / task kill),
-  system shutdown, or host power loss cannot be intercepted by user-mode
-  Python code and remains a platform limitation.
+  (`UNRESOLVED_NATIVE_OWNERSHIP_HOLD`) that polls
+  `reconcile_retained_native_handles` until both retained native resources and
+  pending I/O are resolved. Ctrl+C during this hold reports the interruption
+  and resumes holding. While resources remain unresolved, count,
+  reconciliation, output, and flush failures do not unwind the hold or permit
+  normal return. The consumed attempt is never retried. Process
+  handles are released only after positive exit proof; generic handles are
+  retried by close only. Arbitrary external parent termination (e.g.
+  `TerminateProcess` / task kill), system shutdown, or host power loss cannot be
+  intercepted by user-mode Python code and remains a platform limitation.
+- The PM2A metadata supervisor remains an injected fake-only library with no
+  owner CLI or native composition, so it has no separate foreground operator
+  return boundary. The existing metadata bootstrap remains inert.
 - Any cleanup or exit observed at or after the acceptance deadline records
   `process_exit_before_deadline = false` and `completed_before_deadline = false`
   and can never become `CLEAN_ACCEPTED`.
@@ -60,11 +80,11 @@ Along the synthetic native qualification path, `_capture_source_identity` /
 `pm_operational_native_synthetic_source_is_current` is invoked at:
 (1) `prepare_pm_operational_native_synthetic_attempt`,
 (2) `supervise_synthetic_native_qualification` before `create_job`,
-(3) `create_pm_operational_native_synthetic_worker_claim`,
-(4) `supervise_synthetic_native_qualification` before `resume_thread`, and
-(5) `WindowsSyntheticQualificationNativeApi._require_current_source` before
-native effects. `persist_pm_operational_native_synthetic_outcome` does **not**
-invoke `_capture_source_identity`; it validates reservation/evidence schema and
+(3) `WindowsMetadataNativeApi.create_suspended_worker` before native process
+creation, (4) `create_pm_operational_native_synthetic_worker_claim`, and
+(5) `supervise_synthetic_native_qualification` before `resume_thread`.
+`persist_pm_operational_native_synthetic_outcome` does **not** invoke
+`_capture_source_identity`; it validates reservation/evidence schema and
 monotonic deadline only. Read-only timing diagnostics on `e6c1b5c7` measured
 local Git checks (`rev-parse`, `show`, `status`) at ~0.20s and `git ls-remote`
 at ~0.38s (0.58s combined), whereas full `_capture_source_identity` includes

@@ -185,12 +185,12 @@ def test_retained_proof_bounds_docs_suffix_before_full_walk(monkeypatch, tmp_pat
         "branch": runner.ARCH152_PM2D_B1_BRANCH,
         "run_id": 46582202505,
         "run_attempt": 1,
-        "artifact_id": 15455437586,
         "checkpoint": runner.ARCH152_PM_PAR2_NAME,
         "profile": "full",
         "head": certified_head,
         "tree": certified_tree,
         "publication_route": {
+            "artifact_id": 15455437586,
             "checkpoint": runner.ARCH152_PM_PAR2_NAME,
             "profile": "full",
             "range": range_record,
@@ -225,6 +225,36 @@ def test_retained_proof_bounds_docs_suffix_before_full_walk(monkeypatch, tmp_pat
             source_certification_run_id=46582202505,
         )
     assert len(calls) == 1
+
+
+def test_retained_source_proof_reads_artifact_id_from_nested_publication_route(
+    monkeypatch, tmp_path
+):
+    from tests.runtime.checkpoint_runner.test_ci import _exact_pm_full_run_fixture
+
+    from scripts import checkpoint_runner as runner
+
+    repo, responses, publication_range, run, _jobs, _reuse = _exact_pm_full_run_fixture(
+        tmp_path, monkeypatch
+    )
+    monkeypatch.setattr(
+        runner, "_github_ci_source_static_lookup", responses.__getitem__
+    )
+
+    proof = json.loads(
+        attempt._retained_pm_metadata_source_proof(
+            repo,
+            current_head=publication_range.head,
+            current_tree=publication_range.tree,
+            source_certification_run_id=run["id"],
+        )
+    )
+
+    assert proof["artifact_id"] == 7003
+    assert proof["run_id"] == run["id"]
+    assert proof["certified_head"] == publication_range.head
+    assert proof["certified_tree"] == publication_range.tree
+    assert proof["publication_range"] == publication_range.to_record()
 
 
 def _schema_result(*, status=SchemaQualificationStatus.COMPLETE):

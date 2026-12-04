@@ -141,6 +141,7 @@ def supervise_synthetic_native_qualification(
     exit_observed_before_deadline = False
     reason = "QUALIFICATION_BLOCKED"
     ambiguous = False
+    operator_interrupt_observed = False
     worker_pid: int | None = None
 
     def within() -> bool:
@@ -280,42 +281,62 @@ def supervise_synthetic_native_qualification(
                                                         ambiguous = True
                                                     else:
                                                         reason = "SYNTHETIC_NATIVE_CONTAINMENT_QUALIFIED"
+    except KeyboardInterrupt:
+        operator_interrupt_observed = True
+        ambiguous = True
+        reason = "OPERATOR_INTERRUPT_DURING_NATIVE_ATTEMPT"
     except Exception:
         ambiguous = True
         reason = "NATIVE_OUTCOME_UNKNOWN"
 
     if api is not None and worker is not None:
         if reply is None:
-            if not _terminate_worker_independently(
-                api,
-                worker=worker,
-                job=job,
-                assigned=assigned,
-                assignment_attempted=assignment_attempted,
-                deadline=deadline,
-            ):
+            try:
+                if not _terminate_worker_independently(
+                    api,
+                    worker=worker,
+                    job=job,
+                    assigned=assigned,
+                    assignment_attempted=assignment_attempted,
+                    deadline=deadline,
+                ):
+                    ambiguous = True
+            except KeyboardInterrupt:
+                operator_interrupt_observed = True
                 ambiguous = True
         try:
             exit_code = api.wait_for_process_exit(
                 worker, deadline_monotonic_ns=deadline
             )
+        except KeyboardInterrupt:
+            exit_code = None
+            operator_interrupt_observed = True
+            ambiguous = True
         except Exception:
             exit_code = None
             ambiguous = True
-        if exit_code is None and reply is not None:
-            if not _terminate_worker_independently(
-                api,
-                worker=worker,
-                job=job,
-                assigned=assigned,
-                assignment_attempted=assignment_attempted,
-                deadline=deadline,
-            ):
+        if exit_code is None and reply is not None and not operator_interrupt_observed:
+            try:
+                if not _terminate_worker_independently(
+                    api,
+                    worker=worker,
+                    job=job,
+                    assigned=assigned,
+                    assignment_attempted=assignment_attempted,
+                    deadline=deadline,
+                ):
+                    ambiguous = True
+            except KeyboardInterrupt:
+                operator_interrupt_observed = True
                 ambiguous = True
             try:
                 exit_code = api.wait_for_process_exit(
                     worker, deadline_monotonic_ns=deadline
                 )
+            except KeyboardInterrupt:
+                exit_code = None
+                operator_interrupt_observed = True
+                ambiguous = True
             except Exception:
                 exit_code = None
                 ambiguous = True
@@ -328,15 +349,24 @@ def supervise_synthetic_native_qualification(
                     api.verify_loopback_cleanup(worker, deadline_monotonic_ns=deadline)
                     is PM2AMetadataLoopbackCleanupStatus.VERIFIED_CLOSED
                 )
+            except KeyboardInterrupt:
+                operator_interrupt_observed = True
+                ambiguous = True
             except Exception:
                 ambiguous = True
         try:
             worker_closed = api.close_worker(worker) is True
+        except KeyboardInterrupt:
+            operator_interrupt_observed = True
+            ambiguous = True
         except Exception:
             ambiguous = True
     if api is not None and job is not None:
         try:
             job_closed = api.close_job(job) is True
+        except KeyboardInterrupt:
+            operator_interrupt_observed = True
+            ambiguous = True
         except Exception:
             ambiguous = True
     pending_io_resolved = _safe_api_property(api, "pending_io_resolved", False)
@@ -346,6 +376,8 @@ def supervise_synthetic_native_qualification(
         or (api is not None and pending_io_resolved is not True)
     ):
         ambiguous = True
+    if operator_interrupt_observed and not reason.startswith("OPERATOR_INTERRUPT"):
+        reason = f"INTERRUPTED_{reason}"[:64]
     clean = (
         reason == "SYNTHETIC_NATIVE_CONTAINMENT_QUALIFIED"
         and not ambiguous
@@ -477,21 +509,35 @@ def _terminate_worker_independently(
 ) -> bool:
     """Run each applicable containment termination under its own exception boundary."""
     all_ok = True
+    interrupted = False
     if assigned and job is not None:
         try:
             api.terminate_job(job, deadline_monotonic_ns=deadline)
+        except KeyboardInterrupt:
+            all_ok = False
+            interrupted = True
         except Exception:
             all_ok = False
+        if interrupted:
+            raise KeyboardInterrupt
         return all_ok
     try:
         api.terminate_process(worker, deadline_monotonic_ns=deadline)
+    except KeyboardInterrupt:
+        all_ok = False
+        interrupted = True
     except Exception:
         all_ok = False
     if assignment_attempted and job is not None:
         try:
             api.terminate_job(job, deadline_monotonic_ns=deadline)
+        except KeyboardInterrupt:
+            all_ok = False
+            interrupted = True
         except Exception:
             all_ok = False
+    if interrupted:
+        raise KeyboardInterrupt
     return all_ok
 
 
@@ -502,5 +548,5 @@ def _safe_api_property(
         return default
     try:
         return getattr(api, name)
-    except Exception:
+    except (Exception, KeyboardInterrupt):
         return default

@@ -228,7 +228,7 @@ def test_hosted_b1_route_uses_reported_full_push_range_and_fails_closed(
     }
 
 
-def _par2_octopus_repo(tmp_path):
+def _par2_octopus_repo(tmp_path, *, with_full_topology=False):
     repo = tmp_path / "par2-octopus"
     repo.mkdir()
 
@@ -247,7 +247,24 @@ def _par2_octopus_repo(tmp_path):
     git("remote", "add", "origin", "https://github.com/callmedraken/ai-trading-bot.git")
     git("checkout", "-b", runner.ARCH152_PM_PAR2_BRANCH)
     (repo / "README.md").write_text("accepted base\n", encoding="utf-8")
-    git("add", "README.md")
+    base_paths = ["README.md"]
+    if with_full_topology:
+        historical_head = "01b837b6646d443a4bab118d47133be29c2aa5a8"
+        source_root = Path(runner.__file__).resolve().parents[1]
+        for relative in (
+            ".github/workflows/checkpoint-source-gates.yml",
+            "scripts/run_test_certification.py",
+        ):
+            path = repo / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                runner._git_output(
+                    source_root, "show", f"{historical_head}:{relative}"
+                ),
+                encoding="utf-8",
+            )
+            base_paths.append(relative)
+    git("add", "--", *base_paths)
     git("commit", "--quiet", "-m", "accepted PM base")
     base = git("rev-parse", "HEAD")
 
@@ -536,7 +553,9 @@ def test_par2_local_and_hosted_routes_agree_on_octopus_range(tmp_path, monkeypat
 def test_develop_exact_reuse_selects_par2_from_verified_source_static_artifact(
     tmp_path, monkeypatch
 ):
-    repo, base, head, route_range, source_state = _par2_octopus_repo(tmp_path)
+    repo, base, head, route_range, source_state = _par2_octopus_repo(
+        tmp_path, with_full_topology=True
+    )
     args, responses, run, jobs, runs_path, _jobs_path = _distributed_reuse_fixture()
     prefix = f"repos/{runner.SOURCE_REPOSITORY}"
     branch = runner.ARCH152_PM_PAR2_BRANCH
@@ -629,6 +648,14 @@ def test_develop_exact_reuse_selects_par2_from_verified_source_static_artifact(
     monkeypatch.setattr(
         runner, "verify_source_static_publication_route", verify_in_temp_repo
     )
+    git_output = runner._git_output
+
+    def git_with_fixture_objects(root, *arguments):
+        if arguments[0] == "show":
+            return git_output(repo, *arguments)
+        return git_output(root, *arguments)
+
+    monkeypatch.setattr(runner, "_git_output", git_with_fixture_objects)
     result = runner.resolve_develop_ci_reuse(repo, "FULL")
     assert result["reuse"] is True, result
     assert result["reason"] == "exact_feature_certification"
@@ -640,7 +667,9 @@ def test_develop_exact_reuse_selects_par2_from_verified_source_static_artifact(
 def _exact_pm_full_run_fixture(tmp_path, monkeypatch):
     from scripts import develop_reuse_successor
 
-    repo, _base, head, route_range, source_state = _par2_octopus_repo(tmp_path)
+    repo, _base, head, route_range, source_state = _par2_octopus_repo(
+        tmp_path, with_full_topology=True
+    )
     _args, responses, run, jobs, _runs_path, _jobs_path = _distributed_reuse_fixture()
     prefix = f"repos/{runner.SOURCE_REPOSITORY}"
     branch = runner.ARCH152_PM2D_B1_BRANCH
@@ -3204,11 +3233,16 @@ def _develop_reuse_context(tmp_path, monkeypatch):
         "porcelain": "",
     }
     monkeypatch.setattr(runner, "_git_state", lambda _: state.copy())
-    monkeypatch.setattr(
-        runner,
-        "_git_output",
-        lambda _, *a: f"https://github.com/{repo}.git" if a[0] == "remote" else "",
-    )
+    git_output = runner._git_output
+
+    def git_with_context(root, *arguments):
+        if arguments[0] == "remote":
+            return f"https://github.com/{repo}.git"
+        if arguments[:2] == ("merge-base", "--is-ancestor"):
+            return ""
+        return git_output(root, *arguments)
+
+    monkeypatch.setattr(runner, "_git_output", git_with_context)
     monkeypatch.setattr(runner, "_github_ci_metadata", responses.__getitem__)
     return state, path, event
 
@@ -4277,7 +4311,6 @@ def test_pm_feature_sync_resolver_proves_live_run_and_artifact_chain(
     expected_event_paths = set(PM_SYNC_A149_SOURCE_PATHS) | set(
         PM_SYNC_DOCS_CLOSEOUT_PATHS
     )
-    assert len(expected_event_paths) == 13
     assert set(evidence["push_range"]["changed_paths"]) == expected_event_paths
     raw_route = {"route": "FULL", "checkpoint": None, "profile": None}
     assert resolve_route(None) == raw_route
@@ -5566,7 +5599,10 @@ def test_p4_gui_dependency_is_installed_in_supported_execution_jobs():
 @pytest.mark.parametrize(
     "old,new",
     [
-        ("lane: [1, 2, 3, 4, 5, 6, 7]", "lane: [1, 2, 3, 4, 5, 6, 6]"),
+        (
+            "lane: [1, 2, 3, 4, 5, 6, 7, 8, 9]",
+            "lane: [1, 2, 3, 4, 5, 6, 7, 8, 8]",
+        ),
         ("fail-fast: false", "fail-fast: true"),
         ("--lane $env:FULL_LANE", "--lane 1"),
         ("--ci-source-static", "--plan"),

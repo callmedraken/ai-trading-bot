@@ -296,13 +296,22 @@ class _FakeWin32ForSynthetic:
         expire_at: str | None = None,
         ambiguous_assign: bool = False,
         fail_terminate: bool = False,
+        fail_terminate_process: bool | None = None,
+        fail_terminate_job: bool | None = None,
+        fail_wait_process: bool = False,
         wait_result: bool = True,
         exit_code: int = 0,
     ) -> None:
         self.clock = clock
         self.expire_at = expire_at
         self.ambiguous_assign = ambiguous_assign
-        self.fail_terminate = fail_terminate
+        self.fail_terminate_process = (
+            fail_terminate if fail_terminate_process is None else fail_terminate_process
+        )
+        self.fail_terminate_job = (
+            fail_terminate if fail_terminate_job is None else fail_terminate_job
+        )
+        self.fail_wait_process = fail_wait_process
         self.wait_result = wait_result
         self.exit_code = exit_code
         self.calls: list[str] = []
@@ -383,20 +392,22 @@ class _FakeWin32ForSynthetic:
         self.calls.append("terminate_process")
         self._maybe_expire("during_terminate")
         self.terminate_process_handles.append(process_handle)
-        if self.fail_terminate:
+        if self.fail_terminate_process:
             raise OSError("fake terminate_process failure")
 
     def terminate_job(self, job_handle: int) -> None:
         self.calls.append("terminate_job")
         self._maybe_expire("during_terminate")
         self.terminate_job_handles.append(job_handle)
-        if self.fail_terminate:
+        if self.fail_terminate_job:
             raise OSError("fake terminate_job failure")
 
     def wait_process(self, _process_handle: int, *, timeout_ms: int) -> bool:
         assert timeout_ms > 0
         self.calls.append("wait_process")
         self._maybe_expire("during_wait")
+        if self.fail_wait_process:
+            raise OSError("fake wait_process failure")
         return self.wait_result
 
     def get_exit_code(self, _process_handle: int) -> int:
@@ -417,6 +428,9 @@ def _run_synthetic_with_native_api(
     expire_at: str | None = None,
     ambiguous_assign: bool = False,
     fail_terminate: bool = False,
+    fail_terminate_process: bool | None = None,
+    fail_terminate_job: bool | None = None,
+    fail_wait_process: bool = False,
     wait_result: bool = True,
     exit_code: int = 0,
     expire_before_assign: bool = False,
@@ -431,6 +445,9 @@ def _run_synthetic_with_native_api(
         expire_at=expire_at,
         ambiguous_assign=ambiguous_assign,
         fail_terminate=fail_terminate,
+        fail_terminate_process=fail_terminate_process,
+        fail_terminate_job=fail_terminate_job,
+        fail_wait_process=fail_wait_process,
         wait_result=wait_result,
         exit_code=exit_code,
     )
@@ -645,3 +662,246 @@ def test_unverified_exit_or_failed_termination_retains_process_handles(
     assert 300 not in win32.closed_handles
     assert 301 not in win32.closed_handles
     assert any(owner is win32 and handles == (301, 300) for owner, handles in retained)
+
+
+@pytest.mark.parametrize(
+    (
+        "fail_terminate_process",
+        "fail_terminate_job",
+        "fail_wait_process",
+        "wait_result",
+        "expect_exit_witnessed",
+    ),
+    [
+        # 1. Ambiguous assign: terminate_process fails, terminate_job succeeds.
+        (True, False, False, True, True),
+        # 2. Ambiguous assign: terminate_process succeeds, terminate_job fails.
+        (False, True, False, True, True),
+        # 3. Ambiguous assign: both termination paths fail; wait still runs.
+        (True, True, False, False, False),
+        # 4. Termination raises while process independently exited.
+        (True, True, False, True, True),
+        # 5. Exit observation fails after applicable termination operations.
+        (False, False, True, True, False),
+    ],
+)
+def test_c1a_independent_cleanup_boundaries_never_suppress_sibling_operations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fail_terminate_process: bool,
+    fail_terminate_job: bool,
+    fail_wait_process: bool,
+    wait_result: bool,
+    expect_exit_witnessed: bool,
+) -> None:
+    result, evidence, win32, retained = _run_synthetic_with_native_api(
+        tmp_path,
+        monkeypatch,
+        ambiguous_assign=True,
+        fail_terminate_process=fail_terminate_process,
+        fail_terminate_job=fail_terminate_job,
+        fail_wait_process=fail_wait_process,
+        wait_result=wait_result,
+    )
+    assert (
+        result.status
+        is custody.PMOperationalNativeSyntheticResultStatus.CONSUMED_AMBIGUOUS
+    )
+    assert result.acceptance is None
+    assert win32.terminate_process_handles == [300]
+    assert win32.terminate_job_handles == [10]
+    assert "wait_process" in win32.calls
+    assert evidence["containment"]["process_exit_witnessed"] is expect_exit_witnessed
+    if expect_exit_witnessed:
+        assert evidence["containment"]["worker_handles_closed"] is True
+        assert 300 in win32.closed_handles
+    else:
+        assert evidence["containment"]["worker_handles_closed"] is False
+        assert 300 not in win32.closed_handles
+        assert any(
+            owner is win32 and handles == (301, 300) for owner, handles in retained
+        )
+
+
+def test_c1b_operator_lifecycle_and_unresolved_ownership_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import json
+
+    from trading_bot.portfolio_manager import windows_metadata_native as native
+    from trading_bot.portfolio_manager import (
+        windows_synthetic_qualification_operator as operator,
+    )
+
+    runtime = WindowsPythonRuntimeIdentity(
+        direct_executable=str(tmp_path / "python.exe"),
+        launcher_executable=str(tmp_path / "python.exe"),
+        executable_sha256="a" * 64,
+        python_version="3.14.0",
+        source_root=str(tmp_path),
+        trusted_import_roots=(str(tmp_path / "src"),),
+    )
+
+    # 1. Clean accepted operator completion.
+    out = io.StringIO()
+    clean_result = custody.PMOperationalNativeSyntheticResult(
+        custody.PMOperationalNativeSyntheticResultStatus.CLEAN_ACCEPTED,
+        "SYNTHETIC_NATIVE_CONTAINMENT_QUALIFIED",
+        tmp_path / "e.json",
+        "a" * 64,
+        tmp_path / "r.json",
+        "b" * 64,
+        object(),  # type: ignore[arg-type]
+    )
+    code = operator.run_operator(
+        attempt_id=ATTEMPT,
+        expected_source_head=HEAD,
+        expected_source_tree=TREE,
+        source_certification_run_id=42,
+        runtime=runtime,
+        supervisor=lambda **_kw: clean_result,
+        unresolved_count=lambda: 0,
+        stream=out,
+    )
+    assert code == 0
+    assert json.loads(out.getvalue().strip())["status"] == "CLEAN_ACCEPTED"
+
+    # 2. Consumed blocked outcome with no outstanding resources.
+    out = io.StringIO()
+    blocked_result = custody.PMOperationalNativeSyntheticResult(
+        custody.PMOperationalNativeSyntheticResultStatus.CONSUMED_BLOCKED,
+        "JOB_CREATE_FAILED",
+        tmp_path / "e.json",
+        "a" * 64,
+        tmp_path / "r.json",
+        "b" * 64,
+        None,
+    )
+    code = operator.run_operator(
+        attempt_id=ATTEMPT,
+        expected_source_head=HEAD,
+        expected_source_tree=TREE,
+        source_certification_run_id=42,
+        runtime=runtime,
+        supervisor=lambda **_kw: blocked_result,
+        unresolved_count=lambda: 0,
+        stream=out,
+    )
+    assert code == 2
+    assert json.loads(out.getvalue().strip())["unresolved_ownership"] is False
+
+    # 3. Consumed ambiguous outcome with verified cleanup (no hold needed).
+    out = io.StringIO()
+    ambig_clean = custody.PMOperationalNativeSyntheticResult(
+        custody.PMOperationalNativeSyntheticResultStatus.CONSUMED_AMBIGUOUS,
+        "WORKER_EXIT_LATE",
+        tmp_path / "e.json",
+        "a" * 64,
+        tmp_path / "r.json",
+        "b" * 64,
+        None,
+    )
+    code = operator.run_operator(
+        attempt_id=ATTEMPT,
+        expected_source_head=HEAD,
+        expected_source_tree=TREE,
+        source_certification_run_id=42,
+        runtime=runtime,
+        supervisor=lambda **_kw: ambig_clean,
+        unresolved_count=lambda: 0,
+        stream=out,
+    )
+    assert code == 2
+    assert "UNRESOLVED_PROCESS_OWNERSHIP_HOLD" not in out.getvalue()
+
+    # 4. Consumed ambiguous outcome with unresolved process ownership:
+    #    reconcile_retained_native_handles retains handle until positive exit proof.
+    monkeypatch.setattr(native, "_RETAINED_NATIVE_HANDLES", [])
+    clock = _InjectedClock(1_000)
+    win32 = _FakeWin32ForSynthetic(clock, wait_result=False, exit_code=259)
+    native._retain_native_handles(win32, (301, 300))
+    assert native.retained_unresolved_handle_count() == 1
+    polls = 0
+
+    def reconcile_then_exit() -> int:
+        nonlocal polls
+        polls += 1
+        if polls >= 2:
+            win32.wait_result = True
+            win32.exit_code = 1
+        return native.reconcile_retained_native_handles(wait_timeout_ms=10)
+
+    out = io.StringIO()
+    code = operator.run_operator(
+        attempt_id=ATTEMPT,
+        expected_source_head=HEAD,
+        expected_source_tree=TREE,
+        source_certification_run_id=42,
+        runtime=runtime,
+        supervisor=lambda **_kw: ambig_clean,
+        unresolved_count=native.retained_unresolved_handle_count,
+        reconcile_unresolved=reconcile_then_exit,
+        sleep_fn=lambda _s: None,
+        stream=out,
+    )
+    assert code == 2
+    assert polls == 2
+    assert native.retained_unresolved_handle_count() == 0
+    assert 300 in win32.closed_handles and 301 in win32.closed_handles
+    assert "UNRESOLVED_PROCESS_OWNERSHIP_HOLD" in out.getvalue()
+    assert "UNRESOLVED_PROCESS_OWNERSHIP_CLEARED" in out.getvalue()
+
+    # 5. Failed evidence/receipt publication with unresolved ownership still holds.
+    monkeypatch.setattr(native, "_RETAINED_NATIVE_HANDLES", [])
+    win32_stuck = _FakeWin32ForSynthetic(clock, wait_result=False, exit_code=259)
+    native._retain_native_handles(win32_stuck, (301, 300))
+    out = io.StringIO()
+
+    def raise_on_publish(**_kw):
+        raise OSError("receipt write failed")
+
+    code = operator.run_operator(
+        attempt_id=ATTEMPT,
+        expected_source_head=HEAD,
+        expected_source_tree=TREE,
+        source_certification_run_id=42,
+        runtime=runtime,
+        supervisor=raise_on_publish,
+        unresolved_count=native.retained_unresolved_handle_count,
+        reconcile_unresolved=lambda: native.reconcile_retained_native_handles(
+            wait_timeout_ms=10
+        ),
+        sleep_fn=lambda _s: None,
+        max_hold_polls=2,
+        stream=out,
+    )
+    assert code == 2
+    assert native.retained_unresolved_handle_count() == 1
+    assert 300 not in win32_stuck.closed_handles
+    assert "UNRESOLVED_PROCESS_OWNERSHIP_HELD_ON_LIMIT" in out.getvalue()
+
+
+def test_c1b_timely_clean_to_late_publication_transition_never_accepts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orig_tcp = _FakeWin32ForSynthetic.tcp_table_ipv4
+    called_tcp = 0
+
+    def tcp_with_listener(self):
+        nonlocal called_tcp
+        called_tcp += 1
+        if called_tcp == 1:
+            return (NativeTcpRow("127.0.0.1", 18765, 500, 2),)
+        return orig_tcp(self)
+
+    monkeypatch.setattr(_FakeWin32ForSynthetic, "tcp_table_ipv4", tcp_with_listener)
+    result, evidence, _win32, _retained = _run_synthetic_with_native_api(
+        tmp_path, monkeypatch, expire_during_publish=True
+    )
+    assert (
+        result.status
+        is custody.PMOperationalNativeSyntheticResultStatus.CONSUMED_AMBIGUOUS
+    )
+    assert result.acceptance is None
+    assert evidence["completed_before_deadline"] is False

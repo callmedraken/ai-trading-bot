@@ -29,31 +29,50 @@ Expiration of the 60-second acceptance deadline prevents new operations, worker
 release, provider activity, and clean acceptance, but never suppresses mandatory
 containment cleanup of an already-created Job or process:
 
-- `terminate_process` and `terminate_job` always execute on already-created
-  resources even after `deadline_monotonic_ns` has expired.
-- `wait_for_process_exit` uses a bounded cleanup wait (minimum 5 seconds) to
-  observe process exit even after the acceptance deadline has expired.
+- `terminate_process`, `terminate_job`, and `wait_for_process_exit` execute
+  under independent exception boundaries so failure of one applicable
+  containment operation never suppresses another applicable containment
+  operation or available process-exit observation.
 - `close_worker` closes process and primary-thread handles only after process
   exit is proven (`process_signaled` and a non-`STILL_ACTIVE` exit code). When
   exit is unconfirmed, `close_worker` closes only pipe handles, retains the
   process handles in unresolved ownership, and returns `False`.
 - Ambiguous Job assignment outcomes are handled conservatively: the supervisor
   never assumes the worker belongs to the Job and terminates both the process
-  and the Job.
+  and the Job under independent exception boundaries.
+- When unresolved process ownership remains at the operator boundary,
+  `windows_synthetic_qualification_operator` does not voluntarily discard
+  ownership via normal process exit. It enters an explicit foreground hold
+  (`UNRESOLVED_PROCESS_OWNERSHIP_HOLD`) that polls
+  `reconcile_retained_native_handles` to re-attempt mandatory cleanup and exit
+  observation of the already-created worker (never retrying the consumed
+  attempt) and releases retained handles only after positive exit proof.
+  Arbitrary external parent termination (e.g. `TerminateProcess` / task kill),
+  system shutdown, or host power loss cannot be intercepted by user-mode
+  Python code and remains a platform limitation.
 - Any cleanup or exit observed at or after the acceptance deadline records
   `process_exit_before_deadline = false` and `completed_before_deadline = false`
   and can never become `CLEAN_ACCEPTED`.
 
 ## Source-authority deadline cost note
 
-A single synthetic native attempt invokes `pm_operational_native_synthetic_source_is_current`
-/ `_capture_source_identity` up to five times within the 60-second acceptance
-budget (reservation, pre-create, `create_suspended_worker`, pre-release, and
-outcome persistence). Local read-only Git checks (`HEAD`, `HEAD^{tree}`,
-`status --porcelain`) measured 167–188 ms per triple (3 samples) on the PM
-worktree, while full `_capture_source_identity` invocations also include
-PowerShell/GitHub authority checks. Source authority is not bypassed or cached
-across required fresh boundaries and the 60-second deadline is preserved.
+Along the synthetic native qualification path, `_capture_source_identity` /
+`pm_operational_native_synthetic_source_is_current` is invoked at:
+(1) `prepare_pm_operational_native_synthetic_attempt`,
+(2) `supervise_synthetic_native_qualification` before `create_job`,
+(3) `create_pm_operational_native_synthetic_worker_claim`,
+(4) `supervise_synthetic_native_qualification` before `resume_thread`, and
+(5) `WindowsSyntheticQualificationNativeApi._require_current_source` before
+native effects. `persist_pm_operational_native_synthetic_outcome` does **not**
+invoke `_capture_source_identity`; it validates reservation/evidence schema and
+monotonic deadline only. Read-only timing diagnostics on `e6c1b5c7` measured
+local Git checks (`rev-parse`, `show`, `status`) at ~0.20s and `git ls-remote`
+at ~0.38s (0.58s combined), whereas full `_capture_source_identity` includes
+GitHub retained-proof verification (~8.4s+) plus FEATURE and
+PROSPECTIVE_DEVELOP authority checks; five+ full evaluations within a single
+60-second acceptance budget represent a measured architectural cost constraint
+for live native execution. Source authority is not bypassed or cached across
+required fresh boundaries and the 60-second deadline is preserved.
 
 ## Owner-only command after source acceptance
 

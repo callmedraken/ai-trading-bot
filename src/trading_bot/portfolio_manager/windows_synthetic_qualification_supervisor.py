@@ -285,30 +285,40 @@ def supervise_synthetic_native_qualification(
         reason = "NATIVE_OUTCOME_UNKNOWN"
 
     if api is not None and worker is not None:
+        if reply is None:
+            if not _terminate_worker_independently(
+                api,
+                worker=worker,
+                job=job,
+                assigned=assigned,
+                assignment_attempted=assignment_attempted,
+                deadline=deadline,
+            ):
+                ambiguous = True
         try:
-            if reply is None:
-                if assigned and job is not None:
-                    api.terminate_job(job, deadline_monotonic_ns=deadline)
-                else:
-                    api.terminate_process(worker, deadline_monotonic_ns=deadline)
-                    if assignment_attempted and job is not None:
-                        try:
-                            api.terminate_job(job, deadline_monotonic_ns=deadline)
-                        except Exception:
-                            ambiguous = True
             exit_code = api.wait_for_process_exit(
                 worker, deadline_monotonic_ns=deadline
             )
-            if exit_code is None and reply is not None:
-                if assigned and job is not None:
-                    api.terminate_job(job, deadline_monotonic_ns=deadline)
-                else:
-                    api.terminate_process(worker, deadline_monotonic_ns=deadline)
+        except Exception:
+            exit_code = None
+            ambiguous = True
+        if exit_code is None and reply is not None:
+            if not _terminate_worker_independently(
+                api,
+                worker=worker,
+                job=job,
+                assigned=assigned,
+                assignment_attempted=assignment_attempted,
+                deadline=deadline,
+            ):
+                ambiguous = True
+            try:
                 exit_code = api.wait_for_process_exit(
                     worker, deadline_monotonic_ns=deadline
                 )
-        except Exception:
-            ambiguous = True
+            except Exception:
+                exit_code = None
+                ambiguous = True
         exit_observed_before_deadline = exit_code is not None and within()
         if exit_code is not None and not exit_observed_before_deadline:
             ambiguous = True
@@ -454,6 +464,35 @@ def _reply_matches(
         and reply.runtime_fingerprint == request.runtime_fingerprint
         and reply.environment_sha256 == request.environment_sha256
     )
+
+
+def _terminate_worker_independently(
+    api: SyntheticNativeApi,
+    *,
+    worker: object,
+    job: object | None,
+    assigned: bool,
+    assignment_attempted: bool,
+    deadline: int,
+) -> bool:
+    """Run each applicable containment termination under its own exception boundary."""
+    all_ok = True
+    if assigned and job is not None:
+        try:
+            api.terminate_job(job, deadline_monotonic_ns=deadline)
+        except Exception:
+            all_ok = False
+        return all_ok
+    try:
+        api.terminate_process(worker, deadline_monotonic_ns=deadline)
+    except Exception:
+        all_ok = False
+    if assignment_attempted and job is not None:
+        try:
+            api.terminate_job(job, deadline_monotonic_ns=deadline)
+        except Exception:
+            all_ok = False
+    return all_ok
 
 
 def _safe_api_property(

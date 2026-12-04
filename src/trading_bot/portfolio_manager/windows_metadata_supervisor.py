@@ -310,51 +310,25 @@ def supervise_pm2a_metadata_observation(
     process_was_released = state.resume_attempts > 0
     if worker is not None:
         if process_exit_code is None and (not process_was_released or reply is None):
-            try:
-                if state.job_assignment is PM2AMetadataJobAssignmentStatus.ASSIGNED:
-                    if job is not None:
-                        native_api.terminate_job(job, deadline_monotonic_ns=deadline_ns)
-                else:
-                    native_api.terminate_process(
-                        worker, deadline_monotonic_ns=deadline_ns
-                    )
-                    if (
-                        state.job_assignment is PM2AMetadataJobAssignmentStatus.UNKNOWN
-                        and job is not None
-                    ):
-                        try:
-                            native_api.terminate_job(
-                                job, deadline_monotonic_ns=deadline_ns
-                            )
-                        except Exception:
-                            pass
-            except Exception:
-                pass
+            _terminate_metadata_worker_independently(
+                native_api,
+                worker=worker,
+                job=job,
+                job_assignment=state.job_assignment,
+                deadline_ns=deadline_ns,
+            )
         if process_exit_code is None:
             process_exit_code = _wait_for_exit(
                 native_api, worker, deadline_ns, monotonic_ns
             )
         if process_exit_code is None and reply is not None:
-            try:
-                if state.job_assignment is PM2AMetadataJobAssignmentStatus.ASSIGNED:
-                    if job is not None:
-                        native_api.terminate_job(job, deadline_monotonic_ns=deadline_ns)
-                else:
-                    native_api.terminate_process(
-                        worker, deadline_monotonic_ns=deadline_ns
-                    )
-                    if (
-                        state.job_assignment is PM2AMetadataJobAssignmentStatus.UNKNOWN
-                        and job is not None
-                    ):
-                        try:
-                            native_api.terminate_job(
-                                job, deadline_monotonic_ns=deadline_ns
-                            )
-                        except Exception:
-                            pass
-            except Exception:
-                pass
+            _terminate_metadata_worker_independently(
+                native_api,
+                worker=worker,
+                job=job,
+                job_assignment=state.job_assignment,
+                deadline_ns=deadline_ns,
+            )
             process_exit_code = _wait_for_exit(
                 native_api, worker, deadline_ns, monotonic_ns
             )
@@ -553,6 +527,32 @@ def _clock_value(monotonic_ns: Callable[[], int]) -> int | None:
     except Exception:
         return None
     return value if type(value) is int and value >= 0 else None
+
+
+def _terminate_metadata_worker_independently(
+    native_api: object,
+    *,
+    worker: object,
+    job: object | None,
+    job_assignment: PM2AMetadataJobAssignmentStatus,
+    deadline_ns: int,
+) -> None:
+    if job_assignment is PM2AMetadataJobAssignmentStatus.ASSIGNED:
+        if job is not None:
+            try:
+                native_api.terminate_job(job, deadline_monotonic_ns=deadline_ns)
+            except Exception:
+                pass
+        return
+    try:
+        native_api.terminate_process(worker, deadline_monotonic_ns=deadline_ns)
+    except Exception:
+        pass
+    if job_assignment is PM2AMetadataJobAssignmentStatus.UNKNOWN and job is not None:
+        try:
+            native_api.terminate_job(job, deadline_monotonic_ns=deadline_ns)
+        except Exception:
+            pass
 
 
 def _wait_for_exit(

@@ -931,11 +931,60 @@ def _retain_native_handles(api: object, handles: Sequence[int]) -> None:
     )
     if not retained:
         return
-    if not any(
-        owner is api and current == retained
-        for owner, current in _RETAINED_NATIVE_HANDLES
-    ):
-        _RETAINED_NATIVE_HANDLES.append((api, retained))
+    with _PENDING_IO_LOCK:
+        if not any(
+            owner is api and current == retained
+            for owner, current in _RETAINED_NATIVE_HANDLES
+        ):
+            _RETAINED_NATIVE_HANDLES.append((api, retained))
+
+
+def retained_unresolved_handle_count() -> int:
+    """Return the number of unresolved native handle sets retained in-process."""
+    with _PENDING_IO_LOCK:
+        return len(_RETAINED_NATIVE_HANDLES)
+
+
+def reconcile_retained_native_handles(*, wait_timeout_ms: int = 500) -> int:
+    """Re-attempt cleanup and exit observation for retained unresolved processes.
+
+    Handles are released only after positive exit proof (signaled and non-STILL_ACTIVE
+    exit code). Returns the count of still-unresolved handle sets.
+    """
+    if type(wait_timeout_ms) is not int or wait_timeout_ms < 0:
+        raise ValueError("wait_timeout_ms must be a non-negative integer")
+    with _PENDING_IO_LOCK:
+        snapshot = list(_RETAINED_NATIVE_HANDLES)
+    remaining: list[tuple[object, tuple[int, ...]]] = []
+    for owner, handles in snapshot:
+        process_handle = handles[-1]
+        terminate_fn = getattr(owner, "terminate_process", None)
+        wait_fn = getattr(owner, "wait_process", None)
+        exit_code_fn = getattr(owner, "get_exit_code", None)
+        if callable(terminate_fn):
+            try:
+                terminate_fn(process_handle)
+            except Exception:
+                pass
+        exited = False
+        if callable(wait_fn) and callable(exit_code_fn):
+            try:
+                signaled = wait_fn(process_handle, timeout_ms=wait_timeout_ms)
+                if signaled is True:
+                    code = exit_code_fn(process_handle)
+                    if type(code) is int and code != 259:
+                        exited = True
+            except Exception:
+                exited = False
+        if exited:
+            closed = _close_unique(owner, handles)
+            if not closed:
+                remaining.append((owner, handles))
+        else:
+            remaining.append((owner, handles))
+    with _PENDING_IO_LOCK:
+        _RETAINED_NATIVE_HANDLES[:] = remaining
+        return len(_RETAINED_NATIVE_HANDLES)
 
 
 def _require_handle(value: object, label: str) -> int:

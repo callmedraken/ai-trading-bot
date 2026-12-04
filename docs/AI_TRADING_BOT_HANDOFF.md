@@ -1,6 +1,78 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — A149 consolidation accepted; PM native backend transfer next
+## Current transition — PM-SYNC-C1-T2 accepted and integrated; native qualification next
+
+Accepted combined executable HEAD `fa1cbfad3521c49e454de014fe0060d53ec12c50` / tree
+`fe6b72cf71bda43139afe8eda6c2698d0940af84`. PM feature FULL 47246212951 and develop 47255303974
+terminal SUCCESS attempt 1 (repository 1317968317, workflow 370646123).
+FULL 19,528 passed, 10 skipped, no failures/errors, 395 unique modules,
+nine lanes; max wall 205.058 s, margin 94.942 s. Active 2,087 passed.
+Develop static artifact 15803683030 independently inspected: exact
+35-path FULL classification, stable clean source, full-batch static PASS,
+reuse=True, reason=exact_feature_certification, source run 47246212951,
+profile full, topology distributed-full-v2; all nine exact lane identities;
+all redundant execution skipped. No duplicate FULL. Owner fast-forward
+integration and 17 canonical artifact custody reported PASS. PM/develop
+remote refs verified at accepted executable source; A149 remains at
+99adabb25a011ec4da23061aa6d5b1baf526a912.
+
+Complete develop-relative range 35 paths / eight linear commits from
+99adabb25a011ec4da23061aa6d5b1baf526a912. T2 feature range 19 paths,
+initial candidate 28839fb3836d4fb47619894da7c8b4808595d564 / tree
+af05a6c64e0c6f52e734f097ec74753f54b1ca8e retained as sole parent of
+accepted T2 corrective child. Local final admission FEATURE and
+PROSPECTIVE_DEVELOP stable ACTIVE/full, 3,772 passed/1 skipped, both Ruff
+phases and diff PASS; local evidence is operator-reported.
+Admission report:
+F:\AI\temp\pm-sync-c1-t2-admission-child-1e3da64ce3bb4aea987aa9659a9db4fd\arch132-r3n-prepublication-admission\source-gate-20261204T013234.264623Z\report.json.
+Original failed local candidate/report preserved; no history rewrite.
+Feature static artifact 15793049015, active 15794593693, lanes 1–9
+15792568416, 15794712529, 15793488522, 15793947454, 15795050491,
+15793824322, 15794242170, 15795050585, 15793714757.
+Preserve synchronization failure 47039414088, combined red 47087594545
+and T1 red 47218136426; no unchanged retry. Nine-lane T2 conservative
+timing map SHA256 ac84ba4d1c6d749b497fe97b09026460784e9411004bdfef672f540a49715aba,
+1,863,151 ms. Current topology and historical seven-lane source-bound
+compatibility live in Architecture 132; no threshold relaxation or test
+removal. A149-specific synchronization proof is bounded, not general
+feature synchronization permission. No inactive A149 branch catchup.
+
+The 14 native brokerage preparation files are published and source/certification
+accepted; operator reports exact manifest byte/length matches in both
+checkouts. Retain original preparation records and checkout unchanged:
+F:\AI\worktrees\pm-brokerage-native-prepared-manifest-9f5d32d995264f8bb66eca1af4962303\prepared-content-manifest.json
+SHA256 c2a185a40ecba3629ab07e4313a6e4c2eeb6740552a6dabed5453aaec6a2c683.
+The containment architecture/validation text is retained preparation evidence,
+not the current publication status. Source acceptance is not native qualification.
+
+Next: after atomic docs-only closeout feature and develop terminal acceptance,
+PM-BROKERAGE-NATIVE-Q1: review and implement a bounded synthetic-only Windows
+qualification harness/protocol. First inspect exact native launcher/bootstrap
+and interpreter/import-root contracts. The actual private main is inert and
+has no production operation; do not enable it or substitute an unreviewed
+worker executable. A separately reviewed synthetic composition must use real
+Win32 Job/process/IPC mechanisms and a controlled local loopback fixture,
+prove exact interpreter/bootstrap/import identity, assignment before operation,
+one-process kill-on-close Job, exactly two inherited IPC handles, single resume,
+bounded wire framing, cancellation/pending-I/O settlement, verified process
+exit, independent endpoint/PID cleanup witness and durable evidence return
+times. Preserve fail-closed consumed late/ambiguous outcomes, no retry, no
+hard 60-second physical caller-return claim. Prepare source/tests and exact
+owner invocation/evidence plan first; separate authorization/review before
+real native dispatch. No credentials, OAuth, browser, provider network,
+account/order access or trading. No actual provider binding or native
+qualification claimed. Existing PM source, fake-only defaults and synthetic
+state remain disarmed. Native owner application persistence smoke also pending.
+
+Historical market input rights/entitlement/custody and pinned A147 warmup
+remain blocked; no actual replay or strategy/economic approval. PM-UX1
+desktop modernization remains deferred per prior handoff. No real-money,
+production, scheduler, FINAL_HOLDOUT, intraday, SEC or broad discovery authority.
+No new broad infrastructure campaign; focus on operating qualification.
+Owner-local develop and PM checkout fast-forward only, preserve the
+17 canonical artifacts and failed admission refs. No local duplicate FULL.
+
+## Historical transition — A149 consolidation accepted; PM native backend transfer next
 
 Accepted combined executable HEAD `01b837b6646d443a4bab118d47133be29c2aa5a8` / tree
 `321a25e2279cb5b22e1d7634fe0f76990df12644`. Ordered parents:

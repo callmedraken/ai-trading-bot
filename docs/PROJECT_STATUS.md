@@ -1,6 +1,44 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — A149 combined source accepted; native brokerage source next
+## Current milestone — PM-SYNC-C1-T2 integrated; native qualification next
+
+Accepted combined executable HEAD `fa1cbfad3521c49e454de014fe0060d53ec12c50` / tree
+`fe6b72cf71bda43139afe8eda6c2698d0940af84`. PM feature FULL 47246212951 and develop 47255303974
+terminal SUCCESS attempt 1 (repository 1317968317, workflow 370646123).
+FULL 19,528 passed, 10 skipped, no failures/errors, 395 unique modules,
+nine lanes; max wall 205.058 s, margin 94.942 s. Active 2,087 passed.
+Develop static artifact 15803683030 independently inspected: exact
+35-path FULL classification, stable clean source, full-batch static PASS,
+reuse=True, reason=exact_feature_certification, source run 47246212951,
+profile full, topology distributed-full-v2; all nine exact lane identities;
+all redundant execution skipped. No duplicate FULL. Owner fast-forward
+integration and 17 canonical artifact custody reported PASS. PM/develop
+remote refs verified at accepted executable source; A149 remains at
+99adabb25a011ec4da23061aa6d5b1baf526a912.
+
+The concrete native Windows brokerage source and bounded A149-to-PM
+synchronization reuse correction are accepted with the nine-lane capacity
+correction. Original red synchronization, combined and T1 runs preserved.
+14 prepared brokerage files retained byte-for-byte per operator; original
+prep documents remain historical source-preparation records. T2 initial
+failed local admission retained in linear history. No actual native,
+provider or economic qualification.
+
+Next: finish documentation-only closeout, then PM-BROKERAGE-NATIVE-Q1
+synthetic-only native qualification harness/protocol review and source
+preparation. Keep private default worker inert; require separately reviewed
+real Windows owner dispatch, interpreter/bootstrap identity, process/Job
+containment, restricted handles, bounded IPC, process-exit and loopback
+cleanup evidence, and consumed late/ambiguous outcomes. No credentials,
+OAuth, external browser, provider network, accounts/orders or trading.
+60 seconds is clean acceptance, not physical caller-return guarantee.
+
+A149 warmup rights, entitlement and custody remain blocked; 2024–2025
+confirmation replay not run. No benchmark victory or real-money authority.
+PM-UX1 remains planned/deferred. See current handoff for exact scope and
+evidence. No redundant local FULL or inactive feature synchronization.
+
+## Historical milestone — A149 combined source accepted; native brokerage source next
 
 A149 V2 confirmation software and PM source consolidated at
 `01b837b6646d443a4bab118d47133be29c2aa5a8` / tree

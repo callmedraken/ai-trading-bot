@@ -1,6 +1,28 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-SYNC-C1-T2 integrated; native qualification next
+## Current milestone — PM-OPERATIONAL-COMPLETE integrated; owner qualification next
+
+The combined operating desktop, synthetic strategy/execution composition,
+PM-UX1 and native synthetic qualification harness are source/certification
+accepted and fast-forward integrated at 6f46f37fe985a6f7b5bc13e0c3dcfb13e829a925.
+Feature FULL 47284899042 and develop 47288047421 SUCCESS attempt 1; exact
+certification reused. Nine lanes, 19,557 passed, 10 skipped, zero failures,
+max wall 240.546 s; 399 modules. Initial failed admission preserved.
+
+Next: finish docs-only closeout, then isolated owner Windows desktop smoke
+and independently reviewed one-shot native synthetic qualification. No new
+Codex run needed before owner testing. Real brokerage adapter not connected;
+shadow and supervised execution gated. Native containment, OAuth/metadata,
+account-wide order scope, reconciliation and provider execution semantics
+require actual evidence. No automatic retry on ambiguous outcomes.
+
+A147 warmup and real-input custody/rights remain blocked, frozen 2024–2025
+confirmation replay not run, official SPTR comparison unavailable. No strategy
+or trading authority. Collect actual qualification gaps and batch any
+necessary remaining coding in one coordinated campaign. Intraday deferred.
+See current handoff for exact identities, evidence and owner boundary.
+
+## Historical milestone — PM-SYNC-C1-T2 integrated; native qualification next
 
 Accepted combined executable HEAD `fa1cbfad3521c49e454de014fe0060d53ec12c50` / tree
 `fe6b72cf71bda43139afe8eda6c2698d0940af84`. PM feature FULL 47246212951 and develop 47255303974

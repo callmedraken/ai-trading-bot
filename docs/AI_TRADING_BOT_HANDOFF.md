@@ -1,6 +1,73 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-SYNC-C1-T2 accepted and integrated; native qualification next
+## Current transition — PM-OPERATIONAL-COMPLETE integrated; owner qualification next
+
+Accepted executable HEAD `6f46f37fe985a6f7b5bc13e0c3dcfb13e829a925` / tree
+`f25bbcd85631d7af062ba4fef1ab963f6a399d3e`. Two linear campaign commits from
+c28317f7fc3bf01f87973ad1dcd647c5f57cfe4e: initial
+287fe2dd3ebf1ee4a568eebc84783bf6f16098f2 / tree
+4d7bfd4f8a8474f4c13819c9748c6a741652ab1f, retained failed unpublished
+admission, then accepted corrective child. Exact 28-path range independently
+verified. PM feature FULL 47284899042 and develop 47288047421 terminal SUCCESS
+attempt 1 (repository 1317968317, workflow 370646123). FULL 19,557 passed,
+10 skipped, zero failures/errors, 399 unique modules; nine lanes, max wall
+240.546 s, 59.454 s margin. Active 2,116 passed. Develop static archive
+15818329878 inspected: exact FULL classification, stable clean source,
+full-batch authority PASS, no authority failures, diff/Ruff exit 0,
+reuse=True reason=exact_feature_certification, source run 47284899042,
+distributed-full-v2 with nine exact lane identities. Duplicate FULL skipped.
+Remote develop and PM verified at executable HEAD; inactive A149 remains
+99adabb25a011ec4da23061aa6d5b1baf526a912.
+
+Operator reports final admission FEATURE/PROSPECTIVE_DEVELOP PASS,
+2,453 tests, stable ACTIVE/full; focused combined 225, desktop 30,
+correction 20. Local evidence root
+F:\AI\worktrees\pm-operational-evidence-ab9ad099f282413b8ad1136b65703369.
+Preserve failed initial admission and final-admission reports there.
+Operator confirms 17 canonical artifact fingerprints, original preparation
+14/14 fingerprints, two intentionally changed current native source files,
+historical failed ref and initial candidate preserved. Original prep
+manifest remains unchanged. Do not require changed current source to
+match original preparation bytes. No history rewrite or redundant FULL.
+
+The consolidated three-workstream campaign implements synthetic operating
+composition, A149 decisions and lineage, guarded preview/approval,
+fake-only durable intent/recovery and PM-UX1 seven-page desktop with
+separate state profiles. See arch152-pm-completion-desktop.md and the
+arch152-pm-operational-{native,brokerage,strategy}.md validation records.
+No real provider adapter or accepted market-input trust verifier connected.
+Shadow/supervised modes remain gated. Native harness implemented, not
+executed. Owner smoke and actual native qualification remain unverified.
+No additional Codex run required before owner testing.
+
+Next: accept this two-document closeout on feature and develop, then
+isolated owner desktop smoke using --mode simulation --state-root with a
+fresh F:\AI\temp child directory. Start, inspect A149 synthetic lineage,
+build preview, authorize and run one fake simulation, Stop, close, restart
+with identical state directory, confirm retained intent and fresh-observation
+hold. Preserve state on any failure; no reset, restore or retry.
+Native synthetic dispatch requires independent exact-source and command
+review after closeout; use the same accepted executable certification
+47284899042 and current reviewed docs-descendant HEAD/tree if supported by
+the actual retained-source proof. The owner entry is
+trading_bot.portfolio_manager.windows_synthetic_qualification_operator.
+Explicit one-shot synthetic flag, fresh attempt ID, provider-free fixed
+127.0.0.1:18765 fixture, exact interpreter/import roots and Job/IPC cleanup.
+No credentials, external browser, OAuth or broker operation. Preserve
+all consumed outcomes, no automatic retry. Repeated live source authority
+checks within 60-second acceptance budget are an unresolved runtime risk;
+60 seconds is not a physical caller-return guarantee. Do not relax limits
+or bypass proof.
+
+After actual native result review, assess bounded metadata/OAuth design,
+selected-account and account-wide order observation, reconciliation and
+read-only preview. Warmup rights/entitlement/custody, confirmation inputs
+and SPTR comparison remain unqualified. No actual replay, strategy admission,
+real-money authority, production/scheduler activation or FINAL_HOLDOUT.
+Batch concrete remaining coding gaps into one coordinated subagent session
+where possible; no speculative isolated milestones. Intraday work deferred.
+
+## Historical transition — PM-SYNC-C1-T2 accepted and integrated; native qualification next
 
 Accepted combined executable HEAD `fa1cbfad3521c49e454de014fe0060d53ec12c50` / tree
 `fe6b72cf71bda43139afe8eda6c2698d0940af84`. PM feature FULL 47246212951 and develop 47255303974

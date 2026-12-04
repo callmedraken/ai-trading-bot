@@ -49,7 +49,8 @@ durable evidence/receipt digests can be considered clean. Inspect the attempt
 directory under `F:\AI\temp\arch152-pm-operational-native-synthetic-<id>`.
 Return the command exit code, sanitized JSON output, evidence and receipt
 digests, elapsed monotonic time, and Windows host/interpreter identity for
-independent review. Any source mismatch, blocked status, deadline overrun,
-missing or late receipt, unknown process/Job state, lingering listener/PID,
-or unresolved I/O is consumed and requires reconciliation before a separately
-reviewed new attempt. No automatic retry or provider qualification follows.
+independent review. A source mismatch before reservation blocks dispatch.
+Once reservation begins, a late or missing receipt, unknown process or Job
+state, lingering listener or PID, or unresolved I/O leaves the slot consumed.
+Preserve the attempt and stop for reconciliation. A new attempt requires its
+own review. Synthetic acceptance grants no provider qualification.

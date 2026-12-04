@@ -12,7 +12,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
+from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
 
 from trading_bot.portfolio_manager.application import (
     _parser,
@@ -340,3 +340,27 @@ def test_synthetic_approval_expires_independently_of_fixture_time(tmp_path):
         assert controller.simulation_status() == ()
     finally:
         controller.on_stop()
+
+
+def test_compact_operating_window_keeps_persistent_status_and_navigation(tmp_path):
+    arguments = _parser().parse_args(["--mode", "simulation"])
+    application = QApplication.instance() or QApplication([])
+    service = build_application_service(arguments, state_root_override=tmp_path)
+    window = build_application_window(service)
+    window.resize(900, 670)
+    window.show()
+    application.processEvents()
+    try:
+        authorization = window.findChild(QLabel, "pmAuthorizationStatus")
+        safety = window.findChild(QLabel, "portfolioManagerSafetyBanner")
+        assert authorization.isVisible() and authorization.wordWrap()
+        assert safety.isVisible() and safety.wordWrap()
+        assert authorization.geometry().right() <= authorization.parentWidget().width()
+        assert _button(window, "pmNavAIResearch").text() == "AI"
+        assert _button(window, "pmNavActivity").text() == "Ac"
+        _button(window, "pmThemeToggle").click()
+        assert _button(window, "pmThemeToggle").text() == "Light"
+        assert _button(window, "pmStart").isVisible()
+        assert _button(window, "pmStop").isVisible()
+    finally:
+        window.close()

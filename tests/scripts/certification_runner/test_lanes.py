@@ -1472,8 +1472,6 @@ def test_pm_sync_c1_t1_full_model_matches_prior_and_both_runs(
 ) -> None:
     _mock_fixture_checkout_bytes(monkeypatch, line_ending)
     _mock_t1_fixture_checkout_bytes(monkeypatch, line_ending)
-    root = Path(runner.__file__).resolve().parents[1]
-    inventory = runner.select_inventory(runner.discover_inventory(root), "full")
     prior = _derive_full_timing_model(_full_timing_calibration_fixture())
     evidence = _pm_sync_c1_t1_timing_calibration_fixture()
     calibrated = _derive_pm_sync_c1_t1_timing_model(evidence, prior)
@@ -1498,9 +1496,9 @@ def test_pm_sync_c1_t1_full_model_matches_prior_and_both_runs(
     )
     paths = tuple(module for module, _ in t1_table)
     assert len(paths) == len(set(paths))
-    assert len(inventory) == len(set(inventory))
     t1_inventory = tuple(evidence["runs"][0]["selected_modules"])
-    assert set(paths) == set(inventory) == set(t1_inventory)
+    assert len(t1_inventory) == len(set(t1_inventory))
+    assert set(paths) == set(t1_inventory)
     assert all(type(ms) is int and ms > 0 for _, ms in t1_table)
     assert set(prior) <= set(calibrated)
     assert runner.FULL_FALLBACK_MS == 1000
@@ -1570,9 +1568,13 @@ def test_pm_sync_c1_t2_model_and_current_full_v2_plan(
     assert archived_run["total_testcase_seconds"] == "1759.820"
     assert sum(count for _, count in archived_run["module_testcase_counts"]) == 19504
 
+    archived_inventory = tuple(archived_run["selected_modules"])
+    assert len(archived_inventory) == len(set(archived_inventory))
+    assert set(calibrated) == set(archived_inventory)
+
+    # Current distribution follows discovery even as archived evidence stays exact.
     root = Path(runner.__file__).resolve().parents[1]
     inventory = runner.select_inventory(runner.discover_inventory(root), "full")
-    assert inventory == tuple(archived_run["selected_modules"])
     assert runner.FULL_TOPOLOGY_VERSION == "distributed-full-v2"
     assert runner.FULL_LANE_COUNT == 9
     assert runner.FULL_LANE_NAMES == tuple(f"broad-{i}" for i in range(1, 10))

@@ -131,10 +131,10 @@ class PortfolioManagerWindow(QMainWindow):
         sidebar_layout = QVBoxLayout(self._sidebar)
         sidebar_layout.setContentsMargins(18, 20, 12, 16)
         sidebar_layout.setSpacing(8)
-        brand = QLabel("PORTFOLIO\nMANAGER", self._sidebar)
-        brand.setObjectName("pmBrand")
-        brand.setAccessibleName("Portfolio Manager")
-        sidebar_layout.addWidget(brand)
+        self._brand = QLabel("PORTFOLIO\nMANAGER", self._sidebar)
+        self._brand.setObjectName("pmBrand")
+        self._brand.setAccessibleName("Portfolio Manager")
+        sidebar_layout.addWidget(self._brand)
         sidebar_layout.addSpacing(12)
         self._nav_group = QButtonGroup(self)
         self._nav_group.setExclusive(True)
@@ -188,7 +188,7 @@ class PortfolioManagerWindow(QMainWindow):
         status_layout = QVBoxLayout(self._status_frame)
         status_layout.setContentsMargins(14, 12, 14, 12)
         status_layout.setSpacing(9)
-        indicators = QHBoxLayout()
+        indicators = QGridLayout()
         self._lifecycle = QLabel(self._status_frame)
         self._lifecycle.setObjectName("portfolioManagerLifecycle")
         self._lifecycle.setAccessibleName("Worker lifecycle")
@@ -205,10 +205,17 @@ class PortfolioManagerWindow(QMainWindow):
         self._authorization_indicator.setAccessibleName(
             "Execution authorization status"
         )
-        indicators.addWidget(self._lifecycle)
-        indicators.addWidget(self._account, 1)
-        indicators.addWidget(self._risk_indicator)
-        indicators.addWidget(self._authorization_indicator)
+        for label in (
+            self._account,
+            self._risk_indicator,
+            self._authorization_indicator,
+        ):
+            label.setWordWrap(True)
+        indicators.setColumnStretch(1, 1)
+        indicators.addWidget(self._lifecycle, 0, 0)
+        indicators.addWidget(self._account, 0, 1)
+        indicators.addWidget(self._risk_indicator, 1, 0)
+        indicators.addWidget(self._authorization_indicator, 1, 1)
         status_layout.addLayout(indicators)
         actions = QHBoxLayout()
         self._safety = QLabel(self._status_frame)
@@ -216,7 +223,8 @@ class PortfolioManagerWindow(QMainWindow):
         self._safety.setWordWrap(True)
         self._safety.setTextFormat(Qt.TextFormat.PlainText)
         self._safety.setAccessibleName("Safety and effect boundary")
-        actions.addWidget(self._safety, 1)
+        status_layout.addWidget(self._safety)
+        actions.addStretch(1)
         self._start = QPushButton("Start monitoring and research", self._status_frame)
         self._start.setObjectName("pmStart")
         self._start.setAccessibleName("Start monitoring and research")
@@ -685,7 +693,10 @@ class PortfolioManagerWindow(QMainWindow):
             if self._theme == "light"
             else "Switch to light theme"
         )
-        self._theme_toggle.setText(label)
+        compact = self.width() < 1120
+        self._theme_toggle.setText(
+            ("Dark" if self._theme == "light" else "Light") if compact else label
+        )
         if hasattr(self, "_settings_theme_button"):
             self._settings_theme_button.setText(label)
 
@@ -1458,13 +1469,15 @@ class PortfolioManagerWindow(QMainWindow):
     def resizeEvent(self, event) -> None:  # noqa: N802, ANN001
         super().resizeEvent(event)
         compact = self.width() < 1120
-        self._sidebar.setFixedWidth(72 if compact else 210)
-        for button, (label, _name) in zip(self._nav_buttons, self._PAGES, strict=True):
-            button.setText(label[0] if compact else label.replace("&", "&&"))
-            button.setToolTip(
-                f"Open {label} (keyboard shortcut "
-                f"Ctrl+{self._PAGES.index((label, _name)) + 1})"
-            )
+        self._sidebar.setFixedWidth(86 if compact else 210)
+        self._brand.setText("PM" if compact else "PORTFOLIO\nMANAGER")
+        abbreviated = ("Ov", "Ho", "AI", "Ac", "Ri", "Se", "Di")
+        for index, (button, (label, _name), short_label) in enumerate(
+            zip(self._nav_buttons, self._PAGES, abbreviated, strict=True), start=1
+        ):
+            button.setText(short_label if compact else label.replace("&", "&&"))
+            button.setToolTip(f"Open {label} (keyboard shortcut Ctrl+{index})")
+        self._update_theme_labels()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if not self._closing:

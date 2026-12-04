@@ -26,6 +26,8 @@ from trading_bot.portfolio_manager.adapters import (
 from trading_bot.portfolio_manager.decision import DecisionBatch
 from trading_bot.portfolio_manager.models import (
     AccountBinding,
+    ObservationProvenance,
+    OrderCoverage,
     PortfolioObservation,
     canonical_decimal,
     decimal_multiply,
@@ -174,6 +176,32 @@ class PortfolioAdoption:
     @property
     def usable(self) -> bool:
         return self.status is AdoptionStatus.ACCEPTED and self.state is not None
+
+    @property
+    def usable_for_order_preview(self) -> bool:
+        """Permit the one complete synthetic cash-only order-planning shape."""
+        observation = self.observation
+        return self.usable or (
+            self.reasons == ("STRICT_MODEL_REQUIRES_NONEMPTY_POSITIONS",)
+            and observation.provenance is ObservationProvenance.SYNTHETIC
+            and observation.coverage.order_scope is OrderCoverage.SYNTHETIC_COMPLETE
+            and observation.coverage.account_bound
+            and observation.coverage.portfolio_complete
+            and observation.coverage.positions_complete
+            and observation.coverage.quotes_complete
+            and observation.coverage.pagination_complete
+            and not observation.positions
+            and not observation.orders
+            and not observation.conditions
+            and observation.account_fingerprint == self.account_fingerprint
+            and observation.observed_account_fingerprint == self.account_fingerprint
+            and observation.cash is not None
+            and observation.cash >= _ZERO
+            and observation.broker_reported_equity == observation.cash
+            and observation.broker_reported_position_value == _ZERO
+            and observation.buying_power is not None
+            and observation.unleveraged_buying_power is not None
+        )
 
 
 def adopt_observation(
@@ -529,7 +557,7 @@ def bind_order_plan(
     ) or maximum_observation_age <= timedelta(0):
         raise ValueError("maximum_observation_age must be a positive timedelta")
     reasons: list[str] = []
-    if not adoption.usable:
+    if not adoption.usable_for_order_preview:
         reasons.extend(("ADOPTION_BLOCKED", *adoption.reasons))
     if decision_batch.account_fingerprint != adoption.account_fingerprint:
         reasons.append("DECISION_ACCOUNT_MISMATCH")

@@ -29,12 +29,32 @@ from trading_bot.portfolio_manager.synthetic_demo import (  # noqa: E402
 
 PM1_STATE_ROOT = Path(r"F:\AI\portfolio-manager-state\pm1")
 SIMULATION_STATE_ROOT = Path(r"F:\AI\portfolio-manager-state\synthetic-simulation")
+OPERATIONAL_SIMULATION_STATE_ROOT = Path(
+    r"F:\AI\portfolio-manager-state\operational-simulation"
+)
+OPERATIONAL_RESEARCH_STATE_ROOT = Path(
+    r"F:\AI\portfolio-manager-state\operational-research"
+)
 PM1_BACKUP_ROOT = Path(r"F:\AI\portfolio-manager-backups\pm1")
 SIMULATION_BACKUP_ROOT = Path(r"F:\AI\portfolio-manager-backups\synthetic-simulation")
+OPERATIONAL_SIMULATION_BACKUP_ROOT = Path(
+    r"F:\AI\portfolio-manager-backups\operational-simulation"
+)
+OPERATIONAL_RESEARCH_BACKUP_ROOT = Path(
+    r"F:\AI\portfolio-manager-backups\operational-research"
+)
 
 _PROFILES: dict[str, tuple[Path, Path]] = {
     "pm1": (PM1_STATE_ROOT, PM1_BACKUP_ROOT),
     "simulation": (SIMULATION_STATE_ROOT, SIMULATION_BACKUP_ROOT),
+    "operational-simulation": (
+        OPERATIONAL_SIMULATION_STATE_ROOT,
+        OPERATIONAL_SIMULATION_BACKUP_ROOT,
+    ),
+    "operational-research": (
+        OPERATIONAL_RESEARCH_STATE_ROOT,
+        OPERATIONAL_RESEARCH_BACKUP_ROOT,
+    ),
 }
 _SCHEMA_TABLES = {
     _store_schema._SCHEMA: _store_schema._V1_TABLES,

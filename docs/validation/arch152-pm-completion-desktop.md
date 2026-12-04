@@ -203,3 +203,76 @@ This focused evidence used temporary synthetic state only. It did not start the
 owner's desktop process, open either fixed profile's state, or perform provider,
 credential, broker, order, or production operations. It is not FULL or a native
 owner smoke.
+
+## Operating desktop
+
+The explicit operating desktop has seven pages and light and dark themes.
+Research runs the frozen A149 target rules against generated in-memory data.
+Synthetic simulation requires **Start**, **Build preview**, **Authorize preview**,
+and **Run simulation** in Activity. The exact authorization expires after
+30 seconds of elapsed process time. Account scope, fresh observation,
+deterministic risk, exact intent and unresolved holds remain service checks.
+Read-only / shadow and supervised execution show their qualification blockers.
+The launch without `--mode` and the three `--demo` profiles remain diagnostics.
+
+```powershell
+$pmSource = 'F:\AI\worktrees\ai-trading-bot-portfolio-manager-current'
+$pmPython = 'F:\AI\ai-trading-bot\.venv\Scripts\python.exe'
+$pmApp = Join-Path $pmSource 'src\trading_bot\portfolio_manager\application.py'
+& $pmPython -B $pmApp --mode simulation
+```
+
+Use `--mode research` for recurring local synthetic research without the
+simulation action surface. Start and Stop control the actual workers. In the
+desktop use **Risk & Safety** for qualification and interlocks, and **Activity**
+for the durable simulation journal and the outcome of the current preview.
+Performance stays unavailable until the service has an admitted time series.
+
+### Owner Windows smoke
+
+Run this with an isolated state directory. Start research, inspect the synthetic
+observation and A149 provenance, confirm performance is unavailable, and use
+Activity to preview, authorize and run one simulation. Check the FILLED,
+reconciled result. Confirm Stop clears authorization, wait for STOPPED, then
+close the window. Re-run the last command with the same state directory and
+confirm the journal retains the same intent. A fresh re-observation hold after
+an account-changing result blocks a new simulation in that restarted fixture.
+
+```powershell
+$pmSource = 'F:\AI\worktrees\ai-trading-bot-portfolio-manager-current'
+$pmPython = 'F:\AI\ai-trading-bot\.venv\Scripts\python.exe'
+$pmApp = Join-Path $pmSource 'src\trading_bot\portfolio_manager\application.py'
+$pmSmokeState = Join-Path 'F:\AI\temp' ('pm-operating-smoke-' + [guid]::NewGuid().ToString('N'))
+& $pmPython -B $pmApp --mode simulation --state-root $pmSmokeState
+# After the documented Stop and close, verify restart in the same namespace.
+& $pmPython -B $pmApp --mode simulation --state-root $pmSmokeState
+```
+
+A pending, unknown, or partial simulation remains consumed. Stop the app,
+retain its database and the sanitized status export, and review the exact
+account, intent, leg and request digest before any synthetic reconciliation.
+An independently supplied matching synthetic fact can use the existing typed
+recovery seam. Reopening, starting, or restoring the UI does not resend an
+intent or clear an unresolved hold. Backup/restore is a separate stopped-state
+operation. The operational profiles use their own state and backup namespaces.
+
+```powershell
+$pmSource = 'F:\AI\worktrees\ai-trading-bot-portfolio-manager-current'
+$pmPython = 'F:\AI\ai-trading-bot\.venv\Scripts\python.exe'
+$pmMaintenance = Join-Path $pmSource 'src\trading_bot\portfolio_manager\state_maintenance.py'
+& $pmPython -B $pmMaintenance backup --profile operational-simulation
+& $pmPython -B $pmMaintenance backup --profile operational-research
+```
+
+For a separately reviewed restore, enter the absolute path of the known-good
+backup for the exact chosen profile in the prompt below. The command preserves
+a verified copy of the destination before replacing it. Keep the app stopped
+and closed throughout. Restore does not resolve ambiguity in an intent.
+
+```powershell
+$pmSource = 'F:\AI\worktrees\ai-trading-bot-portfolio-manager-current'
+$pmPython = 'F:\AI\ai-trading-bot\.venv\Scripts\python.exe'
+$pmMaintenance = Join-Path $pmSource 'src\trading_bot\portfolio_manager\state_maintenance.py'
+$pmBackup = Read-Host 'Absolute path of the reviewed operational-simulation backup'
+& $pmPython -B $pmMaintenance restore --profile operational-simulation --source $pmBackup
+```

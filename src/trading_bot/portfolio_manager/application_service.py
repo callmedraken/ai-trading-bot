@@ -29,6 +29,15 @@ from trading_bot.portfolio_manager.models import (
     PortfolioObservation,
     canonical_decimal,
 )
+from trading_bot.portfolio_manager.operational_composition import (
+    ExecutionAuthorizationDisplay,
+    OperatingCompositionEntry,
+    OperatingMode,
+    ResearchLineageDisplay,
+    execution_authorization_display,
+    operating_composition,
+    research_lineage_display,
+)
 from trading_bot.portfolio_manager.store import (
     PortfolioManagerStore,
     PortfolioManagerStoreError,
@@ -37,7 +46,14 @@ from trading_bot.portfolio_manager.store import (
 
 if TYPE_CHECKING:
     from trading_bot.portfolio_manager.execution_simulation import (
+        SimulatedExecutionResult,
+        SimulationRecoveryFact,
         SimulationStatusProjection,
+    )
+    from trading_bot.portfolio_manager.simulated_pilot import (
+        SyntheticPilotAuthorization,
+        SyntheticPilotDispatchResult,
+        SyntheticPilotPreview,
     )
 
 _HISTORY_LIMIT = 100
@@ -157,6 +173,7 @@ class ResearchView:
     symbols: tuple[str, ...] = ()
     unavailable: tuple[UnavailabilityDisplay, ...] = ()
     snapshot_id: str | None = None
+    lineage: ResearchLineageDisplay | None = None
 
     def __post_init__(self) -> None:
         for name in ("provider_id", "provider_version"):
@@ -175,6 +192,10 @@ class ResearchView:
             raise TypeError("unavailable must contain UnavailabilityDisplay values")
         object.__setattr__(self, "symbols", symbols)
         object.__setattr__(self, "unavailable", unavailable)
+        if self.lineage is not None and not isinstance(
+            self.lineage, ResearchLineageDisplay
+        ):
+            raise TypeError("lineage must be ResearchLineageDisplay or None")
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,6 +291,35 @@ class EvaluationPipeline(Protocol):
     def __call__(
         self, observation: PortfolioObservation, *, decision_at: datetime
     ) -> PipelineEvaluation: ...
+
+
+class SyntheticPilotController(Protocol):
+    """Explicit fake-only action surface, separate from worker evaluation."""
+
+    @property
+    def last_preview(self) -> SyntheticPilotPreview | None: ...
+
+    @property
+    def last_authorization(self) -> SyntheticPilotAuthorization | None: ...
+
+    @property
+    def last_dispatch_result(self) -> SyntheticPilotDispatchResult | None: ...
+
+    def preview(self, *, decision_at: datetime) -> SyntheticPilotPreview: ...
+
+    def authorize(
+        self, preview: SyntheticPilotPreview, *, approved_at: datetime
+    ) -> SyntheticPilotAuthorization: ...
+
+    def dispatch(
+        self,
+        preview: SyntheticPilotPreview,
+        authorization: SyntheticPilotAuthorization,
+        *,
+        decision_at: datetime,
+    ) -> SyntheticPilotDispatchResult: ...
+
+    def recover(self, fact: SimulationRecoveryFact) -> SimulatedExecutionResult: ...
 
 
 SimulationStatusReader = Callable[[], tuple["SimulationStatusProjection", ...]]
@@ -571,6 +621,14 @@ class PortfolioManagerSnapshot:
     performance: PerformanceDisplay | None = None
     unavailable: tuple[UnavailabilityDisplay, ...] = ()
     reconciliation: ReconciliationDisplay | None = None
+    operating_mode: OperatingMode = OperatingMode.RESEARCH
+    qualification: tuple[OperatingCompositionEntry, ...] = ()
+    execution_authorization: ExecutionAuthorizationDisplay = (
+        ExecutionAuthorizationDisplay()
+    )
+    synthetic_pilot_preview: SyntheticPilotPreview | None = None
+    synthetic_pilot_authorization: SyntheticPilotAuthorization | None = None
+    synthetic_pilot_result: SyntheticPilotDispatchResult | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.lifecycle, ServiceLifecycle):
@@ -608,12 +666,26 @@ class PortfolioManagerSnapshot:
             self.reconciliation, ReconciliationDisplay
         ):
             raise TypeError("reconciliation must be ReconciliationDisplay or None")
+        if not isinstance(self.operating_mode, OperatingMode):
+            raise TypeError("operating_mode must be OperatingMode")
+        qualification = tuple(self.qualification)
+        if any(
+            not isinstance(item, OperatingCompositionEntry) for item in qualification
+        ):
+            raise TypeError(
+                "qualification must contain OperatingCompositionEntry values"
+            )
+        if not isinstance(self.execution_authorization, ExecutionAuthorizationDisplay):
+            raise TypeError(
+                "execution_authorization must be ExecutionAuthorizationDisplay"
+            )
         unavailable = tuple(self.unavailable)
         if any(not isinstance(item, UnavailabilityDisplay) for item in unavailable):
             raise TypeError("unavailable must contain UnavailabilityDisplay values")
         object.__setattr__(self, "history", history)
         object.__setattr__(self, "allocation", allocation)
         object.__setattr__(self, "unavailable", unavailable)
+        object.__setattr__(self, "qualification", qualification)
 
     @property
     def research_progress(self) -> ResearchProgress:
@@ -669,6 +741,8 @@ class PortfolioManagerApplicationService:
         state_store: PortfolioManagerStore | None = None,
         simulation_status_reader: SimulationStatusReader | None = None,
         simulation_status_exporter: SimulationStatusExporter | None = None,
+        operating_mode: OperatingMode = OperatingMode.RESEARCH,
+        synthetic_pilot_controller: SyntheticPilotController | None = None,
     ) -> None:
         if not isinstance(account_binding, AccountBinding):
             raise TypeError("an explicit AccountBinding is required")
@@ -710,6 +784,13 @@ class PortfolioManagerApplicationService:
             simulation_status_exporter
         ):
             raise TypeError("simulation_status_exporter must be callable or None")
+        if not isinstance(operating_mode, OperatingMode):
+            raise TypeError("operating_mode must be OperatingMode")
+        if synthetic_pilot_controller is not None and any(
+            not callable(getattr(synthetic_pilot_controller, name, None))
+            for name in ("preview", "authorize", "dispatch")
+        ):
+            raise TypeError("synthetic_pilot_controller has an invalid action surface")
         if (
             state_store is not None
             and state_store.account_fingerprint != account_binding.fingerprint
@@ -727,6 +808,15 @@ class PortfolioManagerApplicationService:
         )
         self._simulation_status_reader = simulation_status_reader
         self._simulation_status_exporter = simulation_status_exporter
+        self._synthetic_pilot_controller = synthetic_pilot_controller
+        self._operating_mode = operating_mode
+        self._synthetic_pilot_authorized = False
+        self._synthetic_pilot_preview: SyntheticPilotPreview | None = None
+        self._synthetic_pilot_authorization: SyntheticPilotAuthorization | None = None
+        self._synthetic_pilot_result: SyntheticPilotDispatchResult | None = None
+        self._synthetic_pilot_admission = Event()
+        self._synthetic_pilot_epoch = 0
+        self._synthetic_pilot_calls = 0
         self._lock = Lock()
         self._condition = Condition(self._lock)
         # Shared only by monitor publication and worker-side DB admission. Stop
@@ -750,6 +840,16 @@ class PortfolioManagerApplicationService:
             monitor_health=WorkerHealth.STOPPED,
             research_health=WorkerHealth.STOPPED,
             freshness=FreshnessDisplay("UNKNOWN", None, None, self._freshness_limit),
+            operating_mode=operating_mode,
+            qualification=operating_composition(
+                operating_mode,
+                synthetic_pilot_available=synthetic_pilot_controller is not None,
+            ),
+            execution_authorization=execution_authorization_display(
+                mode=operating_mode,
+                synthetic_pilot_available=synthetic_pilot_controller is not None,
+                synthetic_pilot_authorized=False,
+            ),
         )
 
     @property
@@ -800,6 +900,236 @@ class PortfolioManagerApplicationService:
     def set_schedule_interval(self, seconds: float) -> None:
         self.set_research_interval(seconds)
 
+    def set_operating_mode(self, mode: OperatingMode) -> None:
+        """Select a desktop composition while stopped; gated modes stay gated."""
+        if not isinstance(mode, OperatingMode):
+            raise TypeError("mode must be OperatingMode")
+        if mode is OperatingMode.SYNTHETIC_SIMULATION and (
+            self._synthetic_pilot_controller is None
+        ):
+            raise ValueError(
+                "the explicit synthetic simulation composition is unavailable"
+            )
+        with self._condition:
+            self._refresh_lifecycle_locked()
+            if (
+                self._workers_alive_locked()
+                or self._synthetic_pilot_calls
+                or self._snapshot.lifecycle
+                not in {
+                    ServiceLifecycle.STOPPED,
+                    ServiceLifecycle.BLOCKED,
+                }
+            ):
+                raise RuntimeError("stop workers before changing the operating mode")
+            self._synthetic_pilot_epoch += 1
+            self._synthetic_pilot_admission.clear()
+            self._operating_mode = mode
+            self._synthetic_pilot_authorized = False
+            self._synthetic_pilot_preview = None
+            self._synthetic_pilot_authorization = None
+            self._synthetic_pilot_result = None
+            self._snapshot = replace(
+                self._snapshot,
+                operating_mode=mode,
+                qualification=operating_composition(
+                    mode,
+                    synthetic_pilot_available=(
+                        self._synthetic_pilot_controller is not None
+                    ),
+                ),
+                execution_authorization=execution_authorization_display(
+                    mode=mode,
+                    synthetic_pilot_available=(
+                        self._synthetic_pilot_controller is not None
+                    ),
+                    synthetic_pilot_authorized=False,
+                ),
+                synthetic_pilot_preview=None,
+                synthetic_pilot_authorization=None,
+                synthetic_pilot_result=None,
+            )
+            self._condition.notify_all()
+
+    def preview_synthetic_pilot(
+        self, *, decision_at: datetime | None = None
+    ) -> SyntheticPilotPreview:
+        """Build a fresh synthetic proposal through the controller boundary."""
+        controller, epoch = self._begin_synthetic_pilot_call()
+        try:
+            preview = controller.preview(
+                decision_at=normalize_utc(
+                    self._clock() if decision_at is None else decision_at,
+                    "decision_at",
+                )
+            )
+            with self._condition:
+                if not self._synthetic_pilot_call_is_current_locked(epoch):
+                    raise RuntimeError(
+                        "synthetic preview completed after Stop; result held"
+                    )
+                self._synthetic_pilot_preview = preview
+                self._synthetic_pilot_authorization = None
+                self._synthetic_pilot_authorized = False
+                self._publish_synthetic_pilot_snapshot_locked()
+            return preview
+        finally:
+            self._finish_synthetic_pilot_call()
+
+    def authorize_synthetic_pilot(
+        self, *, preview_id: UUID, approved_at: datetime | None = None
+    ) -> SyntheticPilotAuthorization:
+        """Authorize one exact fresh preview for fake-only simulation."""
+        controller, epoch = self._begin_synthetic_pilot_call()
+        try:
+            with self._condition:
+                preview = self._synthetic_pilot_preview
+            if preview is None or preview.preview_id != preview_id:
+                raise RuntimeError("the requested synthetic preview is not current")
+            authorization = controller.authorize(
+                preview,
+                approved_at=normalize_utc(
+                    self._clock() if approved_at is None else approved_at,
+                    "approved_at",
+                ),
+            )
+            if authorization.preview_id != preview_id:
+                raise RuntimeError(
+                    "synthetic authorization did not bind the exact preview"
+                )
+            with self._condition:
+                if not self._synthetic_pilot_call_is_current_locked(epoch):
+                    raise RuntimeError(
+                        "authorization completed after Stop; result held"
+                    )
+                self._synthetic_pilot_authorization = authorization
+                self._synthetic_pilot_authorized = True
+                self._publish_synthetic_pilot_snapshot_locked()
+            return authorization
+        finally:
+            self._finish_synthetic_pilot_call()
+
+    def dispatch_synthetic_pilot(
+        self,
+        *,
+        preview_id: UUID,
+        authorization_id: UUID,
+        decision_at: datetime | None = None,
+    ) -> SyntheticPilotDispatchResult:
+        """Dispatch only an exact, manually authorized fake simulation preview."""
+        controller, _epoch = self._begin_synthetic_pilot_call()
+        try:
+            with self._condition:
+                preview = self._synthetic_pilot_preview
+                authorization = self._synthetic_pilot_authorization
+            if preview is None or preview.preview_id != preview_id:
+                raise RuntimeError("the requested synthetic preview is not current")
+            if (
+                authorization is None
+                or authorization.authorization_id != authorization_id
+            ):
+                raise RuntimeError(
+                    "the requested synthetic authorization is not current"
+                )
+            result = controller.dispatch(
+                preview,
+                authorization,
+                decision_at=normalize_utc(
+                    self._clock() if decision_at is None else decision_at,
+                    "decision_at",
+                ),
+            )
+            with self._condition:
+                self._synthetic_pilot_result = result
+                if self._synthetic_pilot_admission.is_set() and (
+                    self._snapshot.lifecycle is ServiceLifecycle.RUNNING
+                ):
+                    self._synthetic_pilot_authorized = False
+                    self._synthetic_pilot_authorization = None
+                else:
+                    self._synthetic_pilot_authorized = False
+                self._publish_synthetic_pilot_snapshot_locked()
+            return result
+        finally:
+            self._finish_synthetic_pilot_call()
+
+    def recover_synthetic_pilot(
+        self, fact: SimulationRecoveryFact
+    ) -> SimulatedExecutionResult:
+        """Resolve one typed synthetic fact while stopped; no GUI override path."""
+        controller = self._synthetic_pilot_controller
+        if (
+            controller is None
+            or self._operating_mode is not OperatingMode.SYNTHETIC_SIMULATION
+        ):
+            raise RuntimeError("the explicit synthetic simulation mode is not selected")
+        with self._condition:
+            self._refresh_lifecycle_locked()
+            if (
+                self._synthetic_pilot_admission.is_set()
+                or self._workers_alive_locked()
+                or self._snapshot.lifecycle is not ServiceLifecycle.STOPPED
+            ):
+                raise RuntimeError("stop the synthetic simulation before recovery")
+            self._synthetic_pilot_calls += 1
+        try:
+            return controller.recover(fact)
+        finally:
+            self._finish_synthetic_pilot_call()
+
+    def _begin_synthetic_pilot_call(self) -> tuple[SyntheticPilotController, int]:
+        with self._condition:
+            controller = self._synthetic_pilot_controller
+            if (
+                controller is None
+                or self._operating_mode is not OperatingMode.SYNTHETIC_SIMULATION
+            ):
+                raise RuntimeError(
+                    "the explicit synthetic simulation mode is not selected"
+                )
+            if not self._synthetic_pilot_admission.is_set():
+                raise RuntimeError(
+                    "synthetic simulation is stopped or closing admission"
+                )
+            if self._snapshot.lifecycle is not ServiceLifecycle.RUNNING:
+                raise RuntimeError("start the synthetic simulation before acting")
+            self._synthetic_pilot_calls += 1
+            return controller, self._synthetic_pilot_epoch
+
+    def _finish_synthetic_pilot_call(self) -> None:
+        with self._condition:
+            self._synthetic_pilot_calls -= 1
+            self._condition.notify_all()
+
+    def _synthetic_pilot_call_is_current_locked(self, epoch: int) -> bool:
+        return (
+            epoch == self._synthetic_pilot_epoch
+            and self._synthetic_pilot_admission.is_set()
+            and self._snapshot.lifecycle is ServiceLifecycle.RUNNING
+        )
+
+    def _publish_synthetic_pilot_snapshot_locked(self) -> None:
+        self._snapshot = replace(
+            self._snapshot,
+            qualification=operating_composition(
+                self._operating_mode,
+                synthetic_pilot_available=(
+                    self._synthetic_pilot_controller is not None
+                ),
+                synthetic_pilot_authorized=self._synthetic_pilot_authorized,
+            ),
+            execution_authorization=execution_authorization_display(
+                mode=self._operating_mode,
+                synthetic_pilot_available=(
+                    self._synthetic_pilot_controller is not None
+                ),
+                synthetic_pilot_authorized=self._synthetic_pilot_authorized,
+            ),
+            synthetic_pilot_preview=self._synthetic_pilot_preview,
+            synthetic_pilot_authorization=self._synthetic_pilot_authorization,
+            synthetic_pilot_result=self._synthetic_pilot_result,
+        )
+
     def refresh(self) -> bool:
         """Request an immediate observation without blocking the caller/UI thread."""
         with self._condition:
@@ -842,7 +1172,8 @@ class PortfolioManagerApplicationService:
         with self._condition:
             self._refresh_lifecycle_locked()
             if (
-                self._snapshot.lifecycle
+                self._synthetic_pilot_calls
+                or self._snapshot.lifecycle
                 in {
                     ServiceLifecycle.STARTING,
                     ServiceLifecycle.RUNNING,
@@ -851,7 +1182,34 @@ class PortfolioManagerApplicationService:
                 or self._workers_alive_locked()
             ):
                 return False
+            if self._operating_mode in {
+                OperatingMode.READ_ONLY_SHADOW,
+                OperatingMode.QUALIFIED_SUPERVISED_EXECUTION,
+            }:
+                self._snapshot = replace(
+                    self._snapshot,
+                    diagnostic=(
+                        "READ_ONLY_BROKERAGE_OBSERVATION_NOT_QUALIFIED"
+                        if self._operating_mode is OperatingMode.READ_ONLY_SHADOW
+                        else "BROKERAGE_EXECUTION_QUALIFICATION_MISSING"
+                    ),
+                )
+                return False
+            if (
+                self._operating_mode is OperatingMode.SYNTHETIC_SIMULATION
+                and self._synthetic_pilot_controller is None
+            ):
+                self._snapshot = replace(
+                    self._snapshot,
+                    diagnostic="SYNTHETIC_SIMULATION_COMPOSITION_NOT_SELECTED",
+                )
+                return False
             self._generation = 0
+            self._synthetic_pilot_epoch += 1
+            self._synthetic_pilot_admission.clear()
+            self._synthetic_pilot_authorized = False
+            self._synthetic_pilot_preview = None
+            self._synthetic_pilot_authorization = None
             self._observation_revision = 0
             self._manual_request_seq = 0
             self._manual_observed_seq = 0
@@ -879,6 +1237,11 @@ class PortfolioManagerApplicationService:
             )
             try:
                 self._notify_pipeline_lifecycle("on_start")
+                self._notify_synthetic_pilot_lifecycle("on_start")
+                if self._operating_mode is OperatingMode.SYNTHETIC_SIMULATION:
+                    self._synthetic_pilot_admission.set()
+                else:
+                    self._synthetic_pilot_admission.clear()
                 started, _ = self._desktop_workers.start_workers(
                     (
                         (
@@ -915,8 +1278,11 @@ class PortfolioManagerApplicationService:
         with self._condition:
             # The shared stop event is set under the same short state lock as
             # Start's worker handoff, preventing Stop from racing with reset.
+            self._synthetic_pilot_epoch += 1
+            self._synthetic_pilot_admission.clear()
             try:
                 self._notify_pipeline_lifecycle("on_stop")
+                self._notify_synthetic_pilot_lifecycle("on_stop")
             finally:
                 self._stop.set()
             if self._snapshot.lifecycle not in {
@@ -945,11 +1311,19 @@ class PortfolioManagerApplicationService:
         if callable(callback):
             callback()
 
+    def _notify_synthetic_pilot_lifecycle(self, method_name: str) -> None:
+        controller = self._synthetic_pilot_controller
+        callback = (
+            None if controller is None else getattr(controller, method_name, None)
+        )
+        if callable(callback):
+            callback()
+
     def shutdown_complete(self) -> bool:
         """Poll worker termination without joining on the caller's thread."""
         with self._condition:
             self._refresh_lifecycle_locked()
-            return not self._workers_alive_locked()
+            return not self._workers_alive_locked() and self._synthetic_pilot_calls == 0
 
     def _monitor_loop(self, stop: Event) -> None:
         self._set_worker_health("monitor_health", WorkerHealth.RUNNING)
@@ -1583,6 +1957,7 @@ def _research_view_from_payload(
             if raw.get("input_id") is not None
             else str(presentation.research_input_id)
         ),
+        research_lineage_display(payload),
     )
 
 

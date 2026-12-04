@@ -9,12 +9,16 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 from time import sleep
+from typing import TYPE_CHECKING
 
 _SOURCE_ROOT = Path(__file__).resolve().parents[2]
 if str(_SOURCE_ROOT) not in sys.path:
     # Direct-file launch binds imports to this exact F: worktree, regardless of
     # the shared virtual environment's editable-install target.
     sys.path.insert(0, str(_SOURCE_ROOT))
+
+if TYPE_CHECKING:
+    from trading_bot.portfolio_manager.window import PortfolioManagerWindow
 
 from trading_bot.portfolio_manager.application_service import (
     PortfolioManagerApplicationService,
@@ -24,6 +28,8 @@ from trading_bot.portfolio_manager.campaign_simulation import (
     CampaignPipeline,
 )
 from trading_bot.portfolio_manager.state_maintenance import (
+    OPERATIONAL_RESEARCH_STATE_ROOT,
+    OPERATIONAL_SIMULATION_STATE_ROOT,
     PM1_STATE_ROOT,
     SIMULATION_STATE_ROOT,
     PortfolioManagerStateLock,
@@ -71,7 +77,19 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--state-root",
         type=Path,
-        help="absolute F: state directory; required for the A149 demo",
+        help=(
+            "absolute F:\\AI\\temp child for an isolated launch; required for "
+            "the A149 demo"
+        ),
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("research", "simulation", "shadow", "supervised"),
+        default=None,
+        help=(
+            "explicit operating composition; omitted preserves legacy --demo "
+            "behavior, including the separate --demo simulation diagnostic"
+        ),
     )
     parser.add_argument(
         "--a149-scenario",
@@ -107,9 +125,31 @@ def build_application_service(
     arguments: argparse.Namespace,
     *,
     state_root_override: str | Path | None = None,
+    synthetic_pilot_controller=None,  # noqa: ANN001
+    synthetic_pilot_fake_response=None,  # noqa: ANN001
 ) -> PortfolioManagerApplicationService:
     """Build the selected CLI composition without starting workers or Qt."""
+    mode = getattr(arguments, "mode", None)
     state_root = state_root_override or arguments.state_root
+    if mode is not None:
+        if arguments.demo != "pm1":
+            raise ValueError("--mode cannot be combined with a diagnostic --demo")
+        if mode == "simulation":
+            from trading_bot.portfolio_manager.simulated_pilot import (
+                build_operational_simulation_service,
+            )
+
+            return build_operational_simulation_service(
+                state_root=state_root or OPERATIONAL_SIMULATION_STATE_ROOT,
+                research_interval=arguments.research_interval,
+                synthetic_pilot_controller=synthetic_pilot_controller,
+                fake_response=synthetic_pilot_fake_response,
+            )
+        return _build_operational_research_service(
+            state_root=state_root or OPERATIONAL_RESEARCH_STATE_ROOT,
+            research_interval=arguments.research_interval,
+            mode=mode,
+        )
     if arguments.demo == "a149":
         from trading_bot.experiments.filtered_trend_campaign import (
             BASE_COSTS,
@@ -140,14 +180,88 @@ def build_application_service(
     )
 
 
+def _build_operational_research_service(
+    *, state_root: str | Path, research_interval: float, mode: str
+) -> PortfolioManagerApplicationService:
+    """Build the synthetic A149-session composition used by explicit modes."""
+    from datetime import timedelta
+
+    from trading_bot.portfolio_manager.operational_composition import OperatingMode
+    from trading_bot.portfolio_manager.pm_operational_strategy import (
+        build_synthetic_a149_operational_fixture,
+    )
+    from trading_bot.portfolio_manager.store import PortfolioManagerStore
+
+    binding = synthetic_account_binding()
+    fixture = build_synthetic_a149_operational_fixture()
+
+    class _FixtureObservationSource:
+        def observe(self):  # noqa: ANN001
+            return fixture.observation
+
+    selected_mode = {
+        "research": OperatingMode.RESEARCH,
+        "shadow": OperatingMode.READ_ONLY_SHADOW,
+        "supervised": OperatingMode.QUALIFIED_SUPERVISED_EXECUTION,
+    }[mode]
+    return PortfolioManagerApplicationService(
+        account_binding=binding,
+        state_root=state_root,
+        observation_source=_FixtureObservationSource(),
+        pipeline=fixture.pipeline,
+        research_interval=research_interval,
+        state_store=PortfolioManagerStore(state_root, binding.fingerprint),
+        clock=lambda: fixture.session_close + timedelta(seconds=1),
+        operating_mode=selected_mode,
+    )
+
+
+def build_application_window(
+    service: PortfolioManagerApplicationService,
+    *,
+    demo_mode: str | None = None,
+    theme: str = "light",
+) -> PortfolioManagerWindow:
+    """Choose the operating desktop or an explicit compatibility diagnostic."""
+    if demo_mode is None:
+        from trading_bot.portfolio_manager.operational_window import (
+            PortfolioManagerWindow as OperationalWindow,
+        )
+
+        return OperationalWindow(service, theme=theme)
+    from trading_bot.portfolio_manager.window import PortfolioManagerWindow
+
+    return PortfolioManagerWindow(service, demo_mode=demo_mode)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     arguments = parser.parse_args(argv)
     if arguments.demo == "a149" and arguments.state_root is None:
         parser.error("--state-root is required when --demo a149 is selected")
-    state_root = arguments.state_root or (
-        SIMULATION_STATE_ROOT if arguments.demo == "simulation" else PM1_STATE_ROOT
-    )
+    if arguments.mode is not None:
+        default_state_root = (
+            OPERATIONAL_SIMULATION_STATE_ROOT
+            if arguments.mode == "simulation"
+            else OPERATIONAL_RESEARCH_STATE_ROOT
+        )
+        state_root = arguments.state_root or default_state_root
+        if arguments.demo != "pm1":
+            parser.error("--mode cannot be combined with a diagnostic --demo")
+        if arguments.state_root is not None:
+            temp_root = A149_STATE_ROOT_PARENT.resolve()
+            resolved_state_root = state_root.resolve()
+            if (
+                not state_root.is_absolute()
+                or state_root.drive.casefold() != "f:"
+                or resolved_state_root == temp_root
+                or temp_root not in resolved_state_root.parents
+            ):
+                parser.error("Operating --state-root must be under F:\\AI\\temp")
+    else:
+        state_root = arguments.state_root or (
+            SIMULATION_STATE_ROOT if arguments.demo == "simulation" else PM1_STATE_ROOT
+        )
     if arguments.demo == "pm1":
         if not state_root.is_absolute() or state_root.drive.casefold() != "f:":
             print(
@@ -178,7 +292,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 2
         state_root = resolved_state_root
-    else:
+    elif arguments.mode is None and arguments.demo == "simulation":
         expected_state_root = SIMULATION_STATE_ROOT.resolve(strict=False)
         if (
             not state_root.is_absolute()
@@ -192,8 +306,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
     try:
         from PySide6.QtWidgets import QApplication
-
-        from trading_bot.portfolio_manager.window import PortfolioManagerWindow
     except ImportError:
         print(
             "PySide6 is required for the Portfolio Manager desktop app", file=sys.stderr
@@ -209,7 +321,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     application.setApplicationName("AI Trading Bot Portfolio Manager")
     try:
         with PortfolioManagerStateLock(service.state_path):
-            window = PortfolioManagerWindow(service, demo_mode=arguments.demo)
+            window = build_application_window(
+                service,
+                demo_mode=arguments.demo if arguments.mode is None else None,
+            )
             window.show()
             try:
                 return application.exec()

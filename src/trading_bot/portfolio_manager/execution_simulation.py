@@ -65,6 +65,11 @@ _ALLOWED_SYNTHETIC_BINDINGS = frozenset(
     {
         ("SYNTHETIC_TEST_EXECUTION", "SYNTHETIC_TEST_RESEARCH", "v1"),
         (
+            "MONTHLY_CROSS_ASSET_DEFENSIVE_ROTATION_V1",
+            "SYNTHETIC_A149_TARGET_ADAPTER",
+            "PM_OPERATIONAL_SYNTHETIC_ADAPTER_V1",
+        ),
+        (
             "INJECTED_SYNTHETIC_FIXTURE_DIRECTIVES",
             "SESSION_SHAPED_SYNTHETIC_FIXTURE",
             "v1",
@@ -312,12 +317,16 @@ def simulate_leg(
     fake_response: FakeResponseFunction,
     *,
     stop_gate: SimulationStopGate,
+    auto_recover_known_response_conflict: bool = True,
 ) -> SimulatedExecutionResult:
     """Run exactly one admitted preview leg through the local fake boundary.
 
     The account-scoped PENDING reservation commits before ``fake_response`` is
     called. An exception, malformed response or Stop race leaves that identity
-    consumed; an exact duplicate never invokes the fake again.
+    consumed; an exact duplicate never invokes the fake again. Set
+    ``auto_recover_known_response_conflict=False`` to leave a response/finalize
+    race consumed for a separately submitted typed recovery fact; the legacy
+    simulation path retains the default automatic known-response fold.
     """
     if not isinstance(request, SimulatedExecutionRequest):
         raise TypeError("request must be SimulatedExecutionRequest")
@@ -327,6 +336,8 @@ def simulate_leg(
         raise TypeError("fake_response must be callable")
     if not isinstance(stop_gate, SimulationStopGate):
         raise TypeError("stop_gate must be SimulationStopGate")
+    if type(auto_recover_known_response_conflict) is not bool:
+        raise TypeError("auto_recover_known_response_conflict must be bool")
 
     leg, risk_results = _validate_request(request, store)
     if stop_gate.stopped:
@@ -500,6 +511,17 @@ def simulate_leg(
                 recovery_event=recovery_event,
             )
         except PortfolioManagerStoreConflict:
+            if not auto_recover_known_response_conflict:
+                return SimulatedExecutionResult(
+                    request.proposal.intent_id,
+                    leg.leg_id,
+                    SimulationStatus.PENDING,
+                    True,
+                    True,
+                    True,
+                    "RESPONSE_REQUIRES_AUTHORITATIVE_SYNTHETIC_RECOVERY",
+                    recovery_state=SimulationRecoveryState.REQUIRED,
+                )
             recovered = recover_simulated_intent(
                 store,
                 SimulationRecoveryFact(

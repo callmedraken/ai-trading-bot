@@ -1,0 +1,342 @@
+# ruff: noqa: E402
+"""Cross-workstream checks through the PM operating application entry points."""
+
+from __future__ import annotations
+
+import os
+from decimal import Decimal
+from time import monotonic, sleep
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytest.importorskip("PySide6")
+
+from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
+
+from trading_bot.portfolio_manager.application import (
+    _parser,
+    build_application_service,
+    build_application_window,
+)
+from trading_bot.portfolio_manager.application_service import (
+    OperatingMode,
+    ServiceLifecycle,
+)
+from trading_bot.portfolio_manager.execution_simulation import (
+    SimulatedResponseLost,
+    SimulationRecoveryState,
+    SimulationStatus,
+)
+from trading_bot.portfolio_manager.models import ObservationProvenance
+from trading_bot.portfolio_manager.planning import PreviewSide
+from trading_bot.portfolio_manager.pm_operational_strategy import (
+    build_synthetic_a149_operational_fixture,
+)
+from trading_bot.portfolio_manager.simulated_pilot import (
+    OperationalSyntheticPilotController,
+    SyntheticPilotPreviewStatus,
+)
+from trading_bot.portfolio_manager.store import PortfolioManagerStore
+from trading_bot.portfolio_manager.synthetic_demo import synthetic_account_binding
+
+
+def _button(window, name: str) -> QPushButton:
+    button = window.findChild(QPushButton, name)
+    assert button is not None, name
+    return button
+
+
+def _wait(application, condition, *, timeout: float = 10.0) -> None:
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        application.processEvents()
+        if condition():
+            return
+        sleep(0.005)
+    assert condition()
+
+
+@pytest.mark.parametrize("lose_response", [False, True], ids=["filled", "lost"])
+def test_operating_desktop_simulation_requires_approval_and_restores_status(
+    tmp_path, lose_response, monkeypatch
+):
+    calls = []
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes
+    )
+
+    def lose_submitted_response(instruction):
+        calls.append(instruction)
+        raise SimulatedResponseLost
+
+    arguments = _parser().parse_args(["--mode", "simulation"])
+    application = QApplication.instance() or QApplication([])
+    service = build_application_service(
+        arguments,
+        state_root_override=tmp_path,
+        synthetic_pilot_fake_response=lose_submitted_response
+        if lose_response
+        else None,
+    )
+    window = build_application_window(service)
+    window.show()
+    try:
+        start = _button(window, "pmStart")
+        stop = _button(window, "pmStop")
+        preview = _button(window, "pmPreviewSimulation")
+        authorize = _button(window, "pmAuthorizeSimulation")
+        dispatch = _button(window, "pmDispatchSimulation")
+        assert not dispatch.isEnabled()
+        start.click()
+        _wait(application, lambda: service.snapshot().latest is not None)
+        running = service.snapshot()
+        assert running.lifecycle is ServiceLifecycle.RUNNING
+        assert running.observation.provenance is ObservationProvenance.SYNTHETIC
+        assert running.research is not None
+        assert running.performance is None
+        assert running.latest.preview_legs
+        assert running.risk.approved >= 1
+        assert not running.execution_authorization.authorized
+        assert service.simulation_status() == ()
+
+        _wait(application, preview.isEnabled)
+        assert not authorize.isEnabled()
+        assert not dispatch.isEnabled()
+        preview.click()
+        _wait(application, authorize.isEnabled)
+        assert not dispatch.isEnabled()
+        assert service.simulation_status() == ()
+        authorize.click()
+        _wait(application, dispatch.isEnabled)
+        assert service.snapshot().execution_authorization.authorized
+        assert service.simulation_status() == ()
+        dispatch.click()
+        _wait(application, lambda: len(service.simulation_status()) == 1)
+        if lose_response:
+            _wait(application, lambda: len(calls) == 1)
+            retained = service.simulation_status()[0]
+            assert retained.status in {
+                SimulationStatus.PENDING,
+                SimulationStatus.UNKNOWN,
+            }
+            assert retained.recovery_state is SimulationRecoveryState.REQUIRED
+            assert not retained.terminal
+        else:
+            _wait(
+                application,
+                lambda: (
+                    service.simulation_status()[0].status is SimulationStatus.FILLED
+                ),
+            )
+            retained = service.simulation_status()[0]
+            assert retained.reconciliation_status is not None
+            assert retained.terminal
+        stop.click()
+        _wait(application, service.shutdown_complete)
+        assert service.snapshot().lifecycle is ServiceLifecycle.STOPPED
+        assert not service.snapshot().execution_authorization.authorized
+    finally:
+        service.stop()
+        _wait(application, service.shutdown_complete)
+        window.close()
+
+    restarted = build_application_service(
+        arguments,
+        state_root_override=tmp_path,
+        synthetic_pilot_fake_response=lose_submitted_response
+        if lose_response
+        else None,
+    )
+    reopened = build_application_window(restarted)
+    reopened.show()
+    try:
+        original = (retained.intent_id, retained.leg_id, retained.status)
+        assert [
+            (entry.intent_id, entry.leg_id, entry.status)
+            for entry in restarted.simulation_status()
+        ] == [original]
+        _button(reopened, "pmStart").click()
+        _wait(application, lambda: restarted.snapshot().latest is not None)
+        assert not _button(reopened, "pmDispatchSimulation").isEnabled()
+        assert len(restarted.simulation_status()) == 1
+        assert len(calls) == int(lose_response)
+    finally:
+        restarted.stop()
+        _wait(application, restarted.shutdown_complete)
+        reopened.close()
+
+
+@pytest.mark.parametrize(
+    ("requested", "mode"),
+    [
+        ("shadow", OperatingMode.READ_ONLY_SHADOW),
+        ("supervised", OperatingMode.QUALIFIED_SUPERVISED_EXECUTION),
+    ],
+)
+def test_unqualified_operating_modes_remain_disarmed_in_gui_and_service(
+    tmp_path, requested, mode
+):
+    arguments = _parser().parse_args(["--mode", requested])
+    application = QApplication.instance() or QApplication([])
+    service = build_application_service(arguments, state_root_override=tmp_path)
+    window = build_application_window(service)
+    window.show()
+    application.processEvents()
+    try:
+        assert service.snapshot().operating_mode is mode
+        assert service.snapshot().qualification
+        assert not _button(window, "pmStart").isEnabled()
+        assert not _button(window, "pmDispatchSimulation").isEnabled()
+        assert not service.start()
+        with pytest.raises(RuntimeError):
+            service.preview_synthetic_pilot()
+        assert service.snapshot().observation is None
+        assert service.simulation_status() == ()
+        assert not service.state_path.is_file()
+    finally:
+        service.stop()
+        _wait(application, service.shutdown_complete)
+        window.close()
+
+
+@pytest.mark.parametrize(
+    ("scenario", "actions", "sides"),
+    [
+        ("buy", {"BUY"}, (PreviewSide.BUY,)),
+        ("hold", {"HOLD"}, ()),
+        ("resize", {"REBALANCE"}, (PreviewSide.BUY,)),
+        ("rotate", {"SELL", "BUY"}, (PreviewSide.SELL, PreviewSide.BUY)),
+        ("cash", {"CASH"}, (PreviewSide.SELL,)),
+    ],
+)
+def test_admitted_synthetic_a149_actions_flow_through_pm_risk(scenario, actions, sides):
+    base = build_synthetic_a149_operational_fixture()
+    holdings = {
+        "buy": (),
+        "hold": (("SPY", base.target_quantity),),
+        "resize": (("SPY", base.target_quantity - Decimal(1)),),
+        "rotate": (("QQQ", Decimal(10)),),
+        "cash": (("SPY", Decimal(10)),),
+    }
+    fixture = build_synthetic_a149_operational_fixture(
+        target_symbol=None if scenario == "cash" else "SPY",
+        held_positions=holdings[scenario],
+    )
+    result = fixture.pipeline.compose(
+        fixture.observation, decision_at=fixture.session_close
+    )
+    shown = result.pipeline_evaluation.presentation
+    assert actions <= {decision.action for decision in shown.decisions}
+    plan = result.order_plan
+    assert tuple(leg.side for leg in plan.legs) == sides
+    assert plan.preview_only is True
+    assert plan.dispatch_authorized is False
+    assert plan.sell_proceeds_assumed_available == 0
+    assert result.pipeline_evaluation.audit_payload["research_lineage"]
+
+
+def test_operating_rebalance_requires_fresh_plan_for_buy_after_sell(tmp_path):
+    fixture = build_synthetic_a149_operational_fixture(
+        held_positions=(("QQQ", Decimal(10)),)
+    )
+    account = synthetic_account_binding()
+    controller = OperationalSyntheticPilotController(
+        PortfolioManagerStore(tmp_path, account.fingerprint), fixture
+    )
+    arguments = _parser().parse_args(["--mode", "simulation"])
+    service = build_application_service(
+        arguments, state_root_override=tmp_path, synthetic_pilot_controller=controller
+    )
+    application = QApplication.instance() or QApplication([])
+    assert service.start()
+    try:
+        _wait(
+            application,
+            lambda: service.snapshot().lifecycle is ServiceLifecycle.RUNNING,
+        )
+        first = service.preview_synthetic_pilot()
+        assert first.status is SyntheticPilotPreviewStatus.READY
+        assert first.composition.order_plan.legs[0].side is PreviewSide.SELL
+        approval = service.authorize_synthetic_pilot(preview_id=first.preview_id)
+        sold = service.dispatch_synthetic_pilot(
+            preview_id=first.preview_id, authorization_id=approval.authorization_id
+        )
+        assert sold.status is SimulationStatus.FILLED
+        assert not service.snapshot().execution_authorization.authorized
+        assert controller.fake_call_count == 1
+        assert service.simulation_status()[0].side is PreviewSide.SELL
+
+        second = service.preview_synthetic_pilot()
+        assert second.status is SyntheticPilotPreviewStatus.READY
+        assert second.snapshot_id != first.snapshot_id
+        assert second.observation.observed_at > first.observation.observed_at
+        assert second.observation.cash == first.observation.cash
+        (buy,) = second.composition.order_plan.legs
+        assert buy.side is PreviewSide.BUY
+        assert not buy.depends_on
+        approval = service.authorize_synthetic_pilot(preview_id=second.preview_id)
+        bought = service.dispatch_synthetic_pilot(
+            preview_id=second.preview_id, authorization_id=approval.authorization_id
+        )
+        assert bought.status is SimulationStatus.FILLED
+        assert controller.fake_call_count == 2
+        assert {item.side for item in service.simulation_status()} == {
+            PreviewSide.SELL,
+            PreviewSide.BUY,
+        }
+    finally:
+        service.stop()
+        _wait(application, service.shutdown_complete)
+
+
+def test_operating_research_runs_a149_without_simulation_authority(tmp_path):
+    arguments = _parser().parse_args(["--mode", "research"])
+    service = build_application_service(arguments, state_root_override=tmp_path)
+    application = QApplication.instance() or QApplication([])
+    window = build_application_window(service)
+    window.show()
+    try:
+        _button(window, "pmStart").click()
+        _wait(application, lambda: service.snapshot().latest is not None)
+        snapshot = service.snapshot()
+        assert snapshot.research is not None
+        assert snapshot.latest.preview_legs
+        assert snapshot.performance is None
+        assert not snapshot.execution_authorization.authorized
+        assert not _button(window, "pmDispatchSimulation").isEnabled()
+        with pytest.raises(RuntimeError):
+            service.preview_synthetic_pilot()
+        assert service.simulation_status() == ()
+    finally:
+        service.stop()
+        _wait(application, service.shutdown_complete)
+        window.close()
+
+
+def test_synthetic_approval_expires_independently_of_fixture_time(tmp_path):
+    fixture = build_synthetic_a149_operational_fixture()
+    account = synthetic_account_binding()
+    elapsed = 0
+
+    def monotonic_ns():
+        return elapsed
+
+    controller = OperationalSyntheticPilotController(
+        PortfolioManagerStore(tmp_path, account.fingerprint),
+        fixture,
+        monotonic_ns=monotonic_ns,
+    )
+    controller.on_start()
+    try:
+        preview = controller.preview(decision_at=fixture.session_close)
+        authorization = controller.authorize(preview, approved_at=fixture.session_close)
+        elapsed = 31_000_000_000
+        result = controller.dispatch(
+            preview, authorization, decision_at=fixture.session_close
+        )
+        assert result.reason == "SYNTHETIC_APPROVAL_EXPIRED"
+        assert controller.fake_call_count == 0
+        assert controller.simulation_status() == ()
+    finally:
+        controller.on_stop()

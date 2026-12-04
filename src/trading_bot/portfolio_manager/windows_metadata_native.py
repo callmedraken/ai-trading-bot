@@ -24,7 +24,16 @@ from typing import Protocol
 from trading_bot.portfolio_manager.qualification_attempt import (
     PM2AMetadataAttemptReservation,
     PM2AMetadataLoopbackCleanupStatus,
+    PMOperationalNativeSyntheticReservation,
     pm2a_metadata_source_is_current,
+    pm_operational_native_synthetic_source_is_current,
+    validate_pm_operational_native_synthetic_worker_claim,
+)
+from trading_bot.portfolio_manager.synthetic_native_qualification_protocol import (
+    SyntheticLoopbackEndpoint,
+    SyntheticNativeWorkerReply,
+    decode_synthetic_native_reply,
+    decode_synthetic_native_request,
 )
 from trading_bot.portfolio_manager.windows_metadata_transport import LoopbackEndpoint
 from trading_bot.portfolio_manager.windows_metadata_worker import (
@@ -215,7 +224,9 @@ class _Worker:
     job: _Job
     request_writer: int | None
     reply_reader: int | None
-    reservation: PM2AMetadataAttemptReservation
+    reservation: (
+        PM2AMetadataAttemptReservation | PMOperationalNativeSyntheticReservation
+    )
     request: object | None = None
     request_delivered: bool = False
     assigned: bool = False
@@ -224,6 +235,7 @@ class _Worker:
     process_signaled: bool = False
     exit_code: int | None = None
     baseline_rows: tuple[NativeTcpRow, ...] | None = None
+    active_listener_witness: NativeTcpRow | None = None
     closed: bool = False
 
 
@@ -235,29 +247,82 @@ class WindowsMetadataNativeApi:
         *,
         reservation: PM2AMetadataAttemptReservation,
         runtime_identity: WindowsPythonRuntimeIdentity,
-        loopback_endpoint: LoopbackEndpoint,
+        loopback_endpoint: LoopbackEndpoint | SyntheticLoopbackEndpoint,
         monotonic_ns=time.monotonic_ns,
         win32: Win32MetadataCalls | None = None,
+        worker_mode: str = "metadata",
     ) -> None:
+        valid_metadata = (
+            worker_mode == "metadata"
+            and type(reservation) is PM2AMetadataAttemptReservation
+            and type(loopback_endpoint) is LoopbackEndpoint
+        )
+        valid_synthetic = (
+            worker_mode == "operational-synthetic"
+            and type(reservation) is PMOperationalNativeSyntheticReservation
+            and type(loopback_endpoint) is SyntheticLoopbackEndpoint
+        )
         if (
-            type(reservation) is not PM2AMetadataAttemptReservation
+            not (valid_metadata or valid_synthetic)
             or type(runtime_identity) is not WindowsPythonRuntimeIdentity
-            or type(loopback_endpoint) is not LoopbackEndpoint
             or not callable(monotonic_ns)
         ):
             raise TypeError("native metadata dependencies rejected")
         self._reservation = reservation
         self._runtime = runtime_identity
         self._endpoint = loopback_endpoint
+        self._worker_mode = worker_mode
         self._monotonic_ns = monotonic_ns
         self._win32 = _CtypesWin32Calls() if win32 is None else win32
+        self._controlled_environment_value = (
+            _controlled_environment()
+            if worker_mode == "operational-synthetic"
+            else None
+        )
+        self._environment_sha256 = (
+            _environment_sha256(self._controlled_environment_value)
+            if self._controlled_environment_value is not None
+            else None
+        )
+        self._entry_sha256: str | None = None
         self._job: _Job | None = None
         self._worker: _Worker | None = None
         self._used = False
 
     @property
-    def loopback_endpoint(self) -> LoopbackEndpoint:
+    def loopback_endpoint(self) -> LoopbackEndpoint | SyntheticLoopbackEndpoint:
         return self._endpoint
+
+    @property
+    def synthetic_environment_sha256(self) -> str:
+        if self._environment_sha256 is None:
+            raise WindowsMetadataNativeError("synthetic worker mode is not selected")
+        return self._environment_sha256
+
+    @property
+    def synthetic_entry_sha256(self) -> str:
+        if self._worker_mode != "operational-synthetic":
+            raise WindowsMetadataNativeError("synthetic worker mode is not selected")
+        if self._entry_sha256 is None:
+            self._entry_sha256 = _sha256_file(
+                _private_entry_path(self._runtime.source_root, synthetic=True)
+            )
+        return self._entry_sha256
+
+    @property
+    def synthetic_runtime_fingerprint(self) -> str:
+        if self._worker_mode != "operational-synthetic":
+            raise WindowsMetadataNativeError("synthetic worker mode is not selected")
+        return _synthetic_runtime_fingerprint(
+            self._runtime.fingerprint, self.synthetic_environment_sha256
+        )
+
+    @property
+    def pending_io_resolved(self) -> bool:
+        with _PENDING_IO_LOCK:
+            return not any(
+                owner is self._win32 for owner, _operation, _closing in _PENDING_IO
+            )
 
     def create_job(self, *, deadline_monotonic_ns: int) -> object | None:
         self._require_deadline(deadline_monotonic_ns)
@@ -298,13 +363,21 @@ class WindowsMetadataNativeApi:
         if job is None or not job.configured or self._worker is not None:
             raise WindowsMetadataNativeError("configured one-process job required")
         reservation = self._reservation
-        source_current = pm2a_metadata_source_is_current(reservation)
+        source_current = (
+            pm_operational_native_synthetic_source_is_current(reservation)
+            if self._worker_mode == "operational-synthetic"
+            else pm2a_metadata_source_is_current(reservation)
+        )
         self._require_deadline(deadline_monotonic_ns)
         if not source_current or os.path.normcase(
             self._runtime.source_root
         ) != os.path.normcase(str(reservation.source.repository)):
             return None
-        entry = _private_entry_path(self._runtime.source_root)
+        entry = (
+            _private_entry_path(self._runtime.source_root, synthetic=True)
+            if self._worker_mode == "operational-synthetic"
+            else _private_entry_path(self._runtime.source_root)
+        )
         entry_digest = _sha256_file(entry)
         self._require_deadline(deadline_monotonic_ns)
         request_pipe: NativePipePair | None = None
@@ -350,6 +423,7 @@ class WindowsMetadataNativeApi:
             self._win32.set_handle_inheritable(
                 reply_pipe.worker_handle, inheritable=True
             )
+            endpoint_uri = self._endpoint.redirect_uri
             arguments = (
                 "-I",
                 "-S",
@@ -366,7 +440,9 @@ class WindowsMetadataNativeApi:
                 "--executable-sha256",
                 self._runtime.executable_sha256,
                 "--runtime-fingerprint",
-                self._runtime.fingerprint,
+                self.synthetic_runtime_fingerprint
+                if self._worker_mode == "operational-synthetic"
+                else self._runtime.fingerprint,
                 "--launcher-executable",
                 self._runtime.launcher_executable,
                 "--python-version",
@@ -374,17 +450,29 @@ class WindowsMetadataNativeApi:
                 "--deadline-monotonic-ns",
                 str(deadline_monotonic_ns),
                 "--loopback-redirect-uri",
-                self._endpoint.redirect_uri,
+                endpoint_uri,
                 *tuple(
                     part
                     for root in self._runtime.trusted_import_roots
                     for part in ("--trusted-import-root", root)
                 ),
             )
+            if self._worker_mode == "operational-synthetic":
+                arguments = (
+                    *arguments,
+                    "--attempt-directory",
+                    str(reservation.attempt_directory.resolve(strict=True)),
+                    "--environment-sha256",
+                    self._environment_sha256,
+                )
             process = self._win32.create_suspended_process(
                 application_name=self._runtime.direct_executable,
                 arguments=arguments,
-                environment=_controlled_environment(),
+                environment=dict(
+                    _controlled_environment()
+                    if self._controlled_environment_value is None
+                    else self._controlled_environment_value
+                ),
                 current_directory=self._runtime.source_root,
                 inherited_handles=(
                     request_pipe.worker_handle,
@@ -470,19 +558,53 @@ class WindowsMetadataNativeApi:
         native_worker = self._worker_for(worker)
         if not native_worker.assigned or native_worker.request_delivered:
             return False
-        request = decode_metadata_worker_request(payload)
         reservation = native_worker.reservation
-        if (
-            request.attempt_id != reservation.attempt_id
-            or request.expected_source_head != reservation.expected_source_head
-            or request.expected_source_tree != reservation.expected_source_tree
-            or request.source_certification_run_id
-            != reservation.source.source_certification_run_id
-            or request.attempt_record_sha256 != reservation.attempt_record_sha256
-            or request.deadline_monotonic_ns != deadline_monotonic_ns
-            or request.loopback_redirect_uri != self._endpoint.redirect_uri
-        ):
-            return False
+        if self._worker_mode == "operational-synthetic":
+            request = decode_synthetic_native_request(payload)
+            if (
+                type(reservation) is not PMOperationalNativeSyntheticReservation
+                or request.attempt_id != reservation.attempt_id
+                or request.expected_source_head != reservation.expected_source_head
+                or request.expected_source_tree != reservation.expected_source_tree
+                or request.source_certification_run_id
+                != reservation.source.source_certification_run_id
+                or request.attempt_record_sha256 != reservation.attempt_record_sha256
+                or request.deadline_monotonic_ns != deadline_monotonic_ns
+                or request.runtime_fingerprint != self.synthetic_runtime_fingerprint
+                or request.environment_sha256 != self._environment_sha256
+                or request.entry_sha256 != self.synthetic_entry_sha256
+                or request.executable_sha256 != self._runtime.executable_sha256
+                or request.loopback_address != self._endpoint.address
+                or request.loopback_port != self._endpoint.port
+                or not validate_pm_operational_native_synthetic_worker_claim(
+                    attempt_id=request.attempt_id,
+                    expected_source_head=request.expected_source_head,
+                    expected_source_tree=request.expected_source_tree,
+                    source_certification_run_id=request.source_certification_run_id,
+                    attempt_record_sha256=request.attempt_record_sha256,
+                    worker_claim_sha256=request.worker_claim_sha256,
+                    runtime_fingerprint=request.runtime_fingerprint,
+                    environment_sha256=request.environment_sha256,
+                    entry_sha256=request.entry_sha256,
+                    executable_sha256=request.executable_sha256,
+                    deadline_monotonic_ns=request.deadline_monotonic_ns,
+                )
+            ):
+                return False
+        else:
+            request = decode_metadata_worker_request(payload)
+            if (
+                type(reservation) is not PM2AMetadataAttemptReservation
+                or request.attempt_id != reservation.attempt_id
+                or request.expected_source_head != reservation.expected_source_head
+                or request.expected_source_tree != reservation.expected_source_tree
+                or request.source_certification_run_id
+                != reservation.source.source_certification_run_id
+                or request.attempt_record_sha256 != reservation.attempt_record_sha256
+                or request.deadline_monotonic_ns != deadline_monotonic_ns
+                or request.loopback_redirect_uri != self._endpoint.redirect_uri
+            ):
+                return False
         writer = native_worker.request_writer
         if writer is None:
             return False
@@ -527,7 +649,7 @@ class WindowsMetadataNativeApi:
 
     def read_worker_reply(
         self, worker: object, *, deadline_monotonic_ns: int
-    ) -> MetadataWorkerReply | None:
+    ) -> MetadataWorkerReply | SyntheticNativeWorkerReply | None:
         self._require_deadline(deadline_monotonic_ns)
         native_worker = self._worker_for(worker)
         if (
@@ -548,16 +670,79 @@ class WindowsMetadataNativeApi:
         )
         self._require_deadline(deadline_monotonic_ns)
         native_worker.reply_read = True
-        reply = decode_metadata_worker_reply(frame)
+        reply = (
+            decode_synthetic_native_reply(frame)
+            if self._worker_mode == "operational-synthetic"
+            else decode_metadata_worker_reply(frame)
+        )
         if (
             reply.attempt_id != request.attempt_id
             or reply.expected_source_head != request.expected_source_head
             or reply.expected_source_tree != request.expected_source_tree
             or reply.source_certification_run_id != request.source_certification_run_id
             or reply.attempt_record_sha256 != request.attempt_record_sha256
+            or (
+                self._worker_mode == "operational-synthetic"
+                and (
+                    reply.worker_claim_sha256 != request.worker_claim_sha256
+                    or reply.runtime_fingerprint != request.runtime_fingerprint
+                    or reply.environment_sha256 != request.environment_sha256
+                    or reply.process_id != native_worker.process.process_id
+                )
+            )
         ):
             raise WindowsMetadataNativeError("worker reply claim identity mismatch")
         return reply
+
+    def verify_active_synthetic_listener(
+        self, worker: object, *, deadline_monotonic_ns: int
+    ) -> NativeTcpRow | None:
+        """Independently witness the exact child PID owning the loopback LISTEN row."""
+        self._require_deadline(deadline_monotonic_ns)
+        if self._worker_mode != "operational-synthetic":
+            return None
+        native_worker = self._worker_for(worker)
+        if native_worker.resume_attempts != 1 or native_worker.process_signaled:
+            return None
+        rows = _matching_endpoint(self._tcp_rows(), self._endpoint)
+        if (
+            len(rows) != 1
+            or rows[0].process_id != native_worker.process.process_id
+            or rows[0].state != 2
+        ):
+            return None
+        self._require_deadline(deadline_monotonic_ns)
+        native_worker.active_listener_witness = rows[0]
+        return rows[0]
+
+    def connect_synthetic_listener(
+        self, worker: object, *, deadline_monotonic_ns: int
+    ) -> bool:
+        """Send the fixed local handshake only after an exact active PID witness."""
+        self._require_deadline(deadline_monotonic_ns)
+        if self._worker_mode != "operational-synthetic":
+            return False
+        native_worker = self._worker_for(worker)
+        witness = native_worker.active_listener_witness
+        if (
+            witness is None
+            or witness.process_id != native_worker.process.process_id
+            or witness.local_address != self._endpoint.address
+            or witness.local_port != self._endpoint.port
+            or witness.state != 2
+        ):
+            return False
+        timeout = _remaining_ms(self._monotonic_ns, deadline_monotonic_ns) / 1000
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as connection:
+                connection.settimeout(timeout)
+                connection.connect((self._endpoint.address, self._endpoint.port))
+                connection.sendall(b"PM-SYNTHETIC-NATIVE-QUALIFICATION/V1")
+                connection.shutdown(socket.SHUT_WR)
+        except OSError:
+            return False
+        self._require_deadline(deadline_monotonic_ns)
+        return True
 
     def verify_loopback_cleanup(
         self, worker: object, *, deadline_monotonic_ns: int
@@ -667,8 +852,34 @@ class WindowsMetadataNativeApi:
         return rows
 
 
+class WindowsSyntheticQualificationNativeApi(WindowsMetadataNativeApi):
+    """Explicit provider-free mode over the existing Job/process/IPC backend."""
+
+    def __init__(
+        self,
+        *,
+        reservation: PMOperationalNativeSyntheticReservation,
+        runtime_identity: WindowsPythonRuntimeIdentity,
+        loopback_endpoint: SyntheticLoopbackEndpoint,
+        monotonic_ns=time.monotonic_ns,
+        win32: Win32MetadataCalls | None = None,
+    ) -> None:
+        super().__init__(
+            reservation=reservation,
+            runtime_identity=runtime_identity,
+            loopback_endpoint=loopback_endpoint,
+            monotonic_ns=monotonic_ns,
+            win32=win32,
+            worker_mode="operational-synthetic",
+        )
+
+    def worker_process_id(self, worker: object) -> int:
+        return self._worker_for(worker).process.process_id
+
+
 def _matching_endpoint(
-    rows: tuple[NativeTcpRow, ...], endpoint: LoopbackEndpoint
+    rows: tuple[NativeTcpRow, ...],
+    endpoint: LoopbackEndpoint | SyntheticLoopbackEndpoint,
 ) -> tuple[NativeTcpRow, ...]:
     return tuple(
         row
@@ -742,17 +953,41 @@ def _validate_process(process: object) -> None:
         raise WindowsMetadataNativeError("CreateProcessW result rejected")
 
 
-def _private_entry_path(source_root: str) -> Path:
-    path = (
-        Path(source_root)
-        / "src"
-        / "trading_bot"
-        / "portfolio_manager"
-        / "windows_metadata_worker_entry.py"
+def _private_entry_path(source_root: str, *, synthetic: bool = False) -> Path:
+    return _private_entry_path_for_name(
+        source_root,
+        "windows_synthetic_qualification_worker_entry.py"
+        if synthetic
+        else "windows_metadata_worker_entry.py",
     )
+
+
+def _private_entry_path_for_name(source_root: str, entry_name: str) -> Path:
+    path = Path(source_root) / "src" / "trading_bot" / "portfolio_manager" / entry_name
     if not path.is_absolute() or path.is_symlink() or not path.is_file():
         raise WindowsMetadataNativeError("private worker bootstrap rejected")
     return path.resolve(strict=True)
+
+
+def _synthetic_runtime_fingerprint(
+    base_runtime_fingerprint: str, environment_sha256: str
+) -> str:
+    return hashlib.sha256(
+        _canonical_json(
+            {
+                "base_runtime_fingerprint": base_runtime_fingerprint,
+                "environment_sha256": environment_sha256,
+            }
+        )
+    ).hexdigest()
+
+
+def _environment_sha256(environment: Mapping[str, str]) -> str:
+    variables = sorted(
+        ((key.casefold(), value) for key, value in environment.items()),
+        key=lambda item: item[0],
+    )
+    return hashlib.sha256(_canonical_json({"variables": variables})).hexdigest()
 
 
 def _canonical_file(value: str) -> str:

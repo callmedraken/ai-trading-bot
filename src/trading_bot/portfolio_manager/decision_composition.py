@@ -253,12 +253,29 @@ class DecisionCompositionPipeline:
     A149 defaults are not changed by constructing this optional pipeline.
     """
 
-    __slots__ = ("_binding", "_directives", "_policy", "_session_date", "_close_at")
+    __slots__ = (
+        "_binding",
+        "_directives",
+        "_policy",
+        "_session_date",
+        "_close_at",
+        "_strategy_id",
+        "_strategy_version",
+        "_research_provider_id",
+        "_research_provider_version",
+        "_market_signals",
+    )
 
     def __init__(
         self,
         binding: MarketInputBinding,
         directives: tuple[InjectedDirective, ...],
+        *,
+        strategy_id: str = _STRATEGY_ID,
+        strategy_version: str = _STRATEGY_VERSION,
+        research_provider_id: str = _RESEARCH_PROVIDER_ID,
+        research_provider_version: str = "v1",
+        market_signals: tuple[MarketSignal, ...] = (),
     ) -> None:
         self._binding = _rebind_fixture(binding)
         if type(directives) is not tuple:
@@ -273,6 +290,28 @@ class DecisionCompositionPipeline:
                 "directives must target symbols present in the bound A149 universe"
             )
         self._directives = directives
+        for name, value in (
+            ("strategy_id", strategy_id),
+            ("strategy_version", strategy_version),
+            ("research_provider_id", research_provider_id),
+            ("research_provider_version", research_provider_version),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} must be nonblank")
+        signals = tuple(market_signals)
+        if any(type(item) is not MarketSignal for item in signals):
+            raise TypeError("market_signals must contain MarketSignal values")
+        if len({item.symbol for item in signals}) != len(signals):
+            raise ValueError("market signal symbols must be unique")
+        if any(item.symbol not in symbols for item in signals):
+            raise DecisionCompositionError(
+                "market signals must target symbols in the bound A149 universe"
+            )
+        self._strategy_id = strategy_id
+        self._strategy_version = strategy_version
+        self._research_provider_id = research_provider_id
+        self._research_provider_version = research_provider_version
+        self._market_signals = signals
         self._policy = RiskPolicy()
         self._session_date = self._binding.signal_panel.sessions[0]
         self._close_at = _session_close(self._session_date)
@@ -358,17 +397,8 @@ class DecisionCompositionPipeline:
             )
             for series in execution.series
         )
-        provider_version = ":".join(
-            (
-                "v1",
-                binding.identity,
-                binding.signal_panel.identity,
-                execution.identity,
-                self._session_date.isoformat(),
-            )
-        )
         held_mark_conflicts = self._held_mark_conflicts(observation)
-        signals = tuple(
+        signals = self._market_signals or tuple(
             MarketSignal(
                 symbol=symbol,
                 score=None,
@@ -385,8 +415,16 @@ class DecisionCompositionPipeline:
             observed_at=self._close_at,
             quotes=quotes,
             signals=signals,
-            provider_id=_RESEARCH_PROVIDER_ID,
-            provider_version=provider_version,
+            provider_id=self._research_provider_id,
+            provider_version=":".join(
+                (
+                    self._research_provider_version,
+                    binding.identity,
+                    binding.signal_panel.identity,
+                    execution.identity,
+                    self._session_date.isoformat(),
+                )
+            ),
             # "Available" means the fixture contains values and all positive held
             # marks agree with its raw execution panel. It does not mean the
             # synthetic source is provider-qualified.
@@ -447,8 +485,8 @@ class DecisionCompositionPipeline:
                         portfolio_snapshot_id=observation.snapshot_id,
                         account_fingerprint=observation.account_fingerprint,
                         research_input_id=research.research_input_id,
-                        strategy_id=_STRATEGY_ID,
-                        strategy_version=_STRATEGY_VERSION,
+                        strategy_id=self._strategy_id,
+                        strategy_version=self._strategy_version,
                         decision_at=decision_at,
                         investment_horizon=InvestmentHorizon(
                             "SYNTHETIC_SESSION_PREVIEW", 1
@@ -465,8 +503,8 @@ class DecisionCompositionPipeline:
             portfolio_snapshot_id=observation.snapshot_id,
             account_fingerprint=observation.account_fingerprint,
             research_input_id=research.research_input_id,
-            strategy_id=_STRATEGY_ID,
-            strategy_version=_STRATEGY_VERSION,
+            strategy_id=self._strategy_id,
+            strategy_version=self._strategy_version,
             decision_at=decision_at,
             recommendations=recommendations,
             unavailable=unavailable,

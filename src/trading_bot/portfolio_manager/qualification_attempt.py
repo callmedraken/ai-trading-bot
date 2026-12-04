@@ -174,6 +174,7 @@ def _source_record(
 class _AttemptProfileName(StrEnum):
     PM2A_READ = "PM2A_READ"
     PM2A_METADATA = "PM2A_METADATA"
+    OPERATIONAL_NATIVE_SYNTHETIC = "OPERATIONAL_NATIVE_SYNTHETIC"
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,6 +206,15 @@ _PM2A_METADATA_PROFILE: Final = _AttemptProfile(
     "arch152-pm2a-metadata-attempt-reservation/v1",
     False,
 )
+_OPERATIONAL_NATIVE_SYNTHETIC_PROFILE: Final = _AttemptProfile(
+    _AttemptProfileName.OPERATIONAL_NATIVE_SYNTHETIC,
+    _EXPECTED_WORKTREE,
+    _EXPECTED_BRANCH,
+    _FEATURE_REF,
+    "arch152-pm-operational-native-synthetic-",
+    "arch152-pm-operational-native-synthetic-reservation/v1",
+    False,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,6 +227,64 @@ class PM2AMetadataAttemptReservation:
     source: _SourceIdentity
     attempt_directory: Path
     attempt_record_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class PMOperationalNativeSyntheticReservation:
+    """One-shot source custody for a synthetic-only native containment check."""
+
+    attempt_id: str
+    expected_source_head: str
+    expected_source_tree: str
+    source: _SourceIdentity
+    attempt_directory: Path
+    attempt_record_sha256: str
+
+
+class PMOperationalNativeSyntheticPreparationStatus(StrEnum):
+    READY = "READY"
+    SOURCE_AUTHORITY_BLOCKED = "SOURCE_AUTHORITY_BLOCKED"
+    ATTEMPT_ALREADY_CONSUMED = "ATTEMPT_ALREADY_CONSUMED"
+    RESERVATION_FAILED = "RESERVATION_FAILED"
+
+
+@dataclass(frozen=True, slots=True)
+class PMOperationalNativeSyntheticPreparation:
+    status: PMOperationalNativeSyntheticPreparationStatus
+    reason: str
+    reservation: PMOperationalNativeSyntheticReservation | None
+
+
+class PMOperationalNativeSyntheticResultStatus(StrEnum):
+    CLEAN_ACCEPTED = "CLEAN_ACCEPTED"
+    CONSUMED_AMBIGUOUS = "CONSUMED_AMBIGUOUS"
+    CONSUMED_BLOCKED = "CONSUMED_BLOCKED"
+    SOURCE_AUTHORITY_BLOCKED = "SOURCE_AUTHORITY_BLOCKED"
+
+
+_SYNTHETIC_ACCEPTANCE_ISSUER = object()
+
+
+@dataclass(frozen=True, slots=True)
+class PMOperationalNativeSyntheticAcceptance:
+    """In-memory parent acceptance; disk evidence cannot reconstruct it."""
+
+    attempt_id: str
+    evidence_sha256: str
+    receipt_sha256: str
+    accepted_monotonic_ns: int
+    _issuer: object
+
+
+@dataclass(frozen=True, slots=True)
+class PMOperationalNativeSyntheticResult:
+    status: PMOperationalNativeSyntheticResultStatus
+    reason: str
+    evidence_file: Path | None
+    evidence_sha256: str | None
+    receipt_file: Path | None
+    receipt_sha256: str | None
+    acceptance: PMOperationalNativeSyntheticAcceptance | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -671,7 +739,10 @@ def _capture_source_identity(
     from scripts import current_source_authority
 
     retained_source_proof_json = None
-    if profile.name is _AttemptProfileName.PM2A_METADATA:
+    if profile.name in {
+        _AttemptProfileName.PM2A_METADATA,
+        _AttemptProfileName.OPERATIONAL_NATIVE_SYNTHETIC,
+    }:
         retained_source_proof_json = _retained_pm_metadata_source_proof(
             root,
             current_head=head,
@@ -713,7 +784,10 @@ def _capture_source_identity(
         or prospective.tree != tree
     ):
         raise _SourceChanged
-    if profile.name is _AttemptProfileName.PM2A_METADATA:
+    if profile.name in {
+        _AttemptProfileName.PM2A_METADATA,
+        _AttemptProfileName.OPERATIONAL_NATIVE_SYNTHETIC,
+    }:
         refs_after = _git_text(
             root,
             "ls-remote",
@@ -911,7 +985,11 @@ def _reserve_profile_attempt(
         "consumption": "CONSUMED_ON_RESERVATION",
         "source": _source_record(
             source,
-            include_metadata_proof=profile.name is _AttemptProfileName.PM2A_METADATA,
+            include_metadata_proof=profile.name
+            in {
+                _AttemptProfileName.PM2A_METADATA,
+                _AttemptProfileName.OPERATIONAL_NATIVE_SYNTHETIC,
+            },
         ),
         "reserved_at_utc": datetime.now(UTC).isoformat(),
     }
@@ -1058,6 +1136,587 @@ def pm2a_metadata_source_is_current(
         and current.head == reservation.expected_source_head
         and current.tree == reservation.expected_source_tree
     )
+
+
+def prepare_pm_operational_native_synthetic_attempt(
+    *,
+    attempt_id: str,
+    expected_source_head: str,
+    expected_source_tree: str,
+    source_certification_run_id: int,
+    deadline_monotonic_ns: int,
+    monotonic_ns: Callable[[], int],
+) -> PMOperationalNativeSyntheticPreparation:
+    """Reserve a separate synthetic-only native attempt after exact source proof."""
+    if not isinstance(attempt_id, str) or _ATTEMPT_ID.fullmatch(attempt_id) is None:
+        raise ValueError("attempt_id must be 32 lowercase hexadecimal characters")
+    if (
+        not isinstance(expected_source_head, str)
+        or _OBJECT_ID.fullmatch(expected_source_head) is None
+        or not isinstance(expected_source_tree, str)
+        or _OBJECT_ID.fullmatch(expected_source_tree) is None
+        or type(source_certification_run_id) is not int
+        or source_certification_run_id <= 0
+        or type(deadline_monotonic_ns) is not int
+        or deadline_monotonic_ns <= 0
+        or not callable(monotonic_ns)
+    ):
+        raise ValueError("synthetic native source or deadline identity rejected")
+
+    def before_create() -> bool:
+        try:
+            now = monotonic_ns()
+        except Exception:
+            return False
+        return type(now) is int and 0 <= now < deadline_monotonic_ns
+
+    try:
+        source = _capture_source_identity(
+            _OPERATIONAL_NATIVE_SYNTHETIC_PROFILE,
+            source_certification_run_id=source_certification_run_id,
+        )
+    except Exception:
+        return PMOperationalNativeSyntheticPreparation(
+            PMOperationalNativeSyntheticPreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+            "SOURCE_AUTHORITY_BLOCKED",
+            None,
+        )
+    if source.head != expected_source_head or source.tree != expected_source_tree:
+        return PMOperationalNativeSyntheticPreparation(
+            PMOperationalNativeSyntheticPreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+            "REVIEWED_SOURCE_MISMATCH",
+            None,
+        )
+    try:
+        directory, record_digest = _reserve_profile_attempt(
+            profile=_OPERATIONAL_NATIVE_SYNTHETIC_PROFILE,
+            attempt_id=attempt_id,
+            source=source,
+            expected_source_head=expected_source_head,
+            expected_source_tree=expected_source_tree,
+            pre_create_check=before_create,
+        )
+    except _AttemptReservationDeadlineExpired:
+        return PMOperationalNativeSyntheticPreparation(
+            PMOperationalNativeSyntheticPreparationStatus.RESERVATION_FAILED,
+            "SUPERVISOR_DEADLINE_BEFORE_RESERVATION",
+            None,
+        )
+    except FileExistsError:
+        return PMOperationalNativeSyntheticPreparation(
+            PMOperationalNativeSyntheticPreparationStatus.ATTEMPT_ALREADY_CONSUMED,
+            "ATTEMPT_ALREADY_CONSUMED",
+            None,
+        )
+    except Exception:
+        return PMOperationalNativeSyntheticPreparation(
+            PMOperationalNativeSyntheticPreparationStatus.ATTEMPT_ALREADY_CONSUMED,
+            "ATTEMPT_RESERVATION_OUTCOME_UNKNOWN",
+            None,
+        )
+    reservation = PMOperationalNativeSyntheticReservation(
+        attempt_id,
+        expected_source_head,
+        expected_source_tree,
+        source,
+        directory,
+        record_digest,
+    )
+    return PMOperationalNativeSyntheticPreparation(
+        PMOperationalNativeSyntheticPreparationStatus.READY,
+        "READY",
+        reservation,
+    )
+
+
+def pm_operational_native_synthetic_source_is_current(
+    reservation: PMOperationalNativeSyntheticReservation,
+) -> bool:
+    if not _valid_operational_native_synthetic_reservation(reservation):
+        return False
+    try:
+        current = _capture_source_identity(
+            _OPERATIONAL_NATIVE_SYNTHETIC_PROFILE,
+            source_certification_run_id=reservation.source.source_certification_run_id,
+        )
+    except Exception:
+        return False
+    return (
+        current == reservation.source
+        and current.head == reservation.expected_source_head
+        and current.tree == reservation.expected_source_tree
+    )
+
+
+def create_pm_operational_native_synthetic_worker_claim(
+    reservation: PMOperationalNativeSyntheticReservation,
+    *,
+    runtime_fingerprint: str,
+    environment_sha256: str,
+    entry_sha256: str,
+    executable_sha256: str,
+    deadline_monotonic_ns: int,
+) -> tuple[Path, str] | None:
+    """Durably consume the worker claim before the suspended process is released."""
+    if (
+        not _valid_operational_native_synthetic_reservation(reservation)
+        or not pm_operational_native_synthetic_source_is_current(reservation)
+        or any(
+            type(value) is not str or _SHA256.fullmatch(value) is None
+            for value in (
+                runtime_fingerprint,
+                environment_sha256,
+                entry_sha256,
+                executable_sha256,
+            )
+        )
+        or type(deadline_monotonic_ns) is not int
+        or deadline_monotonic_ns <= 0
+    ):
+        return None
+    material = {
+        "schema": "arch152-pm-operational-native-synthetic-worker-claim/v1",
+        "attempt_id": reservation.attempt_id,
+        "expected_source_head": reservation.expected_source_head,
+        "expected_source_tree": reservation.expected_source_tree,
+        "source_certification_run_id": reservation.source.source_certification_run_id,
+        "attempt_record_sha256": reservation.attempt_record_sha256,
+        "runtime_fingerprint": runtime_fingerprint,
+        "environment_sha256": environment_sha256,
+        "entry_sha256": entry_sha256,
+        "executable_sha256": executable_sha256,
+        "deadline_monotonic_ns": deadline_monotonic_ns,
+        "loopback_address": "127.0.0.1",
+        "loopback_port": 18765,
+        "consumption": "CONSUMED_ON_CLAIM",
+    }
+    try:
+        return _write_once(
+            reservation.attempt_directory / "worker-claim.json", material
+        )
+    except Exception:
+        return None
+
+
+def validate_pm_operational_native_synthetic_worker_claim(
+    *,
+    attempt_id: str,
+    expected_source_head: str,
+    expected_source_tree: str,
+    source_certification_run_id: int,
+    attempt_record_sha256: str,
+    worker_claim_sha256: str,
+    runtime_fingerprint: str,
+    environment_sha256: str,
+    entry_sha256: str,
+    executable_sha256: str,
+    deadline_monotonic_ns: int,
+) -> bool:
+    """Worker-side disk-only claim validation; deliberately does not run Git."""
+    if (
+        type(attempt_id) is not str
+        or _ATTEMPT_ID.fullmatch(attempt_id) is None
+        or type(expected_source_head) is not str
+        or _OBJECT_ID.fullmatch(expected_source_head) is None
+        or type(expected_source_tree) is not str
+        or _OBJECT_ID.fullmatch(expected_source_tree) is None
+        or type(source_certification_run_id) is not int
+        or source_certification_run_id <= 0
+        or type(deadline_monotonic_ns) is not int
+        or deadline_monotonic_ns <= 0
+        or any(
+            type(value) is not str or _SHA256.fullmatch(value) is None
+            for value in (
+                attempt_record_sha256,
+                worker_claim_sha256,
+                runtime_fingerprint,
+                environment_sha256,
+                entry_sha256,
+                executable_sha256,
+            )
+        )
+    ):
+        return False
+    try:
+        directory = _resolve_attempt_root() / (
+            f"{_OPERATIONAL_NATIVE_SYNTHETIC_PROFILE.attempt_prefix}{attempt_id}"
+        )
+        directory_info = directory.lstat()
+        expected_directory = _resolve_attempt_root() / (
+            f"{_OPERATIONAL_NATIVE_SYNTHETIC_PROFILE.attempt_prefix}{attempt_id}"
+        )
+        if (
+            not stat.S_ISDIR(directory_info.st_mode)
+            or _is_reparse_point(directory_info)
+            or directory.resolve(strict=True) != expected_directory.resolve(strict=True)
+        ):
+            return False
+        record = _read_small_regular_file(directory / "attempt.json")
+        if (
+            record is None
+            or hashlib.sha256(record).hexdigest() != attempt_record_sha256
+        ):
+            return False
+        record_material = json.loads(record.decode("ascii"))
+        if (
+            type(record_material) is not dict
+            or record_material.get("schema")
+            != _OPERATIONAL_NATIVE_SYNTHETIC_PROFILE.reservation_schema
+            or record_material.get("attempt_id") != attempt_id
+            or record_material.get("expected_source_head") != expected_source_head
+            or record_material.get("expected_source_tree") != expected_source_tree
+            or record_material.get("consumption") != "CONSUMED_ON_RESERVATION"
+        ):
+            return False
+        claim = _read_small_regular_file(directory / "worker-claim.json")
+        if claim is None or hashlib.sha256(claim).hexdigest() != worker_claim_sha256:
+            return False
+        claim_material = json.loads(claim.decode("ascii"))
+        return claim_material == {
+            "schema": "arch152-pm-operational-native-synthetic-worker-claim/v1",
+            "attempt_id": attempt_id,
+            "expected_source_head": expected_source_head,
+            "expected_source_tree": expected_source_tree,
+            "source_certification_run_id": source_certification_run_id,
+            "attempt_record_sha256": attempt_record_sha256,
+            "runtime_fingerprint": runtime_fingerprint,
+            "environment_sha256": environment_sha256,
+            "entry_sha256": entry_sha256,
+            "executable_sha256": executable_sha256,
+            "deadline_monotonic_ns": deadline_monotonic_ns,
+            "loopback_address": "127.0.0.1",
+            "loopback_port": 18765,
+            "consumption": "CONSUMED_ON_CLAIM",
+        }
+    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+        return False
+
+
+def persist_pm_operational_native_synthetic_outcome(
+    reservation: PMOperationalNativeSyntheticReservation,
+    evidence: Mapping[str, object],
+    *,
+    deadline_monotonic_ns: int,
+    monotonic_ns: Callable[[], int],
+) -> PMOperationalNativeSyntheticResult:
+    """Write evidence and receipt once; accept only contemporaneous timely returns."""
+    if not callable(monotonic_ns) or type(deadline_monotonic_ns) is not int:
+        raise TypeError("synthetic native receipt deadline rejected")
+    if not _valid_operational_native_synthetic_reservation(reservation):
+        return PMOperationalNativeSyntheticResult(
+            PMOperationalNativeSyntheticResultStatus.SOURCE_AUTHORITY_BLOCKED,
+            "RESERVATION_INVALID",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    if not _valid_synthetic_native_evidence(reservation, evidence):
+        evidence_status = "AMBIGUOUS"
+        evidence_reason = "EVIDENCE_SCHEMA_REJECTED"
+        evidence_material = _minimal_synthetic_native_evidence(
+            reservation,
+            status=evidence_status,
+            reason=evidence_reason,
+        )
+    else:
+        evidence_status = str(evidence["status"])
+        evidence_reason = str(evidence["reason"])
+        evidence_material = dict(evidence)
+    now = _native_monotonic_value(monotonic_ns)
+    if now is None:
+        evidence_status = "AMBIGUOUS"
+        evidence_reason = "SUPERVISOR_CLOCK_UNAVAILABLE"
+        evidence_material = _minimal_synthetic_native_evidence(
+            reservation,
+            status=evidence_status,
+            reason=evidence_reason,
+        )
+    try:
+        evidence_path, evidence_digest = _write_once(
+            reservation.attempt_directory / "evidence.json", evidence_material
+        )
+    except Exception:
+        return PMOperationalNativeSyntheticResult(
+            PMOperationalNativeSyntheticResultStatus.CONSUMED_AMBIGUOUS,
+            "EVIDENCE_WRITE_UNRESOLVED",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    after_evidence = _native_monotonic_value(monotonic_ns)
+    timely_evidence = (
+        after_evidence is not None and after_evidence < deadline_monotonic_ns
+    )
+    accepted_clean = (
+        evidence_status == "CLEAN"
+        and evidence_reason == "SYNTHETIC_NATIVE_CONTAINMENT_QUALIFIED"
+        and timely_evidence
+        and _valid_synthetic_native_clean_evidence(evidence_material)
+    )
+    receipt_status = (
+        "CLEAN_ACCEPTED"
+        if accepted_clean
+        else "CONSUMED_AMBIGUOUS"
+        if evidence_status == "AMBIGUOUS" or not timely_evidence
+        else "CONSUMED_BLOCKED"
+    )
+    receipt_material = {
+        "schema": "arch152-pm-operational-native-synthetic-completion-receipt/v1",
+        "attempt_id": reservation.attempt_id,
+        "attempt_record_sha256": reservation.attempt_record_sha256,
+        "evidence_sha256": evidence_digest,
+        "status": receipt_status,
+        "parent_acceptance": "NOT_ASSERTED_ON_DISK",
+        "accepted_before_deadline": False,
+    }
+    try:
+        receipt_path, receipt_digest = _write_once(
+            reservation.attempt_directory / "completion-receipt.json",
+            receipt_material,
+        )
+    except Exception:
+        return PMOperationalNativeSyntheticResult(
+            PMOperationalNativeSyntheticResultStatus.CONSUMED_AMBIGUOUS,
+            "COMPLETION_RECEIPT_WRITE_UNRESOLVED",
+            evidence_path,
+            evidence_digest,
+            None,
+            None,
+            None,
+        )
+    accepted_at = _native_monotonic_value(monotonic_ns)
+    if (
+        accepted_clean
+        and accepted_at is not None
+        and accepted_at < deadline_monotonic_ns
+    ):
+        acceptance = PMOperationalNativeSyntheticAcceptance(
+            reservation.attempt_id,
+            evidence_digest,
+            receipt_digest,
+            accepted_at,
+            _SYNTHETIC_ACCEPTANCE_ISSUER,
+        )
+        return PMOperationalNativeSyntheticResult(
+            PMOperationalNativeSyntheticResultStatus.CLEAN_ACCEPTED,
+            "SYNTHETIC_NATIVE_CONTAINMENT_QUALIFIED",
+            evidence_path,
+            evidence_digest,
+            receipt_path,
+            receipt_digest,
+            acceptance,
+        )
+    status = (
+        PMOperationalNativeSyntheticResultStatus.CONSUMED_AMBIGUOUS
+        if not timely_evidence
+        or accepted_at is None
+        or accepted_at >= deadline_monotonic_ns
+        or evidence_status == "AMBIGUOUS"
+        else PMOperationalNativeSyntheticResultStatus.CONSUMED_BLOCKED
+    )
+    return PMOperationalNativeSyntheticResult(
+        status,
+        "SUPERVISOR_DEADLINE_EXCEEDED"
+        if status is PMOperationalNativeSyntheticResultStatus.CONSUMED_AMBIGUOUS
+        else evidence_reason,
+        evidence_path,
+        evidence_digest,
+        receipt_path,
+        receipt_digest,
+        None,
+    )
+
+
+def has_verified_pm_operational_native_synthetic_acceptance(
+    reservation: PMOperationalNativeSyntheticReservation,
+    acceptance: PMOperationalNativeSyntheticAcceptance | None,
+) -> bool:
+    """Verify a live acceptance token; reading receipt files cannot create one."""
+    if (
+        type(acceptance) is not PMOperationalNativeSyntheticAcceptance
+        or acceptance._issuer is not _SYNTHETIC_ACCEPTANCE_ISSUER
+        or acceptance.attempt_id != reservation.attempt_id
+        or not _valid_operational_native_synthetic_reservation(reservation)
+    ):
+        return False
+    evidence = _read_small_regular_file(reservation.attempt_directory / "evidence.json")
+    receipt = _read_small_regular_file(
+        reservation.attempt_directory / "completion-receipt.json"
+    )
+    return (
+        evidence is not None
+        and receipt is not None
+        and hashlib.sha256(evidence).hexdigest() == acceptance.evidence_sha256
+        and hashlib.sha256(receipt).hexdigest() == acceptance.receipt_sha256
+        and acceptance.accepted_monotonic_ns >= 0
+    )
+
+
+def _minimal_synthetic_native_evidence(
+    reservation: PMOperationalNativeSyntheticReservation,
+    *,
+    status: str,
+    reason: str,
+) -> dict[str, object]:
+    return {
+        "schema": "arch152-pm-operational-native-synthetic-evidence/v1",
+        "qualification": "SYNTHETIC_NATIVE_CONTAINMENT_ONLY",
+        "attempt_id": reservation.attempt_id,
+        "expected_source_head": reservation.expected_source_head,
+        "expected_source_tree": reservation.expected_source_tree,
+        "source_certification_run_id": reservation.source.source_certification_run_id,
+        "attempt_record_sha256": reservation.attempt_record_sha256,
+        "status": status,
+        "reason": reason,
+    }
+
+
+def _valid_synthetic_native_evidence(
+    reservation: PMOperationalNativeSyntheticReservation,
+    evidence: Mapping[str, object],
+) -> bool:
+    if type(evidence) is not dict or evidence.get("schema") != (
+        "arch152-pm-operational-native-synthetic-evidence/v1"
+    ):
+        return False
+    expected = {
+        "schema",
+        "qualification",
+        "attempt_id",
+        "expected_source_head",
+        "expected_source_tree",
+        "source_certification_run_id",
+        "attempt_record_sha256",
+        "status",
+        "reason",
+        "runtime",
+        "containment",
+        "effects",
+        "completed_before_deadline",
+        "total_deadline_seconds",
+        "observed_at_utc",
+    }
+    return (
+        set(evidence) == expected
+        and evidence.get("qualification") == "SYNTHETIC_NATIVE_CONTAINMENT_ONLY"
+        and evidence.get("attempt_id") == reservation.attempt_id
+        and evidence.get("expected_source_head") == reservation.expected_source_head
+        and evidence.get("expected_source_tree") == reservation.expected_source_tree
+        and evidence.get("source_certification_run_id")
+        == reservation.source.source_certification_run_id
+        and evidence.get("attempt_record_sha256") == reservation.attempt_record_sha256
+        and evidence.get("status") in {"CLEAN", "AMBIGUOUS", "BLOCKED"}
+        and type(evidence.get("reason")) is str
+        and _SAFE_REASON.fullmatch(evidence["reason"]) is not None
+        and type(evidence.get("runtime")) is dict
+        and type(evidence.get("containment")) is dict
+        and type(evidence.get("effects")) is dict
+        and type(evidence.get("completed_before_deadline")) is bool
+        and evidence.get("total_deadline_seconds") == 60
+        and type(evidence.get("observed_at_utc")) is str
+    )
+
+
+def _valid_synthetic_native_clean_evidence(evidence: Mapping[str, object]) -> bool:
+    runtime = evidence.get("runtime")
+    containment = evidence.get("containment")
+    effects = evidence.get("effects")
+    if (
+        type(runtime) is not dict
+        or type(containment) is not dict
+        or type(effects) is not dict
+    ):
+        return False
+    runtime_keys = {
+        "direct_executable",
+        "launcher_executable",
+        "executable_sha256",
+        "python_version",
+        "source_root",
+        "trusted_import_roots",
+        "runtime_fingerprint",
+        "environment_sha256",
+        "entry_sha256",
+    }
+    runtime_hashes = (
+        "executable_sha256",
+        "runtime_fingerprint",
+        "environment_sha256",
+        "entry_sha256",
+    )
+    containment_values = {
+        "job_configured": True,
+        "process_created_suspended": True,
+        "assigned_before_resume": True,
+        "request_delivered_before_resume": True,
+        "inherited_handle_count": 2,
+        "resume_attempts": 1,
+        "resume_previous_count": 1,
+        "worker_claim_verified": True,
+        "listener_active_witnessed": True,
+        "listener_pid_matches_worker": True,
+        "listener_address": "127.0.0.1",
+        "listener_port": 18765,
+        "listener_state": 2,
+        "loopback_peer_verified": True,
+        "reply_binding_valid": True,
+        "process_exit_witnessed": True,
+        "process_exit_code": 0,
+        "process_exit_before_deadline": True,
+        "loopback_closed_after_exit": True,
+        "worker_handles_closed": True,
+        "job_handle_closed": True,
+        "pending_io_resolved": True,
+    }
+    containment_keys = {*containment_values, "listener_pid"}
+    effect_names = {
+        "oauth_attempts",
+        "credential_reads",
+        "credential_writes",
+        "browser_launches",
+        "provider_requests",
+        "external_network_attempts",
+        "broker_orders",
+        "order_reviews",
+        "cancellations",
+    }
+    return (
+        evidence.get("status") == "CLEAN"
+        and evidence.get("reason") == "SYNTHETIC_NATIVE_CONTAINMENT_QUALIFIED"
+        and evidence.get("completed_before_deadline") is True
+        and set(runtime) == runtime_keys
+        and all(
+            type(runtime.get(name)) is str and _SHA256.fullmatch(runtime[name])
+            for name in runtime_hashes
+        )
+        and type(runtime.get("direct_executable")) is str
+        and type(runtime.get("launcher_executable")) is str
+        and type(runtime.get("source_root")) is str
+        and type(runtime.get("trusted_import_roots")) is list
+        and bool(runtime["trusted_import_roots"])
+        and set(containment) == containment_keys
+        and all(
+            containment.get(name) == value for name, value in containment_values.items()
+        )
+        and type(containment.get("listener_pid")) is int
+        and containment["listener_pid"] > 0
+        and set(effects) == effect_names
+        and all(
+            type(effects[name]) is int and effects[name] == 0 for name in effect_names
+        )
+    )
+
+
+def _native_monotonic_value(monotonic_ns: Callable[[], int]) -> int | None:
+    try:
+        value = monotonic_ns()
+    except Exception:
+        return None
+    return value if type(value) is int and value >= 0 else None
 
 
 def claim_pm2a_metadata_worker_attempt(
@@ -1792,6 +2451,68 @@ def _valid_metadata_reservation(
         return False
 
 
+def _valid_operational_native_synthetic_reservation(
+    reservation: PMOperationalNativeSyntheticReservation,
+) -> bool:
+    if type(reservation) is not PMOperationalNativeSyntheticReservation:
+        return False
+    if (
+        type(reservation.attempt_id) is not str
+        or _ATTEMPT_ID.fullmatch(reservation.attempt_id) is None
+        or type(reservation.expected_source_head) is not str
+        or _OBJECT_ID.fullmatch(reservation.expected_source_head) is None
+        or type(reservation.expected_source_tree) is not str
+        or _OBJECT_ID.fullmatch(reservation.expected_source_tree) is None
+        or type(reservation.attempt_record_sha256) is not str
+        or _SHA256.fullmatch(reservation.attempt_record_sha256) is None
+        or type(reservation.source) is not _SourceIdentity
+        or not _valid_retained_source_proof(reservation.source)
+    ):
+        return False
+    try:
+        expected_directory = _resolve_attempt_root() / (
+            f"{_OPERATIONAL_NATIVE_SYNTHETIC_PROFILE.attempt_prefix}{reservation.attempt_id}"
+        )
+        directory = reservation.attempt_directory
+        info = directory.lstat()
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or _is_reparse_point(info)
+            or directory.resolve(strict=True) != expected_directory.resolve(strict=True)
+        ):
+            return False
+        raw = _read_small_regular_file(directory / "attempt.json")
+        if (
+            raw is None
+            or hashlib.sha256(raw).hexdigest() != reservation.attempt_record_sha256
+        ):
+            return False
+        material = json.loads(raw.decode("ascii"))
+        return (
+            type(material) is dict
+            and set(material)
+            == {
+                "schema",
+                "attempt_id",
+                "expected_source_head",
+                "expected_source_tree",
+                "consumption",
+                "source",
+                "reserved_at_utc",
+            }
+            and material.get("schema")
+            == _OPERATIONAL_NATIVE_SYNTHETIC_PROFILE.reservation_schema
+            and material.get("attempt_id") == reservation.attempt_id
+            and material.get("expected_source_head") == reservation.expected_source_head
+            and material.get("expected_source_tree") == reservation.expected_source_tree
+            and material.get("consumption") == "CONSUMED_ON_RESERVATION"
+            and material.get("source")
+            == _source_record(reservation.source, include_metadata_proof=True)
+        )
+    except (AttributeError, OSError, TypeError, ValueError, json.JSONDecodeError):
+        return False
+
+
 def _valid_retained_source_proof(source: _SourceIdentity) -> bool:
     if (
         type(source.source_certification_run_id) is not int
@@ -1847,6 +2568,31 @@ def _is_reparse_point(info: os.stat_result) -> bool:
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
     attributes = getattr(info, "st_file_attributes", 0)
     return stat.S_ISLNK(info.st_mode) or bool(attributes & reparse_flag)
+
+
+def _read_small_regular_file(
+    path: Path, *, maximum_bytes: int = 16_384
+) -> bytes | None:
+    try:
+        info = path.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or _is_reparse_point(info)
+            or info.st_size > maximum_bytes
+        ):
+            return None
+        with path.open("rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if (
+                opened.st_dev != info.st_dev
+                or opened.st_ino != info.st_ino
+                or _is_reparse_point(opened)
+            ):
+                return None
+            raw = stream.read(maximum_bytes + 1)
+        return raw if len(raw) <= maximum_bytes else None
+    except OSError:
+        return None
 
 
 def _resolve_attempt_root() -> Path:

@@ -132,11 +132,13 @@ def supervise_synthetic_native_qualification(
     job_closed = False
     job_configured = False
     suspended = False
+    assignment_attempted = False
     assigned = False
     delivered = False
     resume_attempts = 0
     resume_previous_count: int | None = None
     connected = False
+    exit_observed_before_deadline = False
     reason = "QUALIFICATION_BLOCKED"
     ambiguous = False
     worker_pid: int | None = None
@@ -182,6 +184,7 @@ def supervise_synthetic_native_qualification(
                             reason = "WORKER_CREATE_FAILED"
                         else:
                             worker_pid = api.worker_process_id(worker)
+                            assignment_attempted = True
                             assigned = (
                                 api.assign_process_to_job(
                                     job, worker, deadline_monotonic_ns=deadline
@@ -288,15 +291,26 @@ def supervise_synthetic_native_qualification(
                     api.terminate_job(job, deadline_monotonic_ns=deadline)
                 else:
                     api.terminate_process(worker, deadline_monotonic_ns=deadline)
+                    if assignment_attempted and job is not None:
+                        try:
+                            api.terminate_job(job, deadline_monotonic_ns=deadline)
+                        except Exception:
+                            ambiguous = True
             exit_code = api.wait_for_process_exit(
                 worker, deadline_monotonic_ns=deadline
             )
-            if exit_code is None and reply is not None and job is not None:
-                api.terminate_job(job, deadline_monotonic_ns=deadline)
+            if exit_code is None and reply is not None:
+                if assigned and job is not None:
+                    api.terminate_job(job, deadline_monotonic_ns=deadline)
+                else:
+                    api.terminate_process(worker, deadline_monotonic_ns=deadline)
                 exit_code = api.wait_for_process_exit(
                     worker, deadline_monotonic_ns=deadline
                 )
         except Exception:
+            ambiguous = True
+        exit_observed_before_deadline = exit_code is not None and within()
+        if exit_code is not None and not exit_observed_before_deadline:
             ambiguous = True
         if exit_code is not None and resume_attempts and within():
             try:
@@ -390,7 +404,7 @@ def supervise_synthetic_native_qualification(
             "reply_binding_valid": reply is not None,
             "process_exit_witnessed": exit_code is not None,
             "process_exit_code": exit_code,
-            "process_exit_before_deadline": exit_code is not None and within(),
+            "process_exit_before_deadline": exit_observed_before_deadline,
             "loopback_closed_after_exit": loopback_closed,
             "worker_handles_closed": worker_closed,
             "job_handle_closed": job_closed,

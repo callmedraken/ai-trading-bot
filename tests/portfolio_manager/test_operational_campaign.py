@@ -12,7 +12,15 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+    QTableWidget,
+)
 
 from trading_bot.portfolio_manager.application import (
     _parser,
@@ -57,14 +65,37 @@ def _wait(application, condition, *, timeout: float = 10.0) -> None:
     assert condition()
 
 
+def _schedule_messagebox_response(
+    application: QApplication,
+    *,
+    button: QMessageBox.StandardButton | None,
+    dismiss: bool = False,
+) -> list[str]:
+    """Interact with the ACTUAL modal QMessageBox through the Qt event loop."""
+    seen: list[str] = []
+
+    def _respond() -> None:
+        modal = application.activeModalWidget()
+        if isinstance(modal, QMessageBox):
+            seen.append(modal.windowTitle())
+            if dismiss:
+                modal.reject()
+            elif button is not None:
+                target = modal.button(button)
+                assert target is not None
+                target.click()
+            return
+        QTimer.singleShot(10, _respond)
+
+    QTimer.singleShot(10, _respond)
+    return seen
+
+
 @pytest.mark.parametrize("lose_response", [False, True], ids=["filled", "lost"])
 def test_operating_desktop_simulation_requires_approval_and_restores_status(
-    tmp_path, lose_response, monkeypatch
+    tmp_path, lose_response
 ):
     calls = []
-    monkeypatch.setattr(
-        QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes
-    )
 
     def lose_submitted_response(instruction):
         calls.append(instruction)
@@ -107,8 +138,13 @@ def test_operating_desktop_simulation_requires_approval_and_restores_status(
         _wait(application, authorize.isEnabled)
         assert not dispatch.isEnabled()
         assert service.simulation_status() == ()
+
+        seen = _schedule_messagebox_response(
+            application, button=QMessageBox.StandardButton.Yes
+        )
         authorize.click()
         _wait(application, dispatch.isEnabled)
+        assert seen == ["Authorize one synthetic preview"]
         assert service.snapshot().execution_authorization.authorized
         assert service.simulation_status() == ()
         dispatch.click()
@@ -363,4 +399,174 @@ def test_compact_operating_window_keeps_persistent_status_and_navigation(tmp_pat
         assert _button(window, "pmStart").isVisible()
         assert _button(window, "pmStop").isVisible()
     finally:
+        window.close()
+
+
+def test_actual_messagebox_no_dismiss_expiry_stop_and_replace_preview(tmp_path):
+    fixture = build_synthetic_a149_operational_fixture()
+    account = synthetic_account_binding()
+    elapsed = 0
+
+    def monotonic_ns() -> int:
+        return elapsed
+
+    controller = OperationalSyntheticPilotController(
+        PortfolioManagerStore(tmp_path, account.fingerprint),
+        fixture,
+        monotonic_ns=monotonic_ns,
+    )
+    arguments = _parser().parse_args(["--mode", "simulation"])
+    service = build_application_service(
+        arguments, state_root_override=tmp_path, synthetic_pilot_controller=controller
+    )
+    application = QApplication.instance() or QApplication([])
+    window = build_application_window(service)
+    window.show()
+    try:
+        _button(window, "pmNavActivity").click()
+        _button(window, "pmStart").click()
+        _wait(application, lambda: service.snapshot().latest is not None)
+        preview_btn = _button(window, "pmPreviewSimulation")
+        auth_btn = _button(window, "pmAuthorizeSimulation")
+        dispatch_btn = _button(window, "pmDispatchSimulation")
+        stop_btn = _button(window, "pmStop")
+
+        _wait(application, preview_btn.isEnabled)
+        preview_btn.click()
+        _wait(application, auth_btn.isEnabled)
+        assert not dispatch_btn.isEnabled()
+
+        # 1. Clicking No on actual QMessageBox must NOT authorize.
+        seen_no = _schedule_messagebox_response(
+            application, button=QMessageBox.StandardButton.No
+        )
+        auth_btn.click()
+        application.processEvents()
+        assert seen_no == ["Authorize one synthetic preview"]
+        assert not service.snapshot().execution_authorization.authorized
+        assert not dispatch_btn.isEnabled()
+
+        # 2. Dismissing actual QMessageBox must NOT authorize.
+        seen_dismiss = _schedule_messagebox_response(
+            application, button=None, dismiss=True
+        )
+        auth_btn.click()
+        application.processEvents()
+        assert seen_dismiss == ["Authorize one synthetic preview"]
+        assert not service.snapshot().execution_authorization.authorized
+        assert not dispatch_btn.isEnabled()
+
+        # 3. Clicking Yes on actual QMessageBox authorizes exact preview.
+        seen_yes = _schedule_messagebox_response(
+            application, button=QMessageBox.StandardButton.Yes
+        )
+        auth_btn.click()
+        _wait(application, dispatch_btn.isEnabled)
+        assert seen_yes == ["Authorize one synthetic preview"]
+        assert service.snapshot().execution_authorization.authorized
+        assert not auth_btn.isEnabled()
+
+        # 4. Replacing preview clears authorization; new preview does not inherit it.
+        preview_btn.click()
+        _wait(
+            application,
+            lambda: not service.snapshot().execution_authorization.authorized,
+        )
+        _wait(application, auth_btn.isEnabled)
+        assert not dispatch_btn.isEnabled()
+
+        # 5. Expiring preview (> 30s) disables authorize and shows Preview expired.
+        elapsed = 31_000_000_000
+        window._refresh()
+        assert not auth_btn.isEnabled()
+        assert not dispatch_btn.isEnabled()
+        assert (
+            window.findChild(QLabel, "pmExecutionStateBadge").text()
+            == "Preview expired"
+        )
+        assert window.findChild(QLabel, "pmReviewPreviewCountdown").text() == "Expired"
+
+        # 6. Fresh preview -> authorize -> Stop immediately clears authorization.
+        preview_btn.click()
+        _wait(application, auth_btn.isEnabled)
+        _schedule_messagebox_response(
+            application, button=QMessageBox.StandardButton.Yes
+        )
+        auth_btn.click()
+        _wait(application, dispatch_btn.isEnabled)
+        assert service.snapshot().execution_authorization.authorized
+        stop_btn.click()
+        assert not service.snapshot().execution_authorization.authorized
+        assert not dispatch_btn.isEnabled()
+        _wait(application, service.shutdown_complete)
+        assert controller.fake_call_count == 0
+    finally:
+        service.stop()
+        _wait(application, service.shutdown_complete)
+        window.close()
+
+
+def test_execution_review_panel_and_owner_gui_improvements_at_1440x920(tmp_path):
+    arguments = _parser().parse_args(["--mode", "simulation"])
+    application = QApplication.instance() or QApplication([])
+    service = build_application_service(arguments, state_root_override=tmp_path)
+    window = build_application_window(service)
+    window.resize(1440, 920)
+    window.show()
+    try:
+        # Compact status panel height (A3 #7) and no raw hex fingerprint (A3 #11).
+        status_panel = window.findChild(QFrame, "pmStatusPanel")
+        assert status_panel is not None
+        assert status_panel.sizeHint().height() <= 140
+        account_label = window.findChild(QLabel, "portfolioManagerAccount")
+        assert account_label is not None
+        assert service.snapshot().account_fingerprint[:12] not in account_label.text()
+
+        # Switch to Activity page and verify simulation card is ABOVE history/orders.
+        _button(window, "pmNavActivity").click()
+        _button(window, "pmStart").click()
+        _wait(application, lambda: service.snapshot().latest is not None)
+        application.processEvents()
+
+        sim_card = window.findChild(QFrame, "pmSyntheticSimulationCard")
+        history_table = window.findChild(QTableWidget, "portfolioManagerHistory")
+        orders_empty = window.findChild(QLabel, "pmObservedOrdersEmpty")
+        assert sim_card is not None and sim_card.isVisible()
+        assert history_table is not None
+        assert sim_card.geometry().top() < history_table.parentWidget().geometry().top()
+        # Empty observed orders table shows informative empty state (A3 #10).
+        assert orders_empty is not None and orders_empty.isVisible()
+        assert (
+            history_table.verticalScrollBarPolicy()
+            is Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+
+        # Build preview and verify A2 review panel values & formatting (A3 #1, #2).
+        _button(window, "pmPreviewSimulation").click()
+        _wait(application, _button(window, "pmAuthorizeSimulation").isEnabled)
+        application.processEvents()
+        boundary = window.findChild(QLabel, "pmExecutionBoundaryBanner")
+        assert boundary is not None and "FAKE SIMULATION ONLY" in boundary.text()
+        assert (
+            window.findChild(QLabel, "pmExecutionStateBadge").text() == "Preview ready"
+        )
+        order_text = window.findChild(QLabel, "pmReviewOrder").text()
+        qty_text = window.findChild(QLabel, "pmReviewQuantity").text()
+        price_text = window.findChild(QLabel, "pmReviewPrice").text()
+        value_text = window.findChild(QLabel, "pmReviewOrderValue").text()
+        assert order_text.startswith(("BUY ", "SELL "))
+        assert "e" not in qty_text.casefold()
+        assert price_text.startswith("$") and "e" not in price_text.casefold()
+        assert value_text.startswith("$")
+        assert (
+            "remaining" in window.findChild(QLabel, "pmReviewPreviewCountdown").text()
+        )
+
+        # Verify dark theme toggle works cleanly without regressions.
+        _button(window, "pmThemeToggle").click()
+        application.processEvents()
+        assert "QScrollBar:vertical" in window.styleSheet()
+    finally:
+        service.stop()
+        _wait(application, service.shutdown_complete)
         window.close()

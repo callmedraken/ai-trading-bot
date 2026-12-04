@@ -225,15 +225,15 @@ class _FakeNativeApi:
         return self.loopback
 
     def terminate_process(self, worker: object, *, deadline_monotonic_ns: int) -> None:
+        del deadline_monotonic_ns
         self.events.append("terminate_process")
         assert worker is self.worker
-        assert self.clock.now < deadline_monotonic_ns
         self.termination_calls += 1
 
     def terminate_job(self, job: object, *, deadline_monotonic_ns: int) -> None:
+        del deadline_monotonic_ns
         self.events.append("terminate_job")
         assert job is self.job
-        assert self.clock.now < deadline_monotonic_ns
         self.termination_calls += 1
 
     def wait_for_process_exit(
@@ -463,12 +463,90 @@ def test_suspended_worker_returning_at_deadline_is_never_released(
 
     assert result.status is metadata.MetadataObservationStatus.AMBIGUOUS
     assert "resume" not in events
+    assert "terminate_process" in events
+    assert "wait_exit" in events
     assert api.operation_calls == 0
+    assert api.termination_calls == 1
     evidence = json.loads(result.evidence_file.read_text(encoding="ascii"))
     assert evidence["attempt_consumption"] == "CONSUMED_ON_RESERVATION"
     assert evidence["provider_attempts"]["count_basis"] == "EXACT"
+    assert evidence["reason"] == "WORKER_EXIT_LATE"
     assert evidence["worker_containment"]["resume_attempts"] == 0
+    assert evidence["worker_containment"]["process_exit"] == "EXITED_ZERO"
+    assert evidence["worker_containment"]["process_exit_before_deadline"] is False
+
+
+def test_suspended_worker_at_deadline_with_unconfirmed_exit_is_unresolved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events = _install_custody(tmp_path, monkeypatch)
+    clock = _Clock()
+
+    class LateUnresolvedApi(_FakeNativeApi):
+        def create_suspended_worker(self, *, deadline_monotonic_ns: int) -> object:
+            worker = super().create_suspended_worker(
+                deadline_monotonic_ns=deadline_monotonic_ns
+            )
+            self.clock.now = deadline_monotonic_ns
+            return worker
+
+        def close_worker(self, worker: object) -> bool:
+            self.events.append("close_worker_unresolved")
+            assert worker is self.worker
+            return False
+
+    api = LateUnresolvedApi(events, clock, exit_mode="none")
+    result = supervisor.supervise_pm2a_metadata_observation(
+        attempt_id=_ATTEMPT_ID,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        native_api=api,
+        monotonic_ns=clock,
+    )
+
+    assert result.status is metadata.MetadataObservationStatus.AMBIGUOUS
+    assert "terminate_process" in events
+    assert "wait_exit" in events
+    assert "resume" not in events
+    assert api.operation_calls == 0
+    evidence = json.loads(result.evidence_file.read_text(encoding="ascii"))
     assert evidence["worker_containment"]["process_exit"] == "UNCONFIRMED"
+    assert evidence["worker_containment"]["parent_cleanup"] == "UNRESOLVED"
+
+
+def test_ambiguous_job_assignment_terminates_process_and_job_conservatively(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events = _install_custody(tmp_path, monkeypatch)
+    clock = _Clock()
+
+    class AmbiguousAssignApi(_FakeNativeApi):
+        def assign_process_to_job(
+            self, job: object, worker: object, *, deadline_monotonic_ns: int
+        ) -> bool:
+            self.events.append("assign_job_raises")
+            assert job is self.job and worker is self.worker
+            raise OSError("fake ambiguous assignment")
+
+    api = AmbiguousAssignApi(events, clock)
+    result = supervisor.supervise_pm2a_metadata_observation(
+        attempt_id=_ATTEMPT_ID,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        native_api=api,
+        monotonic_ns=clock,
+    )
+
+    assert result.status is metadata.MetadataObservationStatus.AMBIGUOUS
+    assert "resume" not in events
+    assert "terminate_process" in events
+    assert "terminate_job" in events
+    assert api.operation_calls == 0
+    evidence = json.loads(result.evidence_file.read_text(encoding="ascii"))
+    assert evidence["reason"] == "JOB_ASSIGNMENT_OUTCOME_UNKNOWN"
+    assert evidence["worker_containment"]["job_assignment"] == "UNKNOWN"
 
 
 def test_parent_cleanup_returning_at_deadline_downgrades_clean_reply(

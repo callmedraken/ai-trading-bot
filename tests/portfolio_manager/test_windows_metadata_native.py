@@ -554,3 +554,93 @@ def test_late_parent_witness_does_not_invoke_injected_oauth_or_session(
     assert outcome.status == "AMBIGUOUS"
     assert outcome.reason == "SUPERVISOR_DEADLINE_EXCEEDED"
     assert calls == []
+
+
+def test_expired_deadline_still_runs_mandatory_termination_and_exit_observation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prepared = _prepare(tmp_path, monkeypatch)
+    reservation = prepared.reservation
+    assert reservation is not None
+    clock = _Clock(5_000)
+    win32 = _FakeWin32()
+    wait_timeouts: list[int] = []
+    terminate_job_calls: list[int] = []
+    win32.wait_process = lambda _h, *, timeout_ms: (
+        wait_timeouts.append(timeout_ms) or True
+    )
+    win32.terminate_job = lambda handle: terminate_job_calls.append(handle)
+    api = native.WindowsMetadataNativeApi(
+        reservation=reservation,
+        runtime_identity=_runtime(reservation),
+        loopback_endpoint=LoopbackEndpoint("127.0.0.1", 48_765, "/robinhood/callback"),
+        monotonic_ns=clock,
+        win32=win32,
+    )
+    job = native._Job(10, configured=True)
+    process = native.NativeProcess(500, 300, 301)
+    worker = native._Worker(
+        process=process,
+        job=job,
+        request_writer=200,
+        reply_reader=202,
+        reservation=reservation,
+    )
+    api._job = job
+    api._worker = worker
+
+    api.terminate_process(worker, deadline_monotonic_ns=1_000)
+    api.terminate_job(job, deadline_monotonic_ns=1_000)
+    code = api.wait_for_process_exit(worker, deadline_monotonic_ns=1_000)
+
+    assert win32.terminate_calls == [300]
+    assert terminate_job_calls == [10]
+    assert wait_timeouts == [native._CLEANUP_WAIT_TIMEOUT_MS]
+    assert code == 0
+    assert worker.process_signaled is True
+    assert worker.exit_code == 0
+    assert api.close_worker(worker) is True
+    assert sorted(win32.close_attempts) == [200, 202, 300, 301]
+
+
+def test_close_worker_retains_process_handles_without_exit_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prepared = _prepare(tmp_path, monkeypatch)
+    reservation = prepared.reservation
+    assert reservation is not None
+    clock = _Clock(5_000)
+    win32 = _FakeWin32()
+    win32.wait_result = False
+    api = native.WindowsMetadataNativeApi(
+        reservation=reservation,
+        runtime_identity=_runtime(reservation),
+        loopback_endpoint=LoopbackEndpoint("127.0.0.1", 48_765, "/robinhood/callback"),
+        monotonic_ns=clock,
+        win32=win32,
+    )
+    job = native._Job(10, configured=True)
+    process = native.NativeProcess(500, 300, 301)
+    worker = native._Worker(
+        process=process,
+        job=job,
+        request_writer=200,
+        reply_reader=202,
+        reservation=reservation,
+    )
+    api._job = job
+    api._worker = worker
+
+    before = len(native._RETAINED_NATIVE_HANDLES)
+    try:
+        assert api.wait_for_process_exit(worker, deadline_monotonic_ns=1_000) is None
+        assert api.close_worker(worker) is False
+        assert sorted(win32.close_attempts) == [200, 202]
+        assert 300 not in win32.close_attempts
+        assert 301 not in win32.close_attempts
+        assert any(
+            owner is win32 and handles == (301, 300)
+            for owner, handles in native._RETAINED_NATIVE_HANDLES[before:]
+        )
+    finally:
+        del native._RETAINED_NATIVE_HANDLES[before:]

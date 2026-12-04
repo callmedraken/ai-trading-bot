@@ -1002,6 +1002,13 @@ class PortfolioManagerApplicationService:
                     raise RuntimeError(
                         "authorization completed after Stop; result held"
                     )
+                if (
+                    self._synthetic_pilot_preview is None
+                    or self._synthetic_pilot_preview.preview_id != preview_id
+                ):
+                    raise RuntimeError(
+                        "synthetic preview changed before authorization completed"
+                    )
                 self._synthetic_pilot_authorization = authorization
                 self._synthetic_pilot_authorized = True
                 self._publish_synthetic_pilot_snapshot_locked()
@@ -1076,6 +1083,19 @@ class PortfolioManagerApplicationService:
             return controller.recover(fact)
         finally:
             self._finish_synthetic_pilot_call()
+
+    def synthetic_pilot_remaining_validity(self) -> tuple[float | None, float | None]:
+        """Return remaining preview and authorization validity in seconds."""
+        with self._condition:
+            controller = self._synthetic_pilot_controller
+            preview = self._synthetic_pilot_preview
+            authorization = self._synthetic_pilot_authorization
+        if controller is None:
+            return None, None
+        checker = getattr(controller, "remaining_validity_seconds", None)
+        if not callable(checker):
+            return None, None
+        return checker(preview=preview, authorization=authorization)
 
     def _begin_synthetic_pilot_call(self) -> tuple[SyntheticPilotController, int]:
         with self._condition:
@@ -1280,11 +1300,15 @@ class PortfolioManagerApplicationService:
             # Start's worker handoff, preventing Stop from racing with reset.
             self._synthetic_pilot_epoch += 1
             self._synthetic_pilot_admission.clear()
+            self._synthetic_pilot_authorized = False
+            self._synthetic_pilot_preview = None
+            self._synthetic_pilot_authorization = None
             try:
                 self._notify_pipeline_lifecycle("on_stop")
                 self._notify_synthetic_pilot_lifecycle("on_stop")
             finally:
                 self._stop.set()
+            self._publish_synthetic_pilot_snapshot_locked()
             if self._snapshot.lifecycle not in {
                 ServiceLifecycle.BLOCKED,
                 ServiceLifecycle.STOPPED,

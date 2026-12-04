@@ -58,6 +58,7 @@ JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
+_CLEANUP_WAIT_TIMEOUT_MS = 5_000
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _PENDING_IO_LOCK = threading.RLock()
 _PENDING_IO: list[tuple[object, tuple[object, ...], bool]] = []
@@ -509,7 +510,7 @@ class WindowsMetadataNativeApi:
                     self._win32.terminate_process(process.process_handle)
                     terminated = self._win32.wait_process(
                         process.process_handle,
-                        timeout_ms=_remaining_ms(
+                        timeout_ms=_cleanup_wait_ms(
                             self._monotonic_ns, deadline_monotonic_ns
                         ),
                     )
@@ -765,23 +766,19 @@ class WindowsMetadataNativeApi:
         return PM2AMetadataLoopbackCleanupStatus.VERIFIED_CLOSED
 
     def terminate_process(self, worker: object, *, deadline_monotonic_ns: int) -> None:
-        self._require_deadline(deadline_monotonic_ns)
+        del deadline_monotonic_ns
         native_worker = self._worker_for(worker)
         self._win32.terminate_process(native_worker.process.process_handle)
-        self._require_deadline(deadline_monotonic_ns)
 
     def terminate_job(self, job: object, *, deadline_monotonic_ns: int) -> None:
-        self._require_deadline(deadline_monotonic_ns)
+        del deadline_monotonic_ns
         self._win32.terminate_job(self._job_for(job).handle)
-        self._require_deadline(deadline_monotonic_ns)
 
     def wait_for_process_exit(
         self, worker: object, *, deadline_monotonic_ns: int
     ) -> int | None:
         native_worker = self._worker_for(worker)
-        timeout_ms = _remaining_ms(self._monotonic_ns, deadline_monotonic_ns)
-        if timeout_ms <= 0:
-            return None
+        timeout_ms = _cleanup_wait_ms(self._monotonic_ns, deadline_monotonic_ns)
         signaled = self._win32.wait_process(
             native_worker.process.process_handle, timeout_ms=timeout_ms
         )
@@ -789,8 +786,6 @@ class WindowsMetadataNativeApi:
             return None
         native_worker.process_signaled = True
         code = self._win32.get_exit_code(native_worker.process.process_handle)
-        if _remaining_ns(self._monotonic_ns, deadline_monotonic_ns) <= 0:
-            return None
         if type(code) is not int or code == 259:
             return None
         native_worker.exit_code = code
@@ -801,19 +796,25 @@ class WindowsMetadataNativeApi:
         if native_worker.closed:
             return False
         native_worker.closed = True
-        handles = [
+        pipe_handles = [
             handle
             for handle in (
                 native_worker.request_writer,
                 native_worker.reply_reader,
-                native_worker.process.primary_thread_handle,
-                native_worker.process.process_handle,
             )
             if handle is not None
         ]
+        process_handles = (
+            native_worker.process.primary_thread_handle,
+            native_worker.process.process_handle,
+        )
         native_worker.request_writer = None
         native_worker.reply_reader = None
-        return _close_unique(self._win32, handles)
+        if not (native_worker.process_signaled and native_worker.exit_code is not None):
+            _close_unique(self._win32, pipe_handles)
+            _retain_native_handles(self._win32, process_handles)
+            return False
+        return _close_unique(self._win32, [*pipe_handles, *process_handles])
 
     def close_job(self, job: object) -> bool:
         native_job = self._job_for(job)
@@ -901,6 +902,10 @@ def _remaining_ms(monotonic_ns, deadline_ns: int) -> int:
     if remaining <= 0:
         return 0
     return max(1, min(0xFFFFFFFE, (remaining + 999_999) // 1_000_000))
+
+
+def _cleanup_wait_ms(monotonic_ns, deadline_ns: int) -> int:
+    return max(_remaining_ms(monotonic_ns, deadline_ns), _CLEANUP_WAIT_TIMEOUT_MS)
 
 
 def _close_unique(api: Win32MetadataCalls, handles: Sequence[int]) -> bool:

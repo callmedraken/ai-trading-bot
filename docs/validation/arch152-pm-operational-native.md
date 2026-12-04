@@ -23,6 +23,38 @@ required for clean acceptance. A reserved or partially consumed attempt is
 never retried. The 60-second deadline is a clean-acceptance bound, not a
 guarantee that a synchronous Windows API returns physically within 60 seconds.
 
+## Containment ownership and post-deadline cleanup semantics
+
+Expiration of the 60-second acceptance deadline prevents new operations, worker
+release, provider activity, and clean acceptance, but never suppresses mandatory
+containment cleanup of an already-created Job or process:
+
+- `terminate_process` and `terminate_job` always execute on already-created
+  resources even after `deadline_monotonic_ns` has expired.
+- `wait_for_process_exit` uses a bounded cleanup wait (minimum 5 seconds) to
+  observe process exit even after the acceptance deadline has expired.
+- `close_worker` closes process and primary-thread handles only after process
+  exit is proven (`process_signaled` and a non-`STILL_ACTIVE` exit code). When
+  exit is unconfirmed, `close_worker` closes only pipe handles, retains the
+  process handles in unresolved ownership, and returns `False`.
+- Ambiguous Job assignment outcomes are handled conservatively: the supervisor
+  never assumes the worker belongs to the Job and terminates both the process
+  and the Job.
+- Any cleanup or exit observed at or after the acceptance deadline records
+  `process_exit_before_deadline = false` and `completed_before_deadline = false`
+  and can never become `CLEAN_ACCEPTED`.
+
+## Source-authority deadline cost note
+
+A single synthetic native attempt invokes `pm_operational_native_synthetic_source_is_current`
+/ `_capture_source_identity` up to five times within the 60-second acceptance
+budget (reservation, pre-create, `create_suspended_worker`, pre-release, and
+outcome persistence). Local read-only Git checks (`HEAD`, `HEAD^{tree}`,
+`status --porcelain`) measured 167–188 ms per triple (3 samples) on the PM
+worktree, while full `_capture_source_identity` invocations also include
+PowerShell/GitHub authority checks. Source authority is not bypassed or cached
+across required fresh boundaries and the 60-second deadline is preserved.
+
 ## Owner-only command after source acceptance
 
 Review the exact published feature HEAD/tree, mapped terminal source

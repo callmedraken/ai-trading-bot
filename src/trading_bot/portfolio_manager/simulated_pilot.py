@@ -809,6 +809,36 @@ class OperationalSyntheticPilotController:
     def fake_call_count(self) -> int:
         return self._fake_call_count
 
+    def remaining_validity_seconds(
+        self,
+        *,
+        preview: SyntheticPilotPreview | None = None,
+        authorization: SyntheticPilotAuthorization | None = None,
+    ) -> tuple[float | None, float | None]:
+        """Return remaining preview and authorization validity in seconds."""
+        now_ns = self._monotonic_value()
+        target_preview = self._last_preview if preview is None else preview
+        target_auth = (
+            self._last_authorization if authorization is None else authorization
+        )
+        preview_remaining: float | None = None
+        if target_preview is not None:
+            elapsed = now_ns - target_preview._issued_monotonic_ns
+            preview_remaining = (
+                0.0
+                if elapsed < 0 or elapsed > _OPERATIONAL_PREVIEW_TTL_NS
+                else (_OPERATIONAL_PREVIEW_TTL_NS - elapsed) / 1_000_000_000
+            )
+        auth_remaining: float | None = None
+        if target_auth is not None:
+            elapsed = now_ns - target_auth._issued_monotonic_ns
+            auth_remaining = (
+                0.0
+                if elapsed < 0 or elapsed > _OPERATIONAL_PREVIEW_TTL_NS
+                else (_OPERATIONAL_PREVIEW_TTL_NS - elapsed) / 1_000_000_000
+            )
+        return preview_remaining, auth_remaining
+
     def on_start(self) -> None:
         self._last_preview = None
         self._last_authorization = None

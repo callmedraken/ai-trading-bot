@@ -318,6 +318,16 @@ def supervise_pm2a_metadata_observation(
                     native_api.terminate_process(
                         worker, deadline_monotonic_ns=deadline_ns
                     )
+                    if (
+                        state.job_assignment is PM2AMetadataJobAssignmentStatus.UNKNOWN
+                        and job is not None
+                    ):
+                        try:
+                            native_api.terminate_job(
+                                job, deadline_monotonic_ns=deadline_ns
+                            )
+                        except Exception:
+                            pass
             except Exception:
                 pass
         if process_exit_code is None:
@@ -333,6 +343,16 @@ def supervise_pm2a_metadata_observation(
                     native_api.terminate_process(
                         worker, deadline_monotonic_ns=deadline_ns
                     )
+                    if (
+                        state.job_assignment is PM2AMetadataJobAssignmentStatus.UNKNOWN
+                        and job is not None
+                    ):
+                        try:
+                            native_api.terminate_job(
+                                job, deadline_monotonic_ns=deadline_ns
+                            )
+                        except Exception:
+                            pass
             except Exception:
                 pass
             process_exit_code = _wait_for_exit(
@@ -541,15 +561,12 @@ def _wait_for_exit(
     deadline_ns: int,
     monotonic_ns: Callable[[], int],
 ) -> int | None:
-    if _remaining(monotonic_ns, deadline_ns) <= 0:
-        return None
+    del monotonic_ns
     try:
         exit_code = api.wait_for_process_exit(worker, deadline_monotonic_ns=deadline_ns)
     except Exception:
         return None
-    if type(exit_code) is not int or _remaining(monotonic_ns, deadline_ns) < 0:
-        return None
-    return exit_code
+    return exit_code if type(exit_code) is int else None
 
 
 def _valid_reply(

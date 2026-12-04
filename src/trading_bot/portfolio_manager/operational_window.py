@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
+from PySide6.QtGui import QCloseEvent, QFontMetrics, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
@@ -14,11 +15,13 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QMainWindow,
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -37,7 +40,6 @@ from trading_bot.portfolio_manager.models import (
     OrderCoverage,
     OrderObservation,
     PortfolioObservation,
-    canonical_decimal,
 )
 from trading_bot.portfolio_manager.operational_composition import (
     CompositionStatus,
@@ -48,6 +50,7 @@ from trading_bot.portfolio_manager.operational_presentation import (
     AllocationChart,
     EvidenceLineChart,
 )
+from trading_bot.portfolio_manager.planning import PreviewSide
 
 
 class _BackgroundSignals(QObject):
@@ -186,9 +189,13 @@ class PortfolioManagerWindow(QMainWindow):
         self._status_frame = QFrame(content)
         self._status_frame.setObjectName("pmStatusPanel")
         status_layout = QVBoxLayout(self._status_frame)
-        status_layout.setContentsMargins(14, 12, 14, 12)
-        status_layout.setSpacing(9)
+        status_layout.setContentsMargins(12, 8, 12, 8)
+        status_layout.setSpacing(6)
+        top_status_row = QHBoxLayout()
+        top_status_row.setSpacing(12)
         indicators = QGridLayout()
+        indicators.setHorizontalSpacing(14)
+        indicators.setVerticalSpacing(3)
         self._lifecycle = QLabel(self._status_frame)
         self._lifecycle.setObjectName("portfolioManagerLifecycle")
         self._lifecycle.setAccessibleName("Worker lifecycle")
@@ -216,15 +223,9 @@ class PortfolioManagerWindow(QMainWindow):
         indicators.addWidget(self._account, 0, 1)
         indicators.addWidget(self._risk_indicator, 1, 0)
         indicators.addWidget(self._authorization_indicator, 1, 1)
-        status_layout.addLayout(indicators)
+        top_status_row.addLayout(indicators, 1)
         actions = QHBoxLayout()
-        self._safety = QLabel(self._status_frame)
-        self._safety.setObjectName("portfolioManagerSafetyBanner")
-        self._safety.setWordWrap(True)
-        self._safety.setTextFormat(Qt.TextFormat.PlainText)
-        self._safety.setAccessibleName("Safety and effect boundary")
-        status_layout.addWidget(self._safety)
-        actions.addStretch(1)
+        actions.setSpacing(6)
         self._start = QPushButton("Start monitoring and research", self._status_frame)
         self._start.setObjectName("pmStart")
         self._start.setAccessibleName("Start monitoring and research")
@@ -244,7 +245,14 @@ class PortfolioManagerWindow(QMainWindow):
         actions.addWidget(self._start)
         actions.addWidget(self._stop)
         actions.addWidget(self._refresh_button)
-        status_layout.addLayout(actions)
+        top_status_row.addLayout(actions)
+        status_layout.addLayout(top_status_row)
+        self._safety = QLabel(self._status_frame)
+        self._safety.setObjectName("portfolioManagerSafetyBanner")
+        self._safety.setWordWrap(True)
+        self._safety.setTextFormat(Qt.TextFormat.PlainText)
+        self._safety.setAccessibleName("Safety and effect boundary")
+        status_layout.addWidget(self._safety)
         content_layout.addWidget(self._status_frame)
 
         self._stack = QStackedWidget(content)
@@ -368,6 +376,12 @@ class PortfolioManagerWindow(QMainWindow):
         layout.addWidget(self._overview_progress)
         layout.addStretch(1)
 
+    def _empty_label(self, object_name: str, text: str, parent: QWidget) -> QLabel:
+        label = self._label(object_name, parent)
+        label.setProperty("pmEmptyState", True)
+        label.setText(text)
+        return label
+
     def _build_holdings_page(self) -> None:
         layout = self._page_layout(1)
         card, card_layout = self._card("Observed positions", self._pages[1])
@@ -384,7 +398,13 @@ class PortfolioManagerWindow(QMainWindow):
         )
         self._holdings.setObjectName("portfolioManagerHoldings")
         self._holdings.setAccessibleName("Observed holdings table")
+        self._holdings_empty = self._empty_label(
+            "pmHoldingsEmpty",
+            "No observed positions yet. Start monitoring to observe holdings.",
+            card,
+        )
         card_layout.addWidget(self._holdings)
+        card_layout.addWidget(self._holdings_empty)
         layout.addWidget(card)
         self._holdings_provenance = self._label("pmHoldingsProvenance", self._pages[1])
         layout.addWidget(self._holdings_provenance)
@@ -404,10 +424,16 @@ class PortfolioManagerWindow(QMainWindow):
             ("Evidence field", "Observed value"), research_card
         )
         self._research_lineage_table.setObjectName("pmResearchLineageTable")
+        self._research_lineage_empty = self._empty_label(
+            "pmResearchLineageEmpty",
+            "No research lineage fields available yet.",
+            research_card,
+        )
         research_layout.addWidget(self._research_summary)
         research_layout.addWidget(self._progress)
         research_layout.addWidget(self._lineage_summary)
         research_layout.addWidget(self._research_lineage_table)
+        research_layout.addWidget(self._research_lineage_empty)
         layout.addWidget(research_card)
         self._recommendations_heading = QLabel("Decisions and reasons", self._pages[2])
         self._recommendations_heading.setObjectName(
@@ -426,8 +452,15 @@ class PortfolioManagerWindow(QMainWindow):
             self._pages[2],
         )
         self._recommendations.setObjectName("portfolioManagerRecommendations")
+        self._recommendations_empty = self._empty_label(
+            "pmRecommendationsEmpty",
+            "No decisions evaluated yet. Start monitoring and research "
+            "to generate decisions.",
+            self._pages[2],
+        )
         layout.addWidget(self._recommendations_heading)
         layout.addWidget(self._recommendations)
+        layout.addWidget(self._recommendations_empty)
         self._arch149_heading = QLabel(
             "A149 ranked signals and hypothetical legs — diagnostic only",
             self._pages[2],
@@ -471,91 +504,100 @@ class PortfolioManagerWindow(QMainWindow):
             self._pages[2],
         )
         self._previews.setObjectName("portfolioManagerPlanPreview")
+        self._previews_empty = self._empty_label(
+            "pmPreviewsEmpty",
+            "No order plan preview legs for the current evaluation.",
+            self._pages[2],
+        )
         layout.addWidget(self._previews_heading)
         layout.addWidget(self._previews)
+        layout.addWidget(self._previews_empty)
         layout.addStretch(1)
 
     def _build_activity_page(self) -> None:
         layout = self._page_layout(3)
-        history_card, history_layout = self._card(
-            "Decision and research history", self._pages[3]
-        )
-        self._history = _table(
-            (
-                "Decision time",
-                "Strategy",
-                "Snapshot",
-                "Recommendations",
-                "Preview legs",
-                "A149 target @ signal",
-            ),
-            history_card,
-        )
-        self._history.setObjectName("portfolioManagerHistory")
-        history_layout.addWidget(self._history)
-        layout.addWidget(history_card)
-        order_card, order_layout = self._card("Observed orders", self._pages[3])
-        self._orders_heading = QLabel(
-            "Visibility is limited to the observation's declared order scope.",
-            order_card,
-        )
-        self._orders_heading.setObjectName("portfolioManagerObservedOrdersHeading")
-        self._observed_orders = _table(
-            (
-                "Symbol",
-                "Side",
-                "State",
-                "Resolution",
-                "Quantity",
-                "Filled",
-                "Ownership",
-                "Created at",
-            ),
-            order_card,
-        )
-        self._observed_orders.setObjectName("portfolioManagerObservedOrders")
-        order_layout.addWidget(self._orders_heading)
-        order_layout.addWidget(self._observed_orders)
-        layout.addWidget(order_card)
 
         self._simulation_card, simulation_layout = self._card(
-            "Synthetic simulation lifecycle", self._pages[3]
+            "Execution review & synthetic simulation", self._pages[3]
         )
         self._simulation_card.setObjectName("pmSyntheticSimulationCard")
-        self._simulation_status_summary = self._label(
-            "portfolioManagerSimulationStatus", self._simulation_card
+        self._execution_boundary_banner = self._label(
+            "pmExecutionBoundaryBanner", self._simulation_card
         )
-        self._simulation_status_table = _table(
-            (
-                "Symbol",
-                "Side",
-                "Status",
-                "Recovery",
-                "Filled / requested",
-                "Terminal",
-                "Account changed at",
-                "Reconciliation",
-            ),
-            self._simulation_card,
+        self._execution_boundary_banner.setText(
+            "FAKE SIMULATION ONLY — NOT A BROKERAGE OR LIVE ORDER. "
+            "Explicit owner approval authorizes one local fake-only simulation."
         )
-        self._simulation_status_table.setObjectName("portfolioManagerSimulationHistory")
-        self._simulation_export_status = self._label(
-            "portfolioManagerSimulationExport", self._simulation_card
-        )
-        self._simulation_export = QPushButton(
-            "Export synthetic status", self._simulation_card
-        )
-        self._simulation_export.setObjectName("portfolioManagerSimulationExportButton")
-        self._simulation_export.clicked.connect(self._choose_simulation_status_export)
+        simulation_layout.addWidget(self._execution_boundary_banner)
+
+        state_row = QHBoxLayout()
+        state_row.setSpacing(10)
+        self._execution_state_badge = QLabel("No preview", self._simulation_card)
+        self._execution_state_badge.setObjectName("pmExecutionStateBadge")
+        self._execution_state_badge.setAccessibleName("Simulation execution state")
+        state_row.addWidget(self._execution_state_badge)
         self._simulation_action_message = self._label(
             "pmSimulationActionMessage", self._simulation_card
         )
-        simulation_layout.addWidget(self._simulation_status_summary)
-        simulation_layout.addWidget(self._simulation_status_table)
-        simulation_layout.addWidget(self._simulation_export_status)
-        simulation_layout.addWidget(self._simulation_export)
-        simulation_layout.addWidget(self._simulation_action_message)
+        state_row.addWidget(self._simulation_action_message, 1)
+        simulation_layout.addLayout(state_row)
+
+        self._execution_review_panel = QFrame(self._simulation_card)
+        self._execution_review_panel.setObjectName("pmExecutionReviewPanel")
+        review_grid = QGridLayout(self._execution_review_panel)
+        review_grid.setContentsMargins(12, 10, 12, 10)
+        review_grid.setHorizontalSpacing(16)
+        review_grid.setVerticalSpacing(6)
+        review_specs = (
+            ("_review_order", "pmReviewOrder", "Order"),
+            ("_review_quantity", "pmReviewQuantity", "Quantity"),
+            ("_review_price", "pmReviewPrice", "Reference price"),
+            ("_review_order_value", "pmReviewOrderValue", "Estimated order value"),
+            (
+                "_review_current_allocation",
+                "pmReviewCurrentAllocation",
+                "Current allocation",
+            ),
+            (
+                "_review_proposed_allocation",
+                "pmReviewProposedAllocation",
+                "Proposed allocation",
+            ),
+            (
+                "_review_risk_disposition",
+                "pmReviewRiskDisposition",
+                "Risk disposition",
+            ),
+            ("_review_risk_reasons", "pmReviewRiskReasons", "Risk / blocking reasons"),
+            ("_review_provenance", "pmReviewProvenance", "Synthetic provenance"),
+            (
+                "_review_preview_countdown",
+                "pmReviewPreviewCountdown",
+                "Preview validity",
+            ),
+            ("_review_auth_state", "pmReviewAuthState", "Authorization state"),
+            (
+                "_review_auth_countdown",
+                "pmReviewAuthCountdown",
+                "Authorization validity",
+            ),
+        )
+        for index, (attr_name, object_name, caption) in enumerate(review_specs):
+            row_idx = index // 2
+            col_base = (index % 2) * 2
+            caption_label = QLabel(caption, self._execution_review_panel)
+            caption_label.setProperty("pmFieldCaption", True)
+            value_label = self._label(object_name, self._execution_review_panel)
+            value_label.setText("—")
+            setattr(self, attr_name, value_label)
+            review_grid.addWidget(caption_label, row_idx, col_base)
+            review_grid.addWidget(value_label, row_idx, col_base + 1)
+        review_grid.setColumnStretch(1, 1)
+        review_grid.setColumnStretch(3, 1)
+        simulation_layout.addWidget(self._execution_review_panel)
+
         action_row = QHBoxLayout()
+        action_row.setSpacing(8)
         self._preview_simulation = QPushButton(
             "Build fresh preview", self._simulation_card
         )
@@ -584,12 +626,104 @@ class PortfolioManagerWindow(QMainWindow):
         ):
             button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             action_row.addWidget(button)
+        action_row.addStretch(1)
+        self._simulation_export = QPushButton(
+            "Export synthetic status", self._simulation_card
+        )
+        self._simulation_export.setObjectName("portfolioManagerSimulationExportButton")
+        self._simulation_export.clicked.connect(self._choose_simulation_status_export)
+        action_row.addWidget(self._simulation_export)
         self._preview_simulation.clicked.connect(self._preview_synthetic_simulation)
         self._authorize_simulation.clicked.connect(self._authorize_synthetic_simulation)
         self._dispatch_simulation.clicked.connect(self._dispatch_synthetic_simulation)
         simulation_layout.addLayout(action_row)
+
+        self._simulation_status_summary = self._label(
+            "portfolioManagerSimulationStatus", self._simulation_card
+        )
+        self._simulation_status_table = _table(
+            (
+                "Symbol",
+                "Side",
+                "Status",
+                "Recovery",
+                "Filled / requested",
+                "Terminal",
+                "Account changed at",
+                "Reconciliation",
+            ),
+            self._simulation_card,
+        )
+        self._simulation_status_table.setObjectName("portfolioManagerSimulationHistory")
+        self._simulation_status_empty = self._empty_label(
+            "pmSimulationHistoryEmpty",
+            "No retained synthetic simulation intents yet.",
+            self._simulation_card,
+        )
+        self._simulation_export_status = self._label(
+            "portfolioManagerSimulationExport", self._simulation_card
+        )
+        simulation_layout.addWidget(self._simulation_status_summary)
+        simulation_layout.addWidget(self._simulation_status_table)
+        simulation_layout.addWidget(self._simulation_status_empty)
+        simulation_layout.addWidget(self._simulation_export_status)
         layout.addWidget(self._simulation_card)
         self._simulation_card.hide()
+
+        history_card, history_layout = self._card(
+            "Decision and research history", self._pages[3]
+        )
+        self._history = _table(
+            (
+                "Decision time",
+                "Strategy",
+                "Status",
+                "Recommendations",
+                "Preview legs",
+                "A149 target @ signal",
+            ),
+            history_card,
+        )
+        self._history.setObjectName("portfolioManagerHistory")
+        self._history_empty = self._empty_label(
+            "pmHistoryEmpty",
+            "No decision history recorded yet. Start monitoring and research "
+            "to record evaluations.",
+            history_card,
+        )
+        history_layout.addWidget(self._history)
+        history_layout.addWidget(self._history_empty)
+        layout.addWidget(history_card)
+
+        order_card, order_layout = self._card("Observed orders", self._pages[3])
+        self._orders_heading = QLabel(
+            "Visibility is limited to the observation's declared order scope.",
+            order_card,
+        )
+        self._orders_heading.setObjectName("portfolioManagerObservedOrdersHeading")
+        self._observed_orders = _table(
+            (
+                "Symbol",
+                "Side",
+                "State",
+                "Resolution",
+                "Quantity",
+                "Filled",
+                "Ownership",
+                "Created at",
+            ),
+            order_card,
+        )
+        self._observed_orders.setObjectName("portfolioManagerObservedOrders")
+        self._observed_orders_empty = self._empty_label(
+            "pmObservedOrdersEmpty",
+            "No observed orders in the current scope.",
+            order_card,
+        )
+        order_layout.addWidget(self._orders_heading)
+        order_layout.addWidget(self._observed_orders)
+        order_layout.addWidget(self._observed_orders_empty)
+        layout.addWidget(order_card)
         layout.addStretch(1)
 
     def _build_risk_page(self) -> None:
@@ -740,7 +874,30 @@ class PortfolioManagerWindow(QMainWindow):
             f"{background}; gridline-color: {border}; border: 1px solid {border}; "
             f"border-radius: 8px; }}"
             f"QHeaderView::section {{ background: {background}; color: {muted}; "
-            f"border: 0; padding: 7px; font-weight: 600; }}"
+            f"border: 0; padding: 7px 10px; font-weight: 600; }}"
+            f"QFrame#pmExecutionReviewPanel {{ background: {background}; "
+            f"border: 1px solid {border}; border-radius: 8px; }}"
+            f"QLabel#pmExecutionBoundaryBanner {{ color: {accent}; font-weight: 700; }}"
+            f"QLabel#pmExecutionStateBadge {{ background: {background}; "
+            f"color: {accent}; border: 1px solid {accent}; border-radius: 6px; "
+            f"padding: 3px 8px; font-weight: 700; }}"
+            f"QLabel[pmFieldCaption='true'] {{ color: {muted}; font-weight: 600; }}"
+            f"QLabel[pmEmptyState='true'] {{ color: {muted}; font-style: italic; "
+            f"padding: 10px 4px; }}"
+            f"QScrollBar:vertical {{ background: {background}; width: 10px; "
+            f"margin: 0; border-radius: 5px; }}"
+            f"QScrollBar::handle:vertical {{ background: {border}; min-height: 24px; "
+            f"border-radius: 5px; }}"
+            f"QScrollBar::handle:vertical:hover {{ background: {muted}; }}"
+            f"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical "
+            f"{{ height: 0; }}"
+            f"QScrollBar:horizontal {{ background: {background}; height: 10px; "
+            f"margin: 0; border-radius: 5px; }}"
+            f"QScrollBar::handle:horizontal {{ background: {border}; min-width: 24px; "
+            f"border-radius: 5px; }}"
+            f"QScrollBar::handle:horizontal:hover {{ background: {muted}; }}"
+            f"QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal "
+            f"{{ width: 0; }}"
         )
 
     def _change_mode(self, index: int) -> None:
@@ -809,9 +966,7 @@ class PortfolioManagerWindow(QMainWindow):
             else "SYNTHETIC"
         )
         self._account.setText(
-            f"{provenance} · "
-            f"account {snapshot.account_fingerprint[:12]}… · "
-            f"freshness {snapshot.freshness.status}"
+            f"{provenance} · demo account · freshness {snapshot.freshness.status}"
         )
         hold = (
             " · unresolved simulation"
@@ -906,7 +1061,8 @@ class PortfolioManagerWindow(QMainWindow):
             equity = observation.broker_reported_equity
             self._portfolio_summary.setText(_money(equity))
             self._portfolio_value_provenance.setText(
-                f"Synthetic observed equity at {observation.observed_at.isoformat()}"
+                f"Synthetic observed equity at "
+                f"{_format_timestamp(observation.observed_at)}"
             )
             observed_account = observation.observed_account_fingerprint
             account_status = (
@@ -999,14 +1155,14 @@ class PortfolioManagerWindow(QMainWindow):
                 rows.append(
                     (
                         str(position.symbol),
-                        canonical_decimal(position.quantity),
-                        canonical_decimal(position.available_to_sell),
+                        _format_quantity(position.quantity),
+                        _format_quantity(position.available_to_sell),
                         _money(position.average_cost),
                         _money(position.current_price),
                         _money(position.unrealized_pnl),
                     )
                 )
-        _set_rows(self._holdings, rows)
+        _set_rows(self._holdings, rows, empty_label=self._holdings_empty)
 
     def _render_research(self, snapshot: PortfolioManagerSnapshot) -> None:
         research = snapshot.research
@@ -1030,7 +1186,9 @@ class PortfolioManagerWindow(QMainWindow):
                 item.symbol,
                 "synthetic research",
                 item.action,
-                item.target_quantity or "—",
+                "—"
+                if item.target_quantity is None
+                else _format_quantity(item.target_quantity),
                 item.risk_status,
                 "available" if item.evidence_available else "unavailable",
                 "; ".join(
@@ -1039,7 +1197,11 @@ class PortfolioManagerWindow(QMainWindow):
             )
             for item in decisions
         ]
-        _set_rows(self._recommendations, decision_rows)
+        _set_rows(
+            self._recommendations,
+            decision_rows,
+            empty_label=self._recommendations_empty,
+        )
         preview_rows = (
             []
             if latest is None
@@ -1047,15 +1209,15 @@ class PortfolioManagerWindow(QMainWindow):
                 (
                     item.symbol,
                     item.side,
-                    item.quantity,
-                    item.reference_price,
+                    _format_quantity(item.quantity),
+                    _money(item.reference_price),
                     item.status,
                     "; ".join(item.reasons) or "none",
                 )
                 for item in latest.preview_legs
             ]
         )
-        _set_rows(self._previews, preview_rows)
+        _set_rows(self._previews, preview_rows, empty_label=self._previews_empty)
         a149 = None if latest is None else latest.arch149_preview
         self._render_arch149(a149, active=self._demo_mode == "a149" or a149 is not None)
 
@@ -1064,7 +1226,11 @@ class PortfolioManagerWindow(QMainWindow):
             self._lineage_summary.setText(
                 "Lineage unavailable · no typed research-lineage record was supplied."
             )
-            _set_rows(self._research_lineage_table, [])
+            _set_rows(
+                self._research_lineage_table,
+                [],
+                empty_label=self._research_lineage_empty,
+            )
             return
         self._lineage_summary.setText(
             f"{lineage.source_kind} · candidate-only · order authority "
@@ -1075,21 +1241,23 @@ class PortfolioManagerWindow(QMainWindow):
             ("Research status", lineage.status),
             ("Evidence status", lineage.evidence_status),
             ("Strategy", lineage.strategy_id),
-            ("Source replay", lineage.source_replay_id),
             ("Signal date", lineage.signal_date),
             ("Effective session", lineage.effective_session),
             ("Target symbol", lineage.target_symbol),
-            ("Market binding", lineage.market_input_binding_id),
             ("Market session", lineage.market_input_session),
             ("Sizing policy", lineage.sizing_policy),
             ("Order authority", str(lineage.order_authority).lower()),
             ("Production status", lineage.production_status),
         )
         fields += tuple(
-            (f"Research rank {index}", f"{symbol} · {score}")
+            (f"Research rank {index}", f"{symbol} · {_display_a149_score(score)}")
             for index, (symbol, score) in enumerate(lineage.ranked_scores, start=1)
         )
-        _set_rows(self._research_lineage_table, list(fields))
+        _set_rows(
+            self._research_lineage_table,
+            list(fields),
+            empty_label=self._research_lineage_empty,
+        )
 
     def _render_activity(self, snapshot: PortfolioManagerSnapshot) -> None:
         self._render_history(snapshot.history)
@@ -1182,12 +1350,53 @@ class PortfolioManagerWindow(QMainWindow):
         can_act = (
             is_simulation and running and available and not busy and not self._closing
         )
-        self._preview_simulation.setEnabled(can_act)
-        preview_ready = _pilot_status(self._synthetic_preview) == "READY"
-        self._authorize_simulation.setEnabled(can_act and preview_ready)
-        self._dispatch_simulation.setEnabled(
-            can_act and self._synthetic_authorization is not None
+        preview = self._synthetic_preview
+        authorization = self._synthetic_authorization
+        preview_remaining, auth_remaining = (
+            self._service.synthetic_pilot_remaining_validity()
         )
+        preview_status = _pilot_status(preview)
+        preview_expired = (
+            preview is not None
+            and preview_remaining is not None
+            and preview_remaining <= 0.0
+        )
+        preview_valid_ready = (
+            preview is not None and preview_status == "READY" and not preview_expired
+        )
+        auth_bound = (
+            preview is not None
+            and authorization is not None
+            and authorization.preview_id == preview.preview_id
+            and authorization.request_id == preview.request_id
+            and authorization.preview_digest == preview.preview_digest
+        )
+        auth_expired = (
+            authorization is not None
+            and auth_remaining is not None
+            and auth_remaining <= 0.0
+        )
+        auth_valid = preview_valid_ready and auth_bound and not auth_expired
+
+        self._preview_simulation.setEnabled(can_act)
+        self._authorize_simulation.setEnabled(
+            can_act and preview_valid_ready and not auth_valid
+        )
+        self._dispatch_simulation.setEnabled(can_act and auth_valid)
+
+        self._render_execution_review(
+            snapshot=snapshot,
+            preview=preview,
+            authorization=authorization,
+            preview_remaining=preview_remaining,
+            auth_remaining=auth_remaining,
+            preview_expired=preview_expired,
+            auth_valid=auth_valid,
+            auth_expired=auth_expired,
+            is_simulation=is_simulation,
+            running=running,
+        )
+
         if not is_simulation:
             self._simulation_action_message.setText(
                 "Select --mode simulation at launch to use the separate explicit "
@@ -1197,15 +1406,149 @@ class PortfolioManagerWindow(QMainWindow):
             self._simulation_action_message.setText(
                 "Start the selected synthetic simulation to enable preview actions."
             )
-        elif self._synthetic_preview is None:
+        elif preview is None:
             self._simulation_action_message.setText(
                 "No current preview. Build a fresh preview before approval."
             )
+        elif preview_expired:
+            self._simulation_action_message.setText(
+                "Preview expired after 30 seconds. Build a fresh preview before "
+                "approval."
+            )
+
+    def _render_execution_review(
+        self,
+        *,
+        snapshot: PortfolioManagerSnapshot,
+        preview,  # noqa: ANN001
+        authorization,  # noqa: ANN001
+        preview_remaining: float | None,
+        auth_remaining: float | None,
+        preview_expired: bool,
+        auth_valid: bool,
+        auth_expired: bool,
+        is_simulation: bool,
+        running: bool,
+    ) -> None:
+        if "preview" in self._busy:
+            badge = "Building preview"
+        elif "authorize" in self._busy:
+            badge = "Authorizing"
+        elif "dispatch" in self._busy:
+            badge = "Executing"
+        elif not is_simulation or not running:
+            badge = "Stopped"
+        elif preview is None:
+            last_result = snapshot.synthetic_pilot_result
+            if last_result is not None and last_result.status is not None:
+                badge = (
+                    "Completed"
+                    if getattr(last_result.status, "value", "") == "FILLED"
+                    else "Held or blocked"
+                )
+            else:
+                badge = "No preview"
+        elif preview_expired:
+            badge = "Preview expired"
+        elif _pilot_status(preview) != "READY":
+            badge = "Held or blocked"
+        elif auth_valid:
+            badge = "Authorized"
+        elif snapshot.synthetic_pilot_result is not None and (
+            snapshot.synthetic_pilot_result.preview_id == preview.preview_id
+        ):
+            badge = (
+                "Completed"
+                if getattr(snapshot.synthetic_pilot_result.status, "value", "")
+                == "FILLED"
+                else "Held or blocked"
+            )
+        else:
+            badge = "Preview ready"
+        self._execution_state_badge.setText(badge)
+
+        if preview is None:
+            for field in (
+                self._review_order,
+                self._review_quantity,
+                self._review_price,
+                self._review_order_value,
+                self._review_current_allocation,
+                self._review_proposed_allocation,
+                self._review_risk_disposition,
+                self._review_risk_reasons,
+                self._review_provenance,
+                self._review_preview_countdown,
+                self._review_auth_countdown,
+            ):
+                field.setText("—")
+            self._review_auth_state.setText(
+                "Stopped" if not running else "Not authorized"
+            )
+            return
+
+        leg = None
+        if preview.leg_id is not None:
+            leg = next(
+                (
+                    item
+                    for item in preview.composition.order_plan.legs
+                    if item.leg_id == preview.leg_id
+                ),
+                None,
+            )
+        if leg is None:
+            self._review_order.setText("No order")
+            self._review_quantity.setText("—")
+            self._review_price.setText("—")
+            self._review_order_value.setText("—")
+            self._review_current_allocation.setText("Unavailable")
+            self._review_proposed_allocation.setText("Unavailable")
+        else:
+            self._review_order.setText(f"{leg.side.value} {leg.symbol}")
+            self._review_quantity.setText(_format_quantity(leg.quantity))
+            self._review_price.setText(_money(leg.reference_price))
+            self._review_order_value.setText(_money(leg.gross_notional))
+            current_alloc, proposed_alloc = _preview_allocations(
+                preview.observation, leg
+            )
+            self._review_current_allocation.setText(current_alloc)
+            self._review_proposed_allocation.setText(proposed_alloc)
+
+        self._review_risk_disposition.setText(_pilot_status(preview))
+        reasons = tuple(dict.fromkeys(preview.reason_codes))
+        self._review_risk_reasons.setText("; ".join(reasons) if reasons else "None")
+        self._review_provenance.setText(
+            f"{preview.observation.provenance.value} · "
+            f"{_format_timestamp(preview.decision_at)}"
+        )
+        self._review_preview_countdown.setText(_format_countdown(preview_remaining))
+
+        if "authorize" in self._busy:
+            auth_state_text = "Authorizing…"
+        elif auth_valid:
+            auth_state_text = "Authorized (fake simulation only)"
+        elif auth_expired:
+            auth_state_text = "Expired"
+        elif not running:
+            auth_state_text = "Stopped"
+        elif snapshot.synthetic_pilot_result is not None and (
+            snapshot.synthetic_pilot_result.preview_id == preview.preview_id
+        ):
+            auth_state_text = "Consumed / Executed"
+        else:
+            auth_state_text = "Not authorized"
+        self._review_auth_state.setText(auth_state_text)
+        self._review_auth_countdown.setText(
+            _format_countdown(auth_remaining) if authorization is not None else "—"
+        )
 
     def _render_observed_orders(self, observation: PortfolioObservation | None) -> None:
         if observation is None:
             self._orders_heading.setText("No order observation is available.")
-            _set_rows(self._observed_orders, [])
+            _set_rows(
+                self._observed_orders, [], empty_label=self._observed_orders_empty
+            )
             return
         scope = observation.coverage.order_scope
         if scope is OrderCoverage.UNKNOWN:
@@ -1213,7 +1556,9 @@ class PortfolioManagerWindow(QMainWindow):
                 "Order scope UNKNOWN · total pending order count UNKNOWN. "
                 "Zero returned rows do not establish an empty account-wide order set."
             )
-            _set_rows(self._observed_orders, [])
+            _set_rows(
+                self._observed_orders, [], empty_label=self._observed_orders_empty
+            )
             return
         rows = [
             (
@@ -1222,13 +1567,13 @@ class PortfolioManagerWindow(QMainWindow):
                 order.state,
                 _order_resolution(order),
                 _order_quantity(order.quantity),
-                canonical_decimal(order.filled_quantity),
+                _format_quantity(order.filled_quantity),
                 order.ownership.value,
-                order.created_at.isoformat(),
+                _format_timestamp(order.created_at),
             )
             for order in observation.orders
         ]
-        _set_rows(self._observed_orders, rows)
+        _set_rows(self._observed_orders, rows, empty_label=self._observed_orders_empty)
         self._orders_heading.setText(
             f"Scope {scope.value} / {observation.provenance.value} · "
             f"{len(rows)} observed rows; this does not expand source visibility."
@@ -1237,17 +1582,17 @@ class PortfolioManagerWindow(QMainWindow):
     def _render_history(self, history: tuple[HistoryEntry, ...]) -> None:
         rows = [
             (
-                entry.presentation.decision_at.isoformat(),
+                _format_timestamp(entry.presentation.decision_at),
                 f"{entry.presentation.strategy_id} "
                 f"v{entry.presentation.strategy_version}",
-                str(entry.stored.snapshot_id)[:12] + "…",
+                "Preview ready" if entry.presentation.preview_legs else "Recorded",
                 str(len(entry.presentation.decisions)),
                 str(len(entry.presentation.preview_legs)),
                 _history_a149_target(entry.presentation.arch149_preview),
             )
             for entry in reversed(history)
         ]
-        _set_rows(self._history, rows)
+        _set_rows(self._history, rows, empty_label=self._history_empty)
 
     def _render_arch149(
         self, preview: Arch149PreviewDisplay | None, *, active: bool
@@ -1303,7 +1648,8 @@ class PortfolioManagerWindow(QMainWindow):
                 "HYPOTHETICAL LEG",
                 item.symbol,
                 item.side,
-                f"{item.quantity} @ OPEN {item.reference_price}",
+                f"{_format_quantity(item.quantity)} @ OPEN "
+                f"{_money(item.reference_price)}",
                 f"{item.cost_case}: {item.status} · {item.rationale}",
             )
             for item in preview.legs
@@ -1328,7 +1674,17 @@ class PortfolioManagerWindow(QMainWindow):
 
     def _authorize_synthetic_simulation(self) -> None:
         preview = self._synthetic_preview
-        if preview is None:
+        if preview is None or _pilot_status(preview) != "READY":
+            return
+        preview_remaining, _auth_remaining = (
+            self._service.synthetic_pilot_remaining_validity()
+        )
+        if preview_remaining is not None and preview_remaining <= 0.0:
+            self._set_action_message(
+                "Preview expired after 30 seconds. Build a fresh preview before "
+                "approval."
+            )
+            self._refresh()
             return
         answer = QMessageBox.question(
             self,
@@ -1338,7 +1694,25 @@ class PortfolioManagerWindow(QMainWindow):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
-        if answer is not QMessageBox.StandardButton.Yes:
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        if self._closing:
+            return
+        current = self._service.snapshot().synthetic_pilot_preview
+        preview_remaining, _auth_remaining = (
+            self._service.synthetic_pilot_remaining_validity()
+        )
+        if (
+            current is None
+            or current.preview_id != preview.preview_id
+            or _pilot_status(current) != "READY"
+            or (preview_remaining is not None and preview_remaining <= 0.0)
+        ):
+            self._set_action_message(
+                "Preview changed or expired before approval was submitted. "
+                "Build a fresh preview."
+            )
+            self._refresh()
             return
         self._submit_background(
             "authorize",
@@ -1350,7 +1724,23 @@ class PortfolioManagerWindow(QMainWindow):
     def _dispatch_synthetic_simulation(self) -> None:
         preview = self._synthetic_preview
         authorization = self._synthetic_authorization
-        if preview is None or authorization is None:
+        if (
+            preview is None
+            or authorization is None
+            or authorization.preview_id != preview.preview_id
+        ):
+            return
+        preview_remaining, auth_remaining = (
+            self._service.synthetic_pilot_remaining_validity()
+        )
+        if (preview_remaining is not None and preview_remaining <= 0.0) or (
+            auth_remaining is not None and auth_remaining <= 0.0
+        ):
+            self._set_action_message(
+                "Preview or approval expired after 30 seconds. Build a fresh preview "
+                "and authorize again."
+            )
+            self._refresh()
             return
         self._submit_background(
             "dispatch",
@@ -1375,23 +1765,16 @@ class PortfolioManagerWindow(QMainWindow):
         self._background_calls.discard(task)
         self._busy.discard(task.label)
         if error is not None:
-            self._set_action_message(
-                f"{task.label.title()} held: {type(error).__name__}. "
-                "Inspect the durable simulation status and preserve state if "
-                "unresolved."
-            )
+            self._set_action_message(_sanitize_action_error(task.label, error))
         elif task.label == "preview":
-            self._synthetic_preview = result
             status = _pilot_status(result)
             reasons = "; ".join(getattr(result, "reason_codes", ())) or "none"
             self._set_action_message(f"Fresh preview {status} · reasons {reasons}.")
         elif task.label == "authorize":
-            self._synthetic_authorization = result
             self._set_action_message(
                 "Exact preview authorized for one fake-only simulation."
             )
         elif task.label == "dispatch":
-            self._synthetic_authorization = None
             self._set_action_message(_dispatch_message(result))
             self._load_simulation_status_async()
         elif task.label == "simulation-status":
@@ -1415,18 +1798,23 @@ class PortfolioManagerWindow(QMainWindow):
                 item.side.value,
                 item.status.value,
                 item.recovery_state.value,
-                f"{item.cumulative_filled_quantity} / {item.requested_quantity}",
+                f"{_format_quantity(item.cumulative_filled_quantity)} / "
+                f"{_format_quantity(item.requested_quantity)}",
                 "YES" if item.terminal else "NO",
                 "—"
                 if item.account_changed_at is None
-                else item.account_changed_at.isoformat(),
+                else _format_timestamp(item.account_changed_at),
                 "NONE"
                 if item.reconciliation_status is None
                 else item.reconciliation_status.value,
             )
             for item in records
         ]
-        _set_rows(self._simulation_status_table, rows)
+        _set_rows(
+            self._simulation_status_table,
+            rows,
+            empty_label=self._simulation_status_empty,
+        )
         if not records:
             self._simulation_status_summary.setText(
                 "No retained synthetic intents. Legacy diagnostics and explicit pilot "
@@ -1437,8 +1825,8 @@ class PortfolioManagerWindow(QMainWindow):
         self._simulation_status_summary.setText(
             f"{len(records)} retained · {latest.status.value} · recovery "
             f"{latest.recovery_state.value} · filled "
-            f"{latest.cumulative_filled_quantity} / "
-            f"{latest.requested_quantity} · terminal "
+            f"{_format_quantity(latest.cumulative_filled_quantity)} / "
+            f"{_format_quantity(latest.requested_quantity)} · terminal "
             f"{'yes' if latest.terminal else 'no'}"
         )
 
@@ -1531,25 +1919,159 @@ def _table(headers: tuple[str, ...], parent: QWidget) -> QTableWidget:
     table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
     table.setSortingEnabled(False)
     table.setAlternatingRowColors(True)
+    table.setWordWrap(True)
+    table.setTextElideMode(Qt.TextElideMode.ElideNone)
+    table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
     table.verticalHeader().setVisible(False)
-    table.horizontalHeader().setStretchLastSection(True)
-    table.setMinimumHeight(120)
+    header = table.horizontalHeader()
+    header.setStretchLastSection(True)
+    header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+    _size_table_columns(table)
+    _size_table_height(table)
     return table
 
 
-def _set_rows(table: QTableWidget, rows: list[tuple[str, ...]]) -> None:
+def _size_table_columns(table: QTableWidget) -> None:
+    header = table.horizontalHeader()
+    metrics = QFontMetrics(header.font())
+    table.resizeColumnsToContents()
+    last_column = table.columnCount() - 1
+    for column in range(table.columnCount()):
+        header_item = table.horizontalHeaderItem(column)
+        header_text = "" if header_item is None else header_item.text()
+        header_width = metrics.horizontalAdvance(header_text) + 28
+        content_width = table.columnWidth(column) + 12
+        width = max(header_width, content_width)
+        if column < last_column:
+            width = min(width, 320)
+        table.setColumnWidth(column, width)
+
+
+def _size_table_height(table: QTableWidget) -> None:
+    header_height = max(32, table.horizontalHeader().height())
+    rows_height = sum(table.rowHeight(row) for row in range(table.rowCount()))
+    total = header_height + rows_height + 6
+    table.setFixedHeight(max(64, total))
+
+
+def _set_rows(
+    table: QTableWidget,
+    rows: list[tuple[str, ...]],
+    *,
+    empty_label: QLabel | None = None,
+) -> None:
     table.setRowCount(len(rows))
     for row_index, values in enumerate(rows):
         for column_index, value in enumerate(values):
             item = QTableWidgetItem(str(value))
             item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             table.setItem(row_index, column_index, item)
+    if empty_label is not None:
+        has_rows = bool(rows)
+        table.setVisible(has_rows)
+        empty_label.setVisible(not has_rows)
+    if rows:
+        _size_table_columns(table)
+        table.resizeRowsToContents()
+        _size_table_height(table)
 
 
-def _money(value: Decimal | None) -> str:
+def _format_quantity(value: Decimal | str | None) -> str:
     if value is None:
         return "Unavailable"
-    return f"${value:,.2f}"
+    try:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return str(value)
+    normalized = dec.normalize()
+    text = format(normalized, "f")
+    if "." in text:
+        integer_part, fractional_part = text.split(".", 1)
+        fractional_part = fractional_part.rstrip("0")
+        integer_formatted = f"{int(integer_part):,}"
+        return (
+            f"{integer_formatted}.{fractional_part}"
+            if fractional_part
+            else integer_formatted
+        )
+    return f"{int(text):,}"
+
+
+def _money(value: Decimal | str | None) -> str:
+    if value is None:
+        return "Unavailable"
+    try:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return str(value)
+    return f"${dec:,.2f}"
+
+
+def _format_timestamp(value: datetime | None) -> str:
+    if value is None:
+        return "—"
+    return value.strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _format_countdown(seconds: float | None) -> str:
+    if seconds is None:
+        return "—"
+    if seconds <= 0.0:
+        return "Expired"
+    return f"{int(seconds + 0.999)}s remaining"
+
+
+def _preview_allocations(observation: PortfolioObservation, leg) -> tuple[str, str]:  # noqa: ANN001
+    equity = observation.broker_reported_equity or observation.locally_computed_equity
+    if equity is None or equity <= 0 or not observation.coverage.positions_complete:
+        return "Unavailable", "Unavailable"
+    position = next(
+        (item for item in observation.positions if item.symbol == leg.symbol),
+        None,
+    )
+    if position is None:
+        current_value = Decimal("0")
+    elif position.market_value is None:
+        return "Unavailable", "Unavailable"
+    else:
+        current_value = position.market_value
+    current_pct = (current_value / equity) * Decimal("100")
+    if leg.side is PreviewSide.BUY:
+        proposed_value = current_value + leg.gross_notional
+    else:
+        proposed_value = max(Decimal("0"), current_value - leg.gross_notional)
+    proposed_pct = (proposed_value / equity) * Decimal("100")
+    return f"{current_pct:.1f}%", f"{proposed_pct:.1f}%"
+
+
+def _sanitize_action_error(label: str, error: Exception) -> str:
+    detail = str(error).casefold()
+    action = label.replace("-", " ").capitalize()
+    if "expired" in detail:
+        return (
+            f"{action} held: preview or approval expired after 30 seconds. "
+            "Build a fresh preview before approving."
+        )
+    if "stopped" in detail or "closing admission" in detail:
+        return (
+            f"{action} held: simulation is stopped. Start workers and build a "
+            "fresh preview."
+        )
+    if "not current" in detail or "latest result" in detail or "changed" in detail:
+        return (
+            f"{action} held: preview is no longer current. Build a fresh preview "
+            "and review it again."
+        )
+    if "only a ready" in detail:
+        return (
+            f"{action} held: only a READY preview can be authorized. Inspect the "
+            "risk and blocking reasons."
+        )
+    return (
+        f"{action} held: the requested action could not be completed. "
+        "Inspect the durable simulation status and preserve state if unresolved."
+    )
 
 
 def _order_resolution(order: OrderObservation) -> str:
@@ -1559,7 +2081,7 @@ def _order_resolution(order: OrderObservation) -> str:
 
 
 def _order_quantity(value: Decimal | None) -> str:
-    return "Unknown" if value is None else canonical_decimal(value)
+    return "Unknown" if value is None else _format_quantity(value)
 
 
 __all__ = ["PortfolioManagerWindow"]

@@ -1598,13 +1598,30 @@ def verify_active_coverage_from_full(
     jobs = [job for job in jobs_page["jobs"] if type(job) is dict]
     job_names = [job.get("name") for job in jobs]
     expected_job_names = {"source-static", *FULL_JOB_NAMES}
-    if len(jobs) != len(jobs_page["jobs"]) or set(job_names) != expected_job_names:
+    allowed_companion_jobs = {
+        "active-tests",
+        "full-tests",
+        ACTIVE_COVERAGE_JOB_NAME,
+        "source-gates",
+    }
+    if (
+        len(jobs) != len(jobs_page["jobs"])
+        or any(type(name) is not str for name in job_names)
+        or not expected_job_names.issubset(set(job_names))
+        or any(
+            name not in expected_job_names
+            and name not in allowed_companion_jobs
+            and not name.startswith("certification-tests (")
+            for name in job_names
+        )
+    ):
         raise ValueError("hosted FULL lane job identities are incomplete or unexpected")
     if len(job_names) != len(set(job_names)):
         raise ValueError("hosted FULL lane job names are duplicated")
     jobs_by_name = {job["name"]: job for job in jobs}
     job_ids: dict[str, int] = {}
-    for name, job in jobs_by_name.items():
+    for name in sorted(expected_job_names):
+        job = jobs_by_name[name]
         job_id = job.get("id")
         if (
             type(job_id) is not int

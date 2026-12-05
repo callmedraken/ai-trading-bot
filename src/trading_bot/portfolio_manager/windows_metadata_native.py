@@ -322,6 +322,70 @@ class _Worker:
     closed: bool = False
 
 
+STAGE2_ALLOWED_THIRD_PARTY_TOP_LEVEL: frozenset[str] = frozenset(
+    {
+        "_cffi_backend",
+        "annotated_types",
+        "anyio",
+        "click",
+        "cryptography",
+        "h11",
+        "httpcore2",
+        "httpx2",
+        "idna",
+        "jsonschema",
+        "jsonschema_specifications",
+        "jwt",
+        "mcp",
+        "mcp_types",
+        "opentelemetry",
+        "pydantic",
+        "pydantic_core",
+        "python_multipart",
+        "pywin32_system32",
+        "pywintypes",
+        "referencing",
+        "rpds",
+        "sse_starlette",
+        "starlette",
+        "truststore",
+        "typing_extensions",
+        "typing_inspection",
+        "tzdata",
+        "uvicorn",
+        "win32api",
+        "win32con",
+        "win32file",
+        "win32job",
+        "win32process",
+    }
+)
+
+
+def stage2_metadata_trusted_import_roots(
+    *,
+    source_root: str,
+    stdlib_dir: str,
+    site_packages_dir: str,
+    dlls_dir: str | None = None,
+) -> tuple[str, ...]:
+    """Build canonical, non-symlink trusted import roots for Stage 2 -I -S -B."""
+    src = _canonical_directory(str(Path(source_root) / "src"))
+    stdlib = _canonical_directory(stdlib_dir)
+    site_packages = _canonical_directory(site_packages_dir)
+    win32_dir = _canonical_directory(str(Path(site_packages) / "win32"))
+    win32_lib_dir = _canonical_directory(str(Path(site_packages) / "win32" / "lib"))
+    # Verify pywin32_system32 exists as a canonical directory for DLL loading.
+    _canonical_directory(str(Path(site_packages) / "pywin32_system32"))
+    roots: list[str] = [src, stdlib]
+    if dlls_dir is not None:
+        dlls = _canonical_directory(dlls_dir)
+        if os.path.normcase(dlls) != os.path.normcase(stdlib):
+            roots.append(dlls)
+    roots.extend((site_packages, win32_dir, win32_lib_dir))
+    return tuple(roots)
+
+
 class WindowsMetadataNativeApi:
     """One-attempt ``MetadataWorkerNativeApi`` backed by concrete Win32 calls."""
 
@@ -330,18 +394,26 @@ class WindowsMetadataNativeApi:
         *,
         reservation: PM2AMetadataAttemptReservation,
         runtime_identity: WindowsPythonRuntimeIdentity,
-        loopback_endpoint: LoopbackEndpoint | SyntheticLoopbackEndpoint,
+        loopback_endpoint: LoopbackEndpoint | SyntheticLoopbackEndpoint | None,
         monotonic_ns=time.monotonic_ns,
         win32: Win32MetadataCalls | None = None,
         worker_mode: str = "metadata",
+        callback_listener_expected: bool = True,
     ) -> None:
         valid_metadata = (
             worker_mode == "metadata"
             and type(reservation) is PM2AMetadataAttemptReservation
-            and type(loopback_endpoint) is LoopbackEndpoint
+            and (
+                (
+                    callback_listener_expected is True
+                    and type(loopback_endpoint) is LoopbackEndpoint
+                )
+                or (callback_listener_expected is False and loopback_endpoint is None)
+            )
         )
         valid_synthetic = (
             worker_mode == "operational-synthetic"
+            and callback_listener_expected is True
             and type(reservation) is PMOperationalNativeSyntheticReservation
             and type(loopback_endpoint) is SyntheticLoopbackEndpoint
         )
@@ -354,6 +426,7 @@ class WindowsMetadataNativeApi:
         self._reservation = reservation
         self._runtime = runtime_identity
         self._endpoint = loopback_endpoint
+        self._callback_listener_expected = callback_listener_expected
         self._worker_mode = worker_mode
         self._monotonic_ns = monotonic_ns
         self._win32 = _CtypesWin32Calls() if win32 is None else win32
@@ -444,11 +517,17 @@ class WindowsMetadataNativeApi:
         if job is None or not job.configured or self._worker is not None:
             raise WindowsMetadataNativeError("configured one-process job required")
         reservation = self._reservation
-        source_current = (
-            pm_operational_native_synthetic_source_is_current(reservation)
-            if self._worker_mode == "operational-synthetic"
-            else pm2a_metadata_source_is_current(reservation)
-        )
+        if self._worker_mode == "operational-synthetic":
+            source_current = pm_operational_native_synthetic_source_is_current(
+                reservation
+            )
+        else:
+            from trading_bot.portfolio_manager.qualification_attempt import (
+                _bounded_native_git_io,
+            )
+
+            with _bounded_native_git_io(deadline_monotonic_ns, self._monotonic_ns):
+                source_current = pm2a_metadata_source_is_current(reservation)
         self._require_deadline(deadline_monotonic_ns)
         if not source_current or os.path.normcase(
             self._runtime.source_root
@@ -504,7 +583,11 @@ class WindowsMetadataNativeApi:
             self._win32.set_handle_inheritable(
                 reply_pipe.worker_handle, inheritable=True
             )
-            endpoint_uri = self._endpoint.redirect_uri
+            endpoint_args = (
+                ("--loopback-redirect-uri", self._endpoint.redirect_uri)
+                if self._endpoint is not None
+                else ("--no-loopback-listener",)
+            )
             arguments = (
                 "-I",
                 "-S",
@@ -530,8 +613,7 @@ class WindowsMetadataNativeApi:
                 self._runtime.python_version,
                 "--deadline-monotonic-ns",
                 str(deadline_monotonic_ns),
-                "--loopback-redirect-uri",
-                endpoint_uri,
+                *endpoint_args,
                 *tuple(
                     part
                     for root in self._runtime.trusted_import_roots
@@ -739,6 +821,9 @@ class WindowsMetadataNativeApi:
                 return False
         else:
             request = decode_metadata_worker_request(payload)
+            expected_uri = (
+                self._endpoint.redirect_uri if self._endpoint is not None else None
+            )
             if (
                 type(reservation) is not PM2AMetadataAttemptReservation
                 or request.attempt_id != reservation.attempt_id
@@ -748,7 +833,7 @@ class WindowsMetadataNativeApi:
                 != reservation.source.source_certification_run_id
                 or request.attempt_record_sha256 != reservation.attempt_record_sha256
                 or request.deadline_monotonic_ns != deadline_monotonic_ns
-                or request.loopback_redirect_uri != self._endpoint.redirect_uri
+                or request.loopback_redirect_uri != expected_uri
             ):
                 return False
         writer = native_worker.request_writer
@@ -783,7 +868,7 @@ class WindowsMetadataNativeApi:
         # The synchronous TCP table call can consume the remaining budget.
         # Recheck at the final release point after observing that baseline.
         self._require_deadline(deadline_monotonic_ns)
-        if _matching_endpoint(baseline, self._endpoint):
+        if self._endpoint is not None and _matching_endpoint(baseline, self._endpoint):
             raise WindowsMetadataNativeError("loopback endpoint baseline conflicts")
         native_worker.baseline_rows = baseline
         self._require_deadline(deadline_monotonic_ns)
@@ -904,8 +989,18 @@ class WindowsMetadataNativeApi:
             not native_worker.process_signaled
             or native_worker.exit_code is None
             or native_worker.baseline_rows is None
-            or _matching_endpoint(native_worker.baseline_rows, self._endpoint)
         ):
+            return PM2AMetadataLoopbackCleanupStatus.UNRESOLVED
+        if self._endpoint is None:
+            # Explicit callback-free Stage 2 mode: verify the worker owns zero
+            # lingering TCP rows, and report NOT_REQUIRED rather than falsely
+            # claiming VERIFIED_CLOSED for an unobserved listener.
+            after = self._tcp_rows()
+            if any(row.process_id == native_worker.process.process_id for row in after):
+                return PM2AMetadataLoopbackCleanupStatus.UNRESOLVED
+            self._require_deadline(deadline_monotonic_ns)
+            return PM2AMetadataLoopbackCleanupStatus.NOT_REQUIRED
+        if _matching_endpoint(native_worker.baseline_rows, self._endpoint):
             return PM2AMetadataLoopbackCleanupStatus.UNRESOLVED
         after = self._tcp_rows()
         if _matching_endpoint(after, self._endpoint) or any(

@@ -1458,11 +1458,43 @@ def prepare_pm2a_metadata_attempt(
 
 def pm2a_metadata_source_is_current(
     reservation: PM2AMetadataAttemptReservation,
+    *,
+    deadline_monotonic_ns: int | None = None,
+    monotonic_ns: Callable[[], int] | None = None,
 ) -> bool:
     """Recheck the exact metadata profile source without accepting new paths."""
-    if not _valid_metadata_reservation(reservation):
+    session = (
+        reservation._authority_session
+        if isinstance(reservation, PM2AMetadataAttemptReservation)
+        else None
+    )
+    ambient = _NATIVE_GIT_IO_DEADLINE.get()
+    eff_deadline = (
+        deadline_monotonic_ns
+        if deadline_monotonic_ns is not None
+        else (
+            session.acceptance_deadline_monotonic_ns
+            if type(session) is _PM2AMetadataAuthoritySession
+            and session.acceptance_deadline_monotonic_ns is not None
+            else (ambient[0] if ambient is not None else None)
+        )
+    )
+    eff_clock = (
+        monotonic_ns
+        if monotonic_ns is not None
+        else (
+            session.monotonic_ns
+            if type(session) is _PM2AMetadataAuthoritySession
+            and session.monotonic_ns is not None
+            else (ambient[1] if ambient is not None else None)
+        )
+    )
+    if not _valid_metadata_reservation(
+        reservation,
+        deadline_monotonic_ns=eff_deadline,
+        monotonic_ns=eff_clock,
+    ):
         return False
-    session = reservation._authority_session
     if session is not None:
         if (
             type(session) is not _PM2AMetadataAuthoritySession
@@ -1476,7 +1508,11 @@ def pm2a_metadata_source_is_current(
                 session.invalidate("reservation session identity mismatch")
             return False
         try:
-            current = _revalidate_pm2a_metadata_authority_session(session)
+            current = _revalidate_pm2a_metadata_authority_session(
+                session,
+                deadline_monotonic_ns=eff_deadline,
+                monotonic_ns=eff_clock,
+            )
         except Exception:
             return False
         return (
@@ -1485,10 +1521,19 @@ def pm2a_metadata_source_is_current(
             and current.tree == reservation.expected_source_tree
         )
     try:
-        current = _capture_source_identity(
-            _PM2A_METADATA_PROFILE,
-            source_certification_run_id=reservation.source.source_certification_run_id,
-        )
+        if eff_deadline is not None and eff_clock is not None:
+            with _bounded_native_git_io(eff_deadline, eff_clock):
+                current = _capture_source_identity(
+                    _PM2A_METADATA_PROFILE,
+                    source_certification_run_id=reservation.source.source_certification_run_id,
+                    deadline_monotonic_ns=eff_deadline,
+                    monotonic_ns=eff_clock,
+                )
+        else:
+            current = _capture_source_identity(
+                _PM2A_METADATA_PROFILE,
+                source_certification_run_id=reservation.source.source_certification_run_id,
+            )
     except Exception:
         return False
     return (
@@ -1825,16 +1870,15 @@ def _revalidate_attempt_authority_session(
             if now is None or now >= effective_deadline:
                 raise _SourceChanged
     except Exception:
-        if native_git_token is not None:
-            _NATIVE_GIT_IO_DEADLINE.reset(native_git_token)
         if refresh_authority_session is not None:
             refresh_authority_session.invalidate(
                 "mutable source authority refresh failed"
             )
         session.invalidate("mutable source authority drift detected")
         raise _SourceChanged from None
-    if native_git_token is not None:
-        _NATIVE_GIT_IO_DEADLINE.reset(native_git_token)
+    finally:
+        if native_git_token is not None:
+            _NATIVE_GIT_IO_DEADLINE.reset(native_git_token)
     return expected
 
 
@@ -2726,10 +2770,16 @@ def _claim_pm2a_metadata_worker_attempt(
 
 def pm2a_metadata_worker_claim_sha256(
     reservation: PM2AMetadataAttemptReservation,
+    *,
+    deadline_monotonic_ns: int | None = None,
+    monotonic_ns: Callable[[], int] | None = None,
 ) -> str | None:
     """Return the digest only for the exact durable claim bound to a reservation."""
     return _read_pm2a_metadata_worker_claim_sha256(
-        reservation, verify_source_proof=True
+        reservation,
+        verify_source_proof=True,
+        deadline_monotonic_ns=deadline_monotonic_ns,
+        monotonic_ns=monotonic_ns,
     )
 
 
@@ -2746,9 +2796,14 @@ def _read_pm2a_metadata_worker_claim_sha256(
     reservation: PM2AMetadataAttemptReservation,
     *,
     verify_source_proof: bool,
+    deadline_monotonic_ns: int | None = None,
+    monotonic_ns: Callable[[], int] | None = None,
 ) -> str | None:
     if not _valid_metadata_reservation(
-        reservation, verify_source_proof=verify_source_proof
+        reservation,
+        verify_source_proof=verify_source_proof,
+        deadline_monotonic_ns=deadline_monotonic_ns,
+        monotonic_ns=monotonic_ns,
     ):
         return None
     path = reservation.attempt_directory / "worker-claim.json"
@@ -2803,9 +2858,16 @@ def _read_pm2a_metadata_worker_claim_sha256(
 def write_pm2a_metadata_evidence(
     reservation: PM2AMetadataAttemptReservation,
     outcome: PM2AMetadataAttemptOutcome,
+    *,
+    deadline_monotonic_ns: int | None = None,
+    monotonic_ns: Callable[[], int] | None = None,
 ) -> tuple[Path, str]:
     """Persist the fixed, allowlisted metadata outcome create-once."""
-    if not _valid_metadata_reservation(reservation):
+    if not _valid_metadata_reservation(
+        reservation,
+        deadline_monotonic_ns=deadline_monotonic_ns,
+        monotonic_ns=monotonic_ns,
+    ):
         raise ValueError("metadata reservation rejected")
     if (
         not isinstance(outcome, PM2AMetadataAttemptOutcome)
@@ -2850,7 +2912,10 @@ def write_pm2a_metadata_evidence(
             outcome.containment is not None
             and outcome.containment.resume_attempts > 0
             and outcome.containment.loopback_cleanup
-            is not PM2AMetadataLoopbackCleanupStatus.VERIFIED_CLOSED
+            not in {
+                PM2AMetadataLoopbackCleanupStatus.VERIFIED_CLOSED,
+                PM2AMetadataLoopbackCleanupStatus.NOT_REQUIRED,
+            }
             and outcome.status != "AMBIGUOUS"
         )
         or (
@@ -2880,7 +2945,10 @@ def write_pm2a_metadata_evidence(
                 is not PM2AMetadataProcessExitStatus.EXITED_ZERO
                 or outcome.containment.process_exit_before_deadline is not True
                 or outcome.containment.loopback_cleanup
-                is not PM2AMetadataLoopbackCleanupStatus.VERIFIED_CLOSED
+                not in {
+                    PM2AMetadataLoopbackCleanupStatus.VERIFIED_CLOSED,
+                    PM2AMetadataLoopbackCleanupStatus.NOT_REQUIRED,
+                }
                 or outcome.containment.parent_cleanup
                 is not PM2AMetadataParentCleanupStatus.COMPLETE
                 or not outcome.provider_attempts_complete
@@ -3017,10 +3085,16 @@ def write_pm2a_metadata_completion_receipt(
     *,
     evidence_sha256: str,
     worker_claim_sha256: str | None,
+    deadline_monotonic_ns: int | None = None,
+    monotonic_ns: Callable[[], int] | None = None,
 ) -> tuple[Path, str]:
     """Persist source/evidence digests without asserting self-attested durability."""
     if (
-        not _valid_metadata_reservation(reservation)
+        not _valid_metadata_reservation(
+            reservation,
+            deadline_monotonic_ns=deadline_monotonic_ns,
+            monotonic_ns=monotonic_ns,
+        )
         or not isinstance(evidence_sha256, str)
         or _SHA256.fullmatch(evidence_sha256) is None
         or (
@@ -3236,9 +3310,33 @@ def _valid_metadata_reservation(
     reservation: PM2AMetadataAttemptReservation,
     *,
     verify_source_proof: bool = True,
+    deadline_monotonic_ns: int | None = None,
+    monotonic_ns: Callable[[], int] | None = None,
 ) -> bool:
     if not isinstance(reservation, PM2AMetadataAttemptReservation):
         return False
+    session = reservation._authority_session
+    ambient = _NATIVE_GIT_IO_DEADLINE.get()
+    eff_deadline = (
+        deadline_monotonic_ns
+        if deadline_monotonic_ns is not None
+        else (
+            session.acceptance_deadline_monotonic_ns
+            if type(session) is _PM2AMetadataAuthoritySession
+            and session.acceptance_deadline_monotonic_ns is not None
+            else (ambient[0] if ambient is not None else None)
+        )
+    )
+    eff_clock = (
+        monotonic_ns
+        if monotonic_ns is not None
+        else (
+            session.monotonic_ns
+            if type(session) is _PM2AMetadataAuthoritySession
+            and session.monotonic_ns is not None
+            else (ambient[1] if ambient is not None else None)
+        )
+    )
     if (
         not isinstance(reservation.attempt_id, str)
         or _ATTEMPT_ID.fullmatch(reservation.attempt_id) is None
@@ -3251,7 +3349,12 @@ def _valid_metadata_reservation(
         or not isinstance(reservation.source, _SourceIdentity)
         or type(reservation.source.retained_source_proof_json) is not str
         or (
-            verify_source_proof and not _valid_retained_source_proof(reservation.source)
+            verify_source_proof
+            and not _valid_retained_source_proof(
+                reservation.source,
+                deadline_monotonic_ns=eff_deadline,
+                monotonic_ns=eff_clock,
+            )
         )
     ):
         return False

@@ -17,7 +17,7 @@ import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Protocol
+from typing import Final, Protocol
 from uuid import UUID, uuid5
 
 from trading_bot.domain import Symbol
@@ -591,6 +591,151 @@ def _canonical_json(value: object) -> bytes:
         raise WarmupReplacementError("manifest is not canonical JSON") from None
 
 
+PRACTICAL_PROVENANCE_SCHEMA: Final = "pm-a147-practical-alpaca-provenance/v1"
+PRACTICAL_PROVENANCE_SCOPE: Final = (
+    "LOCAL_INTEGRITY_AND_REPRODUCIBILITY_ONLY_NOT_PROVIDER_SIGNATURE"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PracticalAlpacaProvenanceManifest:
+    """Practical authenticated-acquisition local provenance manifest.
+
+    Uses standard Alpaca Market Data API guarantees (HTTPS/TLS, authenticated
+    account credentials, exact request parameters, HTTP 200 status, provider
+    X-Request-ID, UTC acquisition timestamp, raw byte length and SHA-256,
+    complete pagination and XNYS session coverage, deterministic normalized
+    dataset identity and SHA-256, and applicable data-use/retention agreement
+    references) without assuming unsupported provider-signed response receipts.
+    Local hashes establish reproducibility and integrity, not cryptographic
+    provider signatures.
+    """
+
+    dataset_identity: str
+    normalized_content_sha256: str
+    normalized_byte_length: int
+    acquired_at_utc: str
+    request_descriptors: tuple[A147RequestDescriptor, ...]
+    response_receipts: tuple[HistoricalResponseReceipt, ...]
+    agreement_references: tuple[WarmupEvidenceReference, ...]
+    manifest_identity: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        try:
+            UUID(self.dataset_identity)
+        except (TypeError, ValueError):
+            raise ValueError("dataset_identity must be a UUID") from None
+        if _HEX64.fullmatch(self.normalized_content_sha256) is None:
+            raise ValueError("normalized_content_sha256 must be lowercase SHA-256")
+        if (
+            type(self.normalized_byte_length) is not int
+            or self.normalized_byte_length <= 0
+        ):
+            raise ValueError("normalized_byte_length must be positive")
+        if type(self.acquired_at_utc) is not str or not self.acquired_at_utc.endswith(
+            ("Z", "+00:00")
+        ):
+            raise ValueError("acquired_at_utc must be an ISO-8601 UTC timestamp")
+        expected_descriptors = a147_request_descriptors()
+        if self.request_descriptors != expected_descriptors:
+            raise ValueError("request descriptors differ from frozen 8-ETF scope")
+        if len(self.response_receipts) != _REQUEST_COUNT:
+            raise ValueError("provenance manifest must bind 8 response receipts")
+        for descriptor, receipt in zip(
+            expected_descriptors, self.response_receipts, strict=True
+        ):
+            if type(receipt) is not HistoricalResponseReceipt:
+                raise ValueError("response receipt type rejected")
+            if (
+                receipt.symbol.value != descriptor.symbol
+                or receipt.basis is not HistoricalPriceBasis.SIGNAL_ADJUSTED_ALL
+                or receipt.request_target != descriptor.target
+                or receipt.body_byte_length > 4 * 1024 * 1024
+            ):
+                raise ValueError("response receipt differs from frozen scope")
+        if (
+            type(self.agreement_references) is not tuple
+            or len(self.agreement_references) != len(WarmupEvidenceKind)
+            or any(
+                type(item) is not WarmupEvidenceReference
+                for item in self.agreement_references
+            )
+            or {item.kind for item in self.agreement_references}
+            != set(WarmupEvidenceKind)
+        ):
+            raise ValueError(
+                "agreement references must cover entitlement, internal research "
+                "use, and retention"
+            )
+        material = self.to_dict(include_identity=False)
+        identity = str(uuid5(_NAMESPACE, _canonical_json(material).decode("utf-8")))
+        object.__setattr__(self, "manifest_identity", identity)
+
+    def to_dict(self, *, include_identity: bool = True) -> dict[str, object]:
+        value: dict[str, object] = {
+            "schema": PRACTICAL_PROVENANCE_SCHEMA,
+            "provenance_scope": PRACTICAL_PROVENANCE_SCOPE,
+            "provider_signature_claimed": False,
+            "provider_origin": "https://data.alpaca.markets",
+            "transport_security": "HTTPS_STANDARD_CERT_VERIFICATION",
+            "acquired_at_utc": self.acquired_at_utc,
+            "dataset_identity": self.dataset_identity,
+            "normalized_content_sha256": self.normalized_content_sha256,
+            "normalized_byte_length": self.normalized_byte_length,
+            "date_start": DATA_START.date().isoformat(),
+            "date_end_exclusive": DATA_END_EXCLUSIVE.date().isoformat(),
+            "sessions_per_symbol": len(expected_session_dates()),
+            "universe": list(UNIVERSE),
+            "basis": HistoricalPriceBasis.SIGNAL_ADJUSTED_ALL.value,
+            "requests": [item.to_dict() for item in self.request_descriptors],
+            "response_receipts": [
+                _receipt_material(item) for item in self.response_receipts
+            ],
+            "agreement_references": [
+                item.to_dict() for item in self.agreement_references
+            ],
+            "historical_warmup_pin_preserved": {
+                "dataset_identity": "d5aa8ed7-b5cd-53a3-8671-5370f976e8e3",
+                "sha256": _WARMUP_SHA256,
+            },
+            "real_source_eligible": False,
+            "operating_approval": False,
+        }
+        if include_identity:
+            value["manifest_identity"] = self.manifest_identity
+        return value
+
+    def to_json(self) -> bytes:
+        return _canonical_json(self.to_dict())
+
+
+def write_practical_alpaca_provenance_manifest(
+    path: Path, manifest: PracticalAlpacaProvenanceManifest
+) -> None:
+    """Create one practical provenance manifest once and verify exact readback."""
+    if not isinstance(path, Path) or type(manifest) is not (
+        PracticalAlpacaProvenanceManifest
+    ):
+        raise WarmupReplacementError(
+            "Path and PracticalAlpacaProvenanceManifest values are required"
+        )
+    if not path.parent.is_dir() or path.exists() or path.is_symlink():
+        raise WarmupReplacementError("manifest destination is not create-only")
+    body = manifest.to_json()
+    try:
+        with path.open("xb") as handle:
+            handle.write(body)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except (FileExistsError, OSError):
+        raise WarmupReplacementError("manifest could not be created") from None
+    try:
+        if path.read_bytes() != body:
+            raise WarmupReplacementError("manifest readback mismatch")
+    except OSError:
+        raise WarmupReplacementError("manifest readback failed") from None
+
+
 __all__ = [
     "A147VerifiedWarmupPacket",
     "A147RequestDescriptor",
@@ -598,6 +743,9 @@ __all__ = [
     "A147WarmupPacket",
     "A147WarmupPacketVerifier",
     "AuthenticatedResponseReceipt",
+    "PRACTICAL_PROVENANCE_SCHEMA",
+    "PRACTICAL_PROVENANCE_SCOPE",
+    "PracticalAlpacaProvenanceManifest",
     "WarmupEvidenceKind",
     "WarmupEvidenceReference",
     "WarmupReadiness",
@@ -607,4 +755,5 @@ __all__ = [
     "a147_warmup_scope_identity",
     "compose_a147_warmup_packet",
     "write_a147_warmup_manifest",
+    "write_practical_alpaca_provenance_manifest",
 ]

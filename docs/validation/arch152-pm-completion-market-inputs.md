@@ -95,9 +95,10 @@ no other session. This scope is the 2016–2023 A147 warmup only; it excludes th
 2024–2025 confirmation interval and all 2026 data.
 
 If later approved, issue exactly one request per symbol, eight requests total,
-to `GET /v2/stocks/{symbol}/bars`, with these fixed nonsecret parameters:
+to `GET /v2/stocks/bars?symbols={symbol}&...`, with these fixed nonsecret parameters:
 
 ```text
+symbols={symbol}
 timeframe=1Day
 start=2016-01-01T00:00:00Z
 end=2023-12-31T23:59:59.999999Z
@@ -108,6 +109,17 @@ feed=sip
 currency=USD
 sort=asc
 ```
+
+> **Practical Alpaca Provenance Note (PM-REAL-READINESS-C1):** Alpaca Market Data
+> API v2 provides HTTPS/TLS transport, HTTP status, `X-Request-ID` tracing headers,
+> and `X-RateLimit-*` headers; it does not issue provider-signed cryptographic
+> response receipts. `PracticalAlpacaProvenanceManifest`
+> (`pm-a147-practical-alpaca-provenance/v1` in `a147_warmup_replacement.py`) records
+> HTTPS origin, request parameters, HTTP 200 status, `X-Request-ID`, UTC
+> acquisition timestamp, raw response byte length and SHA-256, complete pagination
+> and 2,012-session coverage, deterministic normalized dataset identity/SHA-256,
+> and applicable data-use/retention agreement references, explicitly labeled as
+> local integrity/reproducibility evidence (not provider signatures).
 
 Each response is limited to 4 MiB and the eight responses together to 32 MiB.
 Require HTTP success, the expected symbol and response shape, no continuation

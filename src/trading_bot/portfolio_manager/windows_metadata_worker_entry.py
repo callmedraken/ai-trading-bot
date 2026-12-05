@@ -29,8 +29,47 @@ _ARGUMENTS: Final = {
     "--loopback-redirect-uri",
     "--trusted-import-root",
 }
-_REQUIRED_ARGUMENTS = _ARGUMENTS - {"--trusted-import-root"}
+_FLAG_ARGUMENTS: Final = {"--no-loopback-listener"}
+_REQUIRED_ARGUMENTS = _ARGUMENTS - {"--trusted-import-root", "--loopback-redirect-uri"}
 _CHILD_IO_QUARANTINE: list[tuple[object, ...]] = []
+_STAGE2_ALLOWED_THIRD_PARTY: Final = frozenset(
+    {
+        "_cffi_backend",
+        "annotated_types",
+        "anyio",
+        "click",
+        "cryptography",
+        "h11",
+        "httpcore2",
+        "httpx2",
+        "idna",
+        "jsonschema",
+        "jsonschema_specifications",
+        "jwt",
+        "mcp",
+        "mcp_types",
+        "opentelemetry",
+        "pydantic",
+        "pydantic_core",
+        "python_multipart",
+        "pywin32_system32",
+        "pywintypes",
+        "referencing",
+        "rpds",
+        "sse_starlette",
+        "starlette",
+        "truststore",
+        "typing_extensions",
+        "typing_inspection",
+        "tzdata",
+        "uvicorn",
+        "win32api",
+        "win32con",
+        "win32file",
+        "win32job",
+        "win32process",
+    }
+)
 
 
 class _WorkerEntryError(RuntimeError):
@@ -61,9 +100,16 @@ def _parse_arguments(argv: list[str]) -> dict[str, object]:
         raise _WorkerEntryError("worker arguments rejected")
     parsed: dict[str, object] = {}
     roots: list[str] = []
+    no_listener = False
     index = 0
     while index < len(argv):
         key = argv[index]
+        if key in _FLAG_ARGUMENTS:
+            if no_listener:
+                raise _WorkerEntryError("duplicate worker argument")
+            no_listener = True
+            index += 1
+            continue
         if key not in _ARGUMENTS or index + 1 >= len(argv):
             raise _WorkerEntryError("worker arguments rejected")
         value = argv[index + 1]
@@ -76,8 +122,18 @@ def _parse_arguments(argv: list[str]) -> dict[str, object]:
         else:
             parsed[key] = value
         index += 2
-    if len(parsed) != len(_REQUIRED_ARGUMENTS) or not roots:
+    has_redirect = "--loopback-redirect-uri" in parsed
+    if has_redirect == no_listener:
+        raise _WorkerEntryError("loopback listener mode ambiguous")
+    expected_keys = (
+        _REQUIRED_ARGUMENTS | {"--loopback-redirect-uri"}
+        if has_redirect
+        else _REQUIRED_ARGUMENTS
+    )
+    if set(parsed) != expected_keys or not roots:
         raise _WorkerEntryError("worker arguments incomplete")
+    if no_listener:
+        parsed["--loopback-redirect-uri"] = None
     try:
         request_handle = int(parsed["--request-handle"])
         reply_handle = int(parsed["--reply-handle"])
@@ -96,6 +152,56 @@ def _parse_arguments(argv: list[str]) -> dict[str, object]:
     parsed["--deadline-monotonic-ns"] = deadline
     parsed["--trusted-import-roots"] = tuple(roots)
     return parsed
+
+
+def install_stage2_import_closure_guard(
+    trusted_import_roots: tuple[str, ...],
+) -> object:
+    """Restrict third-party imports to the reviewed Stage 2 dependency closure.
+
+    Also registers pywin32_system32 via os.add_dll_directory when present inside
+    a trusted site-packages root so pywintypes loads under python -I -S -B.
+    """
+    import importlib.abc
+
+    site_roots: list[Path] = []
+    for root in trusted_import_roots:
+        p = Path(root)
+        if p.name.casefold() == "site-packages" or (p / "pywin32_system32").is_dir():
+            dll_dir = p / "pywin32_system32"
+            if (
+                dll_dir.is_dir()
+                and not dll_dir.is_symlink()
+                and hasattr(os, "add_dll_directory")
+            ):
+                os.add_dll_directory(str(dll_dir.resolve(strict=True)))
+            site_roots.append(p)
+        elif p.name.casefold() in {"win32", "lib"} and p.parent.name.casefold() in {
+            "site-packages",
+            "win32",
+        }:
+            site_roots.append(p)
+
+    class _Stage2ClosureGuard(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname: str, path, target=None):
+            del path, target
+            top = fullname.split(".", 1)[0]
+            if (
+                top in sys.stdlib_module_names
+                or top == "trading_bot"
+                or top in _STAGE2_ALLOWED_THIRD_PARTY
+            ):
+                return None
+            for sp in site_roots:
+                if (sp / top).exists() or (sp / f"{top}.py").exists():
+                    raise ImportError(
+                        f"blocked non-allowlisted third-party module: {top}"
+                    )
+            return None
+
+    guard = _Stage2ClosureGuard()
+    sys.meta_path.insert(0, guard)
+    return guard
 
 
 def _validate_runtime(args: dict[str, object]) -> _ValidatedRuntimeIdentity:

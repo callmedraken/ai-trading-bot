@@ -242,3 +242,53 @@ def test_direct_manifest_construction_validates_receipts_and_evidence() -> None:
             authenticated_receipts=m.authenticated_receipts,
             evidence_references=m.evidence_references[:-1],
         )
+
+
+def test_practical_alpaca_provenance_manifest_is_reproducibility_only_and_create_once(
+    tmp_path,
+) -> None:
+    from trading_bot.portfolio_manager.a147_warmup_replacement import (
+        PRACTICAL_PROVENANCE_SCHEMA,
+        PRACTICAL_PROVENANCE_SCOPE,
+        PracticalAlpacaProvenanceManifest,
+        write_practical_alpaca_provenance_manifest,
+    )
+
+    packet = _packet()
+    m = packet.manifest
+    prov = PracticalAlpacaProvenanceManifest(
+        dataset_identity=m.dataset_identity,
+        normalized_content_sha256=m.normalized_content_sha256,
+        normalized_byte_length=m.normalized_byte_length,
+        acquired_at_utc="2026-12-05T23:00:00Z",
+        request_descriptors=m.request_descriptors,
+        response_receipts=m.response_receipts,
+        agreement_references=m.evidence_references,
+    )
+    as_dict = prov.to_dict()
+    assert as_dict["schema"] == PRACTICAL_PROVENANCE_SCHEMA
+    assert as_dict["provenance_scope"] == PRACTICAL_PROVENANCE_SCOPE
+    assert as_dict["provider_signature_claimed"] is False
+    assert as_dict["real_source_eligible"] is False
+    assert as_dict["operating_approval"] is False
+    assert as_dict["historical_warmup_pin_preserved"] == {
+        "dataset_identity": "d5aa8ed7-b5cd-53a3-8671-5370f976e8e3",
+        "sha256": "ebe1839d510db0f24f58f9ebe02b7efb09221d4b8c06c23122f84912c3225214",
+    }
+
+    dest = tmp_path / "practical-provenance.json"
+    write_practical_alpaca_provenance_manifest(dest, prov)
+    assert dest.read_bytes() == prov.to_json()
+    with pytest.raises(WarmupReplacementError, match="create-only"):
+        write_practical_alpaca_provenance_manifest(dest, prov)
+
+    with pytest.raises(ValueError, match="ISO-8601 UTC"):
+        PracticalAlpacaProvenanceManifest(
+            dataset_identity=m.dataset_identity,
+            normalized_content_sha256=m.normalized_content_sha256,
+            normalized_byte_length=m.normalized_byte_length,
+            acquired_at_utc="2026-12-05 23:00:00",
+            request_descriptors=m.request_descriptors,
+            response_receipts=m.response_receipts,
+            agreement_references=m.evidence_references,
+        )

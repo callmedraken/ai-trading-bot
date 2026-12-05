@@ -875,3 +875,134 @@ def test_supervisor_polls_natural_exit_checks_pending_io_and_handles_interrupt(
     assert result_c.status is metadata.MetadataObservationStatus.AMBIGUOUS
     assert api_c.termination_calls == 1
     assert "close_worker" in events_c and "close_job" in events_c
+
+
+def test_reservation_bound_factory_no_listener_mode_and_section6_interrupts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Reservation-bound native_api_factory in callback-free NOT_REQUIRED mode.
+    events = _install_custody(tmp_path, monkeypatch)
+    clock = _Clock()
+    seen_reservations: list[object] = []
+
+    class _NoListenerApi(_FakeNativeApi):
+        def __init__(self, api_events: list[str], api_clock: _Clock) -> None:
+            super().__init__(api_events, api_clock)
+            self.loopback_endpoint = None
+
+        def verify_loopback_cleanup(self, worker, *, deadline_monotonic_ns: int):
+            del worker, deadline_monotonic_ns
+            self.events.append("verify_loopback")
+            return custody.PM2AMetadataLoopbackCleanupStatus.NOT_REQUIRED
+
+    def _factory(reservation):
+        seen_reservations.append(reservation)
+        return _NoListenerApi(events, clock)
+
+    result = supervisor.supervise_pm2a_metadata_observation(
+        attempt_id=_ATTEMPT_ID,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        native_api_factory=_factory,
+        monotonic_ns=clock,
+    )
+    assert len(seen_reservations) == 1
+    assert result.status is metadata.MetadataObservationStatus.SCHEMA_INCOMPLETE
+    ev = json.loads(result.evidence_file.read_text(encoding="ascii"))
+    assert ev["worker_containment"]["loopback_cleanup"] == "NOT_REQUIRED"
+
+    # 2. Interrupt during terminate_job falls back to terminate_process and closes.
+    attempt_b = "3" * 32
+    events_b = _install_custody(tmp_path, monkeypatch)
+
+    class _TermInterruptApi(_FakeNativeApi):
+        def read_worker_reply(self, _worker, *, deadline_monotonic_ns: int):
+            del deadline_monotonic_ns
+            return None
+
+        def terminate_job(self, _job, *, deadline_monotonic_ns: int):
+            del deadline_monotonic_ns
+            self.events.append("terminate_job_interrupt")
+            raise KeyboardInterrupt
+
+    api_b = _TermInterruptApi(events_b, clock)
+    res_b = supervisor.supervise_pm2a_metadata_observation(
+        attempt_id=attempt_b,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        native_api=api_b,
+        monotonic_ns=clock,
+    )
+    assert res_b.status is metadata.MetadataObservationStatus.AMBIGUOUS
+    assert "terminate_job_interrupt" in events_b
+    assert "terminate_process" in events_b
+    assert "close_worker" in events_b and "close_job" in events_b
+
+    # 3. Interrupt during close_worker still closes job handle and persists AMBIGUOUS.
+    attempt_c = "4" * 32
+    events_c = _install_custody(tmp_path, monkeypatch)
+
+    class _CloseWorkerInterruptApi(_FakeNativeApi):
+        def close_worker(self, _worker):
+            self.events.append("close_worker_interrupt")
+            raise KeyboardInterrupt
+
+    api_c = _CloseWorkerInterruptApi(events_c, clock)
+    res_c = supervisor.supervise_pm2a_metadata_observation(
+        attempt_id=attempt_c,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        native_api=api_c,
+        monotonic_ns=clock,
+    )
+    assert res_c.status is metadata.MetadataObservationStatus.AMBIGUOUS
+    assert "close_job" in events_c
+    ev_c = json.loads(res_c.evidence_file.read_text(encoding="ascii"))
+    assert ev_c["worker_containment"]["parent_cleanup"] == "UNRESOLVED"
+
+
+def test_real_pm2a_authority_session_revalidation_resets_contextvar_on_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    session = custody._PM2AMetadataAuthoritySession(
+        attempt_id=_ATTEMPT_ID,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        source=_source(),
+        authority_session=SimpleNamespace(invalidate=lambda _r: None),
+        runtime_authority_identity=("rt",),
+        acceptance_deadline_monotonic_ns=10_000,
+        monotonic_ns=lambda: 1_000,
+    )
+    monkeypatch.setattr(
+        custody,
+        "_valid_retained_source_proof",
+        lambda *_a, **_kw: (_ for _ in ()).throw(KeyboardInterrupt()),
+    )
+    assert custody._NATIVE_GIT_IO_DEADLINE.get() is None
+    with pytest.raises(KeyboardInterrupt):
+        custody._revalidate_pm2a_metadata_authority_session(session)
+    # ContextVar MUST be cleanly reset even after KeyboardInterrupt.
+    assert custody._NATIVE_GIT_IO_DEADLINE.get() is None
+
+    # Expired acceptance deadline invalidates the session and raises _SourceChanged.
+    session_exp = custody._PM2AMetadataAuthoritySession(
+        attempt_id=_ATTEMPT_ID,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        source=_source(),
+        authority_session=SimpleNamespace(invalidate=lambda _r: None),
+        runtime_authority_identity=("rt",),
+        acceptance_deadline_monotonic_ns=500,
+        monotonic_ns=lambda: 1_000,
+    )
+    with pytest.raises(custody._SourceChanged):
+        custody._revalidate_pm2a_metadata_authority_session(session_exp)
+    assert session_exp.invalidated_reason == "acceptance deadline expired"

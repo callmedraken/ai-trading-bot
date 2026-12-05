@@ -369,6 +369,45 @@ def _contains_header(headers: object, name: str) -> bool:
     return any(type(key) is str and key.casefold() == name for key in headers)
 
 
+class Stage2TokenOnlyAuth:
+    """Token-only, refresh-disabled httpx2 Auth for Stage 2 metadata workers.
+
+    Reads a pre-authorized Bearer token once from an injected TokenStorage.
+    Fails closed on missing/malformed tokens or HTTP 401/403 with zero refresh,
+    zero OAuth discovery, zero client registration, and zero browser/loopback
+    activity.
+    """
+
+    def __init__(self, storage: object) -> None:
+        if not callable(getattr(storage, "get_tokens", None)):
+            raise TypeError("token storage with async get_tokens() required")
+        self._storage = storage
+
+    async def async_auth_flow(self, request):
+        tokens = await self._storage.get_tokens()
+        access_token = (
+            getattr(tokens, "access_token", None) if tokens is not None else None
+        )
+        token_type = getattr(tokens, "token_type", None) if tokens is not None else None
+        if (
+            type(access_token) is not str
+            or not access_token.strip()
+            or any(ch in access_token for ch in "\r\n\x00")
+            or type(token_type) is not str
+            or token_type.lower() != "bearer"
+        ):
+            raise MetadataTransportRejected(
+                "stage 2 pre-authorized bearer token missing or invalid"
+            )
+        request.headers["Authorization"] = f"Bearer {access_token}"
+        response = yield request
+        status = getattr(response, "status_code", None)
+        if status in {401, 403}:
+            raise MetadataTransportRejected(
+                "stage 2 bearer token rejected; refresh is disabled"
+            )
+
+
 @asynccontextmanager
 async def open_guarded_robinhood_client(oauth_auth: object, guard: MetadataWireGuard):
     """Open one standard MCP session with the PM wire guard installed."""
@@ -391,7 +430,16 @@ async def open_guarded_robinhood_client(oauth_auth: object, guard: MetadataWireG
                 http_client=http_client,
                 terminate_on_close=False,
             )
-            async with Client(stream) as client:
+            # mcp>=2.2 defaults Client.mode to "auto" (which probes server/discover
+            # before initialize). Pin mode="legacy" when supported so only
+            # initialize + notifications/initialized + tools/list cross
+            # MetadataWireGuard.
+            import inspect
+
+            client_kwargs: dict[str, object] = {}
+            if "mode" in inspect.signature(Client).parameters:
+                client_kwargs["mode"] = "legacy"
+            async with Client(stream, **client_kwargs) as client:
                 yield client
     except BaseException:
         guard.fail()

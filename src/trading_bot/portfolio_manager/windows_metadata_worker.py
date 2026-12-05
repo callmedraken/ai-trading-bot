@@ -60,7 +60,7 @@ class MetadataWorkerRequest:
     source_certification_run_id: int
     attempt_record_sha256: str
     deadline_monotonic_ns: int
-    loopback_redirect_uri: str
+    loopback_redirect_uri: str | None
 
     def __post_init__(self) -> None:
         if (
@@ -76,7 +76,10 @@ class MetadataWorkerRequest:
             or _SHA256.fullmatch(self.attempt_record_sha256) is None
             or type(self.deadline_monotonic_ns) is not int
             or self.deadline_monotonic_ns <= 0
-            or not _valid_loopback_redirect_uri(self.loopback_redirect_uri)
+            or (
+                self.loopback_redirect_uri is not None
+                and not _valid_loopback_redirect_uri(self.loopback_redirect_uri)
+            )
         ):
             raise MetadataWorkerProtocolError("worker request rejected")
 
@@ -103,7 +106,7 @@ class _MetadataWorkerSourceWitness:
     attempt_record_sha256: str
     worker_claim_sha256: str
     deadline_monotonic_ns: int
-    loopback_redirect_uri: str
+    loopback_redirect_uri: str | None
     source_root: str
     runtime_fingerprint: str
     entry_sha256: str
@@ -131,7 +134,10 @@ def _valid_worker_source_witness(
         == _pm2a_metadata_worker_claim_sha256_from_parent_witness(reservation)
         and type(witness.deadline_monotonic_ns) is int
         and witness.deadline_monotonic_ns > 0
-        and _valid_loopback_redirect_uri(witness.loopback_redirect_uri)
+        and (
+            witness.loopback_redirect_uri is None
+            or _valid_loopback_redirect_uri(witness.loopback_redirect_uri)
+        )
         and type(witness.source_root) is str
         and os.path.normcase(witness.source_root)
         == os.path.normcase(str(reservation.source.repository))

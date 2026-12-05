@@ -420,13 +420,32 @@ def persist_pm2a_metadata_outcome(
     monotonic_ns: Callable[[], int],
 ) -> MetadataObservationResult:
     """Recheck source identity and let the parent write one terminal result."""
-    source_stable = pm2a_metadata_source_is_current(reservation)
+    interrupted = False
+    from trading_bot.portfolio_manager.qualification_attempt import (
+        _bounded_native_git_io,
+    )
+
+    try:
+        with _bounded_native_git_io(deadline_monotonic_ns, monotonic_ns):
+            source_stable = pm2a_metadata_source_is_current(reservation)
+    except KeyboardInterrupt:
+        interrupted = True
+        source_stable = False
+    except Exception:
+        source_stable = False
     provider_started = (
         outcome.session_context_attempts > 0
         or outcome.oauth_factory_invocation_attempts > 0
         or (outcome.containment is not None and outcome.containment.resume_attempts > 0)
     )
-    if not source_stable and provider_started:
+    if interrupted:
+        outcome = replace(
+            outcome,
+            status=MetadataObservationStatus.AMBIGUOUS.value,
+            reason="OBSERVATION_CANCELLED",
+            source_stable=False,
+        )
+    elif not source_stable and provider_started:
         if outcome.status == MetadataObservationStatus.AMBIGUOUS.value:
             outcome = replace(outcome, source_stable=False)
         else:
@@ -450,7 +469,7 @@ def persist_pm2a_metadata_outcome(
         )
     try:
         now_ns = monotonic_ns()
-    except Exception:
+    except (Exception, KeyboardInterrupt):
         now_ns = None
     if (
         type(now_ns) is not int or now_ns >= deadline_monotonic_ns
@@ -462,6 +481,13 @@ def persist_pm2a_metadata_outcome(
         )
     try:
         evidence_file, digest = write_pm2a_metadata_evidence(reservation, outcome)
+    except KeyboardInterrupt:
+        return MetadataObservationResult(
+            MetadataObservationStatus.AMBIGUOUS,
+            "OBSERVATION_CANCELLED",
+            None,
+            None,
+        )
     except Exception:
         if _deadline_expired(monotonic_ns, deadline_monotonic_ns):
             return MetadataObservationResult(
@@ -501,6 +527,13 @@ def persist_pm2a_metadata_outcome(
             reservation,
             evidence_sha256=digest,
             worker_claim_sha256=claim_sha256,
+        )
+    except KeyboardInterrupt:
+        return MetadataObservationResult(
+            MetadataObservationStatus.AMBIGUOUS,
+            "OBSERVATION_CANCELLED",
+            evidence_file,
+            digest,
         )
     except Exception:
         if _deadline_expired(monotonic_ns, deadline_monotonic_ns):

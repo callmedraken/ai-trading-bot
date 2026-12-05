@@ -4,6 +4,7 @@ import json
 import zipfile
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from scripts.distributed_full import (
@@ -29,6 +30,39 @@ CURRENT_RUN = 42359807677
 SECOND_CERTIFIED = "01b837b6646d443a4bab118d47133be29c2aa5a8"
 SECOND_TREE = "321a25e2279cb5b22e1d7634fe0f76990df12644"
 SECOND_FEATURE_RUN = 42358983501
+
+
+def test_pm_operational_c1_metadata_reader_uses_remaining_timeout(monkeypatch):
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        return SimpleNamespace(stdout='{"total_count": 0}')
+
+    monkeypatch.setattr(runner.subprocess, "run", run)
+
+    result = runner._pm_operational_c1_github_ci_metadata(
+        f"repos/{REPOSITORY}/actions/runs?per_page=100", timeout_seconds=2.5
+    )
+
+    assert result == {"total_count": 0}
+    assert calls == [
+        (
+            (
+                "gh",
+                "api",
+                "--hostname",
+                "github.com",
+                f"repos/{REPOSITORY}/actions/runs?per_page=100",
+            ),
+            {
+                "capture_output": True,
+                "text": True,
+                "timeout": 2.5,
+                "check": True,
+            },
+        )
+    ]
 
 
 def _step(name: str, conclusion: str = "success") -> dict:
@@ -469,7 +503,11 @@ def _context(
         del timeout_seconds
         return responses[endpoint]
 
+    def source_static_lookup(endpoint):
+        return runner._github_ci_metadata(endpoint)
+
     monkeypatch.setattr(runner, "_github_ci_metadata", metadata_lookup)
+    monkeypatch.setattr(runner, "_github_ci_source_static_lookup", source_static_lookup)
     return tmp_path
 
 
@@ -864,14 +902,17 @@ def test_multiple_docs_only_descendants_are_proven_as_a_bounded_suffix(
     original = runner._git_output
     middle = "1" * 40
 
+    metadata_calls = []
+
     def metadata(endpoint):
+        metadata_calls.append(endpoint)
         if endpoint == f"repos/{REPOSITORY}/git/commits/{middle}":
             return {"sha": middle, "tree": {"sha": "2" * 40}}
         if endpoint.endswith(f"runs?head_sha={middle}&event=push&per_page=100"):
             return {"total_count": 0, "workflow_runs": []}
         return original_metadata(endpoint)
 
-    monkeypatch.setattr(runner, "_github_ci_metadata", metadata)
+    monkeypatch.setattr(runner, "_github_ci_source_static_lookup", metadata)
 
     def multiple_suffix(root, *args):
         if args[:3] == ("rev-list", "--ancestry-path", "--reverse"):
@@ -893,6 +934,7 @@ def test_multiple_docs_only_descendants_are_proven_as_a_bounded_suffix(
     monkeypatch.setattr(runner, "_git_output", multiple_suffix)
     result = _resolve(tmp_path, monkeypatch)
     assert result["reuse"] is True
+    assert metadata_calls
     assert [item["commit"] for item in result["docs_only_descendants"]] == [
         middle,
         CURRENT,

@@ -1991,8 +1991,27 @@ def resolve_ci_certification_profile(checkpoint: str | None) -> str | None:
     return profile
 
 
-def _github_ci_metadata(endpoint: str, *, timeout_seconds: float = 30.0) -> object:
+def _github_ci_metadata(endpoint: str) -> object:
     """Read GitHub Actions metadata; never emit authentication or API error text."""
+    result = subprocess.run(
+        ("gh", "api", "--hostname", "github.com", endpoint),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    if len(result.stdout) > 2_000_000:
+        raise ValueError("GitHub metadata exceeds the bounded lookup")
+    return json.loads(result.stdout)
+
+
+_HISTORICAL_GITHUB_CI_METADATA = _github_ci_metadata
+
+
+def _pm_operational_c1_github_ci_metadata(
+    endpoint: str, *, timeout_seconds: float = 30.0
+) -> object:
+    """Read current PM C1 metadata within its remaining I/O deadline."""
     result = subprocess.run(
         ("gh", "api", "--hostname", "github.com", endpoint),
         capture_output=True,
@@ -2039,7 +2058,9 @@ def _github_ci_source_static_lookup(
         return _github_ci_source_static_artifact(
             endpoint, timeout_seconds=timeout_seconds
         )
-    return _github_ci_metadata(endpoint, timeout_seconds=timeout_seconds)
+    return _pm_operational_c1_github_ci_metadata(
+        endpoint, timeout_seconds=timeout_seconds
+    )
 
 
 def _verify_source_static_publication_route(
@@ -32745,7 +32766,7 @@ _PRE_DISTRIBUTED_FIND_REUSABLE = find_reusable_ci_certification
 def _distributed_find_reusable_ci_certification(specs, **kwargs):
     from scripts.distributed_full import find_reusable
 
-    if kwargs.get("lookup") is _github_ci_metadata:
+    if kwargs.get("lookup") is _HISTORICAL_GITHUB_CI_METADATA:
         kwargs["lookup"] = _github_ci_source_static_lookup
     return find_reusable(_PRE_DISTRIBUTED_FIND_REUSABLE, specs, **kwargs)
 

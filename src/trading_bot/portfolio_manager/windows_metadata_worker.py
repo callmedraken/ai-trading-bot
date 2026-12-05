@@ -23,9 +23,9 @@ from trading_bot.portfolio_manager.qualification_attempt import (
     PM2AMetadataAttemptReservation,
     PM2AMetadataToolClassification,
     _claim_pm2a_metadata_worker_attempt_from_parent_witness,
+    _pm2a_metadata_worker_claim_sha256_from_parent_witness,
     _valid_metadata_reservation,
     claim_pm2a_metadata_worker_attempt,
-    pm2a_metadata_worker_claim_sha256,
 )
 from trading_bot.robinhood_mcp.current_read_schema_qualification import (
     ArgumentSchemaFact,
@@ -120,7 +120,7 @@ def _valid_worker_source_witness(
         type(witness) is _MetadataWorkerSourceWitness
         and witness._issuer is _WORKER_WITNESS_ISSUER
         and witness.parent_source_verified is True
-        and _valid_metadata_reservation(reservation)
+        and _valid_metadata_reservation(reservation, verify_source_proof=False)
         and witness.attempt_id == reservation.attempt_id
         and witness.expected_source_head == reservation.expected_source_head
         and witness.expected_source_tree == reservation.expected_source_tree
@@ -128,7 +128,7 @@ def _valid_worker_source_witness(
         == reservation.source.source_certification_run_id
         and witness.attempt_record_sha256 == reservation.attempt_record_sha256
         and witness.worker_claim_sha256
-        == pm2a_metadata_worker_claim_sha256(reservation)
+        == _pm2a_metadata_worker_claim_sha256_from_parent_witness(reservation)
         and type(witness.deadline_monotonic_ns) is int
         and witness.deadline_monotonic_ns > 0
         and _valid_loopback_redirect_uri(witness.loopback_redirect_uri)

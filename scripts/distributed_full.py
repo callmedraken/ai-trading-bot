@@ -1028,12 +1028,12 @@ def find_reusable(predecessor: Callable, specs: Any, **kwargs: Any) -> dict:
     original timestamps. No attempt-1 API evidence is modified or replaced.
     """
     from scripts.checkpoint_runner import (
+        _HISTORICAL_GITHUB_CI_METADATA,
         ARCH152_PM1_NAME,
         ARCH152_PM2D_B1_BRANCH,
         ARCH152_PM2D_B1_NAME,
         ARCH152_PM_PAR2_NAME,
         SOURCE_REPOSITORY,
-        _github_ci_metadata,
         _github_ci_source_static_lookup,
         resolve_ci_certification_profile,
         resolve_ci_checkpoint,
@@ -1109,7 +1109,7 @@ def find_reusable(predecessor: Callable, specs: Any, **kwargs: Any) -> dict:
             if route is None:
                 route_lookup = (
                     _github_ci_source_static_lookup
-                    if lookup is _github_ci_metadata
+                    if lookup is _HISTORICAL_GITHUB_CI_METADATA
                     else lookup
                 )
                 commit = lookup(f"repos/{SOURCE_REPOSITORY}/git/commits/{head}")

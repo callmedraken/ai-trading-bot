@@ -2204,7 +2204,11 @@ def _hosted_full_lane_identity(
 ) -> dict[str, Any] | None:
     """Bind one FULL result artifact to its exact hosted run attempt and lane."""
     environment = os.environ if environment is None else environment
-    if environment.get("GITHUB_ACTIONS") != "true":
+    if (
+        environment.get("GITHUB_ACTIONS") != "true"
+        or getattr(args, "profile", None) != "full"
+        or environment.get("GITHUB_JOB") != "certification-full"
+    ):
         return None
     run_id = environment.get("GITHUB_RUN_ID", "")
     run_attempt = environment.get("GITHUB_RUN_ATTEMPT", "")

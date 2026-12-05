@@ -819,13 +819,18 @@ def _capture_source_identity(
         _AttemptProfileName.PM2A_METADATA,
         _AttemptProfileName.OPERATIONAL_NATIVE_SYNTHETIC,
     }:
+        retained_proof_kwargs = {}
+        if deadline_monotonic_ns is not None:
+            retained_proof_kwargs = {
+                "deadline_monotonic_ns": deadline_monotonic_ns,
+                "monotonic_ns": monotonic_ns,
+            }
         retained_source_proof_json = _retained_pm_metadata_source_proof(
             root,
             current_head=head,
             current_tree=tree,
             source_certification_run_id=source_certification_run_id,
-            deadline_monotonic_ns=deadline_monotonic_ns,
-            monotonic_ns=monotonic_ns,
+            **retained_proof_kwargs,
         )
 
     if Path(current_source_authority.__file__).resolve().parents[1] != root:
@@ -947,9 +952,12 @@ def _retained_pm_metadata_source_proof(
             timeout_seconds = min(
                 timeout_seconds, (deadline_monotonic_ns - now) / 1_000_000_000
             )
-        result = runner._github_ci_source_static_lookup(
-            endpoint, timeout_seconds=timeout_seconds
-        )
+        if deadline_monotonic_ns is None:
+            result = runner._github_ci_source_static_lookup(endpoint)
+        else:
+            result = runner._github_ci_source_static_lookup(
+                endpoint, timeout_seconds=timeout_seconds
+            )
         if deadline_monotonic_ns is not None:
             now = _native_monotonic_value(monotonic_ns)
             if now is None or now >= deadline_monotonic_ns:
@@ -2393,7 +2401,9 @@ def _claim_pm2a_metadata_worker_attempt(
         )
         if (
             source.source_certification_run_id != source_certification_run_id
-            or not _valid_metadata_reservation(reservation)
+            or not _valid_metadata_reservation(
+                reservation, verify_source_proof=reprove_source
+            )
             or (reprove_source and not pm2a_metadata_source_is_current(reservation))
         ):
             return None
@@ -2423,7 +2433,28 @@ def pm2a_metadata_worker_claim_sha256(
     reservation: PM2AMetadataAttemptReservation,
 ) -> str | None:
     """Return the digest only for the exact durable claim bound to a reservation."""
-    if not _valid_metadata_reservation(reservation):
+    return _read_pm2a_metadata_worker_claim_sha256(
+        reservation, verify_source_proof=True
+    )
+
+
+def _pm2a_metadata_worker_claim_sha256_from_parent_witness(
+    reservation: PM2AMetadataAttemptReservation,
+) -> str | None:
+    """Read a claim only after the suspended-process parent checked source freshness."""
+    return _read_pm2a_metadata_worker_claim_sha256(
+        reservation, verify_source_proof=False
+    )
+
+
+def _read_pm2a_metadata_worker_claim_sha256(
+    reservation: PM2AMetadataAttemptReservation,
+    *,
+    verify_source_proof: bool,
+) -> str | None:
+    if not _valid_metadata_reservation(
+        reservation, verify_source_proof=verify_source_proof
+    ):
         return None
     path = reservation.attempt_directory / "worker-claim.json"
     try:
@@ -2908,6 +2939,8 @@ def _valid_metadata_containment(facts: PM2AMetadataContainmentFacts) -> bool:
 
 def _valid_metadata_reservation(
     reservation: PM2AMetadataAttemptReservation,
+    *,
+    verify_source_proof: bool = True,
 ) -> bool:
     if not isinstance(reservation, PM2AMetadataAttemptReservation):
         return False
@@ -2921,7 +2954,10 @@ def _valid_metadata_reservation(
         or not isinstance(reservation.attempt_record_sha256, str)
         or _SHA256.fullmatch(reservation.attempt_record_sha256) is None
         or not isinstance(reservation.source, _SourceIdentity)
-        or not _valid_retained_source_proof(reservation.source)
+        or type(reservation.source.retained_source_proof_json) is not str
+        or (
+            verify_source_proof and not _valid_retained_source_proof(reservation.source)
+        )
     ):
         return False
     try:

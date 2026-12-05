@@ -97,7 +97,7 @@ class A147RequestDescriptor:
 def a147_request_descriptors() -> tuple[A147RequestDescriptor, ...]:
     """Expose the exact nonsecret wire descriptors without sending requests."""
 
-    descriptors: list[dict[str, object]] = []
+    descriptors: list[A147RequestDescriptor] = []
     for request in a147_warmup_requests():
         built = build_alpaca_request(request)
         descriptors.append(
@@ -384,6 +384,43 @@ class A147WarmupManifest:
             raise ValueError("manifest request descriptors differ from frozen scope")
         if len(self.response_receipts) != _REQUEST_COUNT:
             raise ValueError("manifest must bind exactly eight response receipts")
+        if len(self.authenticated_receipts) != _REQUEST_COUNT:
+            raise ValueError(
+                "manifest must bind exactly eight authenticated response receipts"
+            )
+        for descriptor, receipt, auth_receipt in zip(
+            expected_descriptors,
+            self.response_receipts,
+            self.authenticated_receipts,
+            strict=True,
+        ):
+            if type(receipt) is not HistoricalResponseReceipt:
+                raise ValueError("manifest response receipt type rejected")
+            if (
+                receipt.symbol.value != descriptor.symbol
+                or receipt.basis is not HistoricalPriceBasis.SIGNAL_ADJUSTED_ALL
+                or receipt.request_target != descriptor.target
+                or receipt.body_byte_length > 4 * 1024 * 1024
+            ):
+                raise ValueError("manifest response receipt differs from frozen scope")
+            if type(auth_receipt) is not AuthenticatedResponseReceipt or not (
+                auth_receipt.matches(receipt)
+            ):
+                raise ValueError("manifest authenticated receipt mismatch")
+        if (
+            type(self.evidence_references) is not tuple
+            or len(self.evidence_references) != len(WarmupEvidenceKind)
+            or any(
+                type(item) is not WarmupEvidenceReference
+                for item in self.evidence_references
+            )
+            or {item.kind for item in self.evidence_references}
+            != set(WarmupEvidenceKind)
+        ):
+            raise ValueError(
+                "manifest must bind entitlement, internal research use, "
+                "and retention evidence"
+            )
         material = self.to_dict(include_identity=False)
         identity = str(uuid5(_NAMESPACE, _canonical_json(material).decode("utf-8")))
         object.__setattr__(self, "manifest_identity", identity)

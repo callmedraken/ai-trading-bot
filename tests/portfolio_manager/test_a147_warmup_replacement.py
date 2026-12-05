@@ -192,3 +192,53 @@ def test_evidence_references_cannot_be_rebound_to_another_dataset() -> None:
             packet.authenticated_receipts,
             (wrong_scope, *packet.evidence_references[1:]),
         )
+
+
+def test_direct_manifest_construction_validates_receipts_and_evidence() -> None:
+    from trading_bot.portfolio_manager.a147_warmup_replacement import (
+        A147WarmupManifest,
+    )
+
+    packet = _packet()
+    m = packet.manifest
+    # Mismatched authenticated receipt count rejected.
+    with pytest.raises(ValueError, match="authenticated response receipts"):
+        A147WarmupManifest(
+            packet_identity=m.packet_identity,
+            dataset_identity=m.dataset_identity,
+            normalized_content_sha256=m.normalized_content_sha256,
+            normalized_byte_length=m.normalized_byte_length,
+            request_descriptors=m.request_descriptors,
+            response_receipts=m.response_receipts,
+            authenticated_receipts=m.authenticated_receipts[:-1],
+            evidence_references=m.evidence_references,
+        )
+
+    # Mismatched response receipt target rejected.
+    wrong_receipt = replace(
+        m.response_receipts[0], request_target="/v2/stocks/bars?symbols=QQQ"
+    )
+    with pytest.raises(ValueError, match="differs from frozen scope"):
+        A147WarmupManifest(
+            packet_identity=m.packet_identity,
+            dataset_identity=m.dataset_identity,
+            normalized_content_sha256=m.normalized_content_sha256,
+            normalized_byte_length=m.normalized_byte_length,
+            request_descriptors=m.request_descriptors,
+            response_receipts=(wrong_receipt, *m.response_receipts[1:]),
+            authenticated_receipts=m.authenticated_receipts,
+            evidence_references=m.evidence_references,
+        )
+
+    # Missing evidence kind rejected.
+    with pytest.raises(ValueError, match="entitlement, internal research use"):
+        A147WarmupManifest(
+            packet_identity=m.packet_identity,
+            dataset_identity=m.dataset_identity,
+            normalized_content_sha256=m.normalized_content_sha256,
+            normalized_byte_length=m.normalized_byte_length,
+            request_descriptors=m.request_descriptors,
+            response_receipts=m.response_receipts,
+            authenticated_receipts=m.authenticated_receipts,
+            evidence_references=m.evidence_references[:-1],
+        )

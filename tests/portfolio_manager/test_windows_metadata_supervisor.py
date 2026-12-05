@@ -699,3 +699,179 @@ def test_supervisor_rejects_a_second_worker_claim_for_consumed_reservation(
     assert second is None
     assert operation_calls == [1]
     assert (reservation.attempt_directory / "worker-claim.json").is_file()
+
+
+def test_pm2a_cold_source_session_reuses_warm_authority_inside_60s_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts import current_source_authority
+
+    real_is_current = custody.pm2a_metadata_source_is_current
+    events = _install_custody(tmp_path, monkeypatch)
+    clock = _Clock()
+    cold_capture_calls: list[int] = []
+    warm_revalidate_calls: list[int] = []
+
+    def fake_capture(*_args, **_kwargs):
+        cold_capture_calls.append(1)
+        return _source()
+
+    def fake_revalidate(session, **_kwargs):
+        warm_revalidate_calls.append(1)
+        return session.source
+
+    monkeypatch.setattr(custody, "_capture_source_identity", fake_capture)
+    monkeypatch.setattr(
+        custody, "_revalidate_pm2a_metadata_authority_session", fake_revalidate
+    )
+    monkeypatch.setattr(
+        current_source_authority,
+        "_runtime_authority_identity",
+        lambda _root: ("fake-runtime",),
+    )
+    # Restore real pm2a_metadata_source_is_current so it exercises session reuse.
+    monkeypatch.setattr(custody, "pm2a_metadata_source_is_current", real_is_current)
+    monkeypatch.setattr(supervisor, "pm2a_metadata_source_is_current", real_is_current)
+    monkeypatch.setattr(metadata, "pm2a_metadata_source_is_current", real_is_current)
+    monkeypatch.setattr(custody, "_valid_metadata_reservation", lambda _r, **_kw: True)
+
+    cold = custody.prepare_pm2a_metadata_cold_source(
+        attempt_id=_ATTEMPT_ID,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        preparation_deadline_monotonic_ns=clock.now + supervisor.PREPARATION_TOTAL_NS,
+        monotonic_ns=clock,
+    )
+    assert cold.status is custody.PM2AMetadataPreparationStatus.READY
+    assert cold.session is not None
+    assert len(cold_capture_calls) == 1
+    assert not (tmp_path / f"arch152-pm2a-metadata-attempt-{_ATTEMPT_ID}").exists()
+
+    api = _FakeNativeApi(events, clock)
+    cold_before_worker_reply: list[int] = []
+    orig_read_reply = api.read_worker_reply
+
+    def wrapped_read_reply(worker, *, deadline_monotonic_ns: int):
+        cold_before_worker_reply.append(len(cold_capture_calls))
+        return orig_read_reply(worker, deadline_monotonic_ns=deadline_monotonic_ns)
+
+    api.read_worker_reply = wrapped_read_reply  # type: ignore[method-assign]
+    result = supervisor.supervise_pm2a_metadata_observation(
+        attempt_id=_ATTEMPT_ID,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        native_api=api,
+        monotonic_ns=clock,
+        authority_session=cold.session,
+    )
+    assert result.status is metadata.MetadataObservationStatus.SCHEMA_INCOMPLETE
+    # Zero parent cold captures occurred inside the 60s window before worker reply.
+    assert cold_before_worker_reply == [1]
+    # Warm revalidation ran at reservation, pre-job, pre-release, and persistence.
+    assert len(warm_revalidate_calls) >= 4
+
+
+def test_pm2a_cold_session_rejects_mismatched_attempt_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts import current_source_authority
+
+    _install_custody(tmp_path, monkeypatch)
+    clock = _Clock()
+    monkeypatch.setattr(
+        current_source_authority,
+        "_runtime_authority_identity",
+        lambda _root: ("fake-runtime",),
+    )
+    cold = custody.prepare_pm2a_metadata_cold_source(
+        attempt_id=_ATTEMPT_ID,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        preparation_deadline_monotonic_ns=clock.now + supervisor.PREPARATION_TOTAL_NS,
+        monotonic_ns=clock,
+    )
+    assert cold.session is not None
+    prepared = custody.prepare_pm2a_metadata_attempt(
+        attempt_id="f" * 32,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        deadline_monotonic_ns=clock.now + supervisor.SUPERVISOR_TOTAL_NS,
+        monotonic_ns=clock,
+        authority_session=cold.session,
+    )
+    assert prepared.reservation is None
+    assert (
+        prepared.status
+        is custody.PM2AMetadataPreparationStatus.SOURCE_AUTHORITY_BLOCKED
+    )
+
+
+def test_supervisor_polls_natural_exit_checks_pending_io_and_handles_interrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Natural exit observed via poll_process_exit avoids masking with terminate.
+    events = _install_custody(tmp_path, monkeypatch)
+    clock = _Clock()
+
+    class _NaturalExitApi(_FakeNativeApi):
+        def read_worker_reply(self, _worker, *, deadline_monotonic_ns: int):
+            del deadline_monotonic_ns
+            return None
+
+        def poll_process_exit(self, _worker):
+            return 2
+
+    api = _NaturalExitApi(events, clock)
+    result = supervisor.supervise_pm2a_metadata_observation(
+        attempt_id=_ATTEMPT_ID,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        native_api=api,
+        monotonic_ns=clock,
+    )
+    assert result.status is metadata.MetadataObservationStatus.AMBIGUOUS
+    assert api.termination_calls == 0
+
+    # 2. Unresolved pending_io_resolved marks parent cleanup unresolved and ambiguous.
+    attempt_b = "1" * 32
+    events_b = _install_custody(tmp_path, monkeypatch)
+    api_b = _FakeNativeApi(events_b, clock)
+    api_b.pending_io_resolved = False
+    result_b = supervisor.supervise_pm2a_metadata_observation(
+        attempt_id=attempt_b,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        native_api=api_b,
+        monotonic_ns=clock,
+    )
+    assert result_b.status is metadata.MetadataObservationStatus.AMBIGUOUS
+    ev_b = json.loads(result_b.evidence_file.read_text(encoding="ascii"))
+    assert ev_b["worker_containment"]["parent_cleanup"] == "UNRESOLVED"
+
+    # 3. KeyboardInterrupt during reply read still runs cleanup and persists AMBIGUOUS.
+    attempt_c = "2" * 32
+    events_c = _install_custody(tmp_path, monkeypatch)
+
+    class _InterruptApi(_FakeNativeApi):
+        def read_worker_reply(self, _worker, *, deadline_monotonic_ns: int):
+            del deadline_monotonic_ns
+            raise KeyboardInterrupt
+
+    api_c = _InterruptApi(events_c, clock)
+    result_c = supervisor.supervise_pm2a_metadata_observation(
+        attempt_id=attempt_c,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        native_api=api_c,
+        monotonic_ns=clock,
+    )
+    assert result_c.status is metadata.MetadataObservationStatus.AMBIGUOUS
+    assert api_c.termination_calls == 1
+    assert "close_worker" in events_c and "close_job" in events_c

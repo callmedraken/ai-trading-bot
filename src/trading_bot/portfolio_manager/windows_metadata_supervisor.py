@@ -42,6 +42,7 @@ from trading_bot.robinhood_mcp.current_read_schema_qualification import (
     SchemaQualificationStatus,
 )
 
+PREPARATION_TOTAL_NS: Final = 120_000_000_000
 SUPERVISOR_TOTAL_SECONDS: Final = 60.0
 SUPERVISOR_TOTAL_NS: Final = 60_000_000_000
 METADATA_REQUEST_SECONDS: Final = 10.0
@@ -116,6 +117,7 @@ def supervise_pm2a_metadata_observation(
     source_certification_run_id: int,
     native_api: MetadataWorkerNativeApi,
     monotonic_ns: Callable[[], int],
+    authority_session: object | None = None,
 ) -> metadata.MetadataObservationResult:
     """Reserve once, release at most one assigned worker, and persist in parent.
 
@@ -130,14 +132,17 @@ def supervise_pm2a_metadata_observation(
         raise ValueError("monotonic clock result rejected")
     deadline_ns = started_ns + SUPERVISOR_TOTAL_NS
 
-    prepared = prepare_pm2a_metadata_attempt(
-        attempt_id=attempt_id,
-        expected_source_head=expected_source_head,
-        expected_source_tree=expected_source_tree,
-        source_certification_run_id=source_certification_run_id,
-        deadline_monotonic_ns=deadline_ns,
-        monotonic_ns=monotonic_ns,
-    )
+    prepare_kwargs: dict[str, object] = {
+        "attempt_id": attempt_id,
+        "expected_source_head": expected_source_head,
+        "expected_source_tree": expected_source_tree,
+        "source_certification_run_id": source_certification_run_id,
+        "deadline_monotonic_ns": deadline_ns,
+        "monotonic_ns": monotonic_ns,
+    }
+    if authority_session is not None:
+        prepare_kwargs["authority_session"] = authority_session
+    prepared = prepare_pm2a_metadata_attempt(**prepare_kwargs)
     if prepared.reservation is None:
         return _preparation_result(prepared)
     reservation = prepared.reservation
@@ -279,6 +284,17 @@ def supervise_pm2a_metadata_observation(
                                         else:
                                             status = reply.outcome.status
                                             reason = reply.outcome.reason
+        except KeyboardInterrupt:
+            status = "AMBIGUOUS"
+            reason = "OBSERVATION_CANCELLED"
+            if (
+                worker is None
+                and state.creation is PM2AMetadataWorkerCreationStatus.NOT_ATTEMPTED
+            ):
+                if worker_creation_entered:
+                    state.creation = PM2AMetadataWorkerCreationStatus.UNKNOWN
+                elif job_creation_entered and job is None:
+                    orphaned_job_outcome = True
         except Exception:
             status = "AMBIGUOUS"
             if state.resume_attempts and not resume_call_returned:
@@ -309,6 +325,15 @@ def supervise_pm2a_metadata_observation(
 
     process_was_released = state.resume_attempts > 0
     if worker is not None:
+        if process_exit_code is None and reply is None:
+            poll_exit = getattr(native_api, "poll_process_exit", None)
+            if callable(poll_exit):
+                try:
+                    observed = poll_exit(worker)
+                    if type(observed) is int:
+                        process_exit_code = observed
+                except Exception:
+                    pass
         if process_exit_code is None and (not process_was_released or reply is None):
             _terminate_metadata_worker_independently(
                 native_api,
@@ -415,6 +440,13 @@ def supervise_pm2a_metadata_observation(
             parent_cleanup = PM2AMetadataParentCleanupStatus.COMPLETE
     elif orphaned_job_outcome:
         parent_cleanup = PM2AMetadataParentCleanupStatus.UNRESOLVED
+    if hasattr(native_api, "pending_io_resolved"):
+        try:
+            pending_resolved = native_api.pending_io_resolved is True
+        except Exception:
+            pending_resolved = False
+        if not pending_resolved:
+            parent_cleanup = PM2AMetadataParentCleanupStatus.UNRESOLVED
     state.parent_cleanup = parent_cleanup
 
     if (

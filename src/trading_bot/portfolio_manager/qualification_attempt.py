@@ -240,6 +240,40 @@ _OPERATIONAL_NATIVE_SYNTHETIC_PROFILE: Final = _AttemptProfile(
 )
 
 
+@dataclass(slots=True)
+class _PM2AMetadataAuthoritySession:
+    """In-memory attempt-scoped authority session for PM2A metadata checks.
+
+    Never persisted to disk and never reused across attempts or attempt types.
+    """
+
+    attempt_id: str
+    expected_source_head: str
+    expected_source_tree: str
+    source_certification_run_id: int
+    source: _SourceIdentity
+    authority_session: object
+    runtime_authority_identity: tuple[object, ...]
+    acceptance_deadline_monotonic_ns: int | None = None
+    monotonic_ns: Callable[[], int] | None = None
+    invalidated_reason: str | None = None
+
+    def invalidate(self, reason: str) -> None:
+        self.invalidated_reason = reason
+        invalidate_fn = getattr(self.authority_session, "invalidate", None)
+        if callable(invalidate_fn):
+            invalidate_fn(reason)
+
+
+@dataclass(frozen=True, slots=True)
+class PM2AMetadataColdPreparation:
+    """Read-only cold source-proof result before the 60s PM2A metadata timer."""
+
+    status: PM2AMetadataPreparationStatus
+    reason: str
+    session: _PM2AMetadataAuthoritySession | None
+
+
 @dataclass(frozen=True, slots=True)
 class PM2AMetadataAttemptReservation:
     """Source-bound custody handle for the separately reviewed metadata step."""
@@ -250,6 +284,9 @@ class PM2AMetadataAttemptReservation:
     source: _SourceIdentity
     attempt_directory: Path
     attempt_record_sha256: str
+    _authority_session: _PM2AMetadataAuthoritySession | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 @dataclass(slots=True)
@@ -1153,6 +1190,111 @@ def _reserve_profile_attempt(
     return directory, digest
 
 
+def prepare_pm2a_metadata_cold_source(
+    *,
+    attempt_id: str,
+    expected_source_head: str,
+    expected_source_tree: str,
+    source_certification_run_id: int,
+    preparation_deadline_monotonic_ns: int,
+    monotonic_ns: Callable[[], int],
+) -> PM2AMetadataColdPreparation:
+    """Read-only cold source proof bounded separately from 60s PM2A acceptance."""
+    if not isinstance(attempt_id, str) or _ATTEMPT_ID.fullmatch(attempt_id) is None:
+        raise ValueError("attempt_id must be 32 lowercase hexadecimal characters")
+    if (
+        not isinstance(expected_source_head, str)
+        or _OBJECT_ID.fullmatch(expected_source_head) is None
+        or not isinstance(expected_source_tree, str)
+        or _OBJECT_ID.fullmatch(expected_source_tree) is None
+        or type(source_certification_run_id) is not int
+        or source_certification_run_id <= 0
+        or type(preparation_deadline_monotonic_ns) is not int
+        or preparation_deadline_monotonic_ns <= 0
+        or not callable(monotonic_ns)
+    ):
+        raise ValueError("PM2A metadata cold preparation inputs rejected")
+
+    def within_prep() -> bool:
+        now = _native_monotonic_value(monotonic_ns)
+        return now is not None and now < preparation_deadline_monotonic_ns
+
+    if not within_prep():
+        return PM2AMetadataColdPreparation(
+            PM2AMetadataPreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+            "PREPARATION_DEADLINE_EXCEEDED",
+            None,
+        )
+
+    from scripts import checkpoint_runner as runner
+    from scripts import current_source_authority
+
+    authority_session = current_source_authority.SourceAuthorityEvaluationSession()
+    try:
+        with _bounded_native_git_io(preparation_deadline_monotonic_ns, monotonic_ns):
+            with runner.bounded_git_io(preparation_deadline_monotonic_ns, monotonic_ns):
+                source = _capture_source_identity(
+                    _PM2A_METADATA_PROFILE,
+                    source_certification_run_id=source_certification_run_id,
+                    authority_session=authority_session,
+                    deadline_monotonic_ns=preparation_deadline_monotonic_ns,
+                    monotonic_ns=monotonic_ns,
+                )
+                runtime_identity = current_source_authority._runtime_authority_identity(
+                    Path(source.repository)
+                )
+    except Exception:
+        authority_session.invalidate("cold source authority preparation failed")
+        return PM2AMetadataColdPreparation(
+            PM2AMetadataPreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+            "SOURCE_AUTHORITY_BLOCKED",
+            None,
+        )
+    if source.head != expected_source_head or source.tree != expected_source_tree:
+        authority_session.invalidate("cold source head/tree mismatch")
+        return PM2AMetadataColdPreparation(
+            PM2AMetadataPreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+            "REVIEWED_SOURCE_MISMATCH",
+            None,
+        )
+    if not within_prep():
+        authority_session.invalidate("cold preparation deadline exceeded")
+        return PM2AMetadataColdPreparation(
+            PM2AMetadataPreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+            "PREPARATION_DEADLINE_EXCEEDED",
+            None,
+        )
+    session = _PM2AMetadataAuthoritySession(
+        attempt_id=attempt_id,
+        expected_source_head=expected_source_head,
+        expected_source_tree=expected_source_tree,
+        source_certification_run_id=source_certification_run_id,
+        source=source,
+        authority_session=authority_session,
+        runtime_authority_identity=runtime_identity,
+    )
+    return PM2AMetadataColdPreparation(
+        PM2AMetadataPreparationStatus.READY,
+        "READY",
+        session,
+    )
+
+
+def _revalidate_pm2a_metadata_authority_session(
+    session: _PM2AMetadataAuthoritySession,
+    *,
+    deadline_monotonic_ns: int | None = None,
+    monotonic_ns: Callable[[], int] | None = None,
+) -> _SourceIdentity:
+    return _revalidate_attempt_authority_session(
+        session,
+        expected_session_type=_PM2AMetadataAuthoritySession,
+        profile=_PM2A_METADATA_PROFILE,
+        deadline_monotonic_ns=deadline_monotonic_ns,
+        monotonic_ns=monotonic_ns,
+    )
+
+
 def prepare_pm2a_metadata_attempt(
     *,
     attempt_id: str,
@@ -1161,6 +1303,7 @@ def prepare_pm2a_metadata_attempt(
     source_certification_run_id: int,
     deadline_monotonic_ns: int | None = None,
     monotonic_ns: Callable[[], int] | None = None,
+    authority_session: _PM2AMetadataAuthoritySession | None = None,
 ) -> PM2AMetadataAttemptPreparation:
     """Admit and reserve one metadata-only attempt under its closed profile.
 
@@ -1199,17 +1342,57 @@ def prepare_pm2a_metadata_attempt(
             return False
         return type(now) is int and 0 <= now < deadline_monotonic_ns
 
-    try:
-        source = _capture_source_identity(
-            _PM2A_METADATA_PROFILE,
-            source_certification_run_id=source_certification_run_id,
-        )
-    except Exception:
-        return PM2AMetadataAttemptPreparation(
-            PM2AMetadataPreparationStatus.SOURCE_AUTHORITY_BLOCKED,
-            "SOURCE_AUTHORITY_BLOCKED",
-            None,
-        )
+    if authority_session is not None:
+        if (
+            type(authority_session) is not _PM2AMetadataAuthoritySession
+            or authority_session.attempt_id != attempt_id
+            or authority_session.expected_source_head != expected_source_head
+            or authority_session.expected_source_tree != expected_source_tree
+            or authority_session.source_certification_run_id
+            != source_certification_run_id
+            or authority_session.invalidated_reason is not None
+        ):
+            return PM2AMetadataAttemptPreparation(
+                PM2AMetadataPreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+                "SOURCE_AUTHORITY_BLOCKED",
+                None,
+            )
+        if deadline_monotonic_ns is not None and monotonic_ns is not None:
+            authority_session.acceptance_deadline_monotonic_ns = deadline_monotonic_ns
+            authority_session.monotonic_ns = monotonic_ns
+        try:
+            source = _revalidate_pm2a_metadata_authority_session(
+                authority_session,
+                deadline_monotonic_ns=deadline_monotonic_ns,
+                monotonic_ns=monotonic_ns,
+            )
+        except Exception:
+            return PM2AMetadataAttemptPreparation(
+                PM2AMetadataPreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+                "SOURCE_AUTHORITY_BLOCKED",
+                None,
+            )
+    else:
+        try:
+            if deadline_monotonic_ns is not None and monotonic_ns is not None:
+                with _bounded_native_git_io(deadline_monotonic_ns, monotonic_ns):
+                    source = _capture_source_identity(
+                        _PM2A_METADATA_PROFILE,
+                        source_certification_run_id=source_certification_run_id,
+                        deadline_monotonic_ns=deadline_monotonic_ns,
+                        monotonic_ns=monotonic_ns,
+                    )
+            else:
+                source = _capture_source_identity(
+                    _PM2A_METADATA_PROFILE,
+                    source_certification_run_id=source_certification_run_id,
+                )
+        except Exception:
+            return PM2AMetadataAttemptPreparation(
+                PM2AMetadataPreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+                "SOURCE_AUTHORITY_BLOCKED",
+                None,
+            )
     if source.head != expected_source_head or source.tree != expected_source_tree:
         return PM2AMetadataAttemptPreparation(
             PM2AMetadataPreparationStatus.SOURCE_AUTHORITY_BLOCKED,
@@ -1266,6 +1449,7 @@ def prepare_pm2a_metadata_attempt(
         source,
         directory,
         record_digest,
+        _authority_session=authority_session,
     )
     return PM2AMetadataAttemptPreparation(
         PM2AMetadataPreparationStatus.READY, "READY", reservation
@@ -1278,6 +1462,28 @@ def pm2a_metadata_source_is_current(
     """Recheck the exact metadata profile source without accepting new paths."""
     if not _valid_metadata_reservation(reservation):
         return False
+    session = reservation._authority_session
+    if session is not None:
+        if (
+            type(session) is not _PM2AMetadataAuthoritySession
+            or session.attempt_id != reservation.attempt_id
+            or session.expected_source_head != reservation.expected_source_head
+            or session.expected_source_tree != reservation.expected_source_tree
+            or session.source_certification_run_id
+            != reservation.source.source_certification_run_id
+        ):
+            if hasattr(session, "invalidate"):
+                session.invalidate("reservation session identity mismatch")
+            return False
+        try:
+            current = _revalidate_pm2a_metadata_authority_session(session)
+        except Exception:
+            return False
+        return (
+            current == reservation.source
+            and current.head == reservation.expected_source_head
+            and current.tree == reservation.expected_source_tree
+        )
     try:
         current = _capture_source_identity(
             _PM2A_METADATA_PROFILE,
@@ -1388,8 +1594,27 @@ def _revalidate_synthetic_native_authority_session(
     deadline_monotonic_ns: int | None = None,
     monotonic_ns: Callable[[], int] | None = None,
 ) -> _SourceIdentity:
+    return _revalidate_attempt_authority_session(
+        session,
+        expected_session_type=_SyntheticNativeAuthoritySession,
+        profile=_OPERATIONAL_NATIVE_SYNTHETIC_PROFILE,
+        deadline_monotonic_ns=deadline_monotonic_ns,
+        monotonic_ns=monotonic_ns,
+    )
+
+
+def _revalidate_attempt_authority_session(
+    session: _SyntheticNativeAuthoritySession | _PM2AMetadataAuthoritySession,
+    *,
+    expected_session_type: type[
+        _SyntheticNativeAuthoritySession | _PM2AMetadataAuthoritySession
+    ],
+    profile: _AttemptProfile,
+    deadline_monotonic_ns: int | None = None,
+    monotonic_ns: Callable[[], int] | None = None,
+) -> _SourceIdentity:
     """Revalidate all mutable authority inputs for an attempt-scoped session."""
-    if type(session) is not _SyntheticNativeAuthoritySession:
+    if type(session) is not expected_session_type:
         raise _SourceChanged
     if session.invalidated_reason is not None:
         raise _SourceChanged
@@ -1407,7 +1632,6 @@ def _revalidate_synthetic_native_authority_session(
         if now is None or now >= effective_deadline:
             session.invalidate("acceptance deadline expired")
             raise _SourceChanged
-    profile = _OPERATIONAL_NATIVE_SYNTHETIC_PROFILE
     expected = session.source
     refresh_authority_session = None
     native_git_token = None

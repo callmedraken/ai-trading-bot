@@ -120,6 +120,9 @@ def run_operator(
             "receipt_sha256": result.receipt_sha256
             if hasattr(result, "receipt_sha256")
             else None,
+            "persistence_ms": result.persistence_ms
+            if hasattr(result, "persistence_ms")
+            else None,
             "unresolved_native_resources": outstanding,
         },
     )

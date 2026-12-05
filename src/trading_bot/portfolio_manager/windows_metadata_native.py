@@ -113,8 +113,42 @@ _PENDING_IO: list[_PendingNativeIO] = []
 _RETAINED_NATIVE_HANDLES: list[_RetainedNativeResource] = []
 
 
+_POST_EXIT_IO_DRAIN_MS = 1_000
+_WAIT_OBJECT_0 = 0x00000000
+_WAIT_OBJECT_1 = 0x00000001
+_WAIT_TIMEOUT = 0x00000102
+_WAIT_FAILED = 0xFFFFFFFF
+
+NATIVE_FAILURE_STAGES = frozenset(
+    {
+        "REPLY_READ_INIT_FAILED",
+        "REPLY_IO_WAIT_FAILED",
+        "PROCESS_EXIT_BEFORE_COMPLETE_REPLY",
+        "REPLY_COMPLETION_FAILED",
+        "REPLY_FRAME_VALIDATION_FAILED",
+        "REPLY_DECODE_FAILED",
+        "REPLY_IDENTITY_MISMATCH",
+    }
+)
+
+
 class WindowsMetadataNativeError(RuntimeError):
     """A contained Win32 operation failed or became ambiguous."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        failure_stage: str | None = None,
+        failure_operation: str | None = None,
+        win32_error: int | None = None,
+        wait_result: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.failure_stage = failure_stage
+        self.failure_operation = failure_operation
+        self.win32_error = win32_error
+        self.wait_result = wait_result
 
 
 @dataclass(frozen=True, slots=True)
@@ -804,7 +838,11 @@ class WindowsMetadataNativeApi:
                 )
             )
         ):
-            raise WindowsMetadataNativeError("worker reply claim identity mismatch")
+            raise WindowsMetadataNativeError(
+                "worker reply claim identity mismatch",
+                failure_stage="REPLY_IDENTITY_MISMATCH",
+                failure_operation="validate_reply_identity",
+            )
         return reply
 
     def verify_active_synthetic_listener(
@@ -1774,9 +1812,10 @@ class _CtypesWin32Calls:
             server_sa = SECURITY_ATTRIBUTES(
                 ctypes.sizeof(SECURITY_ATTRIBUTES), descriptor, False
             )
-            server_access = (
-                0x00000001 if direction == "PARENT_WRITE_WORKER_READ" else 0x00000002
-            )
+            # Both pipe directions use a unidirectional INBOUND server (reads)
+            # paired with a GENERIC_WRITE client (writes). Return order assigns
+            # parent vs worker ends according to direction.
+            server_access = 0x00000001
             server = self._k32.CreateNamedPipeW(
                 pipe_name,
                 server_access | 0x40000000 | 0x00080000,
@@ -1793,9 +1832,7 @@ class _CtypesWin32Calls:
         if server_handle == ctypes.c_void_p(-1).value:
             raise self._error("CreateNamedPipeW")
         client_sa = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), None, True)
-        client_access = (
-            0x80000000 if direction == "WORKER_WRITE_PARENT_READ" else 0x40000000
-        )
+        client_access = 0x40000000
         client = self._k32.CreateFileW(
             pipe_name,
             client_access,
@@ -2163,32 +2200,71 @@ class _CtypesWin32Calls:
         timeout_ms: int,
     ) -> bytes:
         if max_bytes != MAX_REPLY_FRAME_BYTES or timeout_ms <= 0:
-            raise WindowsMetadataNativeError("reply read bounds rejected")
+            raise WindowsMetadataNativeError(
+                "reply read bounds rejected",
+                failure_stage="REPLY_READ_INIT_FAILED",
+                failure_operation="read_bounds_check",
+            )
         data = bytearray()
         stop_at = time.monotonic() + timeout_ms / 1000
         saw_newline = False
         while True:
             remaining = max(0, int((stop_at - time.monotonic()) * 1000))
             if remaining <= 0:
-                raise WindowsMetadataNativeError("overlapped reply read timed out")
+                raise WindowsMetadataNativeError(
+                    "overlapped reply read timed out",
+                    failure_stage="REPLY_IO_WAIT_FAILED",
+                    failure_operation="deadline_check",
+                    wait_result=_WAIT_TIMEOUT,
+                )
             capacity = 1 if saw_newline else min(1024, max_bytes + 1 - len(data))
             operation = self._begin_io(handle, "READ", None, capacity)
-            if not self._wait_io_or_process(operation, process_handle, remaining):
+            wait_ok, wait_code, wait_error, process_exited = (
+                self._wait_io_or_process_status(operation, process_handle, remaining)
+            )
+            if not wait_ok:
                 self._cancel_or_quarantine(operation)
-                raise WindowsMetadataNativeError("overlapped reply read unresolved")
+                if process_exited:
+                    raise WindowsMetadataNativeError(
+                        "worker exited before reply I/O completed",
+                        failure_stage="PROCESS_EXIT_BEFORE_COMPLETE_REPLY",
+                        failure_operation="WaitForSingleObject",
+                        wait_result=wait_code,
+                        win32_error=wait_error,
+                    )
+                raise WindowsMetadataNativeError(
+                    "overlapped reply read unresolved",
+                    failure_stage="REPLY_IO_WAIT_FAILED",
+                    failure_operation="WaitForMultipleObjects",
+                    wait_result=wait_code,
+                    win32_error=wait_error,
+                )
             count, chunk = self._complete_io(
                 operation, allow_broken_pipe_eof=saw_newline
             )
             if count == 0:
                 if not saw_newline:
-                    raise WindowsMetadataNativeError("reply frame ended before newline")
+                    raise WindowsMetadataNativeError(
+                        "reply frame ended before newline",
+                        failure_stage="PROCESS_EXIT_BEFORE_COMPLETE_REPLY",
+                        failure_operation="ReadFile",
+                        win32_error=109 if operation[4] == "EOF" else None,
+                    )
                 return bytes(data)
             data.extend(chunk)
             if len(data) > max_bytes:
-                raise WindowsMetadataNativeError("reply frame exceeded its byte bound")
+                raise WindowsMetadataNativeError(
+                    "reply frame exceeded its byte bound",
+                    failure_stage="REPLY_FRAME_VALIDATION_FAILED",
+                    failure_operation="frame_size_bound",
+                )
             if b"\n" in data:
                 if data.count(b"\n") != 1 or not data.endswith(b"\n"):
-                    raise WindowsMetadataNativeError("reply trailing frame rejected")
+                    raise WindowsMetadataNativeError(
+                        "reply trailing frame rejected",
+                        failure_stage="REPLY_FRAME_VALIDATION_FAILED",
+                        failure_operation="trailing_bytes_rejected",
+                    )
                 saw_newline = True
 
     def resume_thread(self, thread_handle: int) -> int:
@@ -2341,7 +2417,10 @@ class _CtypesWin32Calls:
     ) -> tuple[object, ...]:
         event = self._k32.CreateEventW(None, True, False, None)
         if not event:
-            raise self._error("CreateEventW")
+            raise self._error(
+                "CreateEventW",
+                failure_stage="REPLY_READ_INIT_FAILED" if kind == "READ" else None,
+            )
         overlapped = self._overlapped()
         overlapped.hEvent = event
         buffer = (
@@ -2384,7 +2463,11 @@ class _CtypesWin32Calls:
             return (handle, 0, overlapped, buffer, "EOF", 0, True)
         if error != 997:
             self._close_event_handle(operation[1])
-            raise self._error(f"{kind.title()}File", error)
+            raise self._error(
+                f"{kind.title()}File",
+                error,
+                failure_stage="REPLY_READ_INIT_FAILED" if kind == "READ" else None,
+            )
         return tuple(operation)
 
     def _wait_io(self, operation: tuple[object, ...], timeout_ms: int) -> bool:
@@ -2401,12 +2484,44 @@ class _CtypesWin32Calls:
         process_handle: int,
         timeout_ms: int,
     ) -> bool:
+        ok, _wait_code, _wait_error, _process_exited = self._wait_io_or_process_status(
+            operation, process_handle, timeout_ms
+        )
+        return ok
+
+    def _wait_io_or_process_status(
+        self,
+        operation: tuple[object, ...],
+        process_handle: int,
+        timeout_ms: int,
+    ) -> tuple[bool, int | None, int | None, bool]:
         if operation[1] == 0 or operation[6] is True:
-            return True
+            return True, _WAIT_OBJECT_0, None, False
         handles = (self._w.HANDLE * 2)(
             self._w.HANDLE(operation[1]), self._w.HANDLE(process_handle)
         )
-        return int(self._k32.WaitForMultipleObjects(2, handles, False, timeout_ms)) == 0
+        wait_result = int(
+            self._k32.WaitForMultipleObjects(2, handles, False, timeout_ms)
+        )
+        if wait_result == _WAIT_OBJECT_0:
+            return True, wait_result, None, False
+        if wait_result == _WAIT_OBJECT_1:
+            # Process signaled while overlapped ReadFile was pending. Do not
+            # accept the process signal as proof of I/O completion; wait on the
+            # I/O event within a bounded drain window so buffered data or
+            # ERROR_BROKEN_PIPE EOF is positively established via GetOverlappedResult.
+            post_exit_ms = min(timeout_ms, _POST_EXIT_IO_DRAIN_MS)
+            io_wait = int(
+                self._k32.WaitForSingleObject(
+                    self._w.HANDLE(operation[1]), post_exit_ms
+                )
+            )
+            if io_wait == _WAIT_OBJECT_0:
+                return True, io_wait, None, True
+            io_error = ctypes.get_last_error() if io_wait == _WAIT_FAILED else None
+            return False, io_wait, io_error, True
+        wait_error = ctypes.get_last_error() if wait_result == _WAIT_FAILED else None
+        return False, wait_result, wait_error, False
 
     def _complete_io(
         self,
@@ -2428,16 +2543,33 @@ class _CtypesWin32Calls:
             if error == 996:  # ERROR_IO_INCOMPLETE: the buffer remains owned.
                 self._retain_quarantined_io(operation)
                 raise WindowsMetadataNativeError(
-                    "overlapped completion remains unresolved"
+                    "overlapped completion remains unresolved",
+                    failure_stage="REPLY_COMPLETION_FAILED" if kind == "READ" else None,
+                    failure_operation="GetOverlappedResult",
+                    win32_error=996,
                 )
             self._close_event_handle(event)
-            if error == 109 and kind == "READ" and allow_broken_pipe_eof:
-                return 0, b""
-            raise self._error("GetOverlappedResult", error)
+            if error == 109 and kind == "READ":
+                if allow_broken_pipe_eof:
+                    return 0, b""
+                raise self._error(
+                    "GetOverlappedResult",
+                    error,
+                    failure_stage="PROCESS_EXIT_BEFORE_COMPLETE_REPLY",
+                )
+            raise self._error(
+                "GetOverlappedResult",
+                error,
+                failure_stage="REPLY_COMPLETION_FAILED" if kind == "READ" else None,
+            )
         count = int(transferred.value)
         if count > requested:
             self._close_event_handle(event)
-            raise WindowsMetadataNativeError("overlapped transfer count rejected")
+            raise WindowsMetadataNativeError(
+                "overlapped transfer count rejected",
+                failure_stage="REPLY_COMPLETION_FAILED" if kind == "READ" else None,
+                failure_operation="GetOverlappedResult",
+            )
         data = bytes(buffer.raw[:count]) if kind == "READ" else b""
         self._close_event_handle(event)
         return count, data
@@ -2559,11 +2691,18 @@ class _CtypesWin32Calls:
         return closed_handles
 
     def _error(
-        self, operation: str, code: int | None = None
+        self,
+        operation: str,
+        code: int | None = None,
+        *,
+        failure_stage: str | None = None,
     ) -> WindowsMetadataNativeError:
         error = ctypes.get_last_error() if code is None else code
         return WindowsMetadataNativeError(
-            f"{operation} failed with Win32 error {error}"
+            f"{operation} failed with Win32 error {error}",
+            failure_stage=failure_stage,
+            failure_operation=operation,
+            win32_error=error if type(error) is int else None,
         )
 
 

@@ -24,6 +24,7 @@ from trading_bot.portfolio_manager.qualification_attempt import (
 )
 from trading_bot.portfolio_manager.windows_metadata_native import (
     NativeTcpRow,
+    WindowsMetadataNativeError,
     WindowsPythonRuntimeIdentity,
 )
 
@@ -2194,3 +2195,250 @@ def test_native_api_poll_process_exit_is_nonblocking_and_rejects_still_active() 
         api.verify_active_synthetic_listener(worker2, deadline_monotonic_ns=1_000_000)
         is None
     )
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_stage", "expected_op", "expected_err", "expected_wait"),
+    [
+        (
+            WindowsMetadataNativeError(
+                "ReadFile failed with Win32 error 5",
+                failure_stage="REPLY_READ_INIT_FAILED",
+                failure_operation="ReadFile",
+                win32_error=5,
+            ),
+            "REPLY_READ_INIT_FAILED",
+            "ReadFile",
+            5,
+            None,
+        ),
+        (
+            WindowsMetadataNativeError(
+                "overlapped reply read unresolved",
+                failure_stage="REPLY_IO_WAIT_FAILED",
+                failure_operation="WaitForMultipleObjects",
+                wait_result=258,
+            ),
+            "REPLY_IO_WAIT_FAILED",
+            "WaitForMultipleObjects",
+            None,
+            258,
+        ),
+        (
+            WindowsMetadataNativeError(
+                "GetOverlappedResult failed with Win32 error 109",
+                failure_stage="PROCESS_EXIT_BEFORE_COMPLETE_REPLY",
+                failure_operation="GetOverlappedResult",
+                win32_error=109,
+            ),
+            "PROCESS_EXIT_BEFORE_COMPLETE_REPLY",
+            "GetOverlappedResult",
+            109,
+            None,
+        ),
+        (
+            WindowsMetadataNativeError(
+                "overlapped completion remains unresolved",
+                failure_stage="REPLY_COMPLETION_FAILED",
+                failure_operation="GetOverlappedResult",
+                win32_error=996,
+            ),
+            "REPLY_COMPLETION_FAILED",
+            "GetOverlappedResult",
+            996,
+            None,
+        ),
+        (
+            WindowsMetadataNativeError(
+                "reply trailing frame rejected",
+                failure_stage="REPLY_FRAME_VALIDATION_FAILED",
+                failure_operation="trailing_bytes_rejected",
+            ),
+            "REPLY_FRAME_VALIDATION_FAILED",
+            "trailing_bytes_rejected",
+            None,
+            None,
+        ),
+        (
+            wire.SyntheticNativeProtocolError("frame encoding rejected"),
+            "REPLY_DECODE_FAILED",
+            "decode_reply",
+            None,
+            None,
+        ),
+        (
+            WindowsMetadataNativeError(
+                "worker reply claim identity mismatch",
+                failure_stage="REPLY_IDENTITY_MISMATCH",
+                failure_operation="validate_reply_identity",
+            ),
+            "REPLY_IDENTITY_MISMATCH",
+            "validate_reply_identity",
+            None,
+            None,
+        ),
+    ],
+)
+def test_supervisor_records_reply_failure_diagnostics_timing_and_termination_origin(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    exc: Exception,
+    expected_stage: str,
+    expected_op: str,
+    expected_err: int | None,
+    expected_wait: int | None,
+) -> None:
+    attempt_dir = tmp_path / f"arch152-pm-operational-native-synthetic-{ATTEMPT}"
+    attempt_dir.mkdir()
+    reservation = SimpleNamespace(
+        attempt_id=ATTEMPT,
+        expected_source_head=HEAD,
+        expected_source_tree=TREE,
+        attempt_record_sha256=DIGEST,
+        attempt_directory=attempt_dir,
+        source=SimpleNamespace(source_certification_run_id=42),
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "prepare_pm_operational_native_synthetic_cold_source",
+        lambda **_kw: SimpleNamespace(
+            status=custody.PMOperationalNativeSyntheticPreparationStatus.READY,
+            reason="READY",
+            session=object(),
+        ),
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "prepare_pm_operational_native_synthetic_attempt",
+        lambda **_kw: SimpleNamespace(reservation=reservation),
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "pm_operational_native_synthetic_source_is_current",
+        lambda _res: True,
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "create_pm_operational_native_synthetic_worker_claim",
+        lambda *_a, **_kw: (attempt_dir / "worker-claim.json", DIGEST),
+    )
+    captured: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        supervisor,
+        "persist_pm_operational_native_synthetic_outcome",
+        lambda _res, ev, **_kw: (captured.append(ev), ev)[1],
+    )
+
+    class _ReplyFailApi(_FakeApi):
+        def __init__(self, *, natural_exit: int | None) -> None:
+            super().__init__()
+            self._natural_exit = natural_exit
+
+        def read_worker_reply(self, _worker, **_kwargs):
+            self.calls.append("reply")
+            raise exc
+
+        def poll_process_exit(self, _worker):
+            return self._natural_exit
+
+        def wait_for_process_exit(self, _worker, **_kwargs):
+            self.calls.append("wait_exit")
+            return 1 if self._natural_exit is None else self._natural_exit
+
+    runtime = WindowsPythonRuntimeIdentity(
+        direct_executable=r"C:\Python314\python.exe",
+        launcher_executable=r"C:\venv\Scripts\python.exe",
+        executable_sha256=DIGEST,
+        python_version="3.14.3",
+        source_root=str(tmp_path),
+        trusted_import_roots=(str(tmp_path / "src"),),
+    )
+
+    # Case A: Parent cleanup terminates worker (exit code 1) -> not worker failure.
+    clock = _InjectedClock(1_000)
+    api_cleanup = _ReplyFailApi(natural_exit=None)
+    supervisor.supervise_synthetic_native_qualification(
+        attempt_id=ATTEMPT,
+        expected_source_head=HEAD,
+        expected_source_tree=TREE,
+        source_certification_run_id=42,
+        runtime=runtime,
+        native_api_factory=lambda _res, _rt: api_cleanup,
+        monotonic_ns=clock,
+    )
+    ev_a = captured.pop()
+    assert custody._valid_synthetic_native_evidence(reservation, ev_a)
+    assert ev_a["status"] == "AMBIGUOUS"
+    assert ev_a["reason"] == expected_stage
+    assert ev_a["failure_diagnostics"] == {
+        "stage": expected_stage,
+        "operation": expected_op,
+        "win32_error": expected_err,
+        "wait_result": expected_wait,
+    }
+    assert "reply_ms" in ev_a["stage_timings_ms"]
+    assert ev_a["process_exit_origin"] == "PARENT_CLEANUP_TERMINATION"
+    assert ev_a["containment"]["process_exit_code"] == 1
+    assert ev_a["worker_failure_reason"] is None
+
+    # Case B: Worker already exited naturally with code 17 -> natural exit classified.
+    api_natural = _ReplyFailApi(natural_exit=wire.WORKER_EXIT_REPLY_PUBLICATION_FAILED)
+    supervisor.supervise_synthetic_native_qualification(
+        attempt_id=ATTEMPT,
+        expected_source_head=HEAD,
+        expected_source_tree=TREE,
+        source_certification_run_id=42,
+        runtime=runtime,
+        native_api_factory=lambda _res, _rt: api_natural,
+        monotonic_ns=clock,
+    )
+    ev_b = captured.pop()
+    assert custody._valid_synthetic_native_evidence(reservation, ev_b)
+    assert ev_b["reason"] == expected_stage
+    assert ev_b["process_exit_origin"] == "NATURAL_WORKER_EXIT"
+    assert ev_b["containment"]["process_exit_code"] == 17
+    assert ev_b["worker_failure_reason"] == "WORKER_REPLY_PUBLICATION_FAILED"
+    assert "terminated" not in api_natural.calls
+
+
+def test_operator_exposes_persistence_ms_in_sanitized_output(tmp_path: Path) -> None:
+    import io
+
+    from trading_bot.portfolio_manager import (
+        windows_synthetic_qualification_operator as operator,
+    )
+
+    runtime = WindowsPythonRuntimeIdentity(
+        direct_executable=r"C:\Python314\python.exe",
+        launcher_executable=r"C:\venv\Scripts\python.exe",
+        executable_sha256=DIGEST,
+        python_version="3.14.3",
+        source_root=str(tmp_path),
+        trusted_import_roots=(str(tmp_path / "src"),),
+    )
+    out = io.StringIO()
+    res = custody.PMOperationalNativeSyntheticResult(
+        custody.PMOperationalNativeSyntheticResultStatus.CONSUMED_AMBIGUOUS,
+        "REPLY_READ_INIT_FAILED",
+        tmp_path / "evidence.json",
+        "a" * 64,
+        tmp_path / "receipt.json",
+        "b" * 64,
+        None,
+        persistence_ms=12.345,
+    )
+    code = operator.run_operator(
+        attempt_id=ATTEMPT,
+        expected_source_head=HEAD,
+        expected_source_tree=TREE,
+        source_certification_run_id=42,
+        runtime=runtime,
+        supervisor=lambda **_kw: res,
+        unresolved_count=lambda: 0,
+        stream=out,
+    )
+    assert code == 2
+    payload = json.loads(out.getvalue().strip())
+    assert payload["reason"] == "REPLY_READ_INIT_FAILED"
+    assert payload["persistence_ms"] == 12.345
+    assert payload["unresolved_native_resources"] == 0

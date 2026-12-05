@@ -1051,3 +1051,284 @@ def test_termination_state_lifecycle_and_safe_cleanup_continuation() -> None:
         assert sorted(api2.close_calls) == [803, 804]
     finally:
         del native._RETAINED_NATIVE_HANDLES[before:]
+
+
+def test_create_pipe_pair_assigns_unidirectional_access_for_both_directions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes.wintypes
+
+    class OVERLAPPED(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_size_t),
+            ("InternalHigh", ctypes.c_size_t),
+            ("Offset", ctypes.wintypes.DWORD),
+            ("OffsetHigh", ctypes.wintypes.DWORD),
+            ("hEvent", ctypes.wintypes.HANDLE),
+        ]
+
+    calls = object.__new__(native._CtypesWin32Calls)
+    calls._w = ctypes.wintypes
+    calls._overlapped = OVERLAPPED
+    recorded: list[tuple[str, int, int]] = []
+
+    class _FakeAdvapi:
+        def ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            self, _sddl, _rev, out_ptr, _size
+        ):
+            out_ptr._obj.value = 9001
+            return 1
+
+    class _FakeK32:
+        def __init__(self) -> None:
+            self._next = 100
+            self.closed: list[int] = []
+
+        def LocalFree(self, _ptr):
+            return 0
+
+        def CreateNamedPipeW(self, _name, open_mode, *_rest):
+            h = self._next
+            self._next += 1
+            recorded.append(("server", open_mode & 0x3, h))
+            return h
+
+        def CreateFileW(self, _name, desired_access, *_rest):
+            h = self._next
+            self._next += 1
+            recorded.append(("client", desired_access, h))
+            return h
+
+        def CreateEventW(self, *_args):
+            h = self._next
+            self._next += 1
+            return h
+
+        def ConnectNamedPipe(self, *_args):
+            return 1
+
+        def CloseHandle(self, handle):
+            value = handle.value if hasattr(handle, "value") else int(handle)
+            self.closed.append(value)
+            return 1
+
+    calls._advapi32 = _FakeAdvapi()
+    calls._k32 = _FakeK32()
+    monkeypatch.setattr(native.ctypes, "get_last_error", lambda: 0)
+
+    req = calls.create_pipe_pair(
+        direction="PARENT_WRITE_WORKER_READ", buffer_bytes=4096
+    )
+    rep = calls.create_pipe_pair(
+        direction="WORKER_WRITE_PARENT_READ", buffer_bytes=4096
+    )
+
+    # Request pipe: server is INBOUND (0x1, reads), client is GENERIC_WRITE (writes).
+    # Parent writes (client=101), worker reads (server=100).
+    assert recorded[0] == ("server", 0x00000001, 100)
+    assert recorded[1] == ("client", 0x40000000, 101)
+    assert req == native.NativePipePair(parent_handle=101, worker_handle=100)
+
+    # Reply pipe: server is INBOUND (0x1, reads), client is GENERIC_WRITE (writes).
+    # Parent reads (server=103), worker writes (client=104).
+    assert recorded[2] == ("server", 0x00000001, 103)
+    assert recorded[3] == ("client", 0x40000000, 104)
+    assert rep == native.NativePipePair(parent_handle=103, worker_handle=104)
+
+
+def test_read_single_frame_process_exit_race_and_failure_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes.wintypes
+
+    from trading_bot.portfolio_manager.windows_metadata_worker import (
+        MAX_REPLY_FRAME_BYTES,
+    )
+
+    class OVERLAPPED(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_size_t),
+            ("InternalHigh", ctypes.c_size_t),
+            ("Offset", ctypes.wintypes.DWORD),
+            ("OffsetHigh", ctypes.wintypes.DWORD),
+            ("hEvent", ctypes.wintypes.HANDLE),
+        ]
+
+    class _FakePipeK32:
+        def __init__(
+            self,
+            *,
+            read_results: list[tuple[int, int]],
+            wfmo_results: list[int],
+            wfso_results: list[int],
+            gor_results: list[tuple[int, int, bytes]],
+        ) -> None:
+            self.read_results = list(read_results)
+            self.wfmo_results = list(wfmo_results)
+            self.wfso_results = list(wfso_results)
+            self.gor_results = list(gor_results)
+            self.last_error = 0
+            self.next_event = 500
+            self.closed: list[int] = []
+            self.cancel_calls = 0
+            self._last_buf = None
+
+        def CreateEventW(self, *_args):
+            h = self.next_event
+            self.next_event += 1
+            return h
+
+        def ReadFile(self, _h, buf, _size, _transferred, _ov):
+            self._last_buf = buf
+            ok, err = self.read_results.pop(0)
+            self.last_error = err
+            return ok
+
+        def WaitForMultipleObjects(self, *_args):
+            return self.wfmo_results.pop(0)
+
+        def WaitForSingleObject(self, *_args):
+            return self.wfso_results.pop(0)
+
+        def GetOverlappedResult(self, _h, _ov, transferred_ptr, _wait):
+            ok, err, payload = self.gor_results.pop(0)
+            self.last_error = err
+            if ok and payload and self._last_buf is not None:
+                native.ctypes.memmove(self._last_buf, payload, len(payload))
+                transferred_ptr._obj.value = len(payload)
+            else:
+                transferred_ptr._obj.value = 0
+            return ok
+
+        def CancelIoEx(self, *_args):
+            self.cancel_calls += 1
+            self.last_error = 0
+            return 1
+
+        def CloseHandle(self, handle):
+            value = handle.value if hasattr(handle, "value") else int(handle)
+            self.closed.append(value)
+            return 1
+
+    def _make_calls(k32: _FakePipeK32):
+        calls = object.__new__(native._CtypesWin32Calls)
+        calls._w = ctypes.wintypes
+        calls._overlapped = OVERLAPPED
+        calls._k32 = k32
+        monkeypatch.setattr(native.ctypes, "get_last_error", lambda: k32.last_error)
+        monkeypatch.setattr(
+            native.ctypes,
+            "set_last_error",
+            lambda code: setattr(k32, "last_error", code),
+        )
+        return calls
+
+    # 1. Process handle signals before I/O event, but I/O drains cleanly (frame + EOF).
+    k32 = _FakePipeK32(
+        read_results=[(0, 997), (0, 997)],
+        wfmo_results=[1, 1],
+        wfso_results=[0, 0],
+        gor_results=[(1, 0, b'{"ok":true}\n'), (0, 109, b"")],
+    )
+    frame = _make_calls(k32).read_single_frame(
+        10, 20, max_bytes=MAX_REPLY_FRAME_BYTES, timeout_ms=2000
+    )
+    assert frame == b'{"ok":true}\n'
+    assert k32.cancel_calls == 0
+
+    # 2. Process handle signals and pending I/O never settles -> cancelled & rejected.
+    before_pending = len(native._PENDING_IO)
+    k32_unsettled = _FakePipeK32(
+        read_results=[(0, 997)],
+        wfmo_results=[1],
+        wfso_results=[0x102, 0],
+        gor_results=[(0, 995, b"")],
+    )
+    with pytest.raises(native.WindowsMetadataNativeError) as exc_info:
+        _make_calls(k32_unsettled).read_single_frame(
+            10, 20, max_bytes=MAX_REPLY_FRAME_BYTES, timeout_ms=2000
+        )
+    assert exc_info.value.failure_stage == "PROCESS_EXIT_BEFORE_COMPLETE_REPLY"
+    assert exc_info.value.failure_operation == "WaitForSingleObject"
+    assert exc_info.value.wait_result == 0x102
+    assert k32_unsettled.cancel_calls == 1
+    assert len(native._PENDING_IO) == before_pending
+
+    # 3. ReadFile initiation failure (ERROR_ACCESS_DENIED = 5).
+    k32_init = _FakePipeK32(
+        read_results=[(0, 5)],
+        wfmo_results=[],
+        wfso_results=[],
+        gor_results=[],
+    )
+    with pytest.raises(native.WindowsMetadataNativeError) as exc_info:
+        _make_calls(k32_init).read_single_frame(
+            10, 20, max_bytes=MAX_REPLY_FRAME_BYTES, timeout_ms=2000
+        )
+    assert exc_info.value.failure_stage == "REPLY_READ_INIT_FAILED"
+    assert exc_info.value.failure_operation == "ReadFile"
+    assert exc_info.value.win32_error == 5
+
+    # 4. WaitForMultipleObjects timeout (WAIT_TIMEOUT = 258).
+    k32_wait = _FakePipeK32(
+        read_results=[(0, 997)],
+        wfmo_results=[0x102],
+        wfso_results=[0],
+        gor_results=[(0, 995, b"")],
+    )
+    with pytest.raises(native.WindowsMetadataNativeError) as exc_info:
+        _make_calls(k32_wait).read_single_frame(
+            10, 20, max_bytes=MAX_REPLY_FRAME_BYTES, timeout_ms=2000
+        )
+    assert exc_info.value.failure_stage == "REPLY_IO_WAIT_FAILED"
+    assert exc_info.value.failure_operation == "WaitForMultipleObjects"
+    assert exc_info.value.wait_result == 0x102
+
+    # 5. Premature EOF (ERROR_BROKEN_PIPE = 109 before newline).
+    k32_eof = _FakePipeK32(
+        read_results=[(0, 997)],
+        wfmo_results=[0],
+        wfso_results=[],
+        gor_results=[(0, 109, b"")],
+    )
+    with pytest.raises(native.WindowsMetadataNativeError) as exc_info:
+        _make_calls(k32_eof).read_single_frame(
+            10, 20, max_bytes=MAX_REPLY_FRAME_BYTES, timeout_ms=2000
+        )
+    assert exc_info.value.failure_stage == "PROCESS_EXIT_BEFORE_COMPLETE_REPLY"
+    assert exc_info.value.failure_operation == "GetOverlappedResult"
+    assert exc_info.value.win32_error == 109
+
+    # 6. GetOverlappedResult ERROR_IO_INCOMPLETE (996) quarantines I/O.
+    k32_inc = _FakePipeK32(
+        read_results=[(0, 997)],
+        wfmo_results=[0],
+        wfso_results=[],
+        gor_results=[(0, 996, b"")],
+    )
+    calls_inc = _make_calls(k32_inc)
+    try:
+        with pytest.raises(native.WindowsMetadataNativeError) as exc_info:
+            calls_inc.read_single_frame(
+                10, 20, max_bytes=MAX_REPLY_FRAME_BYTES, timeout_ms=2000
+            )
+        assert exc_info.value.failure_stage == "REPLY_COMPLETION_FAILED"
+        assert exc_info.value.failure_operation == "GetOverlappedResult"
+        assert exc_info.value.win32_error == 996
+        assert len(native._PENDING_IO) == before_pending + 1
+    finally:
+        del native._PENDING_IO[before_pending:]
+
+    # 7. Trailing bytes after newline rejected as REPLY_FRAME_VALIDATION_FAILED.
+    k32_trail = _FakePipeK32(
+        read_results=[(0, 997)],
+        wfmo_results=[0],
+        wfso_results=[],
+        gor_results=[(1, 0, b'{"ok":true}\nextra')],
+    )
+    with pytest.raises(native.WindowsMetadataNativeError) as exc_info:
+        _make_calls(k32_trail).read_single_frame(
+            10, 20, max_bytes=MAX_REPLY_FRAME_BYTES, timeout_ms=2000
+        )
+    assert exc_info.value.failure_stage == "REPLY_FRAME_VALIDATION_FAILED"
+    assert exc_info.value.failure_operation == "trailing_bytes_rejected"

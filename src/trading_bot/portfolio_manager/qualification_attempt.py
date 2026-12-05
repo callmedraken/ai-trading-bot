@@ -2141,7 +2141,12 @@ def _valid_synthetic_native_evidence(
         "total_deadline_seconds",
         "observed_at_utc",
     }
-    optional = {"worker_failure_reason", "stage_timings_ms"}
+    optional = {
+        "worker_failure_reason",
+        "stage_timings_ms",
+        "process_exit_origin",
+        "failure_diagnostics",
+    }
     keys = set(evidence)
     if not (expected <= keys <= (expected | optional)):
         return False
@@ -2151,6 +2156,40 @@ def _valid_synthetic_native_evidence(
             type(wfr) is not str or _SAFE_REASON.fullmatch(wfr) is None
         ):
             return False
+    if "process_exit_origin" in evidence:
+        origin = evidence["process_exit_origin"]
+        if origin not in {
+            "NATURAL_WORKER_EXIT",
+            "PARENT_CLEANUP_TERMINATION",
+            "EXIT_NOT_OBSERVED",
+        }:
+            return False
+    if "failure_diagnostics" in evidence:
+        diag = evidence["failure_diagnostics"]
+        if diag is not None:
+            if (
+                type(diag) is not dict
+                or set(diag) != {"stage", "operation", "win32_error", "wait_result"}
+                or type(diag["stage"]) is not str
+                or _SAFE_REASON.fullmatch(diag["stage"]) is None
+                or type(diag["operation"]) is not str
+                or not diag["operation"]
+                or len(diag["operation"]) > 64
+                or not all(ch.isalnum() or ch in {"_", "-"} for ch in diag["operation"])
+                or (
+                    diag["win32_error"] is not None
+                    and (
+                        type(diag["win32_error"]) is not int or diag["win32_error"] < 0
+                    )
+                )
+                or (
+                    diag["wait_result"] is not None
+                    and (
+                        type(diag["wait_result"]) is not int or diag["wait_result"] < 0
+                    )
+                )
+            ):
+                return False
     if "stage_timings_ms" in evidence:
         timings = evidence["stage_timings_ms"]
         if type(timings) is not dict or not all(
@@ -2252,6 +2291,8 @@ def _valid_synthetic_native_clean_evidence(evidence: Mapping[str, object]) -> bo
         and evidence.get("reason") == "SYNTHETIC_NATIVE_CONTAINMENT_QUALIFIED"
         and evidence.get("completed_before_deadline") is True
         and evidence.get("worker_failure_reason") is None
+        and evidence.get("failure_diagnostics") is None
+        and evidence.get("process_exit_origin") in {None, "NATURAL_WORKER_EXIT"}
         and set(runtime) == runtime_keys
         and all(
             type(runtime.get(name)) is str and _SHA256.fullmatch(runtime[name])

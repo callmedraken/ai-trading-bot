@@ -1,6 +1,46 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-OPERATIONAL-COMPLETE integrated; owner qualification next
+## Current milestone — PM native synthetic qualification accepted and integrated
+
+The operational Portfolio Manager desktop, synthetic A149 research/execution,
+durable simulation and restart recovery, and C4 authorization expiry/GUI
+correction are accepted. Actual Windows synthetic containment passed on the
+third one-shot attempt. Both failed attempts remain consumed and retained.
+The two native corrective commits are integrated at executable HEAD
+`c0abe900d1d38e6e6a52717954b2869a4dc6f3e1`; feature FULL 47569576377 and develop 47576308171
+terminal SUCCESS on attempt 1. Develop reused exact feature certification;
+no duplicate FULL. Owner reports canonical artifacts 17/17, original native
+preparation 14/14 and all native attempt files 12/12 preserved.
+
+Native acceptance took approximately 18.020 seconds including persistence,
+within the unchanged 60-second acceptance budget; cold preparation 36.218
+seconds within 120 seconds. Provider effects and unresolved native resources
+were reported zero. This is synthetic containment qualification, not OAuth,
+metadata, real-account or execution qualification. No repeat native attempt,
+GUI smoke, local FULL or separate performance campaign is required.
+
+Next: terminal docs-only closeout acceptance, exact local feature catch-up
+and ordinary fast-forward integration of the closeout, then independent
+develop gate review. ChatGPT owns review and the next bounded design/readiness
+checkpoint. Retirement: no new disposable registered worktree was reported
+in the native correction campaign; original preparation, consumed attempts,
+desktop smoke states and diagnostic/failed evidence are retained. Local
+registry and prior eligible backlog require scoped read-only review; no
+deletion authorized or claimed. See handoff for exact continuation and
+preservation bounds.
+
+After closeout, review PM2A metadata/OAuth isolation, consent, external
+browser containment and real provider authorization as a separate gate.
+In parallel, review lawful A147 warmup recovery/replacement and frozen
+2024–2025 V2 confirmation inputs plus official SPTR comparison. No real
+inputs opened, confirmation replay, strategy admission, account/order
+reads, provider calls, production/scheduler activation, FINAL_HOLDOUT or
+real-money trading authorized. Real-account shadow and supervised pilot
+remain gated. Intraday remains a separate deferred product. Preserve the
+user's preference for focused tests, exact ready-to-paste owner commands,
+and admission efficiency only as a secondary part of substantive changes.
+
+## Historical milestone — PM-OPERATIONAL-COMPLETE integrated; owner qualification next
 
 The combined operating desktop, synthetic strategy/execution composition,
 PM-UX1 and native synthetic qualification harness are source/certification

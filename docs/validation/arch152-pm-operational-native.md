@@ -1,6 +1,73 @@
 # Architecture 152 PM-BROKERAGE-NATIVE-Q1 — synthetic Windows containment
 
-## Source checkpoint and effect boundary
+## Accepted actual owner Windows qualification — 2026-12-05
+
+Historical source-only preparation below is retained for provenance. Actual
+native synthetic qualification is now accepted on executable HEAD
+`c0abe900d1d38e6e6a52717954b2869a4dc6f3e1` / tree
+`a388276858ae5853f627dd06d42da584f0e8c0fb`, feature FULL 47569576377,
+develop 47576308171 terminal SUCCESS (exact feature certification reuse).
+Both earlier consumed attempts and the successful third attempt are retained.
+Exact attempt evidence paths and fingerprints live in the current handoff.
+
+| Attempt | Source | Observed result | Total wall seconds |
+| --- | --- | --- | ---: |
+| f5ab3a91a41747989604b0aacab0929c | 49efca9c | CONSUMED_AMBIGUOUS, ACTIVE_LISTENER_UNVERIFIED, operator deadline exceeded | 98.631 |
+| 37ee32ca6e4f454fa6d6ddd846dc256f | cf54ccf2 | CONSUMED_AMBIGUOUS, NATIVE_OUTCOME_UNKNOWN after handshake | 57.301 |
+| f99cd1718de24c659e565839752a6cd1 | c0abe900 | CLEAN_ACCEPTED, SYNTHETIC_NATIVE_CONTAINMENT_QUALIFIED | 56.365 |
+
+C1 reproduced the original restricted base Python -I -S -B package import
+failure on Windows: eager Portfolio Manager imports reached the NYSE calendar,
+which requires tzdata unavailable without site-packages. Isolated sibling
+module loading fixes this without expanding trusted roots. Worker exit stages
+10–18, nonblocking early exit detection and monotonic stage evidence were
+added. The original swallowed exception cannot be recovered.
+
+C2 reproduced Win32 ERROR_ACCESS_DENIED (5) with the original inverted reply
+pipe: parent read attempted on a write-only server; child write attempted on
+a read-only client. Both directions now use inbound server and write-only
+client with correct role assignment. Bounded post-exit drain requires positive
+I/O completion and complete frame/EOF; trailing bytes, premature EOF and
+timeouts still fail closed. The actual original exception was swallowed, so
+the reproduction establishes a defect explaining the second failure, not a
+retrospective exception trace. Nine local Windows transport-only scenarios
+reported verified (four successful frame/exit orderings, five rejected
+malformed/timeout cases), zero unresolved native resources; no protected
+qualification state or provider effects in those component diagnostics.
+C2 also records attempted-stage timing on exceptions, sanitized reply
+diagnostics, exit origin and persistence duration.
+
+Successful owner attempt: Windows NT 10.0.19045.0, Python 3.14.3 AMD64,
+canonical venv launcher and base interpreter, exact validated restricted
+source/Lib/DLLs roots. PID 22056 witnessed at 127.0.0.1:18765 LISTEN state 2.
+Job configured, suspended process created, two inherited IPC handles,
+assigned/delivered before exactly one resume (previous count 1), worker claim
+and bound reply/peer verified, natural exit 0 before deadline, endpoint
+closed, all handles closed, pending I/O resolved, failure diagnostics and
+worker failure reason null. All provider effect counters zero, unresolved
+resources 0. Durable evidence CLEAN and same-call operator CLEAN_ACCEPTED
+exit 0 with matching receipt/evidence digests. Receipt deliberately states
+NOT_ASSERTED_ON_DISK and accepted_before_deadline=false; only the live
+same-call acceptance grants clean qualification. No retrospective acceptance
+from a receipt alone.
+
+Reported monotonic timings: cold preparation 36.218002 s (budget 120 s);
+acceptance before persistence 18.015745 s plus persistence 0.004226 s
+(60 s unchanged); reply 14.563 ms; listener 142.011 ms; cleanup 2.291 ms.
+Five authority-containing stages: reservation 3.436178 s, pre-Job validation
+3.586467 s, process creation 3.568699 s, claim 3.669267 s, pre-release
+3.580080 s. These include stage work, not isolated authority measurements.
+No further authority optimization or synthetic dispatch is required by this
+accepted result. Owner local diagnostics and hashes are reported evidence;
+published code and terminal hosted gates independently reviewed.
+
+This acceptance is synthetic containment only. PM2A provider metadata/OAuth,
+external browser, account/order observation, reconciliation and economic
+qualification remain independently gated. Do not execute the historical
+owner command below without new explicitly reviewed bounds. The three slots
+are permanently consumed.
+
+## Historical source checkpoint and effect boundary
 
 This checkpoint supplies a provider-free synthetic worker, closed wire protocol,
 one-shot attempt custody, an injected parent supervisor, an explicit owner
@@ -122,7 +189,7 @@ evaluations within a single 60-second acceptance budget represented a measured
 architectural cost constraint for live native execution. This historical
 baseline is retained for provenance.
 
-## Owner-only command after source acceptance
+## Historical owner-only command — not a new dispatch authorization
 
 Review the exact published feature HEAD/tree, mapped terminal source
 certification, source proof, clean PM worktree, interpreter identity, and the

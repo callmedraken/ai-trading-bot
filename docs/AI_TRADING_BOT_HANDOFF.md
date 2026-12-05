@@ -1,6 +1,111 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-OPERATIONAL-COMPLETE integrated; owner qualification next
+## Current transition — PM-NATIVE-Q1 accepted; docs closeout then real-input readiness
+
+Executable source `c0abe900d1d38e6e6a52717954b2869a4dc6f3e1` / tree
+`a388276858ae5853f627dd06d42da584f0e8c0fb`, feature
+`feature/robinhood-portfolio-manager-current` and develop synchronized at
+this executable SHA before this docs-only publication. Feature FULL
+47569576377 and develop 47576308171 terminal SUCCESS attempt 1. All nine
+feature FULL lanes and hygiene steps, authenticated active coverage and
+aggregate gates succeeded; develop source-static and aggregate succeeded.
+Develop logs: DEVELOP_CERTIFICATION_REUSE=True REASON=exact_feature_certification.
+Develop static artifact 15956655234; feature active coverage artifact
+15953672564. Exact identities and hosted metadata/logs independently
+reviewed, not downloaded local evidence. Develop reuse took 83 s; feature
+FULL 425 s. Preserve exact executable certification; docs-only successor
+must not imply a new executable qualification.
+
+Desktop C4 accepted `49efca9cdf0faec9fbbf311859314237f162a380` /
+tree `1ee19d63812410f43296319ee739de7fddb3f962`,
+feature FULL 47506796342, develop 47508086443 (exact reuse).
+Owner synthetic desktop and retained restart evidence accepted; authorization
+expiry, disarm, consumed result and research table correction verified by
+screenshots/focused tests. Do not replay smoke or reset its retained state.
+Preserve original smoke root
+F:\AI\temp\pm-operating-smoke-44b6314fff4440c89adf91e6c9b8fbd5
+and other smoke/evidence roots. The desktop did not operate a real account.
+
+Native C1 `cf54ccf21f22149e1f2668c3b24ba245811dc0f4` / tree
+`b2ef1709c1ad141f326a1963e24a41bcda34f9fb` FULL 47512301119;
+C2 exact child is the accepted executable source above. First attempt failed
+isolated import; second failed inverted reply-pipe direction; third clean.
+Actual Windows transport diagnostics and acceptance timings are recorded in
+docs/validation/arch152-pm-operational-native.md. C2 local focused tests
+109 passed (88 + 21), reported admission OVERALL PASS and stable identity;
+report F:\AI\temp\arch152-pm-native-q1-c2-admit-3d2a7cc09b4d4cca932ecdc2d97b9dfa\arch132-r3n-prepublication-admission\source-gate-20261205T210349.803092Z\report.json.
+C2 report omitted total admission duration and showed two earlier unsuccessful
+CLI invocations; exact causes not independently established. Preserve all
+local evidence; do not repeat admission or classify uninspected failures as
+test or authority failures.
+
+### Native attempt custody (all permanently consumed)
+
+Each directory is F:\AI\temp\arch152-pm-operational-native-synthetic-<id>.
+SHA-256 values below are ordered attempt.json, worker-claim.json,
+evidence.json, completion-receipt.json. Owner integration checked 12/12.
+
+- f5ab3a91a41747989604b0aacab0929c — CONSUMED_AMBIGUOUS:
+  - 4ada08f372ecdd80239ca1f86570739ea2f2d69e01abbb62358339094cf12b44
+  - 75d4935d8a564883dd3c5456676b53f4bbf1ac9f73ed561346b7b9af5da3bdc4
+  - 6895d3d7cddd6c56260655575b0639eed9a30ac28ee6a988f5e077a51a4ef380
+  - 29367e8aaa2a07dc4c511a8476862e5d5a5f6fd066579de03b6304676620e8c2
+- 37ee32ca6e4f454fa6d6ddd846dc256f — CONSUMED_AMBIGUOUS:
+  - 1613c05f069e04859ce317dd52e90e1704e53a135de4c813b8a5171531084ace
+  - f24e4082014045b43a8c6064191cbcd7728fdaeb61422ad5c6f165f90cce865e
+  - 04f50ef64c87c7896a9460a0faecf970793042e76c9b1b08ff989b5914fc855b
+  - ad1d7d486e4b086508ddc9876dd8b429b5fd258a69b535a9c22b135ef94f5444
+- f99cd1718de24c659e565839752a6cd1 — CLEAN_ACCEPTED (same-call exit 0):
+  - 7e524ced67767f06aef0db92ac6d95c0a095ff92788c275ac7cb5d7d049b60af
+  - edcbc9044ac10cd5929804c882cce493afdb5579ecd18867250823adaa3893fe
+  - 231b43f2b9351184fefcdfbf22eed2f63f35b932f83cad649d33250e3a521d18
+  - 7e98a9042736bbe1de16f03b482ab3fd473a66602bc66f25d0f63fd3e9edcd7c
+
+The receipt intentionally does not assert same-call parent acceptance on disk.
+The live operator returned CLEAN_ACCEPTED, exit 0, matching evidence/receipt
+hashes and zero unresolved resources. Evidence recorded CLEAN, all containment,
+reply, exit and cleanup predicates true, natural exit 0, failure diagnostics
+and worker failure reason null; all provider effects zero. This is accepted
+owner evidence, not independent access to local files. No attempt replay.
+
+### Checkout custody and next boundary
+
+Canonical develop F:\AI\ai-trading-bot; PM feature
+F:\AI\worktrees\ai-trading-bot-portfolio-manager-current.
+Origin https://github.com/callmedraken/ai-trading-bot.git.
+Retain canonical manifest
+F:\AI\temp\pm-par8-confirmation-v2-integration-9c0565e040934a17875879b6a6d55595\untracked-after.txt
+SHA-256 3CE8F854DBDDC660BD8B13A5F77E21C6C0970CD36BF1813E73720CDF98AE86FE.
+Retain original preparation checkout
+F:\AI\worktrees\ai-trading-bot-pm-windows-backend-prep
+and manifest
+F:\AI\worktrees\pm-brokerage-native-prepared-manifest-9f5d32d995264f8bb66eca1af4962303\prepared-content-manifest.json
+SHA-256 c2a185a40ecba3629ab07e4313a6e4c2eeb6740552a6dabed5453aaec6a2c683.
+Manifest schema pm-brokerage-native-prepared-content-manifest/v1,
+files[].path/bytes/sha256, original checkout (not current PM source).
+Owner reports all 17/14/12 fingerprints preserved across executable FF.
+No new disposable registered worktree was reported; local registry and prior
+backlog not independently accessible. Retain all active/dirty/unique/uncertain
+checkouts, original prep, diagnostic clone and failed artifacts; no deletion
+authorized. Scoped retirement inventory/review remains pending, with retention
+exception for unavailable exact local custody information. No broad cleanup.
+
+Next: accept exact feature docs-only commit/run, then use one fully populated
+guarded owner PowerShell block to catch up local feature from the known
+executable SHA and FF develop to the same docs descendant, verifying exact
+remote refs, origin, HEAD/tree, tracked/index state, custody and terminal
+develop docs gate. Do not use source placeholders, detached PASS lines,
+manual substitutions, new FULL/admission or inactive A149 synchronization.
+ChatGPT owns docs-only publication/review. No recursive closeout merely to
+record its own commit/run. After terminal closeout, independently review
+metadata/OAuth readiness and historical data rights/custody in separate
+bounded workstreams; no protected effect is authorized by this handoff.
+Native qualification does not prove actual provider, external-browser or
+account-wide order coverage. A147 pinned warmup/replacement, V2 2024–2025
+confirmation, official SPTR benchmark and real strategy qualification remain
+NO-GO. All real-money, scheduler/production and FINAL_HOLDOUT remain NO-GO.
+
+## Historical transition — PM-OPERATIONAL-COMPLETE integrated; owner qualification next
 
 Accepted executable HEAD `6f46f37fe985a6f7b5bc13e0c3dcfb13e829a925` / tree
 `f25bbcd85631d7af062ba4fef1ab963f6a399d3e`. Two linear campaign commits from

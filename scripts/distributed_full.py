@@ -1366,11 +1366,20 @@ def verify_active_coverage_from_full(
         if type(wall) not in (int, float) or wall >= 300:
             raise ValueError(f"Lane {lane_name} exceeded wall_seconds hygiene budget")
         final_source = summary.get("final_source")
+        branch_ok = type(final_source) is dict and (
+            final_source.get("branch") == expected_branch
+            or (
+                final_source.get("branch") == ""
+                and final_source.get("feature_ref") == f"origin/{expected_branch}"
+                and final_source.get("feature_head") == expected_head
+                and final_source.get("live_feature_head") == expected_head
+            )
+        )
         if (
             type(final_source) is not dict
             or final_source.get("head") != expected_head
             or final_source.get("tree") != expected_tree
-            or final_source.get("branch") != expected_branch
+            or not branch_ok
         ):
             raise ValueError(f"Lane {lane_name} final_source identity mismatch")
         children = summary.get("children")

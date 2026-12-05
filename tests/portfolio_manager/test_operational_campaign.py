@@ -888,6 +888,14 @@ def test_completed_execution_survives_refresh_ttl_and_resets_on_fresh_preview(
         assert auth_state.text() == "Consumed / Executed"
         assert not auth_btn.isEnabled()
         assert not dispatch_btn.isEnabled()
+        assert (
+            "ONE SYNTHETIC PREVIEW AUTHORIZED"
+            not in window.findChild(QLabel, "pmAuthorizationStatus").text()
+        )
+        assert (
+            "authorized no"
+            in window.findChild(QLabel, "pmExecutionAuthorization").text()
+        )
 
         # 3. Building a fresh preview cleanly resets review presentation.
         preview_btn.click()
@@ -959,6 +967,14 @@ def test_recovery_required_execution_survives_ttl_expiry(tmp_path):
         assert window.findChild(QLabel, "pmReviewPreviewCountdown").text() == "Consumed"
         assert not _button(window, "pmAuthorizeSimulation").isEnabled()
         assert not _button(window, "pmDispatchSimulation").isEnabled()
+        assert (
+            "ONE SYNTHETIC PREVIEW AUTHORIZED"
+            not in window.findChild(QLabel, "pmAuthorizationStatus").text()
+        )
+        assert (
+            "authorized no"
+            in window.findChild(QLabel, "pmExecutionAuthorization").text()
+        )
     finally:
         service.stop()
         _wait(application, service.shutdown_complete)
@@ -1020,6 +1036,262 @@ def test_responsive_resizing_and_theme_switching_across_all_pages(tmp_path):
             assert "QScrollBar::sub-page:vertical" in stylesheet
             assert "QAbstractScrollArea::corner" in stylesheet
             assert "QTableWidget:focus" in stylesheet
+            assert "QFrame#pmSyntheticSimulationCard" in stylesheet
+    finally:
+        service.stop()
+        _wait(application, service.shutdown_complete)
+        window.close()
+
+
+def test_authorization_consistency_across_deadline_pages_stop_and_replacement(
+    tmp_path,
+):
+    fixture = build_synthetic_a149_operational_fixture()
+    account = synthetic_account_binding()
+    elapsed = 0
+
+    def monotonic_ns() -> int:
+        return elapsed
+
+    controller = OperationalSyntheticPilotController(
+        PortfolioManagerStore(tmp_path, account.fingerprint),
+        fixture,
+        monotonic_ns=monotonic_ns,
+    )
+    arguments = _parser().parse_args(["--mode", "simulation"])
+    service = build_application_service(
+        arguments, state_root_override=tmp_path, synthetic_pilot_controller=controller
+    )
+    application = QApplication.instance() or QApplication([])
+    window = build_application_window(service)
+    window.show()
+    try:
+        _button(window, "pmNavActivity").click()
+        _button(window, "pmStart").click()
+        _wait(application, lambda: service.snapshot().latest is not None)
+
+        preview_btn = _button(window, "pmPreviewSimulation")
+        auth_btn = _button(window, "pmAuthorizeSimulation")
+        dispatch_btn = _button(window, "pmDispatchSimulation")
+        global_auth = window.findChild(QLabel, "pmAuthorizationStatus")
+        risk_auth = window.findChild(QLabel, "pmExecutionAuthorization")
+        badge = window.findChild(QLabel, "pmExecutionStateBadge")
+        auth_state = window.findChild(QLabel, "pmReviewAuthState")
+        auth_cd = window.findChild(QLabel, "pmReviewAuthCountdown")
+        preview_cd = window.findChild(QLabel, "pmReviewPreviewCountdown")
+        assert all(
+            w is not None
+            for w in (global_auth, risk_auth, badge, auth_state, auth_cd, preview_cd)
+        )
+
+        # Build preview at t=0 and authorize at t=5s.
+        _wait(application, preview_btn.isEnabled)
+        preview_btn.click()
+        _wait(application, auth_btn.isEnabled)
+        elapsed = 5_000_000_000
+        _schedule_messagebox_response(
+            application, button=QMessageBox.StandardButton.Yes
+        )
+        auth_btn.click()
+        _wait(application, dispatch_btn.isEnabled)
+        application.processEvents()
+
+        # 1. Just before the 30s preview deadline (t=29.999999999s): still valid.
+        elapsed = 29_999_999_999
+        window._refresh()
+        application.processEvents()
+        snap_before = service.snapshot()
+        assert snap_before.synthetic_pilot_state.effective_authorized is True
+        assert snap_before.execution_authorization.authorized is True
+        assert "ONE SYNTHETIC PREVIEW AUTHORIZED" in global_auth.text()
+        assert "authorized yes" in risk_auth.text()
+        assert badge.text() == "Authorized"
+        assert auth_state.text() == "Authorized (fake simulation only)"
+        assert dispatch_btn.isEnabled()
+
+        # Record DB bytes before expiry ticks to verify zero DB writes on timer refresh.
+        db_bytes_before = (
+            service.state_path.read_bytes() if service.state_path.is_file() else None
+        )
+
+        # 2. At the exact 30s deadline (t=30_000_000_000ns): automatically expired
+        # across global status, Activity, and Risk & Safety without user action.
+        elapsed = 30_000_000_000
+        window._refresh()
+        application.processEvents()
+        snap_at_deadline = service.snapshot()
+        assert snap_at_deadline.synthetic_pilot_state.preview_expired is True
+        assert snap_at_deadline.synthetic_pilot_state.effective_authorized is False
+        assert snap_at_deadline.execution_authorization.authorized is False
+        assert "ONE SYNTHETIC PREVIEW AUTHORIZED" not in global_auth.text()
+        assert "AUTHORIZATION EXPIRED — DISARMED" in global_auth.text()
+        assert "authorized no" in risk_auth.text()
+        assert "authorized yes" not in risk_auth.text()
+        assert badge.text() == "Preview expired"
+        assert auth_state.text() == "Expired"
+        assert preview_cd.text() == "Expired"
+        assert auth_cd.text() == "Expired"
+        assert not auth_btn.isEnabled()
+        assert not dispatch_btn.isEnabled()
+
+        # Timer refresh across expiration performed no database writes.
+        db_bytes_after = (
+            service.state_path.read_bytes() if service.state_path.is_file() else None
+        )
+        assert db_bytes_after == db_bytes_before
+
+        # 3. Direct dispatch at/after expiration is authoritatively rejected.
+        preview_obj = snap_at_deadline.synthetic_pilot_preview
+        auth_obj = snap_at_deadline.synthetic_pilot_authorization
+        assert preview_obj is not None and auth_obj is not None
+        rejected = service.dispatch_synthetic_pilot(
+            preview_id=preview_obj.preview_id,
+            authorization_id=auth_obj.authorization_id,
+        )
+        assert rejected.status is None
+        assert rejected.reason == "SYNTHETIC_APPROVAL_EXPIRED"
+        assert controller.fake_call_count == 0
+        assert service.simulation_status() == ()
+
+        # 4. Replacement preview resets expired state cleanly across all pages.
+        elapsed = 35_000_000_000
+        preview_btn.click()
+        _wait(application, auth_btn.isEnabled)
+        application.processEvents()
+        snap_replaced = service.snapshot()
+        assert snap_replaced.synthetic_pilot_state.preview_ready is True
+        assert snap_replaced.synthetic_pilot_state.effective_authorized is False
+        assert "SIMULATION READY — DISARMED" in global_auth.text()
+        assert "authorized no" in risk_auth.text()
+        assert badge.text() == "Preview ready"
+        assert auth_state.text() == "Not authorized"
+        assert not dispatch_btn.isEnabled()
+
+        # 5. Authorize again, then Stop: global, Risk & Safety, and Activity all disarm.
+        _schedule_messagebox_response(
+            application, button=QMessageBox.StandardButton.Yes
+        )
+        auth_btn.click()
+        _wait(application, dispatch_btn.isEnabled)
+        assert "ONE SYNTHETIC PREVIEW AUTHORIZED" in global_auth.text()
+        _button(window, "pmStop").click()
+        _wait(application, service.shutdown_complete)
+        window._refresh()
+        application.processEvents()
+        assert not service.snapshot().execution_authorization.authorized
+        assert "ONE SYNTHETIC PREVIEW AUTHORIZED" not in global_auth.text()
+        assert "authorized no" in risk_auth.text()
+        assert badge.text() == "Stopped"
+        assert not dispatch_btn.isEnabled()
+    finally:
+        service.stop()
+        _wait(application, service.shutdown_complete)
+        window.close()
+
+
+def test_gui_readability_table_wrapping_empty_portfolio_and_diagnostic_codes(
+    tmp_path,
+):
+    from trading_bot.portfolio_manager.operational_window import (
+        _format_reason_code,
+        _set_rows,
+    )
+
+    arguments = _parser().parse_args(["--mode", "simulation"])
+    application = QApplication.instance() or QApplication([])
+    service = build_application_service(arguments, state_root_override=tmp_path)
+    window = build_application_window(service)
+    window.resize(1280, 800)
+    window.show()
+    application.processEvents()
+    try:
+        # 1. Stopped state before first observation: holdings unavailable.
+        holdings_empty = window.findChild(QLabel, "pmHoldingsEmpty")
+        assert holdings_empty is not None
+        assert "unavailable" in holdings_empty.text().casefold()
+        assert "Start monitoring" in holdings_empty.text()
+
+        # 2. Running with observed empty portfolio (100% cash, positions_complete=True):
+        # distinguishes observed empty portfolio and does NOT say "Start monitoring".
+        _button(window, "pmStart").click()
+        _wait(application, lambda: service.snapshot().latest is not None)
+        window._refresh()
+        application.processEvents()
+        assert "Observed empty portfolio" in holdings_empty.text()
+        assert "Start monitoring" not in holdings_empty.text()
+        assert "Start monitoring" not in window._recommendations_empty.text()
+        assert "Start monitoring" not in window._history_empty.text()
+
+        # 3. Long explanatory text in the last column wraps instead of blowing out
+        # column width, while keeping full-text tooltips and manual resize preservation.
+        _button(window, "pmNavAIResearch").click()
+        application.processEvents()
+        rec_table = window.findChild(QTableWidget, "portfolioManagerRecommendations")
+        assert rec_table is not None
+        long_rationale = (
+            "Detailed synthetic research rationale explaining multi-horizon trend "
+            "filtering, risk policy constraints, and diagnostic provenance "
+            "across the full defensive rotation universe without truncating "
+            "operator context — " * 4
+        )
+        _set_rows(
+            rec_table,
+            [
+                (
+                    "SPY",
+                    "synthetic research",
+                    "BUY",
+                    "208",
+                    "PREVIEW_ONLY",
+                    "available",
+                    long_rationale,
+                )
+            ],
+            empty_label=window._recommendations_empty,
+        )
+        application.processEvents()
+        last_col = rec_table.columnCount() - 1
+        assert rec_table.columnWidth(last_col) <= 600
+        assert rec_table.item(0, last_col).toolTip() == long_rationale
+        assert rec_table.rowHeight(0) > 36
+
+        # Manual column resize is preserved on subsequent updates.
+        rec_table.setColumnWidth(last_col, 410)
+        application.processEvents()
+        _set_rows(
+            rec_table,
+            [
+                (
+                    "SPY",
+                    "synthetic research",
+                    "BUY",
+                    "208",
+                    "PREVIEW_ONLY",
+                    "available",
+                    long_rationale + " (updated)",
+                )
+            ],
+            empty_label=window._recommendations_empty,
+        )
+        application.processEvents()
+        assert rec_table.columnWidth(last_col) == 410
+
+        # 4. Readable diagnostic descriptions preserve original reason codes.
+        formatted = _format_reason_code("SYNTHETIC_RESTART_REOBSERVATION_REQUIRED")
+        assert "SYNTHETIC_RESTART_REOBSERVATION_REQUIRED" in formatted
+        assert "Fresh account observation required after restart" in formatted
+        generic = _format_reason_code("CUSTOM_OPERATOR_HOLD")
+        assert "CUSTOM_OPERATOR_HOLD" in generic
+        assert "Custom operator hold" in generic
+
+        # Risk & Safety qualification table displays readable reasons with codes intact.
+        _button(window, "pmNavRiskSafety").click()
+        application.processEvents()
+        qual_table = window.findChild(QTableWidget, "pmQualificationTable")
+        assert qual_table is not None and qual_table.rowCount() >= 4
+        supervised_text = qual_table.item(3, 2).text()
+        assert "OPERATOR_AUTHORITY_NOT_QUALIFIED" in supervised_text
+        assert "Operator authority is not qualified" in supervised_text
     finally:
         service.stop()
         _wait(application, service.shutdown_complete)

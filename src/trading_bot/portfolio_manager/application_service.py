@@ -603,6 +603,18 @@ class HistoryEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class SyntheticPilotState:
+    """Authoritative effective state of the current synthetic pilot preview/approval."""
+
+    preview_consumed: bool = False
+    preview_expired: bool = False
+    preview_ready: bool = False
+    authorization_bound: bool = False
+    authorization_expired: bool = False
+    effective_authorized: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class PortfolioManagerSnapshot:
     lifecycle: ServiceLifecycle
     account_fingerprint: str
@@ -629,6 +641,7 @@ class PortfolioManagerSnapshot:
     synthetic_pilot_preview: SyntheticPilotPreview | None = None
     synthetic_pilot_authorization: SyntheticPilotAuthorization | None = None
     synthetic_pilot_result: SyntheticPilotDispatchResult | None = None
+    synthetic_pilot_state: SyntheticPilotState = SyntheticPilotState()
 
     def __post_init__(self) -> None:
         if not isinstance(self.lifecycle, ServiceLifecycle):
@@ -679,6 +692,8 @@ class PortfolioManagerSnapshot:
             raise TypeError(
                 "execution_authorization must be ExecutionAuthorizationDisplay"
             )
+        if not isinstance(self.synthetic_pilot_state, SyntheticPilotState):
+            raise TypeError("synthetic_pilot_state must be SyntheticPilotState")
         unavailable = tuple(self.unavailable)
         if any(not isinstance(item, UnavailabilityDisplay) for item in unavailable):
             raise TypeError("unavailable must contain UnavailabilityDisplay values")
@@ -816,6 +831,8 @@ class PortfolioManagerApplicationService:
         self._synthetic_pilot_result: SyntheticPilotDispatchResult | None = None
         self._synthetic_pilot_admission = Event()
         self._synthetic_pilot_epoch = 0
+        self._synthetic_pilot_preview_epoch = 0
+        self._synthetic_pilot_authorization_epoch = 0
         self._synthetic_pilot_calls = 0
         self._lock = Lock()
         self._condition = Condition(self._lock)
@@ -927,28 +944,15 @@ class PortfolioManagerApplicationService:
             self._operating_mode = mode
             self._synthetic_pilot_authorized = False
             self._synthetic_pilot_preview = None
+            self._synthetic_pilot_preview_epoch = 0
             self._synthetic_pilot_authorization = None
+            self._synthetic_pilot_authorization_epoch = 0
             self._synthetic_pilot_result = None
             self._snapshot = replace(
                 self._snapshot,
                 operating_mode=mode,
-                qualification=operating_composition(
-                    mode,
-                    synthetic_pilot_available=(
-                        self._synthetic_pilot_controller is not None
-                    ),
-                ),
-                execution_authorization=execution_authorization_display(
-                    mode=mode,
-                    synthetic_pilot_available=(
-                        self._synthetic_pilot_controller is not None
-                    ),
-                    synthetic_pilot_authorized=False,
-                ),
-                synthetic_pilot_preview=None,
-                synthetic_pilot_authorization=None,
-                synthetic_pilot_result=None,
             )
+            self._publish_synthetic_pilot_snapshot_locked()
             self._condition.notify_all()
 
     def preview_synthetic_pilot(
@@ -969,8 +973,11 @@ class PortfolioManagerApplicationService:
                         "synthetic preview completed after Stop; result held"
                     )
                 self._synthetic_pilot_preview = preview
+                self._synthetic_pilot_preview_epoch = epoch
                 self._synthetic_pilot_authorization = None
+                self._synthetic_pilot_authorization_epoch = 0
                 self._synthetic_pilot_authorized = False
+                self._synthetic_pilot_result = None
                 self._publish_synthetic_pilot_snapshot_locked()
             return preview
         finally:
@@ -1010,6 +1017,7 @@ class PortfolioManagerApplicationService:
                         "synthetic preview changed before authorization completed"
                     )
                 self._synthetic_pilot_authorization = authorization
+                self._synthetic_pilot_authorization_epoch = epoch
                 self._synthetic_pilot_authorized = True
                 self._publish_synthetic_pilot_snapshot_locked()
             return authorization
@@ -1053,6 +1061,7 @@ class PortfolioManagerApplicationService:
                 ):
                     self._synthetic_pilot_authorized = False
                     self._synthetic_pilot_authorization = None
+                    self._synthetic_pilot_authorization_epoch = 0
                 else:
                     self._synthetic_pilot_authorized = False
                 self._publish_synthetic_pilot_snapshot_locked()
@@ -1128,27 +1137,128 @@ class PortfolioManagerApplicationService:
             and self._snapshot.lifecycle is ServiceLifecycle.RUNNING
         )
 
-    def _publish_synthetic_pilot_snapshot_locked(self) -> None:
-        self._snapshot = replace(
-            self._snapshot,
-            qualification=operating_composition(
-                self._operating_mode,
-                synthetic_pilot_available=(
-                    self._synthetic_pilot_controller is not None
-                ),
-                synthetic_pilot_authorized=self._synthetic_pilot_authorized,
-            ),
-            execution_authorization=execution_authorization_display(
-                mode=self._operating_mode,
-                synthetic_pilot_available=(
-                    self._synthetic_pilot_controller is not None
-                ),
-                synthetic_pilot_authorized=self._synthetic_pilot_authorized,
-            ),
-            synthetic_pilot_preview=self._synthetic_pilot_preview,
-            synthetic_pilot_authorization=self._synthetic_pilot_authorization,
-            synthetic_pilot_result=self._synthetic_pilot_result,
+    def _effective_synthetic_pilot_state_locked(self) -> SyntheticPilotState:
+        controller = self._synthetic_pilot_controller
+        preview = self._synthetic_pilot_preview
+        authorization = self._synthetic_pilot_authorization
+        result = self._synthetic_pilot_result
+        matching_result = (
+            result
+            if (
+                preview is not None
+                and result is not None
+                and result.preview_id == preview.preview_id
+            )
+            else None
         )
+        preview_consumed = matching_result is not None
+        preview_remaining: float | None = None
+        auth_remaining: float | None = None
+        if controller is not None:
+            checker = getattr(controller, "remaining_validity_seconds", None)
+            if callable(checker):
+                preview_remaining, auth_remaining = checker(
+                    preview=preview, authorization=authorization
+                )
+        raw_status = None if preview is None else getattr(preview, "status", "UNKNOWN")
+        preview_status = (
+            "UNAVAILABLE"
+            if preview is None
+            else str(getattr(raw_status, "value", raw_status))
+        )
+        preview_epoch_ok = (
+            preview is not None
+            and self._synthetic_pilot_preview_epoch == self._synthetic_pilot_epoch
+        )
+        preview_expired = (
+            preview is not None
+            and not preview_consumed
+            and preview_remaining is not None
+            and preview_remaining <= 0.0
+        )
+        preview_ready = (
+            preview_epoch_ok
+            and not preview_consumed
+            and preview_status == "READY"
+            and not preview_expired
+        )
+        auth_epoch_ok = (
+            authorization is not None
+            and self._synthetic_pilot_authorization_epoch == self._synthetic_pilot_epoch
+        )
+        authorization_bound = (
+            preview_epoch_ok
+            and auth_epoch_ok
+            and not preview_consumed
+            and preview is not None
+            and authorization is not None
+            and authorization.preview_id == preview.preview_id
+            and authorization.request_id == preview.request_id
+            and authorization.preview_digest == preview.preview_digest
+        )
+        authorization_expired = (
+            authorization is not None
+            and not preview_consumed
+            and auth_remaining is not None
+            and auth_remaining <= 0.0
+        )
+        effective_authorized = (
+            self._operating_mode is OperatingMode.SYNTHETIC_SIMULATION
+            and controller is not None
+            and self._snapshot.lifecycle is ServiceLifecycle.RUNNING
+            and self._synthetic_pilot_admission.is_set()
+            and self._synthetic_pilot_authorized
+            and preview_ready
+            and authorization_bound
+            and not authorization_expired
+        )
+        return SyntheticPilotState(
+            preview_consumed=preview_consumed,
+            preview_expired=preview_expired,
+            preview_ready=preview_ready,
+            authorization_bound=authorization_bound,
+            authorization_expired=authorization_expired,
+            effective_authorized=effective_authorized,
+        )
+
+    def _publish_synthetic_pilot_snapshot_locked(self) -> None:
+        state = self._effective_synthetic_pilot_state_locked()
+        if self._synthetic_pilot_authorized and not state.effective_authorized:
+            self._synthetic_pilot_authorized = False
+        auth_expired_display = (
+            self._synthetic_pilot_authorization is not None
+            and not state.preview_consumed
+            and (state.authorization_expired or state.preview_expired)
+        )
+        qualification = operating_composition(
+            self._operating_mode,
+            synthetic_pilot_available=(self._synthetic_pilot_controller is not None),
+            synthetic_pilot_authorized=state.effective_authorized,
+        )
+        execution_authorization = execution_authorization_display(
+            mode=self._operating_mode,
+            synthetic_pilot_available=(self._synthetic_pilot_controller is not None),
+            synthetic_pilot_authorized=state.effective_authorized,
+            synthetic_pilot_expired=auth_expired_display,
+        )
+        if (
+            self._snapshot.qualification != qualification
+            or self._snapshot.execution_authorization != execution_authorization
+            or self._snapshot.synthetic_pilot_preview != self._synthetic_pilot_preview
+            or self._snapshot.synthetic_pilot_authorization
+            != self._synthetic_pilot_authorization
+            or self._snapshot.synthetic_pilot_result != self._synthetic_pilot_result
+            or self._snapshot.synthetic_pilot_state != state
+        ):
+            self._snapshot = replace(
+                self._snapshot,
+                qualification=qualification,
+                execution_authorization=execution_authorization,
+                synthetic_pilot_preview=self._synthetic_pilot_preview,
+                synthetic_pilot_authorization=self._synthetic_pilot_authorization,
+                synthetic_pilot_result=self._synthetic_pilot_result,
+                synthetic_pilot_state=state,
+            )
 
     def refresh(self) -> bool:
         """Request an immediate observation without blocking the caller/UI thread."""
@@ -1180,12 +1290,12 @@ class PortfolioManagerApplicationService:
     def snapshot(self) -> PortfolioManagerSnapshot:
         with self._condition:
             self._refresh_lifecycle_locked()
-            self._snapshot = replace(
-                self._snapshot,
-                freshness=_freshness(
-                    self._snapshot.observation, self._clock(), self._freshness_limit
-                ),
+            self._publish_synthetic_pilot_snapshot_locked()
+            freshness = _freshness(
+                self._snapshot.observation, self._clock(), self._freshness_limit
             )
+            if self._snapshot.freshness != freshness:
+                self._snapshot = replace(self._snapshot, freshness=freshness)
             return self._snapshot
 
     def start(self) -> bool:
@@ -1229,7 +1339,9 @@ class PortfolioManagerApplicationService:
             self._synthetic_pilot_admission.clear()
             self._synthetic_pilot_authorized = False
             self._synthetic_pilot_preview = None
+            self._synthetic_pilot_preview_epoch = 0
             self._synthetic_pilot_authorization = None
+            self._synthetic_pilot_authorization_epoch = 0
             self._observation_revision = 0
             self._manual_request_seq = 0
             self._manual_observed_seq = 0
@@ -1290,6 +1402,7 @@ class PortfolioManagerApplicationService:
                 self._condition.notify_all()
                 return False
             self._snapshot = replace(self._snapshot, lifecycle=ServiceLifecycle.RUNNING)
+            self._publish_synthetic_pilot_snapshot_locked()
             self._condition.notify_all()
             return True
 
@@ -1302,7 +1415,9 @@ class PortfolioManagerApplicationService:
             self._synthetic_pilot_admission.clear()
             self._synthetic_pilot_authorized = False
             self._synthetic_pilot_preview = None
+            self._synthetic_pilot_preview_epoch = 0
             self._synthetic_pilot_authorization = None
+            self._synthetic_pilot_authorization_epoch = 0
             try:
                 self._notify_pipeline_lifecycle("on_stop")
                 self._notify_synthetic_pilot_lifecycle("on_stop")
@@ -1865,6 +1980,9 @@ class PortfolioManagerApplicationService:
     def _fail(self, diagnostic: str, field: str) -> None:
         self._stop.set()
         with self._condition:
+            self._synthetic_pilot_epoch += 1
+            self._synthetic_pilot_admission.clear()
+            self._synthetic_pilot_authorized = False
             self._snapshot = replace(
                 self._snapshot,
                 lifecycle=ServiceLifecycle.BLOCKED,
@@ -1877,6 +1995,7 @@ class PortfolioManagerApplicationService:
                 ),
                 **{field: WorkerHealth.FAILED},
             )
+            self._publish_synthetic_pilot_snapshot_locked()
             self._condition.notify_all()
 
     def _workers_alive_locked(self) -> bool:

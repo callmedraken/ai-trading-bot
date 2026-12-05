@@ -294,6 +294,7 @@ def execution_authorization_display(
     mode: OperatingMode,
     synthetic_pilot_available: bool,
     synthetic_pilot_authorized: bool,
+    synthetic_pilot_expired: bool = False,
 ) -> ExecutionAuthorizationDisplay:
     """Return a status that cannot imply real order authority."""
 
@@ -306,6 +307,19 @@ def execution_authorization_display(
             status="ONE SYNTHETIC PREVIEW AUTHORIZED",
             authorized=True,
             reason="Authorization is exact-preview-bound and fake-only.",
+        )
+    if (
+        mode is OperatingMode.SYNTHETIC_SIMULATION
+        and synthetic_pilot_available
+        and synthetic_pilot_expired
+    ):
+        return ExecutionAuthorizationDisplay(
+            status="AUTHORIZATION EXPIRED — DISARMED",
+            authorized=False,
+            reason=(
+                "Synthetic preview or approval expired; build a fresh preview and "
+                "explicitly authorize again."
+            ),
         )
     if mode is OperatingMode.SYNTHETIC_SIMULATION and synthetic_pilot_available:
         return ExecutionAuthorizationDisplay(

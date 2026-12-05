@@ -826,7 +826,7 @@ class OperationalSyntheticPilotController:
             elapsed = now_ns - target_preview._issued_monotonic_ns
             preview_remaining = (
                 0.0
-                if elapsed < 0 or elapsed > _OPERATIONAL_PREVIEW_TTL_NS
+                if elapsed < 0 or elapsed >= _OPERATIONAL_PREVIEW_TTL_NS
                 else (_OPERATIONAL_PREVIEW_TTL_NS - elapsed) / 1_000_000_000
             )
         auth_remaining: float | None = None
@@ -834,7 +834,7 @@ class OperationalSyntheticPilotController:
             elapsed = now_ns - target_auth._issued_monotonic_ns
             auth_remaining = (
                 0.0
-                if elapsed < 0 or elapsed > _OPERATIONAL_PREVIEW_TTL_NS
+                if elapsed < 0 or elapsed >= _OPERATIONAL_PREVIEW_TTL_NS
                 else (_OPERATIONAL_PREVIEW_TTL_NS - elapsed) / 1_000_000_000
             )
         return preview_remaining, auth_remaining
@@ -987,7 +987,7 @@ class OperationalSyntheticPilotController:
             )
         now_ns = self._monotonic_value()
         elapsed = now_ns - preview._issued_monotonic_ns
-        if elapsed < 0 or elapsed > _OPERATIONAL_PREVIEW_TTL_NS:
+        if elapsed < 0 or elapsed >= _OPERATIONAL_PREVIEW_TTL_NS:
             raise BrokerageDisarmedError("synthetic preview expired")
         stamp = normalize_utc(approved_at, "approved_at")
         if stamp != preview.decision_at:
@@ -1033,8 +1033,8 @@ class OperationalSyntheticPilotController:
         if (
             preview_age < 0
             or authorization_age < 0
-            or preview_age > _OPERATIONAL_PREVIEW_TTL_NS
-            or authorization_age > _OPERATIONAL_PREVIEW_TTL_NS
+            or preview_age >= _OPERATIONAL_PREVIEW_TTL_NS
+            or authorization_age >= _OPERATIONAL_PREVIEW_TTL_NS
         ):
             return self._held_result(preview, "SYNTHETIC_APPROVAL_EXPIRED")
         if not self._started or self._stop_gate.stopped:

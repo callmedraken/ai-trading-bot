@@ -130,6 +130,7 @@ class _StableTableWidget(QTableWidget):
         if not self._sizing_columns and old_size != new_size:
             self._user_resized_columns.add(logical_index)
             if self.rowCount() > 0:
+                self.resizeRowsToContents()
                 self.update_height()
 
     def _parent_scroll_area(self) -> QScrollArea | None:
@@ -170,9 +171,15 @@ class _StableTableWidget(QTableWidget):
             }
             self.resizeColumnsToContents()
             last_column = self.columnCount() - 1
+            available_width = self.viewport().width()
+            if available_width <= 0:
+                available_width = max(0, self.width() - self.frameWidth() * 2)
+            preceding_width = 0
             for column in range(self.columnCount()):
                 if column in saved_widths:
                     self.setColumnWidth(column, saved_widths[column])
+                    if column < last_column:
+                        preceding_width += saved_widths[column]
                     continue
                 header_item = self.horizontalHeaderItem(column)
                 header_text = "" if header_item is None else header_item.text()
@@ -181,6 +188,14 @@ class _StableTableWidget(QTableWidget):
                 width = max(header_width, content_width)
                 if column < last_column:
                     width = min(width, 320)
+                    preceding_width += width
+                else:
+                    if available_width > 0:
+                        remaining = available_width - preceding_width
+                        max_last = max(header_width, min(max(remaining, 280), 560))
+                    else:
+                        max_last = max(header_width, 420)
+                    width = min(width, max_last)
                 self.setColumnWidth(column, width)
             if self.rowCount() > 0:
                 self._columns_initialized = True
@@ -314,6 +329,7 @@ class _StableTableWidget(QTableWidget):
     def resizeEvent(self, event) -> None:  # noqa: N802, ANN001
         super().resizeEvent(event)
         if self.rowCount() > 0:
+            self.resizeRowsToContents()
             self.update_height()
 
     def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
@@ -1152,8 +1168,9 @@ class PortfolioManagerWindow(QMainWindow):
             f"QMainWindow, QWidget {{ background: {background}; color: {foreground}; }}"
             f"QFrame#pmSidebar {{ background: {surface}; border-right: 1px solid "
             f"{border}; }}"
-            f"QFrame#pmStatusPanel, QFrame#pmCard {{ background: {surface}; border: "
-            f"1px solid {border}; border-radius: 12px; }}"
+            f"QFrame#pmStatusPanel, QFrame#pmCard, QFrame#pmSyntheticSimulationCard "
+            f"{{ background: {surface}; border: 1px solid {border}; "
+            f"border-radius: 12px; }}"
             f"QLabel#pmPageTitle {{ font-size: 24px; font-weight: 700; }}"
             f"QLabel#pmBrand {{ color: {accent}; font-size: 18px; font-weight: 800; "
             f"letter-spacing: 1px; }}"
@@ -1392,8 +1409,16 @@ class PortfolioManagerWindow(QMainWindow):
                 "Activity retains the prior synthetic result."
             )
         elif observation is None:
+            running = snapshot.lifecycle in {
+                ServiceLifecycle.STARTING,
+                ServiceLifecycle.RUNNING,
+            }
             self._portfolio_summary.setText("Portfolio value unavailable")
-            self._portfolio_value_provenance.setText("Start to observe the fixture.")
+            self._portfolio_value_provenance.setText(
+                "Monitoring is running; awaiting the first observation."
+                if running
+                else "Start monitoring to observe the fixture."
+            )
             self._holdings_provenance.setText("No portfolio observation is available.")
         else:
             equity = observation.broker_reported_equity
@@ -1494,6 +1519,10 @@ class PortfolioManagerWindow(QMainWindow):
 
     def _render_holdings(self, snapshot: PortfolioManagerSnapshot) -> None:
         observation = snapshot.observation
+        running = snapshot.lifecycle in {
+            ServiceLifecycle.STARTING,
+            ServiceLifecycle.RUNNING,
+        }
         rows = []
         if observation is not None:
             for position in observation.positions:
@@ -1507,6 +1536,31 @@ class PortfolioManagerWindow(QMainWindow):
                         _money(position.unrealized_pnl),
                     )
                 )
+        if observation is None:
+            empty_text = (
+                "Holdings observation is unavailable while monitoring initializes. "
+                "Wait for the next observation or click Refresh."
+                if running
+                else "Holdings observation is unavailable. Start monitoring to observe "
+                "holdings."
+            )
+        elif not rows:
+            if observation.coverage.positions_complete:
+                if observation.cash is not None and observation.cash > 0:
+                    empty_text = (
+                        "Observed empty portfolio: 0 open positions "
+                        f"(100% cash: {_money(observation.cash)})."
+                    )
+                else:
+                    empty_text = "Observed empty portfolio: 0 open positions."
+            else:
+                empty_text = (
+                    "Holdings observation is incomplete; zero listed positions do not "
+                    "establish an empty portfolio."
+                )
+        else:
+            empty_text = self._holdings_empty.text()
+        _set_label_text(self._holdings_empty, empty_text)
         _set_rows(self._holdings, rows, empty_label=self._holdings_empty)
 
     def _render_research(self, snapshot: PortfolioManagerSnapshot) -> None:
@@ -1526,6 +1580,20 @@ class PortfolioManagerWindow(QMainWindow):
         self._render_lineage(lineage)
         latest = snapshot.latest
         decisions = () if latest is None else latest.decisions
+        running = snapshot.lifecycle in {
+            ServiceLifecycle.STARTING,
+            ServiceLifecycle.RUNNING,
+        }
+        _set_label_text(
+            self._recommendations_empty,
+            (
+                "Monitoring and research are running; waiting for the next decision "
+                "evaluation."
+                if running
+                else "No decisions evaluated yet. Start monitoring and research "
+                "to generate decisions."
+            ),
+        )
         decision_rows = [
             (
                 item.symbol,
@@ -1537,7 +1605,11 @@ class PortfolioManagerWindow(QMainWindow):
                 item.risk_status,
                 "available" if item.evidence_available else "unavailable",
                 "; ".join(
-                    (item.rationale, *item.risk_reasons, *item.provider_diagnostics)
+                    (
+                        item.rationale,
+                        *(_format_reason_code(r) for r in item.risk_reasons),
+                        *(_format_reason_code(d) for d in item.provider_diagnostics),
+                    )
                 ),
             )
             for item in decisions
@@ -1557,7 +1629,7 @@ class PortfolioManagerWindow(QMainWindow):
                     _format_quantity(item.quantity),
                     _money(item.reference_price),
                     item.status,
-                    "; ".join(item.reasons) or "none",
+                    _format_reason_codes(item.reasons) or "none",
                 )
                 for item in latest.preview_legs
             ]
@@ -1605,6 +1677,20 @@ class PortfolioManagerWindow(QMainWindow):
         )
 
     def _render_activity(self, snapshot: PortfolioManagerSnapshot) -> None:
+        running = snapshot.lifecycle in {
+            ServiceLifecycle.STARTING,
+            ServiceLifecycle.RUNNING,
+        }
+        _set_label_text(
+            self._history_empty,
+            (
+                "Monitoring and research are running; no decision history has been "
+                "recorded yet."
+                if running
+                else "No decision history recorded yet. Start monitoring and research "
+                "to record evaluations."
+            ),
+        )
         self._render_history(snapshot.history)
         self._render_observed_orders(snapshot.observation)
         self._render_simulation_records(self._simulation_records)
@@ -1614,7 +1700,7 @@ class PortfolioManagerWindow(QMainWindow):
         self._risk_summary.setText(
             f"Preview {risk.approved} · blocked {risk.blocked} · unavailable "
             f"{risk.unavailable} · "
-            f"reasons {', '.join(risk.reasons) or 'none'}"
+            f"reasons {_format_reason_codes(risk.reasons) or 'none'}"
         )
         auth = snapshot.execution_authorization
         self._execution_authorization.setText(
@@ -1629,7 +1715,9 @@ class PortfolioManagerWindow(QMainWindow):
                     item.status.value,
                     item.summary
                     + (
-                        " · Reasons: " + "; ".join(item.reasons) if item.reasons else ""
+                        " · Reasons: " + _format_reason_codes(item.reasons)
+                        if item.reasons
+                        else ""
                     ),
                 )
                 for item in snapshot.qualification
@@ -1643,7 +1731,7 @@ class PortfolioManagerWindow(QMainWindow):
             self._dependencies_summary.setText(
                 "Unavailability: "
                 + " · ".join(
-                    f"{item.scope}: {item.code} — {item.message}"
+                    f"{item.scope}: {_format_reason_code(item.code)} — {item.message}"
                     for item in snapshot.unavailable
                 )
             )
@@ -1655,21 +1743,29 @@ class PortfolioManagerWindow(QMainWindow):
                 else "No qualified broker reconciliation is connected."
             )
         else:
+            rec_reason = (
+                _format_reason_code(reconciliation.reason)
+                if reconciliation.reason
+                else "none"
+            )
             self._reconciliation_summary.setText(
                 f"{reconciliation.status} · filled "
                 f"{reconciliation.cumulative_filled_quantity} · "
                 f"facts {reconciliation.fact_count} · recovery required "
                 f"{'yes' if reconciliation.recovery_required else 'no'} · "
-                f"{reconciliation.reason or 'none'}"
+                f"{rec_reason}"
             )
 
     def _render_diagnostics(self, snapshot: PortfolioManagerSnapshot) -> None:
+        diagnostic_text = (
+            _format_reason_code(snapshot.diagnostic) if snapshot.diagnostic else "none"
+        )
         _set_label_text(
             self._worker_health,
             f"Monitoring {snapshot.monitor_health.value} · research "
             f"{snapshot.research_health.value} · "
             f"lifecycle {snapshot.lifecycle.value} · diagnostic "
-            f"{snapshot.diagnostic or 'none'}",
+            f"{diagnostic_text}",
             tooltip=True,
         )
         provenance = (
@@ -1701,6 +1797,7 @@ class PortfolioManagerWindow(QMainWindow):
         )
         preview = self._synthetic_preview
         authorization = self._synthetic_authorization
+        state = snapshot.synthetic_pilot_state
         matching_result = (
             snapshot.synthetic_pilot_result
             if (
@@ -1710,38 +1807,14 @@ class PortfolioManagerWindow(QMainWindow):
             )
             else None
         )
-        preview_consumed = matching_result is not None
+        preview_consumed = state.preview_consumed
         preview_remaining, auth_remaining = (
             self._service.synthetic_pilot_remaining_validity()
         )
-        preview_status = _pilot_status(preview)
-        preview_expired = (
-            preview is not None
-            and not preview_consumed
-            and preview_remaining is not None
-            and preview_remaining <= 0.0
-        )
-        preview_valid_ready = (
-            preview is not None
-            and not preview_consumed
-            and preview_status == "READY"
-            and not preview_expired
-        )
-        auth_bound = (
-            preview is not None
-            and not preview_consumed
-            and authorization is not None
-            and authorization.preview_id == preview.preview_id
-            and authorization.request_id == preview.request_id
-            and authorization.preview_digest == preview.preview_digest
-        )
-        auth_expired = (
-            authorization is not None
-            and not preview_consumed
-            and auth_remaining is not None
-            and auth_remaining <= 0.0
-        )
-        auth_valid = preview_valid_ready and auth_bound and not auth_expired
+        preview_expired = state.preview_expired
+        preview_valid_ready = state.preview_ready
+        auth_expired = state.authorization_expired
+        auth_valid = state.effective_authorized
 
         _set_enabled(self._preview_simulation, can_act)
         _set_enabled(
@@ -1919,7 +1992,7 @@ class PortfolioManagerWindow(QMainWindow):
         reasons = tuple(dict.fromkeys(preview.reason_codes))
         _set_label_text(
             self._review_risk_reasons,
-            "; ".join(reasons) if reasons else "None",
+            _format_reason_codes(reasons) if reasons else "None",
             tooltip=True,
         )
         _set_label_text(
@@ -1930,6 +2003,8 @@ class PortfolioManagerWindow(QMainWindow):
         )
         if preview_consumed:
             _set_label_text(self._review_preview_countdown, "Consumed")
+        elif preview_expired:
+            _set_label_text(self._review_preview_countdown, "Expired")
         else:
             _set_label_text(
                 self._review_preview_countdown, _format_countdown(preview_remaining)
@@ -1943,7 +2018,7 @@ class PortfolioManagerWindow(QMainWindow):
             )
         elif auth_valid:
             auth_state_text = "Authorized (fake simulation only)"
-        elif auth_expired:
+        elif authorization is not None and (auth_expired or preview_expired):
             auth_state_text = "Expired"
         elif not running:
             auth_state_text = "Stopped"
@@ -1952,6 +2027,8 @@ class PortfolioManagerWindow(QMainWindow):
         _set_label_text(self._review_auth_state, auth_state_text)
         if preview_consumed:
             _set_label_text(self._review_auth_countdown, "Consumed")
+        elif authorization is not None and (auth_expired or preview_expired):
+            _set_label_text(self._review_auth_countdown, "Expired")
         else:
             _set_label_text(
                 self._review_auth_countdown,
@@ -2093,13 +2170,12 @@ class PortfolioManagerWindow(QMainWindow):
         )
 
     def _authorize_synthetic_simulation(self) -> None:
-        preview = self._synthetic_preview
+        snapshot = self._service.snapshot()
+        preview = snapshot.synthetic_pilot_preview
+        state = snapshot.synthetic_pilot_state
         if preview is None or _pilot_status(preview) != "READY":
             return
-        preview_remaining, _auth_remaining = (
-            self._service.synthetic_pilot_remaining_validity()
-        )
-        if preview_remaining is not None and preview_remaining <= 0.0:
+        if state.preview_expired:
             self._set_action_message(
                 "Preview expired after 30 seconds. Build a fresh preview before "
                 "approval."
@@ -2118,15 +2194,12 @@ class PortfolioManagerWindow(QMainWindow):
             return
         if self._closing:
             return
-        current = self._service.snapshot().synthetic_pilot_preview
-        preview_remaining, _auth_remaining = (
-            self._service.synthetic_pilot_remaining_validity()
-        )
+        refreshed = self._service.snapshot()
+        current = refreshed.synthetic_pilot_preview
         if (
             current is None
             or current.preview_id != preview.preview_id
-            or _pilot_status(current) != "READY"
-            or (preview_remaining is not None and preview_remaining <= 0.0)
+            or not refreshed.synthetic_pilot_state.preview_ready
         ):
             self._set_action_message(
                 "Preview changed or expired before approval was submitted. "
@@ -2142,23 +2215,23 @@ class PortfolioManagerWindow(QMainWindow):
         )
 
     def _dispatch_synthetic_simulation(self) -> None:
-        preview = self._synthetic_preview
-        authorization = self._synthetic_authorization
+        snapshot = self._service.snapshot()
+        preview = snapshot.synthetic_pilot_preview
+        authorization = snapshot.synthetic_pilot_authorization
+        state = snapshot.synthetic_pilot_state
         if (
             preview is None
             or authorization is None
             or authorization.preview_id != preview.preview_id
         ):
             return
-        preview_remaining, auth_remaining = (
-            self._service.synthetic_pilot_remaining_validity()
-        )
-        if (preview_remaining is not None and preview_remaining <= 0.0) or (
-            auth_remaining is not None and auth_remaining <= 0.0
-        ):
+        if not state.effective_authorized:
             self._set_action_message(
                 "Preview or approval expired after 30 seconds. Build a fresh preview "
                 "and authorize again."
+                if (state.preview_expired or state.authorization_expired)
+                else "Authorization is no longer active. Build a fresh preview and "
+                "authorize again."
             )
             self._refresh()
             return
@@ -2210,7 +2283,9 @@ class PortfolioManagerWindow(QMainWindow):
             self._set_action_message(_sanitize_action_error(task.label, error))
         elif task.label == "preview":
             status = _pilot_status(result)
-            reasons = "; ".join(getattr(result, "reason_codes", ())) or "none"
+            reasons = (
+                _format_reason_codes(getattr(result, "reason_codes", ())) or "none"
+            )
             self._set_action_message(f"Fresh preview {status} · reasons {reasons}.")
         elif task.label == "authorize":
             self._set_action_message(
@@ -2335,7 +2410,70 @@ def _dispatch_message(result) -> str:  # noqa: ANN001
     reason = getattr(result, "reason", None)
     status = getattr(result, "status", None)
     rendered_status = str(getattr(status, "value", status or "HELD"))
-    return f"Simulation {rendered_status} · {reason or 'fake-only result recorded'}"
+    detail = (
+        _format_reason_code(reason)
+        if isinstance(reason, str) and reason.strip()
+        else "fake-only result recorded"
+    )
+    return f"Simulation {rendered_status} · {detail}"
+
+
+_REASON_DESCRIPTIONS: dict[str, str] = {
+    "ACCOUNT_BINDING_MISMATCH": "Observed account does not match bound account",
+    "BROKERAGE_EXECUTION_QUALIFICATION_MISSING": (
+        "Brokerage execution qualification is missing"
+    ),
+    "DURABLE_HISTORY_FAILED": "Durable history store operation failed",
+    "LIVE_OR_PAPER_ORDER_DISPATCH_DISABLED": (
+        "Live and paper order dispatch are disabled"
+    ),
+    "OPERATOR_AUTHORITY_NOT_QUALIFIED": "Operator authority is not qualified",
+    "PORTFOLIO_OBSERVATION_FAILED": "Portfolio observation failed",
+    "PORTFOLIO_RESEARCH_FAILED": "Portfolio research evaluation failed",
+    "READ_ONLY_BROKERAGE_OBSERVATION_NOT_QUALIFIED": (
+        "Read-only brokerage observation is not qualified"
+    ),
+    "REOBSERVATION_AFTER_ACCOUNT_CHANGE_REQUIRED": (
+        "Fresh account observation required after account change"
+    ),
+    "SYNTHETIC_APPROVAL_EXPIRED": "Synthetic preview or approval expired",
+    "SYNTHETIC_RECONCILIATION_REQUIRED": (
+        "Unresolved simulation requires independent reconciliation"
+    ),
+    "SYNTHETIC_REFERENCE_UNVALIDATED": "Synthetic reference data is unvalidated",
+    "SYNTHETIC_REQUEST_ALREADY_CONSUMED": (
+        "Synthetic execution request was already consumed"
+    ),
+    "SYNTHETIC_RESTART_REOBSERVATION_REQUIRED": (
+        "Fresh account observation required after restart"
+    ),
+    "SYNTHETIC_SIMULATION_COMPOSITION_NOT_SELECTED": (
+        "Explicit synthetic simulation composition is not selected"
+    ),
+    "WORKER_START_FAILED": "Local worker failed to start",
+}
+
+
+def _format_reason_code(code: str) -> str:
+    text = code.strip()
+    if not text:
+        return code
+    if text in _REASON_DESCRIPTIONS:
+        return f"{_REASON_DESCRIPTIONS[text]} ({text})"
+    if (
+        "_" in text
+        and text == text.upper()
+        and all(ch.isalnum() or ch == "_" for ch in text)
+    ):
+        readable = text.replace("_", " ").capitalize()
+        return f"{readable} ({text})"
+    return code
+
+
+def _format_reason_codes(codes: tuple[str, ...] | list[str]) -> str:
+    return "; ".join(
+        _format_reason_code(str(code)) for code in codes if str(code).strip()
+    )
 
 
 def _history_a149_target(preview: Arch149PreviewDisplay | None) -> str:

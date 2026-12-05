@@ -612,6 +612,7 @@ def test_single_lane_execution_keeps_complete_inventory_and_plan(
     from types import SimpleNamespace
 
     inventory = _profile_inventory(tmp_path, "full")
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     monkeypatch.setattr(runner, "verify_source", lambda _: {"head": "h", "tree": "t"})
     monkeypatch.setattr(runner, "_validate_pytest_temp_root", lambda _: None)
     monkeypatch.setattr(

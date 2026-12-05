@@ -2208,6 +2208,7 @@ def _hosted_full_lane_identity(
         environment.get("GITHUB_ACTIONS") != "true"
         or getattr(args, "profile", None) != "full"
         or environment.get("GITHUB_JOB") != "certification-full"
+        or not getattr(args, "lane", None)
     ):
         return None
     run_id = environment.get("GITHUB_RUN_ID", "")

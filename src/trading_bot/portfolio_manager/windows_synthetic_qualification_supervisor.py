@@ -26,6 +26,7 @@ from trading_bot.portfolio_manager.synthetic_native_qualification_protocol impor
     SyntheticLoopbackEndpoint,
     SyntheticNativeWorkerReply,
     SyntheticNativeWorkerRequest,
+    classify_synthetic_worker_exit_code,
     encode_synthetic_native_request,
 )
 from trading_bot.portfolio_manager.windows_metadata_native import (
@@ -129,6 +130,23 @@ def supervise_synthetic_native_qualification(
     started = monotonic_ns()
     if type(started) is not int or started < 0:
         raise ValueError("synthetic native clock or runtime rejected")
+    stage_timings_ms: dict[str, float] = {
+        "cold_preparation_ms": _elapsed_ms(prep_started, started)
+    }
+
+    def _safe_now() -> int | None:
+        try:
+            now = monotonic_ns()
+            return now if type(now) is int and now >= 0 else None
+        except Exception:
+            return None
+
+    def _record_stage(name: str, t_start: int | None) -> int | None:
+        t_end = _safe_now()
+        if t_start is not None and t_end is not None:
+            stage_timings_ms[name] = _elapsed_ms(t_start, t_end)
+        return t_end
+
     deadline = started + TOTAL_NS
     prepared = prepare_pm_operational_native_synthetic_attempt(
         attempt_id=attempt_id,
@@ -139,6 +157,7 @@ def supervise_synthetic_native_qualification(
         monotonic_ns=monotonic_ns,
         authority_session=cold.session,
     )
+    after_reservation = _record_stage("reservation_ms", started)
     if prepared.reservation is None:
         return prepared
     reservation = prepared.reservation
@@ -148,6 +167,8 @@ def supervise_synthetic_native_qualification(
     listener: NativeTcpRow | None = None
     reply: SyntheticNativeWorkerReply | None = None
     exit_code: int | None = None
+    early_exit_code: int | None = None
+    worker_failure_reason: str | None = None
     loopback_closed = False
     worker_closed = False
     job_closed = False
@@ -173,17 +194,22 @@ def supervise_synthetic_native_qualification(
             return False
 
     try:
-        if not within() or not pm_operational_native_synthetic_source_is_current(
-            reservation
-        ):
+        t_stage = after_reservation if after_reservation is not None else _safe_now()
+        source_ok_before_create = within() and (
+            pm_operational_native_synthetic_source_is_current(reservation)
+        )
+        t_stage = _record_stage("pre_job_validation_ms", t_stage)
+        if not source_ok_before_create:
             reason = "SOURCE_CHANGED_BEFORE_CREATE"
         else:
             api = native_api_factory(reservation, runtime)
             if type(api.loopback_endpoint) is not SyntheticLoopbackEndpoint:
                 reason = "SYNTHETIC_ENDPOINT_REJECTED"
             else:
+                t_job = _safe_now()
                 job = api.create_job(deadline_monotonic_ns=deadline)
                 if job is None:
+                    _record_stage("job_setup_ms", t_job)
                     reason = "JOB_CREATE_FAILED"
                 else:
                     job_configured = (
@@ -195,27 +221,33 @@ def supervise_synthetic_native_qualification(
                         )
                         is True
                     )
+                    _record_stage("job_setup_ms", t_job)
                     if not job_configured or not within():
                         reason = "JOB_CONFIGURATION_FAILED"
                     else:
+                        t_create = _safe_now()
                         worker = api.create_suspended_worker(
                             deadline_monotonic_ns=deadline
                         )
+                        _record_stage("process_creation_ms", t_create)
                         suspended = worker is not None
                         if not suspended:
                             reason = "WORKER_CREATE_FAILED"
                         else:
                             worker_pid = api.worker_process_id(worker)
                             assignment_attempted = True
+                            t_assign = _safe_now()
                             assigned = (
                                 api.assign_process_to_job(
                                     job, worker, deadline_monotonic_ns=deadline
                                 )
                                 is True
                             )
+                            _record_stage("job_assignment_ms", t_assign)
                             if not assigned or not within():
                                 reason = "JOB_ASSIGNMENT_FAILED"
                             else:
+                                t_claim = _safe_now()
                                 claim = create_pm_operational_native_synthetic_worker_claim(
                                     reservation,
                                     runtime_fingerprint=api.synthetic_runtime_fingerprint,
@@ -224,6 +256,7 @@ def supervise_synthetic_native_qualification(
                                     executable_sha256=runtime.executable_sha256,
                                     deadline_monotonic_ns=deadline,
                                 )
+                                _record_stage("worker_claim_ms", t_claim)
                                 if claim is None:
                                     reason = "WORKER_CLAIM_FAILED"
                                 else:
@@ -240,6 +273,7 @@ def supervise_synthetic_native_qualification(
                                         executable_sha256=runtime.executable_sha256,
                                         deadline_monotonic_ns=deadline,
                                     )
+                                    t_deliver = _safe_now()
                                     delivered = (
                                         api.deliver_request(
                                             worker,
@@ -248,60 +282,112 @@ def supervise_synthetic_native_qualification(
                                         )
                                         is True
                                     )
+                                    _record_stage("request_delivery_ms", t_deliver)
                                     if not delivered:
                                         reason = "REQUEST_DELIVERY_FAILED"
-                                    elif (
-                                        not within()
-                                        or not pm_operational_native_synthetic_source_is_current(
-                                            reservation
-                                        )
-                                    ):
-                                        reason = "SOURCE_CHANGED_BEFORE_RELEASE"
                                     else:
-                                        resume_attempts = 1
-                                        resume_previous_count = api.resume_thread(
-                                            worker, deadline_monotonic_ns=deadline
+                                        t_pre_release = _safe_now()
+                                        source_ok_before_release = within() and (
+                                            pm_operational_native_synthetic_source_is_current(
+                                                reservation
+                                            )
                                         )
-                                        if resume_previous_count != 1:
-                                            reason = "RESUME_OUTCOME_UNKNOWN"
-                                            ambiguous = True
+                                        _record_stage(
+                                            "pre_release_validation_ms", t_pre_release
+                                        )
+                                        if not source_ok_before_release:
+                                            reason = "SOURCE_CHANGED_BEFORE_RELEASE"
                                         else:
-                                            # The worker cannot reply until the parent sends the
-                                            # fixed handshake. Poll only the process-owned TCP row.
-                                            while within():
-                                                listener = api.verify_active_synthetic_listener(
-                                                    worker,
-                                                    deadline_monotonic_ns=deadline,
-                                                )
-                                                if listener is not None:
-                                                    break
-                                                time.sleep(0.01)
-                                            if listener is None:
-                                                reason = "ACTIVE_LISTENER_UNVERIFIED"
+                                            t_release = _safe_now()
+                                            resume_attempts = 1
+                                            resume_previous_count = api.resume_thread(
+                                                worker, deadline_monotonic_ns=deadline
+                                            )
+                                            _record_stage(
+                                                "worker_release_ms", t_release
+                                            )
+                                            if resume_previous_count != 1:
+                                                reason = "RESUME_OUTCOME_UNKNOWN"
                                                 ambiguous = True
                                             else:
-                                                connected = (
-                                                    api.connect_synthetic_listener(
+                                                # The worker cannot reply until the parent sends the
+                                                # fixed handshake. Poll only the process-owned TCP row,
+                                                # and stop immediately if the worker has positively exited.
+                                                t_listener = _safe_now()
+                                                poll_exit = getattr(
+                                                    api, "poll_process_exit", None
+                                                )
+                                                while within():
+                                                    listener = api.verify_active_synthetic_listener(
                                                         worker,
                                                         deadline_monotonic_ns=deadline,
                                                     )
-                                                    is True
+                                                    if listener is not None:
+                                                        break
+                                                    if callable(poll_exit):
+                                                        observed_exit = poll_exit(
+                                                            worker
+                                                        )
+                                                        if type(observed_exit) is int:
+                                                            early_exit_code = (
+                                                                observed_exit
+                                                            )
+                                                            break
+                                                    time.sleep(0.01)
+                                                _record_stage(
+                                                    "listener_verification_ms",
+                                                    t_listener,
                                                 )
-                                                if not connected:
-                                                    reason = "LOOPBACK_HANDSHAKE_FAILED"
+                                                if listener is None:
+                                                    if early_exit_code is not None:
+                                                        exit_code = early_exit_code
+                                                        worker_failure_reason = classify_synthetic_worker_exit_code(
+                                                            early_exit_code
+                                                        )
+                                                        reason = (
+                                                            worker_failure_reason
+                                                            or "WORKER_EXITED_BEFORE_LISTENER"
+                                                        )
+                                                    else:
+                                                        reason = (
+                                                            "ACTIVE_LISTENER_UNVERIFIED"
+                                                        )
                                                     ambiguous = True
                                                 else:
-                                                    reply = api.read_worker_reply(
-                                                        worker,
-                                                        deadline_monotonic_ns=deadline,
+                                                    t_handshake = _safe_now()
+                                                    connected = (
+                                                        api.connect_synthetic_listener(
+                                                            worker,
+                                                            deadline_monotonic_ns=deadline,
+                                                        )
+                                                        is True
                                                     )
-                                                    if not _reply_matches(
-                                                        reply, request, worker_pid
-                                                    ):
-                                                        reason = "WORKER_REPLY_INVALID"
+                                                    _record_stage(
+                                                        "handshake_ms", t_handshake
+                                                    )
+                                                    if not connected:
+                                                        reason = (
+                                                            "LOOPBACK_HANDSHAKE_FAILED"
+                                                        )
                                                         ambiguous = True
                                                     else:
-                                                        reason = "SYNTHETIC_NATIVE_CONTAINMENT_QUALIFIED"
+                                                        t_reply = _safe_now()
+                                                        reply = api.read_worker_reply(
+                                                            worker,
+                                                            deadline_monotonic_ns=deadline,
+                                                        )
+                                                        _record_stage(
+                                                            "reply_ms", t_reply
+                                                        )
+                                                        if not _reply_matches(
+                                                            reply, request, worker_pid
+                                                        ):
+                                                            reason = (
+                                                                "WORKER_REPLY_INVALID"
+                                                            )
+                                                            ambiguous = True
+                                                        else:
+                                                            reason = "SYNTHETIC_NATIVE_CONTAINMENT_QUALIFIED"
     except KeyboardInterrupt:
         operator_interrupt_observed = True
         ambiguous = True
@@ -310,6 +396,7 @@ def supervise_synthetic_native_qualification(
         ambiguous = True
         reason = "NATIVE_OUTCOME_UNKNOWN"
 
+    t_cleanup = _safe_now()
     if api is not None and worker is not None:
         if reply is None:
             try:
@@ -325,16 +412,18 @@ def supervise_synthetic_native_qualification(
             except KeyboardInterrupt:
                 operator_interrupt_observed = True
                 ambiguous = True
+        t_exit = _safe_now()
         try:
-            exit_code = api.wait_for_process_exit(
+            waited_exit = api.wait_for_process_exit(
                 worker, deadline_monotonic_ns=deadline
             )
+            exit_code = waited_exit if waited_exit is not None else early_exit_code
         except KeyboardInterrupt:
-            exit_code = None
+            exit_code = early_exit_code
             operator_interrupt_observed = True
             ambiguous = True
         except Exception:
-            exit_code = None
+            exit_code = early_exit_code
             ambiguous = True
         if exit_code is None and reply is not None and not operator_interrupt_observed:
             try:
@@ -361,6 +450,9 @@ def supervise_synthetic_native_qualification(
             except Exception:
                 exit_code = None
                 ambiguous = True
+        _record_stage("process_exit_ms", t_exit)
+        if worker_failure_reason is None and exit_code is not None and exit_code != 0:
+            worker_failure_reason = classify_synthetic_worker_exit_code(exit_code)
         exit_observed_before_deadline = exit_code is not None and within()
         if exit_code is not None and not exit_observed_before_deadline:
             ambiguous = True
@@ -390,6 +482,8 @@ def supervise_synthetic_native_qualification(
             ambiguous = True
         except Exception:
             ambiguous = True
+    _record_stage("cleanup_ms", t_cleanup)
+    _record_stage("acceptance_total_before_persist_ms", started)
     pending_io_resolved = _safe_api_property(api, "pending_io_resolved", False)
     if (
         (worker is not None and (exit_code is None or not worker_closed))
@@ -490,6 +584,8 @@ def supervise_synthetic_native_qualification(
         "completed_before_deadline": clean and within(),
         "total_deadline_seconds": 60,
         "observed_at_utc": datetime.now(UTC).isoformat(),
+        "worker_failure_reason": worker_failure_reason,
+        "stage_timings_ms": stage_timings_ms,
     }
     return persist_pm_operational_native_synthetic_outcome(
         reservation,
@@ -560,6 +656,10 @@ def _terminate_worker_independently(
     if interrupted:
         raise KeyboardInterrupt
     return all_ok
+
+
+def _elapsed_ms(start_ns: int, end_ns: int) -> float:
+    return round(max(0, end_ns - start_ns) / 1_000_000, 3)
 
 
 def _safe_api_property(

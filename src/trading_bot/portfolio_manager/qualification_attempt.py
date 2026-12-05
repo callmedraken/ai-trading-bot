@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -344,6 +345,7 @@ class PMOperationalNativeSyntheticResult:
     receipt_file: Path | None
     receipt_sha256: str | None
     acceptance: PMOperationalNativeSyntheticAcceptance | None
+    persistence_ms: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1955,7 +1957,8 @@ def persist_pm_operational_native_synthetic_outcome(
         evidence_status = str(evidence["status"])
         evidence_reason = str(evidence["reason"])
         evidence_material = dict(evidence)
-    now = _native_monotonic_value(monotonic_ns)
+    persist_started = _native_monotonic_value(monotonic_ns)
+    now = persist_started
     if now is None:
         evidence_status = "AMBIGUOUS"
         evidence_reason = "SUPERVISOR_CLOCK_UNAVAILABLE"
@@ -2020,6 +2023,11 @@ def persist_pm_operational_native_synthetic_outcome(
             None,
         )
     accepted_at = _native_monotonic_value(monotonic_ns)
+    persistence_ms = (
+        round(max(0, accepted_at - persist_started) / 1_000_000, 3)
+        if persist_started is not None and accepted_at is not None
+        else None
+    )
     if (
         accepted_clean
         and accepted_at is not None
@@ -2040,25 +2048,27 @@ def persist_pm_operational_native_synthetic_outcome(
             receipt_path,
             receipt_digest,
             acceptance,
+            persistence_ms=persistence_ms,
         )
-    status = (
-        PMOperationalNativeSyntheticResultStatus.CONSUMED_AMBIGUOUS
-        if not timely_evidence
+    deadline_exceeded = (
+        not timely_evidence
         or accepted_at is None
         or accepted_at >= deadline_monotonic_ns
-        or evidence_status == "AMBIGUOUS"
+    )
+    status = (
+        PMOperationalNativeSyntheticResultStatus.CONSUMED_AMBIGUOUS
+        if deadline_exceeded or evidence_status == "AMBIGUOUS"
         else PMOperationalNativeSyntheticResultStatus.CONSUMED_BLOCKED
     )
     return PMOperationalNativeSyntheticResult(
         status,
-        "SUPERVISOR_DEADLINE_EXCEEDED"
-        if status is PMOperationalNativeSyntheticResultStatus.CONSUMED_AMBIGUOUS
-        else evidence_reason,
+        "SUPERVISOR_DEADLINE_EXCEEDED" if deadline_exceeded else evidence_reason,
         evidence_path,
         evidence_digest,
         receipt_path,
         receipt_digest,
         None,
+        persistence_ms=persistence_ms,
     )
 
 
@@ -2131,9 +2141,31 @@ def _valid_synthetic_native_evidence(
         "total_deadline_seconds",
         "observed_at_utc",
     }
+    optional = {"worker_failure_reason", "stage_timings_ms"}
+    keys = set(evidence)
+    if not (expected <= keys <= (expected | optional)):
+        return False
+    if "worker_failure_reason" in evidence:
+        wfr = evidence["worker_failure_reason"]
+        if wfr is not None and (
+            type(wfr) is not str or _SAFE_REASON.fullmatch(wfr) is None
+        ):
+            return False
+    if "stage_timings_ms" in evidence:
+        timings = evidence["stage_timings_ms"]
+        if type(timings) is not dict or not all(
+            type(k) is str
+            and bool(k)
+            and len(k) <= 64
+            and not isinstance(v, bool)
+            and isinstance(v, (int, float))
+            and math.isfinite(v)
+            and v >= 0
+            for k, v in timings.items()
+        ):
+            return False
     return (
-        set(evidence) == expected
-        and evidence.get("qualification") == "SYNTHETIC_NATIVE_CONTAINMENT_ONLY"
+        evidence.get("qualification") == "SYNTHETIC_NATIVE_CONTAINMENT_ONLY"
         and evidence.get("attempt_id") == reservation.attempt_id
         and evidence.get("expected_source_head") == reservation.expected_source_head
         and evidence.get("expected_source_tree") == reservation.expected_source_tree
@@ -2219,6 +2251,7 @@ def _valid_synthetic_native_clean_evidence(evidence: Mapping[str, object]) -> bo
         evidence.get("status") == "CLEAN"
         and evidence.get("reason") == "SYNTHETIC_NATIVE_CONTAINMENT_QUALIFIED"
         and evidence.get("completed_before_deadline") is True
+        and evidence.get("worker_failure_reason") is None
         and set(runtime) == runtime_keys
         and all(
             type(runtime.get(name)) is str and _SHA256.fullmatch(runtime[name])

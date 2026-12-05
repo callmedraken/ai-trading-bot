@@ -293,6 +293,25 @@ def test_supervisor_consumes_one_attempt_and_requires_full_witness(
     assert api.calls[-2:] == ["worker_closed", "job_closed"]
     if expected == "CLEAN":
         assert custody._valid_synthetic_native_clean_evidence(outcome)
+        assert outcome["worker_failure_reason"] is None
+        assert {
+            "cold_preparation_ms",
+            "reservation_ms",
+            "pre_job_validation_ms",
+            "job_setup_ms",
+            "process_creation_ms",
+            "job_assignment_ms",
+            "worker_claim_ms",
+            "request_delivery_ms",
+            "pre_release_validation_ms",
+            "worker_release_ms",
+            "listener_verification_ms",
+            "handshake_ms",
+            "reply_ms",
+            "process_exit_ms",
+            "cleanup_ms",
+            "acceptance_total_before_persist_ms",
+        } <= set(outcome["stage_timings_ms"])
         assert outcome["containment"]["listener_pid_matches_worker"] is True
         assert outcome["containment"]["process_exit_code"] == 0
         assert outcome["containment"]["loopback_closed_after_exit"] is True
@@ -1630,3 +1649,548 @@ def test_bounded_native_git_io_uses_remaining_deadline_and_fails_closed(
         with pytest.raises(TimeoutError, match="deadline expired"):
             custody._git_text(tmp_path, "status")
     assert timeouts == [3.0]
+
+
+def test_isolated_worker_sibling_import_succeeds_under_base_interpreter_I_S_B() -> None:
+    """Import-only check under base Python -I -S -B without site-packages."""
+    import subprocess
+    import sys
+    import sysconfig
+
+    base_exe = Path(getattr(sys, "_base_executable", sys.executable)).resolve(
+        strict=True
+    )
+    if not base_exe.is_file():
+        pytest.skip("base interpreter unavailable")
+    repo_root = Path(__file__).resolve().parents[2]
+    src_root = (repo_root / "src").resolve(strict=True)
+    stdlib = Path(sysconfig.get_path("stdlib")).resolve(strict=True)
+    dlls = Path(sys.base_prefix, "DLLs")
+    roots = [str(src_root), str(stdlib)]
+    if dlls.is_dir() and dlls.resolve(strict=True) != stdlib:
+        roots.append(str(dlls.resolve(strict=True)))
+    entry_file = (
+        src_root
+        / "trading_bot"
+        / "portfolio_manager"
+        / "windows_synthetic_qualification_worker_entry.py"
+    )
+    script = (
+        "import importlib.util, sys\n"
+        f"sys.path[:] = {roots!r}\n"
+        "spec = importlib.util.spec_from_file_location("
+        f"'_iso_entry', {str(entry_file)!r})\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "sys.modules['_iso_entry'] = mod\n"
+        "spec.loader.exec_module(mod)\n"
+        f"p = mod._load_isolated_sibling_module({str(repo_root)!r}, "
+        "'synthetic_native_qualification_protocol.py', '_iso_proto')\n"
+        f"m = mod._load_isolated_sibling_module({str(repo_root)!r}, "
+        "'windows_metadata_worker_entry.py', '_iso_ipc')\n"
+        "assert p.LOOPBACK_ADDRESS == '127.0.0.1' and p.LOOPBACK_PORT == 18765\n"
+        "assert callable(p.decode_synthetic_native_request)\n"
+        "assert callable(p.encode_synthetic_native_reply)\n"
+        "assert callable(m._read_single_frame) and callable(m._write_one_frame)\n"
+        "assert 'trading_bot.portfolio_manager' not in sys.modules\n"
+        "print('ISOLATED_OK')\n"
+    )
+    completed = subprocess.run(
+        [str(base_exe), "-I", "-S", "-B", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "ISOLATED_OK"
+
+
+def test_worker_failure_exit_code_classification_and_stage_codes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    assert wire.classify_synthetic_worker_exit_code(0) is None
+    assert wire.classify_synthetic_worker_exit_code(None) is None
+    assert (
+        wire.classify_synthetic_worker_exit_code(
+            wire.WORKER_EXIT_ARGUMENT_OR_RUNTIME_REJECTED
+        )
+        == "WORKER_ARGUMENT_OR_RUNTIME_REJECTED"
+    )
+    assert (
+        wire.classify_synthetic_worker_exit_code(
+            wire.WORKER_EXIT_ISOLATED_IMPORT_FAILED
+        )
+        == "WORKER_ISOLATED_IMPORT_FAILED"
+    )
+    assert (
+        wire.classify_synthetic_worker_exit_code(
+            wire.WORKER_EXIT_REQUEST_READ_OR_DECODE_FAILED
+        )
+        == "WORKER_REQUEST_READ_OR_DECODE_FAILED"
+    )
+    assert (
+        wire.classify_synthetic_worker_exit_code(
+            wire.WORKER_EXIT_REQUEST_BINDING_REJECTED
+        )
+        == "WORKER_REQUEST_BINDING_REJECTED"
+    )
+    assert (
+        wire.classify_synthetic_worker_exit_code(wire.WORKER_EXIT_CLAIM_REJECTED)
+        == "WORKER_CLAIM_REJECTED"
+    )
+    assert (
+        wire.classify_synthetic_worker_exit_code(
+            wire.WORKER_EXIT_LISTENER_BIND_OR_LISTEN_FAILED
+        )
+        == "WORKER_LISTENER_BIND_OR_LISTEN_FAILED"
+    )
+    assert (
+        wire.classify_synthetic_worker_exit_code(wire.WORKER_EXIT_HANDSHAKE_FAILED)
+        == "WORKER_HANDSHAKE_FAILED"
+    )
+    assert (
+        wire.classify_synthetic_worker_exit_code(
+            wire.WORKER_EXIT_REPLY_PUBLICATION_FAILED
+        )
+        == "WORKER_REPLY_PUBLICATION_FAILED"
+    )
+    assert (
+        wire.classify_synthetic_worker_exit_code(wire.WORKER_EXIT_DEADLINE_EXPIRED)
+        == "WORKER_DEADLINE_EXPIRED"
+    )
+    assert wire.classify_synthetic_worker_exit_code(99) == "WORKER_EXIT_UNCLASSIFIED"
+
+    # 1. Argument/runtime rejection returns 10.
+    assert entry.main(["--bad-arg"]) == wire.WORKER_EXIT_ARGUMENT_OR_RUNTIME_REJECTED
+
+    # Helper to drive worker main past _parse/_validate_runtime with fakes.
+    monkeypatch.setattr(entry.sys, "path", list(entry.sys.path))
+    deadline = 5_000_000_000
+    base_args = {
+        "--request-handle": 100,
+        "--reply-handle": 200,
+        "--source-root": str(tmp_path),
+        "--entry-sha256": DIGEST,
+        "--executable-sha256": DIGEST,
+        "--runtime-fingerprint": DIGEST,
+        "--launcher-executable": "launcher",
+        "--python-version": "3.14.3",
+        "--deadline-monotonic-ns": deadline,
+        "--loopback-redirect-uri": "http://127.0.0.1:18765/synthetic/qualification",
+        "--trusted-import-roots": (str(tmp_path),),
+        "--attempt-directory": str(tmp_path.resolve(strict=True)),
+        "--environment-sha256": DIGEST,
+    }
+    monkeypatch.setattr(entry, "_parse", lambda _argv: dict(base_args))
+    monkeypatch.setattr(entry, "_validate_runtime", lambda _args: (str(tmp_path),))
+    monkeypatch.setattr(entry, "_canonical_directory", lambda v: str(v))
+    monkeypatch.setattr(entry.time, "monotonic_ns", lambda: 1_000_000_000)
+
+    # 2. Isolated import failure returns 11.
+    def fail_import(*_a, **_kw):
+        raise ImportError("missing sibling")
+
+    monkeypatch.setattr(entry, "_load_isolated_sibling_module", fail_import)
+    assert entry.main([]) == wire.WORKER_EXIT_ISOLATED_IMPORT_FAILED
+
+    # Provide fake sibling modules for remaining stages.
+    request_obj = wire.SyntheticNativeWorkerRequest(
+        ATTEMPT,
+        HEAD,
+        TREE,
+        42,
+        DIGEST,
+        DIGEST,
+        DIGEST,
+        DIGEST,
+        DIGEST,
+        DIGEST,
+        deadline,
+    )
+    valid_frame = wire.encode_synthetic_native_request(request_obj)
+    read_behavior = {"fn": lambda *_a: valid_frame}
+    write_behavior = {"fn": lambda *_a: None}
+    fake_ipc = SimpleNamespace(
+        _read_single_frame=lambda *a: read_behavior["fn"](*a),
+        _write_one_frame=lambda *a: write_behavior["fn"](*a),
+    )
+
+    def load_fake(_root, filename, _name):
+        if filename == "synthetic_native_qualification_protocol.py":
+            return wire
+        return fake_ipc
+
+    monkeypatch.setattr(entry, "_load_isolated_sibling_module", load_fake)
+
+    # 3. Request read/decode failure returns 12.
+    read_behavior["fn"] = lambda *_a: b"not-a-valid-frame\n"
+    assert entry.main([]) == wire.WORKER_EXIT_REQUEST_READ_OR_DECODE_FAILED
+
+    # 4. Request binding rejection returns 13.
+    wrong_req = wire.SyntheticNativeWorkerRequest(
+        ATTEMPT,
+        HEAD,
+        TREE,
+        42,
+        DIGEST,
+        DIGEST,
+        "e" * 64,
+        DIGEST,
+        DIGEST,
+        DIGEST,
+        deadline,
+    )
+    read_behavior["fn"] = lambda *_a: wire.encode_synthetic_native_request(wrong_req)
+    assert entry.main([]) == wire.WORKER_EXIT_REQUEST_BINDING_REJECTED
+
+    # 5. Worker claim rejection returns 14.
+    read_behavior["fn"] = lambda *_a: valid_frame
+    monkeypatch.setattr(entry, "_validate_worker_claim", lambda **_kw: False)
+    assert entry.main([]) == wire.WORKER_EXIT_CLAIM_REJECTED
+
+    # 6. Listener bind failure returns 15.
+    monkeypatch.setattr(entry, "_validate_worker_claim", lambda **_kw: True)
+
+    class _BindFailSocket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def bind(self, _addr):
+            raise OSError("address in use")
+
+    monkeypatch.setattr(entry.socket, "socket", lambda *_a: _BindFailSocket())
+    assert entry.main([]) == wire.WORKER_EXIT_LISTENER_BIND_OR_LISTEN_FAILED
+
+    # 7. Handshake failure returns 16.
+    class _BadHandshakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def settimeout(self, _t):
+            pass
+
+        def recv(self, _n):
+            return b"WRONG" if not getattr(self, "_done", False) else b""
+
+        def __init__(self):
+            self._calls = 0
+
+    class _BadHandshakeSocket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def bind(self, _addr):
+            pass
+
+        def listen(self, _backlog):
+            pass
+
+        def settimeout(self, _t):
+            pass
+
+        def accept(self):
+            class _Conn:
+                def __init__(self):
+                    self._sent = False
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return False
+
+                def settimeout(self, _t):
+                    pass
+
+                def recv(self, _n):
+                    if not self._sent:
+                        self._sent = True
+                        return b"WRONG-HANDSHAKE"
+                    return b""
+
+            return _Conn(), ("127.0.0.1", 55555)
+
+    monkeypatch.setattr(entry.socket, "socket", lambda *_a: _BadHandshakeSocket())
+    assert entry.main([]) == wire.WORKER_EXIT_HANDSHAKE_FAILED
+
+    # 8. Reply publication failure returns 17.
+    class _GoodHandshakeSocket(_BadHandshakeSocket):
+        def accept(self):
+            class _Conn:
+                def __init__(self):
+                    self._sent = False
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return False
+
+                def settimeout(self, _t):
+                    pass
+
+                def recv(self, _n):
+                    if not self._sent:
+                        self._sent = True
+                        return entry._HANDSHAKE
+                    return b""
+
+            return _Conn(), ("127.0.0.1", 55555)
+
+    monkeypatch.setattr(entry.socket, "socket", lambda *_a: _GoodHandshakeSocket())
+    write_behavior["fn"] = lambda *_a: (_ for _ in ()).throw(OSError("pipe broken"))
+    assert entry.main([]) == wire.WORKER_EXIT_REPLY_PUBLICATION_FAILED
+
+    # 9. Deadline expiration returns 18.
+    monkeypatch.setattr(entry.time, "monotonic_ns", lambda: deadline + 1)
+    assert entry.main([]) == wire.WORKER_EXIT_DEADLINE_EXPIRED
+
+
+def test_supervisor_detects_early_worker_exit_before_listener_and_records_timings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    attempt_dir = tmp_path / "attempt"
+    attempt_dir.mkdir()
+    reservation = custody.PMOperationalNativeSyntheticReservation(
+        attempt_id=ATTEMPT,
+        expected_source_head=HEAD,
+        expected_source_tree=TREE,
+        attempt_directory=attempt_dir,
+        attempt_record_sha256=DIGEST,
+        source=SimpleNamespace(source_certification_run_id=42),
+    )
+    monkeypatch.setattr(
+        custody, "_valid_operational_native_synthetic_reservation", lambda _r: True
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "prepare_pm_operational_native_synthetic_cold_source",
+        lambda **_kwargs: SimpleNamespace(
+            status=custody.PMOperationalNativeSyntheticPreparationStatus.READY,
+            reason="READY",
+            session=object(),
+        ),
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "prepare_pm_operational_native_synthetic_attempt",
+        lambda **_kwargs: SimpleNamespace(reservation=reservation),
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "pm_operational_native_synthetic_source_is_current",
+        lambda _reservation: True,
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "create_pm_operational_native_synthetic_worker_claim",
+        lambda *_args, **_kwargs: (attempt_dir / "worker-claim.json", DIGEST),
+    )
+
+    class _EarlyExitApi(_FakeApi):
+        def __init__(self) -> None:
+            super().__init__()
+            self.listener_polls = 0
+
+        def verify_active_synthetic_listener(self, _worker, **_kwargs):
+            self.listener_polls += 1
+            self.calls.append("listener_poll")
+            return None
+
+        def poll_process_exit(self, _worker):
+            self.calls.append("poll_exit")
+            return wire.WORKER_EXIT_ISOLATED_IMPORT_FAILED
+
+        def wait_for_process_exit(self, _worker, **_kwargs):
+            self.calls.append("exit")
+            return wire.WORKER_EXIT_ISOLATED_IMPORT_FAILED
+
+    tick = [1_000_000]
+
+    def clock() -> int:
+        tick[0] += 5_000_000
+        return tick[0]
+
+    api = _EarlyExitApi()
+    runtime = WindowsPythonRuntimeIdentity(
+        "python", "launcher", DIGEST, "3.14.3", "root", ("src",)
+    )
+    result = supervisor.supervise_synthetic_native_qualification(
+        attempt_id=ATTEMPT,
+        expected_source_head=HEAD,
+        expected_source_tree=TREE,
+        source_certification_run_id=42,
+        runtime=runtime,
+        native_api_factory=lambda *_args: api,
+        monotonic_ns=clock,
+    )
+    assert isinstance(result, custody.PMOperationalNativeSyntheticResult)
+    assert (
+        result.status
+        is custody.PMOperationalNativeSyntheticResultStatus.CONSUMED_AMBIGUOUS
+    )
+    assert result.reason == "WORKER_ISOLATED_IMPORT_FAILED"
+    assert result.acceptance is None
+    assert result.persistence_ms is not None and result.persistence_ms >= 0.0
+    assert api.listener_polls == 1
+    assert "connected" not in api.calls
+    assert api.calls[-2:] == ["worker_closed", "job_closed"]
+
+    evidence = json.loads((attempt_dir / "evidence.json").read_text(encoding="utf-8"))
+    assert evidence["status"] == "AMBIGUOUS"
+    assert evidence["reason"] == "WORKER_ISOLATED_IMPORT_FAILED"
+    assert evidence["worker_failure_reason"] == "WORKER_ISOLATED_IMPORT_FAILED"
+    assert evidence["containment"]["process_exit_code"] == 11
+    assert evidence["containment"]["process_exit_before_deadline"] is True
+    assert evidence["containment"]["listener_active_witnessed"] is False
+    assert "cold_preparation_ms" in evidence["stage_timings_ms"]
+    assert "listener_verification_ms" in evidence["stage_timings_ms"]
+    assert "cleanup_ms" in evidence["stage_timings_ms"]
+
+
+def test_supervisor_rejects_wrong_pid_listener_and_times_out_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reservation = SimpleNamespace(
+        attempt_id=ATTEMPT,
+        expected_source_head=HEAD,
+        expected_source_tree=TREE,
+        attempt_record_sha256=DIGEST,
+        source=SimpleNamespace(source_certification_run_id=42),
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "prepare_pm_operational_native_synthetic_cold_source",
+        lambda **_kwargs: SimpleNamespace(
+            status=custody.PMOperationalNativeSyntheticPreparationStatus.READY,
+            reason="READY",
+            session=object(),
+        ),
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "prepare_pm_operational_native_synthetic_attempt",
+        lambda **_kwargs: SimpleNamespace(reservation=reservation),
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "pm_operational_native_synthetic_source_is_current",
+        lambda _reservation: True,
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "create_pm_operational_native_synthetic_worker_claim",
+        lambda *_args, **_kwargs: (Path("claim.json"), DIGEST),
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "persist_pm_operational_native_synthetic_outcome",
+        lambda _res, ev, **_kw: ev,
+    )
+
+    class _NoListenerApi(_FakeApi):
+        def verify_active_synthetic_listener(self, _worker, **_kwargs):
+            self.calls.append("listener_none")
+            return None
+
+        def poll_process_exit(self, _worker):
+            return None
+
+    now = [0]
+
+    def advancing_clock() -> int:
+        # Advance rapidly once listener polling begins so timeout is deterministic.
+        if "resumed" in api.calls:
+            now[0] += 35_000_000_000
+        else:
+            now[0] += 1_000_000
+        return now[0]
+
+    api = _NoListenerApi()
+    runtime = WindowsPythonRuntimeIdentity(
+        "python", "launcher", DIGEST, "3.14.3", "root", ("src",)
+    )
+    evidence = supervisor.supervise_synthetic_native_qualification(
+        attempt_id=ATTEMPT,
+        expected_source_head=HEAD,
+        expected_source_tree=TREE,
+        source_certification_run_id=42,
+        runtime=runtime,
+        native_api_factory=lambda *_args: api,
+        monotonic_ns=advancing_clock,
+    )
+    assert evidence["status"] == "AMBIGUOUS"
+    assert evidence["reason"] == "ACTIVE_LISTENER_UNVERIFIED"
+    assert "connected" not in api.calls
+    assert "terminated" in api.calls
+    assert api.calls[-2:] == ["worker_closed", "job_closed"]
+
+
+def test_native_api_poll_process_exit_is_nonblocking_and_rejects_still_active() -> None:
+    from trading_bot.portfolio_manager import windows_metadata_native as native
+
+    wait_timeouts: list[int] = []
+    state = {"signaled": False, "code": 259}
+
+    class _FakeWin32:
+        def wait_process(self, _handle, *, timeout_ms: int) -> bool:
+            wait_timeouts.append(timeout_ms)
+            return state["signaled"]
+
+        def get_exit_code(self, _handle) -> int:
+            return state["code"]
+
+    api = object.__new__(native.WindowsMetadataNativeApi)
+    api._win32 = _FakeWin32()
+    worker = native._Worker(
+        process=SimpleNamespace(
+            process_handle=11, primary_thread_handle=12, process_id=4321
+        ),
+        request_writer=None,
+        reply_reader=None,
+        job=None,
+        reservation=None,
+    )
+    api._worker = worker
+
+    assert api.poll_process_exit(worker) is None
+    assert wait_timeouts == [0]
+    state["signaled"] = True
+    assert api.poll_process_exit(worker) is None
+    assert wait_timeouts == [0, 0]
+    state["code"] = wire.WORKER_EXIT_LISTENER_BIND_OR_LISTEN_FAILED
+    assert (
+        api.poll_process_exit(worker) == wire.WORKER_EXIT_LISTENER_BIND_OR_LISTEN_FAILED
+    )
+    assert worker.process_signaled is True
+    assert worker.exit_code == wire.WORKER_EXIT_LISTENER_BIND_OR_LISTEN_FAILED
+
+    # Wrong-PID TCP LISTEN row is rejected by verify_active_synthetic_listener.
+    worker2 = native._Worker(
+        process=SimpleNamespace(
+            process_handle=21, primary_thread_handle=22, process_id=4321
+        ),
+        request_writer=None,
+        reply_reader=None,
+        job=None,
+        reservation=None,
+        resume_attempts=1,
+    )
+    api._worker = worker2
+    api._worker_mode = "operational-synthetic"
+    api._endpoint = wire.SyntheticLoopbackEndpoint()
+    api._monotonic_ns = lambda: 100
+    api._tcp_rows = lambda: (NativeTcpRow("127.0.0.1", 18765, 9999, 2),)
+    assert (
+        api.verify_active_synthetic_listener(worker2, deadline_monotonic_ns=1_000_000)
+        is None
+    )

@@ -886,6 +886,23 @@ class WindowsMetadataNativeApi:
         del deadline_monotonic_ns
         self._win32.terminate_job(self._job_for(job).handle)
 
+    def poll_process_exit(self, worker: object) -> int | None:
+        """Nonblocking observation of whether the worker process has already exited."""
+        native_worker = self._worker_for(worker)
+        if native_worker.process_signaled and native_worker.exit_code is not None:
+            return native_worker.exit_code
+        signaled = self._win32.wait_process(
+            native_worker.process.process_handle, timeout_ms=0
+        )
+        if signaled is not True:
+            return None
+        native_worker.process_signaled = True
+        code = self._win32.get_exit_code(native_worker.process.process_handle)
+        if type(code) is not int or code == 259:
+            return None
+        native_worker.exit_code = code
+        return code
+
     def wait_for_process_exit(
         self, worker: object, *, deadline_monotonic_ns: int
     ) -> int | None:

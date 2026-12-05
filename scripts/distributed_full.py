@@ -1357,7 +1357,11 @@ def _collect_expected_testcases(
         raise ValueError("independent active testcase collection did not complete")
     expected: dict[str, list[str]] = {module: [] for module in modules}
     for raw_line in result.stdout.splitlines():
-        nodeid = raw_line.strip().replace("\\", "/")
+        stripped = raw_line.strip()
+        if "::" not in stripped:
+            continue
+        mod_part, rest = stripped.split("::", 1)
+        nodeid = f"{mod_part.replace('\\', '/')}::{rest}"
         for module in modules:
             if nodeid.startswith(f"{module}::"):
                 expected[module].append(nodeid)

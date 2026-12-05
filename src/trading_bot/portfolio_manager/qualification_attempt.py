@@ -18,6 +18,8 @@ import re
 import stat
 import subprocess
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -45,6 +47,26 @@ from trading_bot.robinhood_mcp.current_read_transport import (
     READ_TOOLS,
     RobinhoodCurrentReadTransport,
 )
+
+_NATIVE_GIT_IO_DEADLINE: ContextVar[tuple[int, Callable[[], int]] | None] = ContextVar(
+    "pm_native_git_io_deadline", default=None
+)
+
+
+@contextmanager
+def _bounded_native_git_io(deadline_monotonic_ns: int, monotonic_ns: Callable[[], int]):
+    if (
+        type(deadline_monotonic_ns) is not int
+        or deadline_monotonic_ns <= 0
+        or not callable(monotonic_ns)
+    ):
+        raise ValueError("native Git I/O deadline is invalid")
+    token: Token = _NATIVE_GIT_IO_DEADLINE.set((deadline_monotonic_ns, monotonic_ns))
+    try:
+        yield
+    finally:
+        _NATIVE_GIT_IO_DEADLINE.reset(token)
+
 
 _REPO_ROOT: Final = Path(__file__).resolve().parents[3]
 _EXPECTED_WORKTREE: Final = Path(
@@ -729,6 +751,8 @@ def _capture_source_identity(
     *,
     source_certification_run_id: int | None = None,
     authority_session: object | None = None,
+    deadline_monotonic_ns: int | None = None,
+    monotonic_ns: Callable[[], int] | None = None,
 ) -> _SourceIdentity:
     root = Path(_git_text(_REPO_ROOT, "rev-parse", "--show-toplevel")).resolve(
         strict=True
@@ -774,7 +798,21 @@ def _capture_source_identity(
     ):
         raise _SourceChanged
 
+    from scripts import checkpoint_runner as runner
     from scripts import current_source_authority
+
+    def bounded_authority_call(call: Callable[[], object]) -> object:
+        if deadline_monotonic_ns is None:
+            return call()
+        if monotonic_ns is None:
+            raise _SourceChanged
+
+        with runner.bounded_git_io(deadline_monotonic_ns, monotonic_ns):
+            value = call()
+        now = _native_monotonic_value(monotonic_ns)
+        if now is None or now >= deadline_monotonic_ns:
+            raise _SourceChanged
+        return value
 
     retained_source_proof_json = None
     if profile.name in {
@@ -786,6 +824,8 @@ def _capture_source_identity(
             current_head=head,
             current_tree=tree,
             source_certification_run_id=source_certification_run_id,
+            deadline_monotonic_ns=deadline_monotonic_ns,
+            monotonic_ns=monotonic_ns,
         )
 
     if Path(current_source_authority.__file__).resolve().parents[1] != root:
@@ -794,30 +834,34 @@ def _capture_source_identity(
         {"session": authority_session} if authority_session is not None else {}
     )
     if retained_source_proof_json is None:
-        feature = current_source_authority.evaluate_source_authority(
-            _REPO_ROOT,
-            publication_context=current_source_authority.PublicationContext.FEATURE,
-            **session_kwargs,
+        feature = bounded_authority_call(
+            lambda: current_source_authority.evaluate_source_authority(
+                _REPO_ROOT,
+                publication_context=current_source_authority.PublicationContext.FEATURE,
+                **session_kwargs,
+            )
         )
     else:
-        from scripts import checkpoint_runner as runner
-
         specs = runner._checkpoint_specs()
         required_feature_checkpoints = (
             runner.ARCH152_PM1_NAME,
             runner.ARCH152_PM2D_B1_NAME,
             runner.ARCH152_PM_PAR2_NAME,
         )
-        feature = current_source_authority.evaluate_source_authority(
+        feature = bounded_authority_call(
+            lambda: current_source_authority.evaluate_source_authority(
+                root,
+                publication_context=current_source_authority.PublicationContext.FEATURE,
+                checkpoints=tuple(specs[name] for name in required_feature_checkpoints),
+                **session_kwargs,
+            )
+        )
+    prospective = bounded_authority_call(
+        lambda: current_source_authority.evaluate_source_authority(
             root,
-            publication_context=current_source_authority.PublicationContext.FEATURE,
-            checkpoints=tuple(specs[name] for name in required_feature_checkpoints),
+            publication_context=current_source_authority.PublicationContext.PROSPECTIVE_DEVELOP,
             **session_kwargs,
         )
-    prospective = current_source_authority.evaluate_source_authority(
-        root,
-        publication_context=current_source_authority.PublicationContext.PROSPECTIVE_DEVELOP,
-        **session_kwargs,
     )
     if (
         not feature.passed
@@ -871,6 +915,8 @@ def _retained_pm_metadata_source_proof(
     current_head: str,
     current_tree: str,
     source_certification_run_id: int | None,
+    deadline_monotonic_ns: int | None = None,
+    monotonic_ns: Callable[[], int] | None = None,
 ) -> str:
     """Bind current FEATURE authority to one exact hosted FULL source range."""
     if type(source_certification_run_id) is not int or source_certification_run_id <= 0:
@@ -878,13 +924,47 @@ def _retained_pm_metadata_source_proof(
     from scripts import checkpoint_runner as runner
     from scripts import develop_reuse_successor as reuse
 
-    route_proof = reuse.verify_exact_feature_full_run(
-        runner._github_ci_source_static_lookup,
-        repo_root=root,
-        repository=runner.SOURCE_REPOSITORY,
-        run_id=source_certification_run_id,
-        expected_branch=runner.ARCH152_PM2D_B1_BRANCH,
-        runner=runner,
+    def bounded_runner_call(call: Callable[[], object]) -> object:
+        if deadline_monotonic_ns is None:
+            return call()
+        if monotonic_ns is None:
+            raise _SourceChanged
+        with runner.bounded_git_io(deadline_monotonic_ns, monotonic_ns):
+            result = call()
+        now = _native_monotonic_value(monotonic_ns)
+        if now is None or now >= deadline_monotonic_ns:
+            raise _SourceChanged
+        return result
+
+    def bounded_lookup(endpoint: str) -> object:
+        timeout_seconds = 30.0
+        if deadline_monotonic_ns is not None:
+            if monotonic_ns is None:
+                raise _SourceChanged
+            now = _native_monotonic_value(monotonic_ns)
+            if now is None or now >= deadline_monotonic_ns:
+                raise _SourceChanged
+            timeout_seconds = min(
+                timeout_seconds, (deadline_monotonic_ns - now) / 1_000_000_000
+            )
+        result = runner._github_ci_source_static_lookup(
+            endpoint, timeout_seconds=timeout_seconds
+        )
+        if deadline_monotonic_ns is not None:
+            now = _native_monotonic_value(monotonic_ns)
+            if now is None or now >= deadline_monotonic_ns:
+                raise _SourceChanged
+        return result
+
+    route_proof = bounded_runner_call(
+        lambda: reuse.verify_exact_feature_full_run(
+            bounded_lookup,
+            repo_root=root,
+            repository=runner.SOURCE_REPOSITORY,
+            run_id=source_certification_run_id,
+            expected_branch=runner.ARCH152_PM2D_B1_BRANCH,
+            runner=runner,
+        )
     )
     route = route_proof.get("publication_route")
     if (
@@ -896,7 +976,9 @@ def _retained_pm_metadata_source_proof(
         or route["artifact_id"] <= 0
     ):
         raise _SourceChanged
-    publication_range = runner.range_from_git_objects(root, route["range"])
+    publication_range = bounded_runner_call(
+        lambda: runner.range_from_git_objects(root, route["range"])
+    )
     if (
         publication_range.head != route_proof.get("head")
         or publication_range.tree != route_proof.get("tree")
@@ -909,6 +991,14 @@ def _retained_pm_metadata_source_proof(
         current_head == publication_range.head
         and current_tree != publication_range.tree
     ):
+        raise _SourceChanged
+    requires_authenticated_coverage = bounded_runner_call(
+        lambda: reuse.source_requires_authenticated_active_coverage(
+            root, publication_range.head, expected_tree=publication_range.tree
+        )
+    )
+    active_coverage_evidence = route_proof.get("active_coverage_evidence")
+    if requires_authenticated_coverage and type(active_coverage_evidence) is not dict:
         raise _SourceChanged
 
     suffix: list[dict[str, object]] = []
@@ -933,11 +1023,13 @@ def _retained_pm_metadata_source_proof(
         ).splitlines()
         if not suffix_commits or len(suffix_commits) > 32:
             raise _SourceChanged
-        suffix, suffix_digest = reuse._docs_suffix(
-            root,
-            runner,
-            candidate=publication_range.head,
-            head=current_head,
+        suffix, suffix_digest = bounded_runner_call(
+            lambda: reuse._docs_suffix(
+                root,
+                runner,
+                candidate=publication_range.head,
+                head=current_head,
+            )
         )
         if (
             not suffix
@@ -948,11 +1040,15 @@ def _retained_pm_metadata_source_proof(
     else:
         suffix_digest = hashlib.sha256(b"[]").hexdigest()
 
-    state = runner._git_state(root)
+    state = bounded_runner_call(lambda: runner._git_state(root))
     if state.get("head") != current_head or state.get("tree") != current_tree:
         raise _SourceChanged
     proof_record = {
-        "schema": "arch152-pm-par7-retained-source-proof/v1",
+        "schema": (
+            "arch152-pm-par7-retained-source-proof/v2"
+            if requires_authenticated_coverage
+            else "arch152-pm-par7-retained-source-proof/v1"
+        ),
         "repository": route_proof["repository"],
         "repository_id": route_proof["repository_id"],
         "branch": route_proof["branch"],
@@ -969,6 +1065,8 @@ def _retained_pm_metadata_source_proof(
         "docs_only_descendants": suffix,
         "docs_only_path_digest": suffix_digest,
     }
+    if type(active_coverage_evidence) is dict:
+        proof_record["active_coverage_evidence"] = active_coverage_evidence
     encoded = json.dumps(
         proof_record, sort_keys=True, separators=(",", ":"), ensure_ascii=True
     )
@@ -1220,18 +1318,23 @@ def prepare_pm_operational_native_synthetic_cold_source(
             None,
         )
 
+    from scripts import checkpoint_runner as runner
     from scripts import current_source_authority
 
     authority_session = current_source_authority.SourceAuthorityEvaluationSession()
     try:
-        source = _capture_source_identity(
-            _OPERATIONAL_NATIVE_SYNTHETIC_PROFILE,
-            source_certification_run_id=source_certification_run_id,
-            authority_session=authority_session,
-        )
-        runtime_identity = current_source_authority._runtime_authority_identity(
-            Path(source.repository)
-        )
+        with _bounded_native_git_io(preparation_deadline_monotonic_ns, monotonic_ns):
+            with runner.bounded_git_io(preparation_deadline_monotonic_ns, monotonic_ns):
+                source = _capture_source_identity(
+                    _OPERATIONAL_NATIVE_SYNTHETIC_PROFILE,
+                    source_certification_run_id=source_certification_run_id,
+                    authority_session=authority_session,
+                    deadline_monotonic_ns=preparation_deadline_monotonic_ns,
+                    monotonic_ns=monotonic_ns,
+                )
+                runtime_identity = current_source_authority._runtime_authority_identity(
+                    Path(source.repository)
+                )
     except Exception:
         authority_session.invalidate("cold source authority preparation failed")
         return PMOperationalNativeSyntheticColdPreparation(
@@ -1286,6 +1389,9 @@ def _revalidate_synthetic_native_authority_session(
         else session.acceptance_deadline_monotonic_ns
     )
     effective_clock = monotonic_ns if monotonic_ns is not None else session.monotonic_ns
+    if (effective_deadline is None) != (effective_clock is None):
+        session.invalidate("acceptance deadline binding is incomplete")
+        raise _SourceChanged
     if effective_deadline is not None and effective_clock is not None:
         now = _native_monotonic_value(effective_clock)
         if now is None or now >= effective_deadline:
@@ -1293,12 +1399,22 @@ def _revalidate_synthetic_native_authority_session(
             raise _SourceChanged
     profile = _OPERATIONAL_NATIVE_SYNTHETIC_PROFILE
     expected = session.source
+    refresh_authority_session = None
+    native_git_token = None
+    if effective_deadline is not None and effective_clock is not None:
+        native_git_token = _NATIVE_GIT_IO_DEADLINE.set(
+            (effective_deadline, effective_clock)
+        )
     try:
         if (
             expected.source_certification_run_id != session.source_certification_run_id
             or expected.head != session.expected_source_head
             or expected.tree != session.expected_source_tree
-            or not _valid_retained_source_proof(expected)
+            or not _valid_retained_source_proof(
+                expected,
+                deadline_monotonic_ns=effective_deadline,
+                monotonic_ns=effective_clock,
+            )
         ):
             raise _SourceChanged
         root = Path(_git_text(_REPO_ROOT, "rev-parse", "--show-toplevel")).resolve(
@@ -1353,10 +1469,69 @@ def _revalidate_synthetic_native_authority_session(
 
         from scripts import checkpoint_runner as runner
         from scripts import current_source_authority
+        from scripts import develop_reuse_successor as reuse
+
+        proof_record = json.loads(expected.retained_source_proof_json or "null")
+        if (
+            type(proof_record) is not dict
+            or proof_record.get("schema")
+            not in {
+                "arch152-pm-par7-retained-source-proof/v1",
+                "arch152-pm-par7-retained-source-proof/v2",
+            }
+            or type(proof_record.get("active_coverage_evidence")) is not dict
+        ):
+            raise _SourceChanged
+
+        def bounded_lookup(endpoint: str) -> object:
+            timeout_seconds = 30.0
+            if effective_deadline is not None:
+                if effective_clock is None:
+                    raise _SourceChanged
+                now = _native_monotonic_value(effective_clock)
+                if now is None or now >= effective_deadline:
+                    raise _SourceChanged
+                timeout_seconds = min(
+                    timeout_seconds,
+                    (effective_deadline - now) / 1_000_000_000,
+                )
+            value = runner._github_ci_source_static_lookup(
+                endpoint, timeout_seconds=timeout_seconds
+            )
+            if effective_deadline is not None:
+                now = _native_monotonic_value(effective_clock)
+                if now is None or now >= effective_deadline:
+                    raise _SourceChanged
+            return value
+
+        def bounded_authority_call(call: Callable[[], object]) -> object:
+            if effective_deadline is None:
+                return call()
+            if effective_clock is None:
+                raise _SourceChanged
+            with runner.bounded_git_io(effective_deadline, effective_clock):
+                value = call()
+            now = _native_monotonic_value(effective_clock)
+            if now is None or now >= effective_deadline:
+                raise _SourceChanged
+            return value
+
+        reuse.refresh_retained_feature_full_metadata(
+            bounded_lookup,
+            repository=proof_record["repository"],
+            repository_id=proof_record["repository_id"],
+            branch=proof_record["branch"],
+            head=proof_record["certified_head"],
+            tree=proof_record["certified_tree"],
+            run_id=expected.source_certification_run_id,
+            evidence=proof_record["active_coverage_evidence"],
+        )
 
         if Path(current_source_authority.__file__).resolve().parents[1] != root:
             raise _SourceChanged
-        runtime_identity = current_source_authority._runtime_authority_identity(root)
+        runtime_identity = bounded_authority_call(
+            lambda: current_source_authority._runtime_authority_identity(root)
+        )
         if runtime_identity != session.runtime_authority_identity:
             raise _SourceChanged
 
@@ -1366,16 +1541,23 @@ def _revalidate_synthetic_native_authority_session(
             runner.ARCH152_PM2D_B1_NAME,
             runner.ARCH152_PM_PAR2_NAME,
         )
-        feature = current_source_authority.evaluate_source_authority(
-            root,
-            publication_context=current_source_authority.PublicationContext.FEATURE,
-            checkpoints=tuple(specs[name] for name in required_feature_checkpoints),
-            session=session.authority_session,
+        refresh_authority_session = (
+            current_source_authority.SourceAuthorityEvaluationSession()
         )
-        prospective = current_source_authority.evaluate_source_authority(
-            root,
-            publication_context=current_source_authority.PublicationContext.PROSPECTIVE_DEVELOP,
-            session=session.authority_session,
+        feature = bounded_authority_call(
+            lambda: current_source_authority.evaluate_source_authority(
+                root,
+                publication_context=current_source_authority.PublicationContext.FEATURE,
+                checkpoints=tuple(specs[name] for name in required_feature_checkpoints),
+                session=refresh_authority_session,
+            )
+        )
+        prospective = bounded_authority_call(
+            lambda: current_source_authority.evaluate_source_authority(
+                root,
+                publication_context=current_source_authority.PublicationContext.PROSPECTIVE_DEVELOP,
+                session=refresh_authority_session,
+            )
         )
         if (
             not feature.passed
@@ -1412,8 +1594,16 @@ def _revalidate_synthetic_native_authority_session(
             if now is None or now >= effective_deadline:
                 raise _SourceChanged
     except Exception:
+        if native_git_token is not None:
+            _NATIVE_GIT_IO_DEADLINE.reset(native_git_token)
+        if refresh_authority_session is not None:
+            refresh_authority_session.invalidate(
+                "mutable source authority refresh failed"
+            )
         session.invalidate("mutable source authority drift detected")
         raise _SourceChanged from None
+    if native_git_token is not None:
+        _NATIVE_GIT_IO_DEADLINE.reset(native_git_token)
     return expected
 
 
@@ -1485,6 +1675,8 @@ def prepare_pm_operational_native_synthetic_attempt(
             source = _capture_source_identity(
                 _OPERATIONAL_NATIVE_SYNTHETIC_PROFILE,
                 source_certification_run_id=source_certification_run_id,
+                deadline_monotonic_ns=deadline_monotonic_ns,
+                monotonic_ns=monotonic_ns,
             )
         except Exception:
             return PMOperationalNativeSyntheticPreparation(
@@ -2847,7 +3039,12 @@ def _valid_operational_native_synthetic_reservation(
         return False
 
 
-def _valid_retained_source_proof(source: _SourceIdentity) -> bool:
+def _valid_retained_source_proof(
+    source: _SourceIdentity,
+    *,
+    deadline_monotonic_ns: int | None = None,
+    monotonic_ns: Callable[[], int] | None = None,
+) -> bool:
     if (
         type(source.source_certification_run_id) is not int
         or source.source_certification_run_id <= 0
@@ -2860,12 +3057,103 @@ def _valid_retained_source_proof(source: _SourceIdentity) -> bool:
         return False
     if type(proof) is not dict:
         return False
+    from scripts.distributed_full import (
+        ACTIVE_COVERAGE_SCHEMA,
+        FULL_LANE_NAMES,
+        source_requires_authenticated_active_coverage,
+    )
+
+    from scripts import checkpoint_runner as runner
+
+    try:
+        if deadline_monotonic_ns is not None:
+            if monotonic_ns is None:
+                return False
+            with runner.bounded_git_io(deadline_monotonic_ns, monotonic_ns):
+                requires_authenticated_coverage = (
+                    source_requires_authenticated_active_coverage(
+                        Path(source.repository),
+                        source.head,
+                        expected_tree=source.tree,
+                    )
+                )
+        else:
+            requires_authenticated_coverage = (
+                source_requires_authenticated_active_coverage(
+                    Path(source.repository), source.head, expected_tree=source.tree
+                )
+            )
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return False
+    expected_schema = (
+        "arch152-pm-par7-retained-source-proof/v2"
+        if requires_authenticated_coverage
+        else "arch152-pm-par7-retained-source-proof/v1"
+    )
+    active_evidence = proof.get("active_coverage_evidence")
+    if requires_authenticated_coverage:
+        if type(active_evidence) is not dict:
+            return False
+        active_artifact = active_evidence.get("active_coverage_artifact")
+        source_artifact = active_evidence.get("source_static_artifact")
+        lane_artifacts = active_evidence.get("full_lane_artifacts")
+        lane_jobs = active_evidence.get("full_lane_jobs")
+
+        def valid_artifact(value: object, expected_name: str) -> bool:
+            return (
+                type(value) is dict
+                and type(value.get("id")) is int
+                and value["id"] > 0
+                and value.get("name") == expected_name
+                and type(value.get("digest")) is str
+                and re.fullmatch(r"sha256:[0-9a-f]{64}", value["digest"]) is not None
+                and type(value.get("size_in_bytes")) is int
+                and value["size_in_bytes"] > 0
+                and value.get("expired") is False
+                and value.get("run_id") == source.source_certification_run_id
+                and value.get("run_attempt") == 1
+                and value.get("repository_id") == proof.get("repository_id")
+                and value.get("head") == proof.get("certified_head")
+                and value.get("branch") == _EXPECTED_BRANCH
+            )
+
+        if (
+            active_evidence.get("proof_schema") != ACTIVE_COVERAGE_SCHEMA
+            or type(active_evidence.get("workflow_id")) is not int
+            or active_evidence["workflow_id"] <= 0
+            or type(active_evidence.get("active_coverage_report_sha256")) is not str
+            or _SHA256.fullmatch(active_evidence["active_coverage_report_sha256"])
+            is None
+            or not valid_artifact(
+                active_artifact,
+                "checkpoint-source-gate-active-coverage-from-full",
+            )
+            or not valid_artifact(source_artifact, "checkpoint-source-gate-static")
+            or type(lane_artifacts) is not dict
+            or set(lane_artifacts) != set(FULL_LANE_NAMES)
+            or any(
+                not valid_artifact(
+                    lane_artifacts.get(lane),
+                    f"canonical-certification-full-{lane}",
+                )
+                for lane in FULL_LANE_NAMES
+            )
+            or type(lane_jobs) is not dict
+            or set(lane_jobs) != set(FULL_LANE_NAMES)
+            or any(
+                type(lane_jobs.get(lane)) is not int or lane_jobs[lane] <= 0
+                for lane in FULL_LANE_NAMES
+            )
+            or active_evidence.get("publication_range")
+            != proof.get("publication_range")
+        ):
+            return False
     publication_range = proof.get("publication_range")
     docs_suffix = proof.get("docs_only_descendants")
     return (
         json.dumps(proof, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         == source.retained_source_proof_json
-        and proof.get("schema") == "arch152-pm-par7-retained-source-proof/v1"
+        and proof.get("schema") == expected_schema
         and proof.get("repository") == "callmedraken/ai-trading-bot"
         and type(proof.get("repository_id")) is int
         and proof["repository_id"] > 0
@@ -3185,28 +3473,54 @@ def _write_once(path: Path, material: Mapping[str, object]) -> tuple[Path, str]:
 
 
 def _git_text(root: Path, *arguments: str) -> str:
+    timeout_seconds = 15.0
+    deadline = _NATIVE_GIT_IO_DEADLINE.get()
+    if deadline is not None:
+        deadline_ns, clock = deadline
+        now = _native_monotonic_value(clock)
+        if now is None or now >= deadline_ns:
+            raise TimeoutError("native Git I/O deadline expired")
+        timeout_seconds = min(timeout_seconds, (deadline_ns - now) / 1_000_000_000)
     result = subprocess.run(
         ("git", "-C", str(root), *arguments),
         capture_output=True,
         text=True,
         check=False,
-        timeout=15,
+        timeout=timeout_seconds,
         env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"},
     )
+    if deadline is not None:
+        deadline_ns, clock = deadline
+        now = _native_monotonic_value(clock)
+        if now is None or now >= deadline_ns:
+            raise TimeoutError("native Git I/O deadline expired")
     if result.returncode != 0:
         raise ValueError("source identity unavailable")
     return result.stdout.strip()
 
 
 def _git_status(root: Path, *arguments: str) -> int:
+    timeout_seconds = 15.0
+    deadline = _NATIVE_GIT_IO_DEADLINE.get()
+    if deadline is not None:
+        deadline_ns, clock = deadline
+        now = _native_monotonic_value(clock)
+        if now is None or now >= deadline_ns:
+            raise TimeoutError("native Git I/O deadline expired")
+        timeout_seconds = min(timeout_seconds, (deadline_ns - now) / 1_000_000_000)
     result = subprocess.run(
         ("git", "-C", str(root), *arguments),
         capture_output=True,
         text=True,
         check=False,
-        timeout=15,
+        timeout=timeout_seconds,
         env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"},
     )
+    if deadline is not None:
+        deadline_ns, clock = deadline
+        now = _native_monotonic_value(clock)
+        if now is None or now >= deadline_ns:
+            raise TimeoutError("native Git I/O deadline expired")
     return result.returncode
 
 

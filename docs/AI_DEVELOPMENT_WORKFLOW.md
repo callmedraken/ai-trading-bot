@@ -578,10 +578,14 @@ For a mapped non-docs push:
 - `active-tests` still runs the checkpoint-specific fast/current integration gate,
   except on the exact `arch152-pm-parallel-portfolio-manager-completion` ACTIVE/FULL
   mapped publication route where `active-tests` is skipped and replaced by the
-  fail-closed `active-coverage-from-full` job that proves every expected active test
-  module executed with zero failures/errors/skips across the 9 canonical FULL lane
-  artifacts (`checkpoint-source-gate-active-coverage-from-full`, schema
-  `arch152-active-coverage-from-full/v1`);
+  fail-closed `active-coverage-from-full` job. It independently collects expected
+  active testcase identities from the exact source, then checks the JUnit testcase
+  identities and outcomes in the 9 canonical FULL lane artifacts. The v2 proof
+  binds run/attempt, source head/tree/branch, checkpoint and publication range,
+  the source-static artifact, and each FULL lane job and artifact identity
+  (`checkpoint-source-gate-active-coverage-from-full`, schema
+  `arch152-active-coverage-from-full/v2`). Missing, duplicate, failed, skipped,
+  or otherwise unverified active testcases fail the gate;
 - the canonical profile runs through `scripts/run_test_certification.py` in
   GitHub Actions with the unchanged profile inventory and lane semantics;
 - the redundant four-shard checkpoint-union `full-tests` job is skipped;

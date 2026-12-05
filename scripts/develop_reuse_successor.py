@@ -19,11 +19,14 @@ from urllib.parse import quote
 
 from scripts.distributed_full import (
     ACTIVE_COVERAGE_JOB_NAME,
+    ACTIVE_COVERAGE_SCHEMA,
     ACTIVE_COVERAGE_STEP_NAME,
     FULL_LANE_NAMES,
     FULL_TOPOLOGY_VERSION,
+    HISTORICAL_ACTIVE_COVERAGE_SCHEMA,
     HISTORICAL_FULL_TOPOLOGY_VERSION,
     checked_full_topology_for_source,
+    source_requires_authenticated_active_coverage,
     source_uses_active_coverage_from_full,
 )
 
@@ -134,6 +137,379 @@ def _jobs_for_run(
     return {job["name"]: job for job in jobs}
 
 
+def _hosted_artifact_record(
+    artifact: Mapping[str, Any],
+    *,
+    name: str,
+    repository_id: int,
+    run_id: int,
+    head: str,
+    branch: str,
+) -> dict[str, Any]:
+    _require(
+        type(artifact.get("id")) is int
+        and artifact["id"] > 0
+        and artifact.get("name") == name
+        and type(artifact.get("digest")) is str
+        and re.fullmatch(r"sha256:[0-9a-f]{64}", artifact["digest"])
+        and type(artifact.get("size_in_bytes")) is int
+        and artifact["size_in_bytes"] > 0
+        and artifact.get("expired") is False
+    )
+    workflow_run = artifact.get("workflow_run")
+    _require(
+        type(workflow_run) is dict
+        and workflow_run.get("id") == run_id
+        and workflow_run.get("repository_id") == repository_id
+        and workflow_run.get("head_repository_id") == repository_id
+        and workflow_run.get("head_sha") == head
+        and workflow_run.get("head_branch") == branch
+    )
+    return {
+        "id": artifact["id"],
+        "name": name,
+        "digest": artifact["digest"],
+        "size_in_bytes": artifact["size_in_bytes"],
+        "expired": False,
+        "run_id": run_id,
+        "run_attempt": 1,
+        "repository_id": repository_id,
+        "head": head,
+        "branch": branch,
+    }
+
+
+def _active_coverage_report_from_artifact(
+    lookup: Callable[[str], object],
+    *,
+    prefix: str,
+    workflow: Mapping[str, Any],
+    repository: str,
+    repository_id: int,
+    head: str,
+    tree: str,
+    branch: str,
+    run_id: int,
+    full_lanes: Sequence[str],
+    require_v2: bool,
+    publication_route: Mapping[str, Any],
+    jobs: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Authenticate and validate the v2 active-coverage artifact exactly once."""
+    artifacts = _page(
+        lookup(f"{prefix}/actions/runs/{run_id}/artifacts?per_page=100"),
+        "artifacts",
+    )
+    expected_names = {
+        "checkpoint-source-gate-static",
+        "checkpoint-source-gate-active-coverage-from-full",
+        *(f"canonical-certification-full-{lane}" for lane in full_lanes),
+    }
+    selected: dict[str, Mapping[str, Any]] = {}
+    for name in expected_names:
+        matches = [item for item in artifacts if item.get("name") == name]
+        _require(len(matches) == 1)
+        selected[name] = matches[0]
+    records = {
+        name: _hosted_artifact_record(
+            item,
+            name=name,
+            repository_id=repository_id,
+            run_id=run_id,
+            head=head,
+            branch=branch,
+        )
+        for name, item in selected.items()
+    }
+    route_artifact = publication_route.get("artifact")
+    _require(type(route_artifact) is dict)
+    for key in (
+        "id",
+        "name",
+        "digest",
+        "size_in_bytes",
+        "expired",
+        "run_id",
+        "repository_id",
+        "head",
+        "branch",
+    ):
+        _require(
+            route_artifact.get(key) == records["checkpoint-source-gate-static"].get(key)
+        )
+
+    proof_record = records["checkpoint-source-gate-active-coverage-from-full"]
+    archive = lookup(f"{prefix}/actions/artifacts/{proof_record['id']}/zip")
+    _require(
+        type(archive) is bytes
+        and len(archive) == proof_record["size_in_bytes"]
+        and len(archive) <= 10_000_000
+        and hashlib.sha256(archive).hexdigest()
+        == proof_record["digest"].removeprefix("sha256:")
+    )
+    reports: list[tuple[bytes, dict[str, Any]]] = []
+    with zipfile.ZipFile(io.BytesIO(archive)) as zipped:
+        entries = zipped.infolist()
+        _require(
+            len(entries) <= 100
+            and sum(item.file_size for item in entries) <= 10_000_000
+        )
+        seen: set[str] = set()
+        for entry in entries:
+            path = PurePosixPath(entry.filename)
+            _require(
+                entry.filename not in seen
+                and not path.is_absolute()
+                and not any(part in {"", ".", ".."} for part in path.parts)
+            )
+            seen.add(entry.filename)
+            if entry.is_dir() or path.name != "report.json":
+                continue
+            _require(entry.file_size <= 5_000_000)
+            raw = zipped.read(entry)
+            report = json.loads(raw.decode("utf-8", errors="strict"))
+            _require(type(report) is dict)
+            reports.append((raw, report))
+    _require(len(reports) == 1)
+    raw_report, report = reports[0]
+    lanes = tuple(full_lanes)
+    expected_lane_jobs = {
+        lane: jobs[f"certification-full ({lane})"].get("id") for lane in lanes
+    }
+    expected_lane_artifacts = {
+        lane: records[f"canonical-certification-full-{lane}"] for lane in lanes
+    }
+    exact_identity = (
+        report.get("status") == "passed"
+        and report.get("repository") == repository
+        and report.get("workflow") == workflow.get("name")
+        and report.get("run_id") == run_id
+        and report.get("run_attempt") == 1
+        and report.get("head") == head
+        and report.get("tree") == tree
+        and report.get("branch") == branch
+        and report.get("checkpoint") == publication_route.get("checkpoint")
+    )
+    if require_v2:
+        _require(
+            report.get("schema") == ACTIVE_COVERAGE_SCHEMA
+            and exact_identity
+            and report.get("publication_range") == publication_route.get("range")
+            and report.get("source_static_artifact")
+            == records["checkpoint-source-gate-static"]
+            and report.get("full_lane_jobs") == expected_lane_jobs
+            and report.get("full_lane_artifacts") == expected_lane_artifacts
+        )
+    else:
+        _require(
+            report.get("schema") == HISTORICAL_ACTIVE_COVERAGE_SCHEMA
+            and exact_identity
+            and type(report.get("full_topology_version")) is str
+        )
+    active_modules = report.get("expected_active_modules")
+    verified_modules = report.get("verified_active_modules")
+    expected_cases = report.get("expected_testcases")
+    verified_cases = report.get("verified_testcases")
+    _require(
+        type(active_modules) is list
+        and active_modules
+        and all(type(module) is str for module in active_modules)
+        and len(active_modules) == len(set(active_modules))
+        and type(verified_modules) is list
+        and verified_modules == sorted(active_modules)
+    )
+    if require_v2:
+        _require(
+            type(expected_cases) is dict
+            and type(verified_cases) is dict
+            and set(expected_cases) == set(active_modules)
+            and set(verified_cases) == set(active_modules)
+        )
+        for module in active_modules:
+            expected_ids = expected_cases[module]
+            observed_ids = verified_cases[module]
+            _require(
+                type(expected_ids) is list
+                and expected_ids
+                and all(type(item) is str for item in expected_ids)
+                and len(expected_ids) == len(set(expected_ids))
+                and type(observed_ids) is list
+                and observed_ids == sorted(expected_ids)
+                and len(observed_ids) == len(set(observed_ids))
+            )
+        if report.get("totals", {}).get("active_cases") != sum(
+            len(expected_cases[module]) for module in active_modules
+        ):
+            raise ValueError("active-coverage proof testcase total is incomplete")
+    if report.get("totals", {}).get("expected_active_modules") != len(active_modules):
+        raise ValueError("active-coverage proof module total is incomplete")
+    if report.get("totals", {}).get("verified_active_modules") != len(active_modules):
+        raise ValueError("active-coverage proof verified module total is incomplete")
+    lane_reports = report.get("lanes")
+    _require(type(lane_reports) is dict and set(lane_reports) == set(lanes))
+    if require_v2:
+        for lane in lanes:
+            lane_report = lane_reports[lane]
+            _require(
+                type(lane_report) is dict
+                and lane_report.get("job_id") == expected_lane_jobs[lane]
+                and lane_report.get("artifact") == expected_lane_artifacts[lane]
+            )
+    return {
+        "proof_schema": report.get("schema"),
+        "workflow_id": workflow.get("id"),
+        "active_coverage_artifact": proof_record,
+        "active_coverage_report_sha256": hashlib.sha256(raw_report).hexdigest(),
+        "source_static_artifact": records["checkpoint-source-gate-static"],
+        "full_lane_artifacts": expected_lane_artifacts,
+        "full_lane_jobs": expected_lane_jobs,
+        "publication_range": publication_route.get("range"),
+        "historical_gaps": (
+            []
+            if require_v2
+            else [
+                "active proof does not bind publication range",
+                "active proof does not bind hosted lane artifact identities",
+                "active proof does not contain independent testcase collection",
+            ]
+        ),
+    }
+
+
+def refresh_retained_feature_full_metadata(
+    lookup: Callable[[str], object],
+    *,
+    repository: str,
+    repository_id: int,
+    branch: str,
+    head: str,
+    tree: str,
+    run_id: int,
+    evidence: Mapping[str, Any],
+) -> None:
+    """Refresh mutable run/job/artifact authority without redownloading archives."""
+    from scripts.checkpoint_runner import REVIEWED_SKIPPED_CERTIFICATION_JOB
+    from scripts.distributed_full import FULL_LANE_NAMES
+
+    prefix = f"repos/{repository}"
+    run = lookup(f"{prefix}/actions/runs/{run_id}")
+    _require(type(run) is dict)
+    _run_identity(
+        run,
+        repository=repository,
+        repository_id=repository_id,
+        workflow={
+            "id": evidence.get("workflow_id"),
+            "name": "Checkpoint Source Gates",
+        },
+        head=head,
+        branch=branch,
+        run_id=run_id,
+    )
+    _require(run.get("head_commit", {}).get("tree_id") == tree)
+    workflow_id = evidence.get("workflow_id")
+    workflow = lookup(f"{prefix}/actions/workflows/{workflow_id}")
+    _require(
+        type(workflow) is dict
+        and workflow.get("id") == workflow_id
+        and workflow.get("name") == "Checkpoint Source Gates"
+        and workflow.get("path") == WORKFLOW_PATH
+        and workflow.get("state") == "active"
+    )
+    lane_names = tuple(evidence.get("full_lane_jobs", {}))
+    _require(lane_names in (FULL_LANE_NAMES, tuple(f"broad-{i}" for i in range(1, 8))))
+    jobs = _jobs_for_run(lookup, prefix=prefix, run_id=run_id, head=head)
+    full_jobs = {f"certification-full ({lane})" for lane in lane_names}
+    expected_jobs = {
+        "source-static",
+        "active-tests",
+        *full_jobs,
+        "full-tests",
+        REVIEWED_SKIPPED_CERTIFICATION_JOB,
+        "source-gates",
+        ACTIVE_COVERAGE_JOB_NAME,
+    }
+    _require(set(jobs) == expected_jobs)
+    _require(
+        jobs["active-tests"].get("status") == "completed"
+        and jobs["active-tests"].get("conclusion") == "skipped"
+        and jobs["active-tests"].get("steps") == []
+    )
+    _job_success(
+        jobs,
+        "active-coverage-from-full",
+        run_id=run_id,
+        head=head,
+        steps=(ACTIVE_COVERAGE_STEP_NAME,),
+    )
+    for lane in lane_names:
+        _job_success(
+            jobs,
+            f"certification-full ({lane})",
+            run_id=run_id,
+            head=head,
+            steps=(
+                "Run canonical certification profile",
+                "Enforce canonical certification hygiene budget",
+            ),
+        )
+        _require(
+            jobs[f"certification-full ({lane})"].get("id")
+            == evidence["full_lane_jobs"][lane]
+        )
+    for skipped_name in ("full-tests", REVIEWED_SKIPPED_CERTIFICATION_JOB):
+        _require(
+            jobs[skipped_name].get("status") == "completed"
+            and jobs[skipped_name].get("conclusion") == "skipped"
+            and jobs[skipped_name].get("steps") == []
+        )
+    _job_success(
+        jobs,
+        "source-static",
+        run_id=run_id,
+        head=head,
+        steps=(
+            "Resolve source gate route",
+            "Verify active checkpoint static authority",
+        ),
+    )
+    _job_success(
+        jobs,
+        "source-gates",
+        run_id=run_id,
+        head=head,
+        steps=("Require source gate success",),
+    )
+    artifacts = _page(
+        lookup(f"{prefix}/actions/runs/{run_id}/artifacts?per_page=100"),
+        "artifacts",
+    )
+    expected_records = {
+        "checkpoint-source-gate-static": evidence.get("source_static_artifact"),
+        "checkpoint-source-gate-active-coverage-from-full": evidence.get(
+            "active_coverage_artifact"
+        ),
+        **{
+            f"canonical-certification-full-{lane}": evidence.get(
+                "full_lane_artifacts", {}
+            ).get(lane)
+            for lane in lane_names
+        },
+    }
+    for name, expected in expected_records.items():
+        matches = [item for item in artifacts if item.get("name") == name]
+        _require(len(matches) == 1 and type(expected) is dict)
+        current = _hosted_artifact_record(
+            matches[0],
+            name=name,
+            repository_id=repository_id,
+            run_id=run_id,
+            head=head,
+            branch=branch,
+        )
+        _require(current == expected)
+
+
 def _prove_feature_full(
     lookup: Callable[[str], object],
     *,
@@ -220,6 +596,11 @@ def _prove_feature_full(
     full_jobs = tuple(f"certification-full ({lane})" for lane in full_lanes)
     uses_active_coverage = source_uses_active_coverage_from_full(
         source_root, head, expected_tree=tree
+    )
+    requires_authenticated_active_coverage = (
+        source_requires_authenticated_active_coverage(
+            source_root, head, expected_tree=tree
+        )
     )
     jobs = _jobs_for_run(lookup, prefix=prefix, run_id=run_id, head=head)
     expected = {
@@ -324,6 +705,23 @@ def _prove_feature_full(
     }
     if publication_route is not None:
         proof["publication_route"] = publication_route
+    if uses_active_coverage and checkpoint == runner.ARCH152_PM_PAR2_NAME:
+        _require(publication_route is not None)
+        proof["active_coverage_evidence"] = _active_coverage_report_from_artifact(
+            lookup,
+            prefix=prefix,
+            workflow=workflow,
+            repository=repository,
+            repository_id=repository_id,
+            head=head,
+            tree=tree,
+            branch=branch,
+            run_id=run_id,
+            full_lanes=full_lanes,
+            require_v2=requires_authenticated_active_coverage,
+            publication_route=publication_route,
+            jobs=jobs,
+        )
     return proof
 
 

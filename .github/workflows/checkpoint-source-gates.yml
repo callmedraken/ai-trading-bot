@@ -717,6 +717,7 @@ jobs:
 
       - name: Verify active coverage from FULL certification
         env:
+          GH_TOKEN: ${{ github.token }}
           EXPECTED_REPOSITORY: ${{ github.repository }}
           EXPECTED_WORKFLOW: ${{ github.workflow }}
           EXPECTED_RUN_ID: ${{ github.run_id }}

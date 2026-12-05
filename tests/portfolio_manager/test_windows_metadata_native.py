@@ -899,8 +899,9 @@ def test_settle_quarantined_io_removes_first_record_before_interrupt_on_second()
             del native._PENDING_IO[before:]
 
 
-def test_create_suspended_process_retains_handles_on_interrupt_after_createprocess(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("interrupt_at", ["CreateProcessW", "NativeProcess"])
+def test_process_handles_survive_acquisition_and_handoff_interrupts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt_at: str
 ) -> None:
     calls = native._CtypesWin32Calls.__new__(native._CtypesWin32Calls)
     import ctypes.wintypes
@@ -929,6 +930,8 @@ def test_create_suspended_process_retains_handles_on_interrupt_after_createproce
         pi.hThread = 702
         pi.dwProcessId = 777
         pi.dwThreadId = 778
+        if interrupt_at == "CreateProcessW":
+            raise KeyboardInterrupt
         return True
 
     calls._k32 = SimpleNamespace(
@@ -941,7 +944,8 @@ def test_create_suspended_process_retains_handles_on_interrupt_after_createproce
     def interrupt_native_process(*_args, **_kwargs):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(native, "NativeProcess", interrupt_native_process)
+    if interrupt_at == "NativeProcess":
+        monkeypatch.setattr(native, "NativeProcess", interrupt_native_process)
     before = len(native._RETAINED_NATIVE_HANDLES)
     try:
         with pytest.raises(KeyboardInterrupt):

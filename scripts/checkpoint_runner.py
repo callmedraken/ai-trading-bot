@@ -21,6 +21,8 @@ import tempfile
 import time
 import zipfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -56,6 +58,27 @@ from scripts.source_authority import parse_authority_source as _authority_parse_
 from scripts.source_authority import runner_nodes as _authority_runner_nodes
 from scripts.source_authority import runner_tree as _authority_runner_tree
 from scripts.source_authority import source_ast_sha256 as _authority_source_ast_sha256
+
+_GIT_IO_DEADLINE: ContextVar[tuple[int, Callable[[], int]] | None] = ContextVar(
+    "checkpoint_runner_git_io_deadline", default=None
+)
+
+
+@contextmanager
+def bounded_git_io(deadline_monotonic_ns: int, monotonic_ns: Callable[[], int]):
+    """Bound Git subprocesses used by a read-only deadline-sensitive proof."""
+    if (
+        type(deadline_monotonic_ns) is not int
+        or deadline_monotonic_ns <= 0
+        or not callable(monotonic_ns)
+    ):
+        raise ValueError("Git I/O deadline binding is invalid")
+    token: Token = _GIT_IO_DEADLINE.set((deadline_monotonic_ns, monotonic_ns))
+    try:
+        yield
+    finally:
+        _GIT_IO_DEADLINE.reset(token)
+
 
 _REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 _SRC_ROOT = _REPOSITORY_ROOT / "src"
@@ -1968,13 +1991,13 @@ def resolve_ci_certification_profile(checkpoint: str | None) -> str | None:
     return profile
 
 
-def _github_ci_metadata(endpoint: str) -> object:
+def _github_ci_metadata(endpoint: str, *, timeout_seconds: float = 30.0) -> object:
     """Read GitHub Actions metadata; never emit authentication or API error text."""
     result = subprocess.run(
         ("gh", "api", "--hostname", "github.com", endpoint),
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=timeout_seconds,
         check=True,
     )
     if len(result.stdout) > 2_000_000:
@@ -1982,7 +2005,9 @@ def _github_ci_metadata(endpoint: str) -> object:
     return json.loads(result.stdout)
 
 
-def _github_ci_source_static_artifact(endpoint: str) -> bytes:
+def _github_ci_source_static_artifact(
+    endpoint: str, *, timeout_seconds: float = 30.0
+) -> bytes:
     """Read one bounded binary source-static artifact archive."""
     if (
         re.fullmatch(
@@ -1995,7 +2020,7 @@ def _github_ci_source_static_artifact(endpoint: str) -> bytes:
     result = subprocess.run(
         ("gh", "api", "--hostname", "github.com", endpoint),
         capture_output=True,
-        timeout=30,
+        timeout=timeout_seconds,
         check=True,
     )
     if len(result.stdout) > 50_000_000:
@@ -2003,14 +2028,18 @@ def _github_ci_source_static_artifact(endpoint: str) -> bytes:
     return result.stdout
 
 
-def _github_ci_source_static_lookup(endpoint: str) -> object:
+def _github_ci_source_static_lookup(
+    endpoint: str, *, timeout_seconds: float = 30.0
+) -> object:
     """Use the immutable metadata reader plus the bounded binary artifact reader."""
     if re.fullmatch(
         r"repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/artifacts/[1-9][0-9]*/zip",
         endpoint,
     ):
-        return _github_ci_source_static_artifact(endpoint)
-    return _github_ci_metadata(endpoint)
+        return _github_ci_source_static_artifact(
+            endpoint, timeout_seconds=timeout_seconds
+        )
+    return _github_ci_metadata(endpoint, timeout_seconds=timeout_seconds)
 
 
 def _verify_source_static_publication_route(
@@ -2061,10 +2090,16 @@ def _verify_source_static_publication_route(
         raise ValueError("source-static artifact is missing or ambiguous")
     artifact = candidates[0]
     artifact_id = artifact.get("id")
+    artifact_digest = artifact.get("digest")
+    artifact_size = artifact.get("size_in_bytes")
     workflow_run = artifact.get("workflow_run")
     if (
         type(artifact_id) is not int
         or artifact_id <= 0
+        or type(artifact_digest) is not str
+        or re.fullmatch(r"sha256:[0-9a-f]{64}", artifact_digest) is None
+        or type(artifact_size) is not int
+        or artifact_size <= 0
         or artifact.get("expired") is not False
         or type(workflow_run) is not dict
         or type(workflow_run.get("id")) is not int
@@ -2078,7 +2113,14 @@ def _verify_source_static_publication_route(
     ):
         raise ValueError("source-static artifact provenance is mismatched")
     archive = lookup(f"repos/{repository}/actions/artifacts/{artifact_id}/zip")
-    if type(archive) is not bytes or not archive or len(archive) > 50_000_000:
+    if (
+        type(archive) is not bytes
+        or not archive
+        or len(archive) != artifact_size
+        or len(archive) > 50_000_000
+        or hashlib.sha256(archive).hexdigest()
+        != artifact_digest.removeprefix("sha256:")
+    ):
         raise ValueError("source-static artifact archive is unavailable")
 
     reports: list[dict[str, object]] = []
@@ -2174,6 +2216,18 @@ def _verify_source_static_publication_route(
         raise ValueError("source-static route checkpoint or profile is mismatched")
     return {
         "artifact_id": artifact_id,
+        "artifact": {
+            "id": artifact_id,
+            "name": "checkpoint-source-gate-static",
+            "digest": artifact_digest,
+            "size_in_bytes": artifact_size,
+            "expired": False,
+            "run_id": run_id,
+            "run_attempt": attempt,
+            "repository_id": repository_id,
+            "head": head,
+            "branch": branch,
+        },
         "range": verified_range.to_record(),
         "checkpoint": checkpoint,
         "profile": profile,
@@ -26216,14 +26270,28 @@ def _default_evidence_root(repo_root: Path) -> Path:
 
 
 def _git_output(repo_root: Path, *arguments: str) -> str:
+    timeout_seconds = 30.0
+    deadline = _GIT_IO_DEADLINE.get()
+    if deadline is not None:
+        deadline_ns, clock = deadline
+        now = clock()
+        if type(now) is not int or now >= deadline_ns:
+            raise TimeoutError("bounded Git I/O deadline expired")
+        timeout_seconds = min(timeout_seconds, (deadline_ns - now) / 1_000_000_000)
     completed = subprocess.run(
         ("git", *arguments),
         cwd=repo_root,
         capture_output=True,
         text=True,
         check=False,
+        timeout=timeout_seconds,
         env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
     )
+    if deadline is not None:
+        deadline_ns, clock = deadline
+        now = clock()
+        if type(now) is not int or now >= deadline_ns:
+            raise TimeoutError("bounded Git I/O deadline expired")
     if completed.returncode != 0:
         raise RuntimeError(
             f"git {' '.join(arguments)} failed: {completed.stderr.strip()}"
@@ -26589,7 +26657,12 @@ def _source_gate_steps(
 
 
 def _active_checkpoint_tests(
-    spec: CheckpointSpec, *, repo_root: Path, phase: str
+    spec: CheckpointSpec,
+    *,
+    repo_root: Path,
+    phase: str,
+    publication_range: Mapping[str, object] | None = None,
+    require_publication_range: bool = False,
 ) -> tuple[str, ...]:
     """Add current shared-PM campaign coverage without pinning history."""
     tests = spec.tests
@@ -26598,10 +26671,22 @@ def _active_checkpoint_tests(
         ARCH152_PM_PAR2_NAME,
     }:
         return tests
-    try:
-        changes = _ci_changes(repo_root, str(_git_state(repo_root)["head"]))
-    except (OSError, RuntimeError, ValueError):
-        changes = {}
+    if publication_range is not None:
+        verified_range = range_from_record(repo_root, publication_range)
+        changes = {
+            "changed_paths": list(verified_range.changed_paths),
+            "publication_route": {
+                "checkpoint": spec.name,
+                "range": verified_range.to_record(),
+            },
+        }
+    elif require_publication_range:
+        raise ValueError("required active inventory publication range is unavailable")
+    else:
+        try:
+            changes = _ci_changes(repo_root, str(_git_state(repo_root)["head"]))
+        except (OSError, RuntimeError, ValueError):
+            changes = {}
     changed_paths = changes.get("changed_paths")
     if spec.name == ARCH152_PM_PAR2_NAME:
         route = changes.get("publication_route")
@@ -26630,6 +26715,8 @@ def _active_checkpoint_tests(
             if c2_fixture_range:
                 selected = (*selected, *ARCH152_PM_PAR8_R_C2_FIXTURE_PATHS)
             return tuple(dict.fromkeys(selected))
+        if require_publication_range:
+            raise ValueError("required active inventory route did not verify")
         return tests
     if spec.name != ARCH152_PM1_NAME:
         return tests

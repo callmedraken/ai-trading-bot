@@ -3,11 +3,14 @@
 import argparse
 import ast
 import hashlib
+import io
 import json
 import re
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Sequence
+import zipfile
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -26,7 +29,8 @@ HISTORICAL_FULL_JOB_NAMES = tuple(
     f"certification-full ({lane})" for lane in HISTORICAL_FULL_LANE_NAMES
 )
 SKIPPED_FULL_JOB = "certification-full (broad-${{ matrix.lane }})"
-ACTIVE_COVERAGE_SCHEMA = "arch152-active-coverage-from-full/v1"
+ACTIVE_COVERAGE_SCHEMA = "arch152-active-coverage-from-full/v2"
+HISTORICAL_ACTIVE_COVERAGE_SCHEMA = "arch152-active-coverage-from-full/v1"
 ACTIVE_COVERAGE_JOB_NAME = "active-coverage-from-full"
 ACTIVE_COVERAGE_STEP_NAME = "Verify active coverage from FULL certification"
 WORKFLOW_PATH = ".github/workflows/checkpoint-source-gates.yml"
@@ -349,7 +353,7 @@ def _source_full_topology(
 
 
 def project_active_coverage_workflow_to_predecessor(workflow: str) -> str:
-    """Strip the exact reviewed active-coverage-from-full job and route gates."""
+    """Strip the exact reviewed active-coverage job in either token schema."""
     job_block = (
         "\n".join(
             (
@@ -388,6 +392,7 @@ def project_active_coverage_workflow_to_predecessor(workflow: str) -> str:
                 "",
                 "      - name: Verify active coverage from FULL certification",
                 "        env:",
+                "          GH_TOKEN: ${{ github.token }}",
                 "          EXPECTED_REPOSITORY: ${{ github.repository }}",
                 "          EXPECTED_WORKFLOW: ${{ github.workflow }}",
                 "          EXPECTED_RUN_ID: ${{ github.run_id }}",
@@ -432,9 +437,23 @@ def project_active_coverage_workflow_to_predecessor(workflow: str) -> str:
         )
         + "\n"
     )
-    if workflow.count(job_block) != 1:
+    historical_job_block = job_block.replace(
+        "          GH_TOKEN: ${{ github.token }}\n", "", 1
+    )
+    matches = [
+        candidate
+        for candidate in (job_block, historical_job_block)
+        if workflow.count(candidate) == 1
+    ]
+    if (
+        len(matches) != 1
+        or sum(
+            workflow.count(candidate) for candidate in (job_block, historical_job_block)
+        )
+        != 1
+    ):
         raise ValueError("active-coverage-from-full job block drift")
-    projected = workflow.replace(job_block, "", 1)
+    projected = workflow.replace(matches[0], "", 1)
     replacements = (
         (
             "    if: needs.source-static.outputs.mode != 'DOCS_ONLY' && "
@@ -586,6 +605,37 @@ def source_uses_active_coverage_from_full(
             return False
         project_active_coverage_workflow_to_predecessor(workflow_source)
         return True
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return False
+
+
+def source_requires_authenticated_active_coverage(
+    repo_root: Path,
+    source_head: str,
+    *,
+    expected_tree: str | None = None,
+    git_output: Callable[..., str] | None = None,
+) -> bool:
+    """Select the v2 artifact contract from the exact certified source blob."""
+    if not source_uses_active_coverage_from_full(
+        repo_root,
+        source_head,
+        expected_tree=expected_tree,
+        git_output=git_output,
+    ):
+        return False
+    if git_output is None:
+        from scripts.checkpoint_runner import _git_output
+
+        git_output = _git_output
+    try:
+        source = git_output(
+            repo_root, "show", f"{source_head}:scripts/distributed_full.py"
+        )
+        return (
+            f'ACTIVE_COVERAGE_SCHEMA = "{ACTIVE_COVERAGE_SCHEMA}"' in source
+            and f'ACTIVE_COVERAGE_JOB_NAME = "{ACTIVE_COVERAGE_JOB_NAME}"' in source
+        )
     except (OSError, RuntimeError, ValueError, TypeError):
         return False
 
@@ -1198,6 +1248,20 @@ def _junit_classname_to_module(
 def _parse_lane_junit(
     junit_path: Path, known_modules: set[str]
 ) -> dict[str, dict[str, int]]:
+    per_module: dict[str, dict[str, int]] = {}
+    for module, _identity, status in _parse_lane_junit_cases(junit_path, known_modules):
+        counts = per_module.setdefault(
+            module, {"cases": 0, "passed": 0, "skipped": 0, "failed": 0, "errors": 0}
+        )
+        counts["cases"] += 1
+        counts[status] += 1
+    return per_module
+
+
+def _parse_lane_junit_cases(
+    junit_path: Path, known_modules: set[str]
+) -> list[tuple[str, str, str]]:
+    """Return canonical module/nodeid/status records from one JUnit document."""
     try:
         tree = ET.parse(junit_path)
     except (OSError, ET.ParseError) as error:
@@ -1206,7 +1270,7 @@ def _parse_lane_junit(
     testcases = list(root.iter("testcase"))
     if not testcases:
         raise ValueError(f"Empty JUnit XML {junit_path.name}")
-    per_module: dict[str, dict[str, int]] = {}
+    records: list[tuple[str, str, str]] = []
     for case in testcases:
         has_failure = case.find("failure") is not None
         has_error = case.find("error") is not None
@@ -1225,15 +1289,181 @@ def _parse_lane_junit(
                 f"JUnit XML {junit_path.name} testcase cannot be mapped to an "
                 f"executed module: {case.attrib.get('classname')!r}"
             )
-        counts = per_module.setdefault(
-            module, {"cases": 0, "passed": 0, "skipped": 0, "failed": 0, "errors": 0}
+        classname = case.attrib.get("classname", "")
+        class_parts = classname.split(".") if classname else []
+        module_parts = module[:-3].split("/")
+        suffix = (
+            class_parts[len(module_parts) :]
+            if class_parts[: len(module_parts)] == module_parts
+            else []
         )
-        counts["cases"] += 1
-        if has_skipped:
-            counts["skipped"] += 1
-        else:
-            counts["passed"] += 1
-    return per_module
+        name = case.attrib.get("name")
+        if type(name) is not str or not name:
+            raise ValueError(f"JUnit XML {junit_path.name} has an unnamed testcase")
+        nodeid = module + "::" + "::".join((*suffix, name))
+        status = "skipped" if has_skipped else "passed"
+        if has_failure:
+            status = "failed"
+        elif has_error:
+            status = "errors"
+        records.append((module, nodeid, status))
+    return records
+
+
+def _collect_expected_testcases(
+    repo_root: Path, modules: Sequence[str], *, timeout_seconds: float = 120.0
+) -> dict[str, tuple[str, ...]]:
+    """Collect required nodeids independently of the hosted JUnit execution."""
+    if not modules or len(modules) != len(set(modules)):
+        raise ValueError("active module inventory must be non-empty and unique")
+    command = [
+        sys.executable,
+        "-B",
+        "-m",
+        "pytest",
+        "--collect-only",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        *modules,
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ValueError(
+            f"independent active testcase collection failed: {error}"
+        ) from None
+    if result.returncode != 0 or len(result.stdout.encode("utf-8")) > 50_000_000:
+        raise ValueError("independent active testcase collection did not complete")
+    expected: dict[str, list[str]] = {module: [] for module in modules}
+    for raw_line in result.stdout.splitlines():
+        nodeid = raw_line.strip().replace("\\", "/")
+        for module in modules:
+            if nodeid.startswith(f"{module}::"):
+                expected[module].append(nodeid)
+                break
+    if any(
+        not nodeids or len(nodeids) != len(set(nodeids))
+        for nodeids in expected.values()
+    ):
+        raise ValueError(
+            "independent active testcase collection is incomplete or duplicated"
+        )
+    return {module: tuple(nodeids) for module, nodeids in expected.items()}
+
+
+def _artifact_record(
+    item: Mapping[str, Any],
+    *,
+    name: str,
+    repository_id: int,
+    run_id: int,
+    run_attempt: int,
+    head: str,
+    branch: str,
+) -> dict[str, Any]:
+    artifact_id = item.get("id")
+    digest = item.get("digest")
+    size = item.get("size_in_bytes")
+    workflow_run = item.get("workflow_run")
+    if (
+        type(artifact_id) is not int
+        or artifact_id <= 0
+        or item.get("name") != name
+        or type(digest) is not str
+        or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None
+        or type(size) is not int
+        or size <= 0
+        or item.get("expired") is not False
+        or type(workflow_run) is not dict
+        or workflow_run.get("id") != run_id
+        or workflow_run.get("repository_id") != repository_id
+        or workflow_run.get("head_repository_id") != repository_id
+        or workflow_run.get("head_sha") != head
+        or workflow_run.get("head_branch") != branch
+    ):
+        raise ValueError(f"artifact {name!r} has invalid hosted provenance metadata")
+    return {
+        "id": artifact_id,
+        "name": name,
+        "digest": digest,
+        "size_in_bytes": size,
+        "expired": False,
+        "run_id": run_id,
+        "run_attempt": run_attempt,
+        "repository_id": repository_id,
+        "head": head,
+        "branch": branch,
+    }
+
+
+def _authenticated_lane_files(
+    lookup: Callable[[str], object],
+    *,
+    prefix: str,
+    artifact: Mapping[str, Any],
+    lane_dir: Path,
+    lane_name: str,
+) -> None:
+    """Bind extracted lane files to their authoritative GitHub artifact ZIP."""
+    archive = lookup(f"{prefix}/actions/artifacts/{artifact['id']}/zip")
+    if (
+        type(archive) is not bytes
+        or len(archive) != artifact["size_in_bytes"]
+        or len(archive) > 100_000_000
+        or hashlib.sha256(archive).hexdigest()
+        != artifact["digest"].removeprefix("sha256:")
+    ):
+        raise ValueError(f"lane {lane_name} artifact digest or size mismatch")
+    required = {"results.json", f"{lane_name}.xml"}
+    found: dict[str, bytes] = {}
+    try:
+        with zipfile.ZipFile(io.BytesIO(archive)) as zipped:
+            entries = zipped.infolist()
+            if (
+                len(entries) > 5_000
+                or sum(item.file_size for item in entries) > 150_000_000
+            ):
+                raise ValueError(f"lane {lane_name} artifact contents exceed bounds")
+            seen: set[str] = set()
+            for entry in entries:
+                path = Path(entry.filename.replace("\\", "/"))
+                if (
+                    entry.filename in seen
+                    or path.is_absolute()
+                    or ".." in path.parts
+                    or entry.file_size > 50_000_000
+                ):
+                    raise ValueError(f"lane {lane_name} artifact path is malformed")
+                seen.add(entry.filename)
+                if entry.is_dir() or path.name not in required:
+                    continue
+                if path.name in found:
+                    raise ValueError(
+                        f"lane {lane_name} artifact has duplicate required files"
+                    )
+                found[path.name] = zipped.read(entry)
+    except (OSError, zipfile.BadZipFile, RuntimeError) as error:
+        raise ValueError(
+            f"lane {lane_name} artifact archive is malformed: {error}"
+        ) from None
+    if set(found) != required:
+        raise ValueError(f"lane {lane_name} artifact lacks required files")
+    for name, payload in found.items():
+        local_path = lane_dir / name
+        if not local_path.is_file() or local_path.read_bytes() != payload:
+            raise ValueError(
+                f"lane {lane_name} extracted {name} differs from authenticated artifact"
+            )
 
 
 def verify_active_coverage_from_full(
@@ -1250,14 +1480,25 @@ def verify_active_coverage_from_full(
     source_static_result: str,
     expected_active_modules: Sequence[str] | None = None,
     expected_tree: str | None = None,
+    lookup: Callable[[str], object] | None = None,
+    expected_lane_inventories: Mapping[str, Sequence[str]] | None = None,
+    expected_testcases: Mapping[str, Sequence[str]] | None = None,
     output_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Fail-closed verifier proving PM active coverage from 9 FULL lane artifacts."""
+    """Prove active FULL testcase execution from exact-source authenticated
+    artifacts.
+    """
     from scripts.checkpoint_runner import (
         ARCH152_PM_PAR2_NAME,
         _active_checkpoint_tests,
         _checkpoint_specs,
         _git_output,
+        verify_source_static_publication_route,
+    )
+    from scripts.run_test_certification import (
+        build_lanes,
+        discover_inventory,
+        select_inventory,
     )
 
     if source_static_result != "success":
@@ -1282,6 +1523,8 @@ def verify_active_coverage_from_full(
         raise ValueError("expected_head must be a 40-char hex SHA")
     if type(expected_branch) is not str or not expected_branch.strip():
         raise ValueError("expected_branch is required")
+    if lookup is None:
+        raise ValueError("authenticated GitHub metadata lookup is required")
 
     if expected_tree is None:
         actual_head = _git_output(repo_root, "rev-parse", "HEAD").strip()
@@ -1298,16 +1541,211 @@ def verify_active_coverage_from_full(
     ):
         raise ValueError("expected_tree must be a 40-char hex SHA")
 
+    prefix = f"repos/{expected_repository}"
+    run = lookup(f"{prefix}/actions/runs/{expected_run_id}")
+    repository = run.get("repository") if type(run) is dict else None
+    head_repository = run.get("head_repository") if type(run) is dict else None
+    repository_id = repository.get("id") if type(repository) is dict else None
+    if (
+        type(run) is not dict
+        or type(repository_id) is not int
+        or repository_id <= 0
+        or repository.get("full_name") != expected_repository
+        or type(head_repository) is not dict
+        or head_repository.get("id") != repository_id
+        or head_repository.get("full_name") != expected_repository
+        or run.get("id") != expected_run_id
+        or run.get("run_attempt") != expected_run_attempt
+        or run.get("head_sha") != expected_head
+        or run.get("head_branch") != expected_branch
+        or run.get("event") != "push"
+        or run.get("name") != expected_workflow
+        or run.get("path") != WORKFLOW_PATH
+        or type(run.get("workflow_id")) is not int
+        or run.get("status") not in {"in_progress", "completed"}
+    ):
+        raise ValueError("hosted workflow run identity or attempt mismatch")
+    source_static_route = verify_source_static_publication_route(
+        lookup,
+        repo_root=repo_root,
+        repository=expected_repository,
+        repository_id=repository_id,
+        run=run,
+    )
+    publication_range = source_static_route.get("range")
+    if (
+        source_static_route.get("checkpoint") != expected_checkpoint
+        or source_static_route.get("profile") != "full"
+        or type(publication_range) is not dict
+        or publication_range.get("head") != expected_head
+        or publication_range.get("tree") != expected_tree
+        or publication_range.get("branch") != expected_branch
+        or publication_range.get("source") != "GITHUB_PUSH"
+    ):
+        raise ValueError("authenticated source-static publication range mismatch")
+
+    jobs_page = lookup(
+        f"{prefix}/actions/runs/{expected_run_id}/attempts/{expected_run_attempt}"
+        "/jobs?per_page=100"
+    )
+    if (
+        type(jobs_page) is not dict
+        or type(jobs_page.get("jobs")) is not list
+        or jobs_page.get("total_count") != len(jobs_page["jobs"])
+        or len(jobs_page["jobs"]) > 100
+    ):
+        raise ValueError("hosted FULL job list is incomplete")
+    jobs = [job for job in jobs_page["jobs"] if type(job) is dict]
+    job_names = [job.get("name") for job in jobs]
+    expected_job_names = {"source-static", *FULL_JOB_NAMES}
+    if len(jobs) != len(jobs_page["jobs"]) or set(job_names) != expected_job_names:
+        raise ValueError("hosted FULL lane job identities are incomplete or unexpected")
+    if len(job_names) != len(set(job_names)):
+        raise ValueError("hosted FULL lane job names are duplicated")
+    jobs_by_name = {job["name"]: job for job in jobs}
+    job_ids: dict[str, int] = {}
+    for name, job in jobs_by_name.items():
+        job_id = job.get("id")
+        if (
+            type(job_id) is not int
+            or job_id <= 0
+            or job.get("run_id") != expected_run_id
+            or job.get("run_attempt") != expected_run_attempt
+            or job.get("head_sha") != expected_head
+            or job.get("status") != "completed"
+            or job.get("conclusion") != "success"
+        ):
+            raise ValueError(f"hosted job {name!r} identity or result is invalid")
+        job_ids[name] = job_id
+    if len(set(job_ids.values())) != len(job_ids):
+        raise ValueError("hosted FULL job ids are duplicated")
+    for step_name in (
+        "Resolve source gate route",
+        "Verify active checkpoint static authority",
+    ):
+        if not any(
+            type(step) is dict
+            and step.get("name") == step_name
+            and step.get("conclusion") == "success"
+            for step in jobs_by_name["source-static"].get("steps", [])
+        ):
+            raise ValueError(f"source-static step {step_name!r} did not succeed")
+    lane_job_ids: dict[str, int] = {}
+    for lane_name, job_name in zip(FULL_LANE_NAMES, FULL_JOB_NAMES, strict=True):
+        steps = jobs_by_name[job_name].get("steps")
+        required_steps = {
+            "Run canonical certification profile",
+            "Enforce canonical certification hygiene budget",
+        }
+        if type(steps) is not list or not required_steps.issubset(
+            {
+                step.get("name")
+                for step in steps
+                if type(step) is dict and step.get("conclusion") == "success"
+            }
+        ):
+            raise ValueError(f"hosted FULL hygiene steps failed in {lane_name}")
+        lane_job_ids[lane_name] = job_ids[job_name]
+
+    artifacts_page = lookup(
+        f"{prefix}/actions/runs/{expected_run_id}/artifacts?per_page=100"
+    )
+    if (
+        type(artifacts_page) is not dict
+        or type(artifacts_page.get("artifacts")) is not list
+        or artifacts_page.get("total_count") != len(artifacts_page["artifacts"])
+        or len(artifacts_page["artifacts"]) > 100
+    ):
+        raise ValueError("hosted artifact list is incomplete")
+    artifact_names = [
+        item.get("name") for item in artifacts_page["artifacts"] if type(item) is dict
+    ]
+    expected_artifact_names = {
+        "checkpoint-source-gate-static",
+        *(f"canonical-certification-full-{lane}" for lane in FULL_LANE_NAMES),
+    }
+    if len(artifact_names) != len(artifacts_page["artifacts"]):
+        raise ValueError("hosted artifact metadata is malformed")
+    artifact_records: dict[str, dict[str, Any]] = {}
+    for name in expected_artifact_names:
+        matching = [
+            item for item in artifacts_page["artifacts"] if item.get("name") == name
+        ]
+        if len(matching) != 1:
+            raise ValueError(
+                f"required hosted artifact {name!r} is missing or ambiguous"
+            )
+        artifact_records[name] = _artifact_record(
+            matching[0],
+            name=name,
+            repository_id=repository_id,
+            run_id=expected_run_id,
+            run_attempt=expected_run_attempt,
+            head=expected_head,
+            branch=expected_branch,
+        )
+    source_static_artifact = source_static_route.get("artifact")
+    if type(source_static_artifact) is not dict or any(
+        source_static_artifact.get(key)
+        != artifact_records["checkpoint-source-gate-static"].get(key)
+        for key in (
+            "id",
+            "name",
+            "digest",
+            "size_in_bytes",
+            "expired",
+            "run_id",
+            "repository_id",
+            "head",
+            "branch",
+        )
+    ):
+        raise ValueError("source-static artifact identity differs from hosted metadata")
+
     if expected_active_modules is None:
         spec = _checkpoint_specs()[ARCH152_PM_PAR2_NAME]
         expected_active = tuple(
-            _active_checkpoint_tests(spec, repo_root=repo_root, phase="tests")
+            _active_checkpoint_tests(
+                spec,
+                repo_root=repo_root,
+                phase="tests",
+                publication_range=publication_range,
+                require_publication_range=True,
+            )
         )
     else:
         expected_active = tuple(expected_active_modules)
     if not expected_active or len(expected_active) != len(set(expected_active)):
         raise ValueError("expected_active_modules must be non-empty and unique")
     expected_active_set = set(expected_active)
+
+    if expected_lane_inventories is None:
+        from scripts.run_test_certification import FULL_LANE_NAMES as CANONICAL_LANES
+
+        inventory = select_inventory(discover_inventory(repo_root), "full")
+        lane_inventory_map = build_lanes(repo_root, inventory, "full")
+        if tuple(lane_inventory_map) != CANONICAL_LANES:
+            raise ValueError("canonical FULL lane inventory order is invalid")
+    else:
+        lane_inventory_map = {
+            lane: tuple(modules) for lane, modules in expected_lane_inventories.items()
+        }
+    if tuple(lane_inventory_map) != FULL_LANE_NAMES or any(
+        not modules or len(modules) != len(set(modules))
+        for modules in lane_inventory_map.values()
+    ):
+        raise ValueError("canonical FULL lane module inventories are malformed")
+    if expected_testcases is None:
+        collected_testcases = _collect_expected_testcases(repo_root, expected_active)
+    else:
+        collected_testcases = {
+            module: tuple(nodeids) for module, nodeids in expected_testcases.items()
+        }
+    if set(collected_testcases) != expected_active_set or any(
+        not nodeids or len(nodeids) != len(set(nodeids))
+        for nodeids in collected_testcases.values()
+    ):
+        raise ValueError("independent required testcase inventory is malformed")
 
     if not lanes_dir.is_dir():
         raise ValueError(f"Lanes directory does not exist: {lanes_dir}")
@@ -1326,6 +1764,7 @@ def verify_active_coverage_from_full(
     seen_results_digests: set[str] = set()
     seen_junit_digests: set[str] = set()
     active_module_lanes: dict[str, str] = {}
+    verified_testcases: dict[str, list[str]] = {}
     lane_reports: dict[str, dict[str, Any]] = {}
     total_active_cases = 0
 
@@ -1382,6 +1821,20 @@ def verify_active_coverage_from_full(
             or not branch_ok
         ):
             raise ValueError(f"Lane {lane_name} final_source identity mismatch")
+        hosted_run = summary.get("hosted_run")
+        if (
+            type(hosted_run) is not dict
+            or hosted_run.get("repository") != expected_repository
+            or hosted_run.get("workflow") != expected_workflow
+            or hosted_run.get("run_id") != expected_run_id
+            or hosted_run.get("run_attempt") != expected_run_attempt
+            or hosted_run.get("head") != expected_head
+            or hosted_run.get("tree") != expected_tree
+            or hosted_run.get("branch") != expected_branch
+            or hosted_run.get("job") != "certification-full"
+            or hosted_run.get("lane") != lane_name
+        ):
+            raise ValueError(f"Lane {lane_name} hosted run/attempt identity mismatch")
         children = summary.get("children")
         if (
             type(children) is not dict
@@ -1402,6 +1855,24 @@ def verify_active_coverage_from_full(
             raise ValueError(f"Lane {lane_name} executed_modules is malformed")
 
         executed_set = set(executed_modules)
+        expected_lane_modules = tuple(lane_inventory_map[lane_name])
+        if tuple(executed_modules) != expected_lane_modules:
+            raise ValueError(
+                f"Lane {lane_name} executed_modules differs from its "
+                "canonical inventory"
+            )
+        lane_artifact = artifact_records[f"canonical-certification-full-{lane_name}"]
+        _authenticated_lane_files(
+            lookup,
+            prefix=prefix,
+            artifact=lane_artifact,
+            lane_dir=lane_dir,
+            lane_name=lane_name,
+        )
+        junit_records = _parse_lane_junit_cases(junit_path, executed_set)
+        all_case_ids = [identity for _module, identity, _status in junit_records]
+        if len(all_case_ids) != len(set(all_case_ids)):
+            raise ValueError(f"Lane {lane_name} contains duplicate testcase identities")
         junit_counts = _parse_lane_junit(junit_path, executed_set)
         lane_active = [m for m in executed_modules if m in expected_active_set]
         lane_active_cases = 0
@@ -1416,7 +1887,7 @@ def verify_active_coverage_from_full(
             if (
                 mod_counts is None
                 or mod_counts["cases"] <= 0
-                or mod_counts["passed"] <= 0
+                or mod_counts["passed"] != mod_counts["cases"]
                 or mod_counts["skipped"] != 0
                 or mod_counts["failed"] != 0
                 or mod_counts["errors"] != 0
@@ -1425,17 +1896,36 @@ def verify_active_coverage_from_full(
                     f"Active module {module!r} in {lane_name} failed JUnit "
                     f"coverage check: {mod_counts!r}"
                 )
-            lane_active_cases += mod_counts["cases"]
+            actual_ids = [
+                identity
+                for case_module, identity, status in junit_records
+                if case_module == module and status == "passed"
+            ]
+            expected_ids = list(collected_testcases[module])
+            if (
+                len(actual_ids) != len(set(actual_ids))
+                or set(actual_ids) != set(expected_ids)
+                or len(actual_ids) != len(expected_ids)
+            ):
+                raise ValueError(
+                    f"Active testcase identities for {module!r} in {lane_name} "
+                    "do not match independent collection"
+                )
+            verified_testcases[module] = actual_ids
+            lane_active_cases += len(actual_ids)
 
         total_active_cases += lane_active_cases
         lane_reports[lane_name] = {
-            "artifact": dir_name,
+            "artifact_directory": dir_name,
             "results_sha256": results_sha,
             "junit_sha256": junit_sha,
             "wall_seconds": wall,
             "executed_modules_count": len(executed_modules),
+            "executed_modules": executed_modules,
             "active_modules": lane_active,
             "active_cases": lane_active_cases,
+            "job_id": lane_job_ids[lane_name],
+            "artifact": lane_artifact,
         }
 
     missing_active = sorted(expected_active_set - set(active_module_lanes))
@@ -1455,10 +1945,23 @@ def verify_active_coverage_from_full(
         "tree": expected_tree,
         "branch": expected_branch,
         "checkpoint": expected_checkpoint,
+        "publication_range": publication_range,
+        "source_static_artifact": artifact_records["checkpoint-source-gate-static"],
+        "full_lane_jobs": lane_job_ids,
+        "full_lane_artifacts": {
+            lane: artifact_records[f"canonical-certification-full-{lane}"]
+            for lane in FULL_LANE_NAMES
+        },
         "full_topology_version": FULL_TOPOLOGY_VERSION,
         "expected_active_modules": list(expected_active),
         "verified_active_modules": sorted(active_module_lanes),
         "active_module_lanes": active_module_lanes,
+        "expected_testcases": {
+            module: list(collected_testcases[module]) for module in expected_active
+        },
+        "verified_testcases": {
+            module: sorted(verified_testcases[module]) for module in expected_active
+        },
         "lanes": lane_reports,
         "totals": {
             "expected_active_modules": len(expected_active),
@@ -1492,6 +1995,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "verify-active-coverage":
         try:
+            from scripts import checkpoint_runner as runner
+
             verify_active_coverage_from_full(
                 repo_root=args.root.resolve(),
                 lanes_dir=args.lanes_dir.resolve(),
@@ -1504,6 +2009,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 expected_branch=args.expected_branch,
                 expected_checkpoint=args.expected_checkpoint,
                 source_static_result=args.source_static_result,
+                lookup=runner._github_ci_source_static_lookup,
             )
         except ValueError as error:
             print(f"ACTIVE_COVERAGE_FROM_FULL_FAILED: {error}", file=sys.stderr)

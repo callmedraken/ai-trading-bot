@@ -573,6 +573,10 @@ def _run_synthetic_with_native_api(
         "current_tree": TREE,
         "docs_only_descendants": [],
         "docs_only_path_digest": hashlib.sha256(b"[]").hexdigest(),
+        # This fixture preserves the exact retained PAR7 v1 proof route.
+        "active_coverage_evidence": {
+            "proof_schema": "arch152-active-coverage-from-full/v1"
+        },
     }
     source = custody._SourceIdentity(
         repository=str(tmp_path),
@@ -1462,6 +1466,11 @@ def test_attempt_scoped_session_reuses_cold_proof_and_invalidates_on_drift(
         "current_tree": TREE,
         "docs_only_descendants": [],
         "docs_only_path_digest": hashlib.sha256(b"[]").hexdigest(),
+        # Exercise metadata-only warm refresh for the retained historical v1 proof.
+        "active_coverage_evidence": {
+            "proof_schema": "arch152-active-coverage-from-full/v1",
+            "active_coverage_artifact": {"id": 7003},
+        },
     }
     repo_root = Path(current_source_authority.__file__).resolve().parents[1]
     source = custody._SourceIdentity(
@@ -1488,7 +1497,7 @@ def test_attempt_scoped_session_reuses_cold_proof_and_invalidates_on_drift(
         source=source,
         authority_session=auth_session,
         runtime_authority_identity=("rt-v1",),
-        acceptance_deadline_monotonic_ns=1_000 + supervisor.TOTAL_NS,
+        acceptance_deadline_monotonic_ns=1_000 + 20_000_000_000,
         monotonic_ns=clock,
     )
     dirty = {"porcelain": ""}
@@ -1530,10 +1539,26 @@ def test_attempt_scoped_session_reuses_cold_proof_and_invalidates_on_drift(
             False,
         ),
     )
+    from scripts import develop_reuse_successor as reuse
+
+    metadata_refreshes: list[dict[str, object]] = []
+
+    lookup_timeouts: list[float] = []
+
+    def fake_hosted_lookup(_endpoint, *, timeout_seconds=30.0):
+        lookup_timeouts.append(timeout_seconds)
+        return {}
+
+    monkeypatch.setattr(runner, "_github_ci_source_static_lookup", fake_hosted_lookup)
+
+    def fake_metadata_refresh(lookup, **kwargs):
+        metadata_refreshes.append(kwargs)
+        lookup("repos/callmedraken/ai-trading-bot/actions/runs/42")
+
     monkeypatch.setattr(
-        custody,
-        "_retained_pm_metadata_source_proof",
-        lambda *_args, **_kwargs: pytest.fail("must not re-download FULL artifacts"),
+        reuse,
+        "refresh_retained_feature_full_metadata",
+        fake_metadata_refresh,
     )
     monkeypatch.setattr(
         current_source_authority,
@@ -1565,9 +1590,13 @@ def test_attempt_scoped_session_reuses_cold_proof_and_invalidates_on_drift(
         current_source_authority, "evaluate_source_authority", fake_evaluate
     )
 
-    # Fresh mutable revalidation passes and reuses the attempt-scoped session
+    # Fresh mutable metadata revalidation passes without re-downloading archives.
     assert custody._revalidate_synthetic_native_authority_session(session) == source
-    assert eval_sessions == [auth_session, auth_session]
+    assert len(metadata_refreshes) == 1
+    assert metadata_refreshes[0]["evidence"] == source_proof["active_coverage_evidence"]
+    assert lookup_timeouts == [20.0]
+    assert len(eval_sessions) == 2
+    assert all(item is not auth_session for item in eval_sessions)
 
     # Drift in _runtime_authority_identity invalidates the session permanently
     rt_id["value"] = ("rt-v2",)
@@ -1579,3 +1608,25 @@ def test_attempt_scoped_session_reuses_cold_proof_and_invalidates_on_drift(
     rt_id["value"] = ("rt-v1",)
     with pytest.raises(custody._SourceChanged):
         custody._revalidate_synthetic_native_authority_session(session)
+
+
+def test_bounded_native_git_io_uses_remaining_deadline_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    timeouts: list[float] = []
+    now = [2_000_000_000]
+
+    def fake_run(argv, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        return custody.subprocess.CompletedProcess(argv, 0, "ok\n", "")
+
+    monkeypatch.setattr(custody.subprocess, "run", fake_run)
+    with custody._bounded_native_git_io(5_000_000_000, lambda: now[0]):
+        assert custody._git_text(tmp_path, "status") == "ok"
+    assert timeouts == [3.0]
+
+    now[0] = 5_000_000_000
+    with custody._bounded_native_git_io(5_000_000_000, lambda: now[0]):
+        with pytest.raises(TimeoutError, match="deadline expired"):
+            custody._git_text(tmp_path, "status")
+    assert timeouts == [3.0]

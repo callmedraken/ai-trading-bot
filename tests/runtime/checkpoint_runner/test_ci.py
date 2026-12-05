@@ -477,6 +477,8 @@ def test_hosted_par2_route_reproduces_octopus_range_and_descendant_wiring(
     artifact = {
         "id": 7003,
         "name": "checkpoint-source-gate-static",
+        "digest": "sha256:" + hashlib.sha256(archive).hexdigest(),
+        "size_in_bytes": len(archive),
         "expired": False,
         "workflow_run": {
             "id": 100,
@@ -512,6 +514,10 @@ def test_hosted_par2_route_reproduces_octopus_range_and_descendant_wiring(
     )
     assert proof["checkpoint"] == runner.ARCH152_PM_PAR2_NAME
     assert proof["range"] == route_range.to_record()
+    assert (
+        proof["artifact"]["digest"] == "sha256:" + hashlib.sha256(archive).hexdigest()
+    )
+    assert proof["artifact"]["size_in_bytes"] == len(archive)
     assert runner.range_from_git_objects(repo, route_range.to_record()).to_record() == (
         route_range.to_record()
     )
@@ -621,6 +627,8 @@ def test_develop_exact_reuse_selects_par2_from_verified_source_static_artifact(
             {
                 "id": 7003,
                 "name": "checkpoint-source-gate-static",
+                "digest": "sha256:" + hashlib.sha256(archive).hexdigest(),
+                "size_in_bytes": len(archive),
                 "expired": False,
                 "workflow_run": {
                     "id": 100,
@@ -729,6 +737,8 @@ def _exact_pm_full_run_fixture(tmp_path, monkeypatch):
             {
                 "id": 7003,
                 "name": "checkpoint-source-gate-static",
+                "digest": "sha256:" + hashlib.sha256(archive).hexdigest(),
+                "size_in_bytes": len(archive),
                 "expired": False,
                 "workflow_run": {
                     "id": run_id,

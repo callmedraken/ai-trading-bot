@@ -1262,6 +1262,28 @@ def test_remote_branch_head_timeout_fails_closed(
         raise AssertionError("timed-out remote lookup was accepted")
 
 
+def test_bounded_git_io_uses_remaining_deadline_and_fails_closed(
+    monkeypatch, tmp_path: Path
+) -> None:
+    observed_timeouts: list[float] = []
+    now = [2_000_000_000]
+
+    def fake_run(argv, **kwargs):
+        observed_timeouts.append(kwargs["timeout"])
+        return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    with runner.bounded_git_io(5_000_000_000, lambda: now[0]):
+        assert runner._git_output(tmp_path, "status") == "ok"
+    assert observed_timeouts == [3.0]
+
+    now[0] = 5_000_000_000
+    with runner.bounded_git_io(5_000_000_000, lambda: now[0]):
+        with pytest.raises(TimeoutError, match="deadline expired"):
+            runner._git_output(tmp_path, "status")
+    assert observed_timeouts == [3.0]
+
+
 def test_trusted_remote_head_handoff_requires_exact_lower_hex(
     monkeypatch,
 ) -> None:
@@ -3418,6 +3440,8 @@ def test_source_static_route_artifact_is_exact_and_postpublication_reusable(
     artifact = {
         "id": 7001,
         "name": "checkpoint-source-gate-static",
+        "digest": "sha256:" + hashlib.sha256(archive).hexdigest(),
+        "size_in_bytes": len(archive),
         "expired": False,
         "workflow_run": {
             "id": run_id,

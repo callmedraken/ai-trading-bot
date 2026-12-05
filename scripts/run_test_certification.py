@@ -11,6 +11,7 @@ import time
 import tomllib
 import uuid
 import xml.etree.ElementTree as ET
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -2194,6 +2195,57 @@ def _validate_pytest_temp_root(args: argparse.Namespace) -> None:
     )
 
 
+def _hosted_full_lane_identity(
+    args: argparse.Namespace,
+    *,
+    identity: Mapping[str, str],
+    execution_lanes: Mapping[str, Sequence[str]],
+    environment: Mapping[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Bind one FULL result artifact to its exact hosted run attempt and lane."""
+    environment = os.environ if environment is None else environment
+    if environment.get("GITHUB_ACTIONS") != "true":
+        return None
+    run_id = environment.get("GITHUB_RUN_ID", "")
+    run_attempt = environment.get("GITHUB_RUN_ATTEMPT", "")
+    repository = environment.get("GITHUB_REPOSITORY", "")
+    branch = identity.get("branch", "")
+    lane_names = tuple(execution_lanes)
+    if not (
+        getattr(args, "profile", None) == "full"
+        and type(getattr(args, "lane", None)) is list
+        and len(args.lane) == 1
+        and args.lane[0] in {str(index) for index in range(1, FULL_LANE_COUNT + 1)}
+        and lane_names == (f"broad-{args.lane[0]}",)
+        and re.fullmatch(r"[1-9][0-9]*", run_id)
+        and run_attempt in {"1", "2"}
+        and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
+        and environment.get("GITHUB_SHA") == identity.get("head")
+        and environment.get("GITHUB_REF") == f"refs/heads/{branch}"
+        and environment.get("GITHUB_REF_NAME") == branch
+        and environment.get("GITHUB_WORKFLOW") == "Checkpoint Source Gates"
+        and environment.get("GITHUB_JOB") == "certification-full"
+        and environment.get("GITHUB_WORKFLOW_REF")
+        == (
+            f"{repository}/.github/workflows/checkpoint-source-gates.yml"
+            f"@refs/heads/{branch}"
+        )
+        and type(identity.get("tree")) is str
+    ):
+        raise CertificationError("Hosted FULL lane identity is incomplete")
+    return {
+        "repository": repository,
+        "workflow": environment["GITHUB_WORKFLOW"],
+        "run_id": int(run_id),
+        "run_attempt": int(run_attempt),
+        "head": identity["head"],
+        "tree": identity["tree"],
+        "branch": branch,
+        "job": environment["GITHUB_JOB"],
+        "lane": lane_names[0],
+    }
+
+
 def run(args: argparse.Namespace) -> dict[str, Any]:
     """Admit source, save exact topology, and optionally execute certification."""
     if bool(args.expected_feature_ref) != bool(args.expected_feature_head):
@@ -2271,6 +2323,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         ],
         excluded_inventory=list(excluded),
     )
+    hosted_run = _hosted_full_lane_identity(
+        args, identity=identity, execution_lanes=execution_lanes
+    )
+    if hosted_run is not None:
+        summary["hosted_run"] = hosted_run
     if profile == "full":
         summary["full_topology_version"] = FULL_TOPOLOGY_VERSION
     inventory_evidence = {

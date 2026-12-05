@@ -2627,3 +2627,52 @@ def test_supported_future_modules_grow_without_current_inventory_repins(
     ).hexdigest() == (
         "a3b23aab842af7bb042c848b58d8aa0f17704d40937b89d85a3e11c524935710"
     )
+
+
+def test_hosted_full_lane_identity_binds_exact_run_attempt_and_lane():
+    environment = {
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_RUN_ID": "12345",
+        "GITHUB_RUN_ATTEMPT": "2",
+        "GITHUB_REPOSITORY": "callmedraken/ai-trading-bot",
+        "GITHUB_SHA": "a" * 40,
+        "GITHUB_REF": "refs/heads/feature/robinhood-portfolio-manager-current",
+        "GITHUB_REF_NAME": "feature/robinhood-portfolio-manager-current",
+        "GITHUB_WORKFLOW": "Checkpoint Source Gates",
+        "GITHUB_JOB": "certification-full",
+        "GITHUB_WORKFLOW_REF": (
+            "callmedraken/ai-trading-bot/.github/workflows/"
+            "checkpoint-source-gates.yml@refs/heads/"
+            "feature/robinhood-portfolio-manager-current"
+        ),
+    }
+    args = SimpleNamespace(profile="full", lane=["3"])
+    identity = {
+        "head": "a" * 40,
+        "tree": "b" * 40,
+        "branch": environment["GITHUB_REF_NAME"],
+    }
+    result = runner._hosted_full_lane_identity(
+        args,
+        identity=identity,
+        execution_lanes={"broad-3": ("tests/test_example.py",)},
+        environment=environment,
+    )
+    assert result == {
+        "repository": "callmedraken/ai-trading-bot",
+        "workflow": "Checkpoint Source Gates",
+        "run_id": 12345,
+        "run_attempt": 2,
+        "head": "a" * 40,
+        "tree": "b" * 40,
+        "branch": environment["GITHUB_REF_NAME"],
+        "job": "certification-full",
+        "lane": "broad-3",
+    }
+    with pytest.raises(runner.CertificationError):
+        runner._hosted_full_lane_identity(
+            args,
+            identity=identity,
+            execution_lanes={"broad-2": ("tests/test_example.py",)},
+            environment=environment,
+        )

@@ -1549,22 +1549,19 @@ def _revalidate_synthetic_native_authority_session(
             runner.ARCH152_PM2D_B1_NAME,
             runner.ARCH152_PM_PAR2_NAME,
         )
-        refresh_authority_session = (
-            current_source_authority.SourceAuthorityEvaluationSession()
-        )
         feature = bounded_authority_call(
             lambda: current_source_authority.evaluate_source_authority(
                 root,
                 publication_context=current_source_authority.PublicationContext.FEATURE,
                 checkpoints=tuple(specs[name] for name in required_feature_checkpoints),
-                session=refresh_authority_session,
+                session=session.authority_session,
             )
         )
         prospective = bounded_authority_call(
             lambda: current_source_authority.evaluate_source_authority(
                 root,
                 publication_context=current_source_authority.PublicationContext.PROSPECTIVE_DEVELOP,
-                session=refresh_authority_session,
+                session=session.authority_session,
             )
         )
         if (

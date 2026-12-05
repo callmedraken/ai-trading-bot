@@ -1596,7 +1596,7 @@ def test_attempt_scoped_session_reuses_cold_proof_and_invalidates_on_drift(
     assert metadata_refreshes[0]["evidence"] == source_proof["active_coverage_evidence"]
     assert lookup_timeouts == [20.0]
     assert len(eval_sessions) == 2
-    assert all(item is not auth_session for item in eval_sessions)
+    assert all(item is auth_session for item in eval_sessions)
 
     # Drift in _runtime_authority_identity invalidates the session permanently
     rt_id["value"] = ("rt-v2",)

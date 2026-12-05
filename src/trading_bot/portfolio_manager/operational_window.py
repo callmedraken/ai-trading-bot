@@ -5,8 +5,22 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
-from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QFontMetrics, QKeySequence, QShortcut
+from PySide6.QtCore import (
+    QItemSelectionModel,
+    QObject,
+    QRunnable,
+    Qt,
+    QThreadPool,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import (
+    QCloseEvent,
+    QFontMetrics,
+    QKeySequence,
+    QShortcut,
+    QWheelEvent,
+)
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
@@ -58,10 +72,11 @@ class _BackgroundSignals(QObject):
 
 
 class _BackgroundCall(QRunnable):
-    def __init__(self, function, label: str) -> None:  # noqa: ANN001
+    def __init__(self, function, label: str, *, passive: bool = False) -> None:  # noqa: ANN001
         super().__init__()
         self.function = function
         self.label = label
+        self.passive = passive
         self.signals = _BackgroundSignals()
 
     def run(self) -> None:
@@ -69,6 +84,269 @@ class _BackgroundCall(QRunnable):
             self.signals.finished.emit(self, self.function(), None)
         except Exception as error:
             self.signals.finished.emit(self, None, error)
+
+
+class _StableTableWidget(QTableWidget):
+    """QTableWidget with bounded height, wheel forwarding, and diff-based updates."""
+
+    def __init__(
+        self,
+        headers: tuple[str, ...],
+        parent: QWidget,
+        *,
+        max_height: int = 360,
+    ) -> None:
+        super().__init__(parent)
+        self._max_height = max_height
+        self._cached_rows: tuple[tuple[str, ...], ...] | None = None
+        self._columns_initialized = False
+        self._sizing_columns = False
+        self._updating_height = False
+        self._user_resized_columns: set[int] = set()
+
+        self.setColumnCount(len(headers))
+        self.setHorizontalHeaderLabels(headers)
+        self.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.setSortingEnabled(False)
+        self.setAlternatingRowColors(True)
+        self.setWordWrap(True)
+        self.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.verticalHeader().setVisible(False)
+        header = self.horizontalHeader()
+        header.setStretchLastSection(True)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.sectionResized.connect(self._on_section_resized)
+        self.size_columns(force=True)
+        self._columns_initialized = False
+        self.update_height()
+
+    def _on_section_resized(
+        self, logical_index: int, old_size: int, new_size: int
+    ) -> None:
+        if not self._sizing_columns and old_size != new_size:
+            self._user_resized_columns.add(logical_index)
+            if self.rowCount() > 0:
+                self.update_height()
+
+    def _parent_scroll_area(self) -> QScrollArea | None:
+        widget = self.parentWidget()
+        while widget is not None:
+            if isinstance(widget, QScrollArea):
+                return widget
+            widget = widget.parentWidget()
+        return None
+
+    def _needs_horizontal_scrollbar(self) -> bool:
+        if self.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff:
+            return False
+        if self.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOn:
+            return True
+        h_bar = self.horizontalScrollBar()
+        if h_bar.isVisible() or h_bar.maximum() > 0:
+            return True
+        total_col_width = sum(
+            self.columnWidth(column) for column in range(self.columnCount())
+        )
+        available_width = self.viewport().width()
+        if available_width <= 0:
+            available_width = max(0, self.width() - self.frameWidth() * 2)
+        return available_width > 0 and total_col_width > available_width
+
+    def size_columns(self, *, force: bool = False) -> None:
+        if self._columns_initialized and not force:
+            return
+        self._sizing_columns = True
+        try:
+            header = self.horizontalHeader()
+            metrics = QFontMetrics(header.font())
+            saved_widths = {
+                column: self.columnWidth(column)
+                for column in self._user_resized_columns
+                if column < self.columnCount()
+            }
+            self.resizeColumnsToContents()
+            last_column = self.columnCount() - 1
+            for column in range(self.columnCount()):
+                if column in saved_widths:
+                    self.setColumnWidth(column, saved_widths[column])
+                    continue
+                header_item = self.horizontalHeaderItem(column)
+                header_text = "" if header_item is None else header_item.text()
+                header_width = metrics.horizontalAdvance(header_text) + 28
+                content_width = self.columnWidth(column) + 12
+                width = max(header_width, content_width)
+                if column < last_column:
+                    width = min(width, 320)
+                self.setColumnWidth(column, width)
+            if self.rowCount() > 0:
+                self._columns_initialized = True
+        finally:
+            self._sizing_columns = False
+
+    def update_height(self) -> None:
+        if self._updating_height:
+            return
+        self._updating_height = True
+        try:
+            header = self.horizontalHeader()
+            header_height = max(32, header.height(), header.sizeHint().height())
+            rows_height = sum(
+                max(24, self.rowHeight(row)) for row in range(self.rowCount())
+            )
+            frame_height = self.frameWidth() * 2
+            h_bar = self.horizontalScrollBar()
+            h_scroll_height = (
+                max(h_bar.sizeHint().height(), h_bar.height(), 14) + 2
+                if self._needs_horizontal_scrollbar()
+                else 0
+            )
+            natural_height = max(
+                64, header_height + rows_height + frame_height + h_scroll_height + 4
+            )
+            if natural_height > self._max_height:
+                target_policy = Qt.ScrollBarPolicy.ScrollBarAsNeeded
+                target_height = self._max_height
+            else:
+                target_policy = Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+                target_height = natural_height
+            if self.verticalScrollBarPolicy() != target_policy:
+                self.setVerticalScrollBarPolicy(target_policy)
+            if (
+                self.minimumHeight() != target_height
+                or self.maximumHeight() != target_height
+            ):
+                self.setFixedHeight(target_height)
+        finally:
+            self._updating_height = False
+
+    def set_rows(
+        self,
+        rows: list[tuple[str, ...]],
+        *,
+        empty_label: QLabel | None = None,
+    ) -> None:
+        normalized = tuple(tuple(str(value) for value in row) for row in rows)
+        has_rows = bool(normalized)
+        if normalized == self._cached_rows:
+            if empty_label is not None:
+                _set_visible(self, has_rows)
+                _set_visible(empty_label, not has_rows)
+            return
+
+        v_bar = self.verticalScrollBar()
+        h_bar = self.horizontalScrollBar()
+        v_val = v_bar.value()
+        h_val = h_bar.value()
+        parent_scroll = self._parent_scroll_area()
+        parent_v = (
+            parent_scroll.verticalScrollBar().value()
+            if parent_scroll is not None
+            else None
+        )
+        selection_model = self.selectionModel()
+        selected_rows = (
+            sorted({idx.row() for idx in selection_model.selectedRows()})
+            if selection_model is not None
+            else []
+        )
+        current_row = self.currentRow()
+        current_col = self.currentColumn()
+        had_focus = self.hasFocus()
+
+        if self.rowCount() != len(normalized):
+            self.setRowCount(len(normalized))
+        for row_index, values in enumerate(normalized):
+            for column_index, text in enumerate(values):
+                item = self.item(row_index, column_index)
+                if item is None:
+                    item = QTableWidgetItem(text)
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    item.setToolTip(text)
+                    self.setItem(row_index, column_index, item)
+                else:
+                    if item.text() != text:
+                        item.setText(text)
+                    if item.toolTip() != text:
+                        item.setToolTip(text)
+        self._cached_rows = normalized
+
+        if empty_label is not None:
+            _set_visible(self, has_rows)
+            _set_visible(empty_label, not has_rows)
+
+        if has_rows:
+            if not self._columns_initialized:
+                self.size_columns()
+            self.resizeRowsToContents()
+            self.update_height()
+
+        if (
+            has_rows
+            and 0 <= current_row < len(normalized)
+            and 0 <= current_col < self.columnCount()
+        ):
+            self.setCurrentCell(
+                current_row,
+                current_col,
+                QItemSelectionModel.SelectionFlag.NoUpdate,
+            )
+        if has_rows and selected_rows and selection_model is not None:
+            selection_model.clearSelection()
+            for row_index in selected_rows:
+                if 0 <= row_index < len(normalized):
+                    selection_model.select(
+                        self.model().index(row_index, 0),
+                        QItemSelectionModel.SelectionFlag.Select
+                        | QItemSelectionModel.SelectionFlag.Rows,
+                    )
+        v_bar.setValue(min(v_val, v_bar.maximum()))
+        h_bar.setValue(min(h_val, h_bar.maximum()))
+        if parent_scroll is not None and parent_v is not None:
+            pv_bar = parent_scroll.verticalScrollBar()
+            pv_bar.setValue(min(parent_v, pv_bar.maximum()))
+        if had_focus and self.isVisible():
+            self.setFocus()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802, ANN001
+        super().resizeEvent(event)
+        if self.rowCount() > 0:
+            self.update_height()
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        delta_y = event.angleDelta().y() or event.pixelDelta().y()
+        delta_x = event.angleDelta().x() or event.pixelDelta().x()
+        if delta_y == 0 and delta_x != 0:
+            h_bar = self.horizontalScrollBar()
+            if h_bar.maximum() > h_bar.minimum():
+                super().wheelEvent(event)
+                return
+            parent_scroll = self._parent_scroll_area()
+            if parent_scroll is not None:
+                parent_scroll.wheelEvent(event)
+                return
+            event.ignore()
+            return
+
+        v_bar = self.verticalScrollBar()
+        can_vscroll = (
+            self.verticalScrollBarPolicy() != Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+            and v_bar.maximum() > v_bar.minimum()
+        )
+        at_top = delta_y > 0 and v_bar.value() <= v_bar.minimum()
+        at_bottom = delta_y < 0 and v_bar.value() >= v_bar.maximum()
+        if can_vscroll and not at_top and not at_bottom:
+            super().wheelEvent(event)
+            return
+
+        parent_scroll = self._parent_scroll_area()
+        if parent_scroll is not None:
+            parent_scroll.wheelEvent(event)
+            return
+        event.ignore()
 
 
 class PortfolioManagerWindow(QMainWindow):
@@ -115,11 +393,17 @@ class PortfolioManagerWindow(QMainWindow):
         self._theme = theme
         self._closing = False
         self._busy: set[str] = set()
+        self._passive_busy: set[str] = set()
         self._background_calls: set[_BackgroundCall] = set()
         self._synthetic_preview = None
         self._synthetic_authorization = None
         self._simulation_records = ()
+        self._owner_action_message = ""
+        self._last_render_state: object | None = None
+        self._last_allocation_key: object | None = None
+        self._last_performance_key: object | None = None
         self._page_layouts: list[QVBoxLayout] = []
+        self._page_scrolls: list[QScrollArea] = []
         self.setWindowTitle("Portfolio Manager")
         self.resize(1440, 920)
         self.setMinimumSize(900, 640)
@@ -199,6 +483,7 @@ class PortfolioManagerWindow(QMainWindow):
         self._lifecycle = QLabel(self._status_frame)
         self._lifecycle.setObjectName("portfolioManagerLifecycle")
         self._lifecycle.setAccessibleName("Worker lifecycle")
+        self._lifecycle.setMinimumWidth(148)
         self._account = QLabel(self._status_frame)
         self._account.setObjectName("portfolioManagerAccount")
         self._account.setAccessibleName("Account source and binding")
@@ -213,6 +498,7 @@ class PortfolioManagerWindow(QMainWindow):
             "Execution authorization status"
         )
         for label in (
+            self._lifecycle,
             self._account,
             self._risk_indicator,
             self._authorization_indicator,
@@ -306,6 +592,7 @@ class PortfolioManagerWindow(QMainWindow):
         layout.setSpacing(14)
         scroll.setWidget(page)
         self._page_layouts.append(layout)
+        self._page_scrolls.append(scroll)
         self._stack.addWidget(scroll)
         return scroll
 
@@ -339,6 +626,8 @@ class PortfolioManagerWindow(QMainWindow):
         layout.addWidget(intro)
         grid = QGridLayout()
         grid.setSpacing(12)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
         portfolio, portfolio_layout = self._card("Portfolio value", self._pages[0])
         self._portfolio_summary = self._label("portfolioManagerTotals", portfolio)
         portfolio_layout.addWidget(self._portfolio_summary)
@@ -535,6 +824,11 @@ class PortfolioManagerWindow(QMainWindow):
         self._execution_state_badge = QLabel("No preview", self._simulation_card)
         self._execution_state_badge.setObjectName("pmExecutionStateBadge")
         self._execution_state_badge.setAccessibleName("Simulation execution state")
+        self._execution_state_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._execution_state_badge.setFixedWidth(164)
+        self._execution_state_badge.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed
+        )
         state_row.addWidget(self._execution_state_badge)
         self._simulation_action_message = self._label(
             "pmSimulationActionMessage", self._simulation_card
@@ -594,6 +888,10 @@ class PortfolioManagerWindow(QMainWindow):
             review_grid.addWidget(value_label, row_idx, col_base + 1)
         review_grid.setColumnStretch(1, 1)
         review_grid.setColumnStretch(3, 1)
+        review_grid.setColumnMinimumWidth(1, 150)
+        review_grid.setColumnMinimumWidth(3, 150)
+        self._review_preview_countdown.setMinimumWidth(120)
+        self._review_auth_countdown.setMinimumWidth(120)
         simulation_layout.addWidget(self._execution_review_panel)
 
         action_row = QHBoxLayout()
@@ -843,9 +1141,13 @@ class PortfolioManagerWindow(QMainWindow):
         if self._theme == "dark":
             background, surface, foreground = "#111820", "#1B2630", "#E7EDF2"
             muted, border, accent = "#A8B5C1", "#33424E", "#53B8C4"
+            track, handle, handle_hover = "#16202A", "#465868", "#687D8F"
+            selection_bg, selection_fg = "#214957", "#FFFFFF"
         else:
             background, surface, foreground = "#F4F7F8", "#FFFFFF", "#17232D"
             muted, border, accent = "#5D6B75", "#D9E1E5", "#167D8D"
+            track, handle, handle_hover = "#E9EFF2", "#B5C3CC", "#8A9CA8"
+            selection_bg, selection_fg = "#D8EEF2", "#102029"
         self.setStyleSheet(
             f"QMainWindow, QWidget {{ background: {background}; color: {foreground}; }}"
             f"QFrame#pmSidebar {{ background: {surface}; border-right: 1px solid "
@@ -861,20 +1163,26 @@ class PortfolioManagerWindow(QMainWindow):
             f"QLabel#portfolioManagerSafetyBanner {{ color: {muted}; font-weight: "
             f"600; }}"
             f"QPushButton {{ background: {surface}; border: 1px solid {border}; "
-            f"border-radius: 8px; padding: 8px 12px; }}"
+            f"border-radius: 8px; padding: 7px 11px; }}"
             f"QPushButton:hover, QComboBox:hover {{ border-color: {accent}; }}"
-            f"QPushButton:focus, QComboBox:focus, QDoubleSpinBox:focus {{ border: 2px "
-            f"solid {accent}; }}"
+            f"QPushButton:focus, QComboBox:focus, QDoubleSpinBox:focus, "
+            f"QTableWidget:focus {{ border: 2px solid {accent}; }}"
             f"QPushButton:checked {{ background: {accent}; color: #FFFFFF; "
             f"border-color: {accent}; }}"
             f"QPushButton:disabled {{ color: {muted}; }}"
             f"QComboBox, QDoubleSpinBox {{ background: {surface}; border: 1px solid "
             f"{border}; border-radius: 7px; padding: 6px; }}"
+            f"QScrollArea {{ background: transparent; border: none; }}"
+            f"QAbstractScrollArea::corner {{ background: {surface}; border: none; }}"
             f"QTableWidget {{ background: {surface}; alternate-background-color: "
-            f"{background}; gridline-color: {border}; border: 1px solid {border}; "
-            f"border-radius: 8px; }}"
+            f"{background}; color: {foreground}; gridline-color: {border}; "
+            f"border: 1px solid {border}; border-radius: 6px; "
+            f"selection-background-color: {selection_bg}; "
+            f"selection-color: {selection_fg}; }}"
+            f"QTableCornerButton::section {{ background: {background}; border: 0; }}"
             f"QHeaderView::section {{ background: {background}; color: {muted}; "
-            f"border: 0; padding: 7px 10px; font-weight: 600; }}"
+            f"border: 0; border-bottom: 1px solid {border}; "
+            f"padding: 7px 10px; font-weight: 600; }}"
             f"QFrame#pmExecutionReviewPanel {{ background: {background}; "
             f"border: 1px solid {border}; border-radius: 8px; }}"
             f"QLabel#pmExecutionBoundaryBanner {{ color: {accent}; font-weight: 700; }}"
@@ -884,20 +1192,24 @@ class PortfolioManagerWindow(QMainWindow):
             f"QLabel[pmFieldCaption='true'] {{ color: {muted}; font-weight: 600; }}"
             f"QLabel[pmEmptyState='true'] {{ color: {muted}; font-style: italic; "
             f"padding: 10px 4px; }}"
-            f"QScrollBar:vertical {{ background: {background}; width: 10px; "
-            f"margin: 0; border-radius: 5px; }}"
-            f"QScrollBar::handle:vertical {{ background: {border}; min-height: 24px; "
-            f"border-radius: 5px; }}"
-            f"QScrollBar::handle:vertical:hover {{ background: {muted}; }}"
-            f"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical "
-            f"{{ height: 0; }}"
-            f"QScrollBar:horizontal {{ background: {background}; height: 10px; "
-            f"margin: 0; border-radius: 5px; }}"
-            f"QScrollBar::handle:horizontal {{ background: {border}; min-width: 24px; "
-            f"border-radius: 5px; }}"
-            f"QScrollBar::handle:horizontal:hover {{ background: {muted}; }}"
-            f"QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal "
-            f"{{ width: 0; }}"
+            f"QScrollBar:vertical {{ background: {track}; width: 12px; "
+            f"margin: 0; border: none; border-radius: 6px; }}"
+            f"QScrollBar::handle:vertical {{ background: {handle}; min-height: 28px; "
+            f"margin: 2px; border: none; border-radius: 4px; }}"
+            f"QScrollBar::handle:vertical:hover {{ background: {handle_hover}; }}"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical "
+            "{ background: none; border: none; height: 0px; width: 0px; }"
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical "
+            "{ background: transparent; border: none; }"
+            f"QScrollBar:horizontal {{ background: {track}; height: 12px; "
+            f"margin: 0; border: none; border-radius: 6px; }}"
+            f"QScrollBar::handle:horizontal {{ background: {handle}; min-width: 28px; "
+            f"margin: 2px; border: none; border-radius: 4px; }}"
+            f"QScrollBar::handle:horizontal:hover {{ background: {handle_hover}; }}"
+            "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal "
+            "{ background: none; border: none; width: 0px; height: 0px; }"
+            "QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal "
+            "{ background: transparent; border: none; }"
         )
 
     def _change_mode(self, index: int) -> None:
@@ -906,6 +1218,7 @@ class PortfolioManagerWindow(QMainWindow):
             return
         try:
             self._service.set_operating_mode(mode)
+            self._owner_action_message = ""
         except (RuntimeError, ValueError):
             snapshot = self._service.snapshot()
             self._mode_select.blockSignals(True)
@@ -913,9 +1226,7 @@ class PortfolioManagerWindow(QMainWindow):
                 self._mode_select.findData(snapshot.operating_mode)
             )
             self._mode_select.blockSignals(False)
-            self._simulation_action_message.setText(
-                "Stop workers before changing the operating mode."
-            )
+            self._set_action_message("Stop workers before changing the operating mode.")
         self._refresh()
 
     def _start_workers(self) -> None:
@@ -923,6 +1234,8 @@ class PortfolioManagerWindow(QMainWindow):
         if not started:
             diagnostic = self._service.snapshot().diagnostic or "MODE_GATED"
             self._set_action_message(f"Start held: {diagnostic}")
+        else:
+            self._owner_action_message = ""
         self._refresh()
         if (
             self._service.snapshot().operating_mode
@@ -933,6 +1246,7 @@ class PortfolioManagerWindow(QMainWindow):
     def _stop_workers(self) -> None:
         self._service.stop()
         self._synthetic_authorization = None
+        self._owner_action_message = ""
         self._refresh()
 
     def _refresh_now(self) -> None:
@@ -942,43 +1256,68 @@ class PortfolioManagerWindow(QMainWindow):
     def _set_research_interval(self, value: float) -> None:
         self._service.set_research_interval(value)
 
+    def _capture_page_scroll_positions(self) -> tuple[int, ...]:
+        return tuple(
+            scroll.verticalScrollBar().value() for scroll in self._page_scrolls
+        )
+
+    def _restore_page_scroll_positions(self, positions: tuple[int, ...]) -> None:
+        for scroll, value in zip(self._page_scrolls, positions, strict=True):
+            bar = scroll.verticalScrollBar()
+            target = min(value, bar.maximum())
+            if bar.value() != target:
+                bar.setValue(target)
+
     def _refresh(self) -> None:
         snapshot = self._service.snapshot()
         self._synthetic_preview = snapshot.synthetic_pilot_preview
         self._synthetic_authorization = snapshot.synthetic_pilot_authorization
-        self._render_status(snapshot)
-        self._render_overview(snapshot)
-        self._render_holdings(snapshot)
-        self._render_research(snapshot)
-        self._render_activity(snapshot)
-        self._render_risk(snapshot)
-        self._render_diagnostics(snapshot)
+        render_state = (
+            snapshot,
+            self._simulation_records,
+            frozenset(self._busy),
+            self._closing,
+        )
+        if render_state != self._last_render_state:
+            scroll_positions = self._capture_page_scroll_positions()
+            self._render_status(snapshot)
+            self._render_overview(snapshot)
+            self._render_holdings(snapshot)
+            self._render_research(snapshot)
+            self._render_activity(snapshot)
+            self._render_risk(snapshot)
+            self._render_diagnostics(snapshot)
+            self._last_render_state = render_state
+            self._restore_page_scroll_positions(scroll_positions)
         self._render_simulation_actions(snapshot)
         if self._closing and self._service.shutdown_complete():
             self._timer.stop()
             self.close()
 
     def _render_status(self, snapshot: PortfolioManagerSnapshot) -> None:
-        self._lifecycle.setText(f"Lifecycle  {snapshot.lifecycle.value}")
+        _set_label_text(self._lifecycle, f"Lifecycle  {snapshot.lifecycle.value}")
         provenance = (
             snapshot.observation.provenance.value
             if snapshot.observation is not None
             else "SYNTHETIC"
         )
-        self._account.setText(
-            f"{provenance} · demo account · freshness {snapshot.freshness.status}"
+        _set_label_text(
+            self._account,
+            f"{provenance} · demo account · freshness {snapshot.freshness.status}",
         )
         hold = (
             " · unresolved simulation"
             if any(item.recovery_required for item in self._simulation_records)
             else ""
         )
-        self._risk_indicator.setText(
+        _set_label_text(
+            self._risk_indicator,
             f"Risk  {snapshot.risk.blocked} blocked · {snapshot.risk.unavailable} "
-            f"unavailable{hold}"
+            f"unavailable{hold}",
         )
-        self._authorization_indicator.setText(
-            f"Execution  {snapshot.execution_authorization.status}"
+        _set_label_text(
+            self._authorization_indicator,
+            f"Execution  {snapshot.execution_authorization.status}",
         )
         running = snapshot.lifecycle in {
             ServiceLifecycle.STARTING,
@@ -995,30 +1334,29 @@ class PortfolioManagerWindow(QMainWindow):
                 and item.status is not CompositionStatus.GATED
                 for item in snapshot.qualification
             )
-        self._start.setEnabled(can_start and not running and not self._closing)
-        self._stop.setEnabled(running and not self._closing)
-        self._refresh_button.setEnabled(running and not self._closing)
-        self._mode_select.setEnabled(not running and not self._closing)
-        self._research_interval.setEnabled(not self._closing)
-        self._safety.setText(self._safety_text(snapshot))
-        self._mode_summary.setText(
+        _set_enabled(self._start, can_start and not running and not self._closing)
+        _set_enabled(self._stop, running and not self._closing)
+        _set_enabled(self._refresh_button, running and not self._closing)
+        _set_enabled(self._mode_select, not running and not self._closing)
+        _set_enabled(self._research_interval, not self._closing)
+        _set_label_text(self._safety, self._safety_text(snapshot))
+        _set_label_text(
+            self._mode_summary,
             f"Selected composition: "
             f"{snapshot.operating_mode.name.replace('_', ' ').title()}. "
             "Research fixtures are synthetic; shadow and supervised execution remain "
-            "gated."
+            "gated.",
         )
-        self._mode_select.blockSignals(True)
         current = self._mode_select.findData(snapshot.operating_mode)
-        if current >= 0:
+        if current >= 0 and self._mode_select.currentIndex() != current:
+            self._mode_select.blockSignals(True)
             self._mode_select.setCurrentIndex(current)
-        self._mode_select.blockSignals(False)
-        if (
+            self._mode_select.blockSignals(False)
+        show_sim = (
             snapshot.operating_mode is OperatingMode.SYNTHETIC_SIMULATION
             or self._demo_mode == "simulation"
-        ):
-            self._simulation_card.show()
-        else:
-            self._simulation_card.hide()
+        )
+        _set_visible(self._simulation_card, show_sim)
 
     def _safety_text(self, snapshot: PortfolioManagerSnapshot) -> str:
         if snapshot.operating_mode is OperatingMode.SYNTHETIC_SIMULATION:
@@ -1092,22 +1430,27 @@ class PortfolioManagerWindow(QMainWindow):
             and observation.cash == observation.broker_reported_equity
         ):
             allocation = (("Cash", "1"),)
-        self._allocation_summary.setText(
-            "Observed allocation" if allocation else "Allocation unavailable"
+        _set_label_text(
+            self._allocation_summary,
+            "Observed allocation" if allocation else "Allocation unavailable",
         )
-        self._allocation_chart.set_allocations(allocation)
-        self._allocation_chart.setVisible(self._allocation_chart.available)
+        if allocation != self._last_allocation_key:
+            self._allocation_chart.set_allocations(allocation)
+            self._last_allocation_key = allocation
+        _set_visible(self._allocation_chart, self._allocation_chart.available)
         decisions = () if snapshot.latest is None else snapshot.latest.decisions
         if decisions:
             latest = next(
                 (item for item in decisions if item.action != "HOLD"), decisions[0]
             )
-            self._overview_decision.setText(
+            _set_label_text(
+                self._overview_decision,
                 f"{latest.action} {latest.symbol} ({latest.risk_status})\n"
-                f"{latest.rationale}"
+                f"{latest.rationale}",
+                tooltip=True,
             )
         else:
-            self._overview_decision.setText("Decision unavailable")
+            _set_label_text(self._overview_decision, "Decision unavailable")
         samples = tuple(
             (
                 entry.stored.recorded_at.strftime("%Y-%m-%d"),
@@ -1117,14 +1460,16 @@ class PortfolioManagerWindow(QMainWindow):
             for entry in snapshot.history
             if entry.performance is not None
         )
-        self._performance_chart.set_samples(
-            samples,
-            unavailable_reason=(
-                "Performance chart unavailable · no admitted portfolio and benchmark "
-                "time series."
-            ),
-        )
-        self._performance_chart.setVisible(self._performance_chart.available)
+        if samples != self._last_performance_key:
+            self._performance_chart.set_samples(
+                samples,
+                unavailable_reason=(
+                    "Performance chart unavailable · no admitted portfolio and "
+                    "benchmark time series."
+                ),
+            )
+            self._last_performance_key = samples
+        _set_visible(self._performance_chart, self._performance_chart.available)
         if snapshot.performance is None:
             self._performance_summary.setText(
                 "Performance and benchmark values unavailable · no admitted series "
@@ -1319,23 +1664,27 @@ class PortfolioManagerWindow(QMainWindow):
             )
 
     def _render_diagnostics(self, snapshot: PortfolioManagerSnapshot) -> None:
-        self._worker_health.setText(
+        _set_label_text(
+            self._worker_health,
             f"Monitoring {snapshot.monitor_health.value} · research "
             f"{snapshot.research_health.value} · "
             f"lifecycle {snapshot.lifecycle.value} · diagnostic "
-            f"{snapshot.diagnostic or 'none'}"
+            f"{snapshot.diagnostic or 'none'}",
+            tooltip=True,
         )
         provenance = (
             snapshot.observation.provenance.value
             if snapshot.observation is not None
             else "unavailable"
         )
-        self._diagnostics_summary.setText(
+        _set_label_text(
+            self._diagnostics_summary,
             f"Mode {snapshot.operating_mode.value} · source "
             f"{provenance} · "
             f"freshness {snapshot.freshness.status} · account binding "
             f"{snapshot.account_fingerprint[:12]}… · "
-            f"state {self._service.state_path.name}"
+            f"state {self._service.state_path.name}",
+            tooltip=True,
         )
 
     def _render_simulation_actions(self, snapshot: PortfolioManagerSnapshot) -> None:
@@ -1352,20 +1701,35 @@ class PortfolioManagerWindow(QMainWindow):
         )
         preview = self._synthetic_preview
         authorization = self._synthetic_authorization
+        matching_result = (
+            snapshot.synthetic_pilot_result
+            if (
+                preview is not None
+                and snapshot.synthetic_pilot_result is not None
+                and snapshot.synthetic_pilot_result.preview_id == preview.preview_id
+            )
+            else None
+        )
+        preview_consumed = matching_result is not None
         preview_remaining, auth_remaining = (
             self._service.synthetic_pilot_remaining_validity()
         )
         preview_status = _pilot_status(preview)
         preview_expired = (
             preview is not None
+            and not preview_consumed
             and preview_remaining is not None
             and preview_remaining <= 0.0
         )
         preview_valid_ready = (
-            preview is not None and preview_status == "READY" and not preview_expired
+            preview is not None
+            and not preview_consumed
+            and preview_status == "READY"
+            and not preview_expired
         )
         auth_bound = (
             preview is not None
+            and not preview_consumed
             and authorization is not None
             and authorization.preview_id == preview.preview_id
             and authorization.request_id == preview.request_id
@@ -1373,21 +1737,25 @@ class PortfolioManagerWindow(QMainWindow):
         )
         auth_expired = (
             authorization is not None
+            and not preview_consumed
             and auth_remaining is not None
             and auth_remaining <= 0.0
         )
         auth_valid = preview_valid_ready and auth_bound and not auth_expired
 
-        self._preview_simulation.setEnabled(can_act)
-        self._authorize_simulation.setEnabled(
-            can_act and preview_valid_ready and not auth_valid
+        _set_enabled(self._preview_simulation, can_act)
+        _set_enabled(
+            self._authorize_simulation,
+            can_act and preview_valid_ready and not auth_valid,
         )
-        self._dispatch_simulation.setEnabled(can_act and auth_valid)
+        _set_enabled(self._dispatch_simulation, can_act and auth_valid)
 
         self._render_execution_review(
             snapshot=snapshot,
             preview=preview,
             authorization=authorization,
+            matching_result=matching_result,
+            preview_consumed=preview_consumed,
             preview_remaining=preview_remaining,
             auth_remaining=auth_remaining,
             preview_expired=preview_expired,
@@ -1397,23 +1765,59 @@ class PortfolioManagerWindow(QMainWindow):
             running=running,
         )
 
+        if self._busy:
+            return
         if not is_simulation:
-            self._simulation_action_message.setText(
-                "Select --mode simulation at launch to use the separate explicit "
-                "fake-only pilot."
-            )
+            if not self._owner_action_message.startswith(
+                ("Start held:", "Stop workers before")
+            ):
+                _set_label_text(
+                    self._simulation_action_message,
+                    "Select --mode simulation at launch to use the separate explicit "
+                    "fake-only pilot.",
+                    tooltip=True,
+                )
         elif not running:
-            self._simulation_action_message.setText(
-                "Start the selected synthetic simulation to enable preview actions."
-            )
+            if not self._owner_action_message.startswith(
+                ("Start held:", "Stop workers before", "Simulation ")
+            ):
+                _set_label_text(
+                    self._simulation_action_message,
+                    "Start the selected synthetic simulation to enable preview "
+                    "actions.",
+                    tooltip=True,
+                )
+        elif preview_consumed:
+            message = self._owner_action_message or _dispatch_message(matching_result)
+            _set_label_text(self._simulation_action_message, message, tooltip=True)
         elif preview is None:
-            self._simulation_action_message.setText(
-                "No current preview. Build a fresh preview before approval."
-            )
+            if not self._owner_action_message.startswith(
+                ("Preview held:", "Authorize held:", "Dispatch held:")
+            ):
+                _set_label_text(
+                    self._simulation_action_message,
+                    "No current preview. Build a fresh preview before approval.",
+                    tooltip=True,
+                )
         elif preview_expired:
-            self._simulation_action_message.setText(
+            _set_label_text(
+                self._simulation_action_message,
                 "Preview expired after 30 seconds. Build a fresh preview before "
-                "approval."
+                "approval.",
+                tooltip=True,
+            )
+        elif auth_expired:
+            _set_label_text(
+                self._simulation_action_message,
+                "Approval expired after 30 seconds. Authorize again or build a "
+                "fresh preview.",
+                tooltip=True,
+            )
+        elif self._owner_action_message:
+            _set_label_text(
+                self._simulation_action_message,
+                self._owner_action_message,
+                tooltip=True,
             )
 
     def _render_execution_review(
@@ -1422,6 +1826,8 @@ class PortfolioManagerWindow(QMainWindow):
         snapshot: PortfolioManagerSnapshot,
         preview,  # noqa: ANN001
         authorization,  # noqa: ANN001
+        matching_result,  # noqa: ANN001
+        preview_consumed: bool,
         preview_remaining: float | None,
         auth_remaining: float | None,
         preview_expired: bool,
@@ -1438,14 +1844,14 @@ class PortfolioManagerWindow(QMainWindow):
             badge = "Executing"
         elif not is_simulation or not running:
             badge = "Stopped"
+        elif preview_consumed:
+            badge, _consumed_auth_state = _classify_dispatch_outcome(matching_result)
         elif preview is None:
             last_result = snapshot.synthetic_pilot_result
-            if last_result is not None and last_result.status is not None:
-                badge = (
-                    "Completed"
-                    if getattr(last_result.status, "value", "") == "FILLED"
-                    else "Held or blocked"
-                )
+            if last_result is not None and (
+                last_result.status is not None or last_result.reason is not None
+            ):
+                badge, _consumed_auth_state = _classify_dispatch_outcome(last_result)
             else:
                 badge = "No preview"
         elif preview_expired:
@@ -1454,18 +1860,11 @@ class PortfolioManagerWindow(QMainWindow):
             badge = "Held or blocked"
         elif auth_valid:
             badge = "Authorized"
-        elif snapshot.synthetic_pilot_result is not None and (
-            snapshot.synthetic_pilot_result.preview_id == preview.preview_id
-        ):
-            badge = (
-                "Completed"
-                if getattr(snapshot.synthetic_pilot_result.status, "value", "")
-                == "FILLED"
-                else "Held or blocked"
-            )
+        elif auth_expired:
+            badge = "Approval expired"
         else:
             badge = "Preview ready"
-        self._execution_state_badge.setText(badge)
+        _set_label_text(self._execution_state_badge, badge)
 
         if preview is None:
             for field in (
@@ -1481,9 +1880,10 @@ class PortfolioManagerWindow(QMainWindow):
                 self._review_preview_countdown,
                 self._review_auth_countdown,
             ):
-                field.setText("—")
-            self._review_auth_state.setText(
-                "Stopped" if not running else "Not authorized"
+                _set_label_text(field, "—")
+            _set_label_text(
+                self._review_auth_state,
+                "Stopped" if not running else "Not authorized",
             )
             return
 
@@ -1498,50 +1898,65 @@ class PortfolioManagerWindow(QMainWindow):
                 None,
             )
         if leg is None:
-            self._review_order.setText("No order")
-            self._review_quantity.setText("—")
-            self._review_price.setText("—")
-            self._review_order_value.setText("—")
-            self._review_current_allocation.setText("Unavailable")
-            self._review_proposed_allocation.setText("Unavailable")
+            _set_label_text(self._review_order, "No order")
+            _set_label_text(self._review_quantity, "—")
+            _set_label_text(self._review_price, "—")
+            _set_label_text(self._review_order_value, "—")
+            _set_label_text(self._review_current_allocation, "Unavailable")
+            _set_label_text(self._review_proposed_allocation, "Unavailable")
         else:
-            self._review_order.setText(f"{leg.side.value} {leg.symbol}")
-            self._review_quantity.setText(_format_quantity(leg.quantity))
-            self._review_price.setText(_money(leg.reference_price))
-            self._review_order_value.setText(_money(leg.gross_notional))
+            _set_label_text(self._review_order, f"{leg.side.value} {leg.symbol}")
+            _set_label_text(self._review_quantity, _format_quantity(leg.quantity))
+            _set_label_text(self._review_price, _money(leg.reference_price))
+            _set_label_text(self._review_order_value, _money(leg.gross_notional))
             current_alloc, proposed_alloc = _preview_allocations(
                 preview.observation, leg
             )
-            self._review_current_allocation.setText(current_alloc)
-            self._review_proposed_allocation.setText(proposed_alloc)
+            _set_label_text(self._review_current_allocation, current_alloc)
+            _set_label_text(self._review_proposed_allocation, proposed_alloc)
 
-        self._review_risk_disposition.setText(_pilot_status(preview))
+        _set_label_text(self._review_risk_disposition, _pilot_status(preview))
         reasons = tuple(dict.fromkeys(preview.reason_codes))
-        self._review_risk_reasons.setText("; ".join(reasons) if reasons else "None")
-        self._review_provenance.setText(
-            f"{preview.observation.provenance.value} · "
-            f"{_format_timestamp(preview.decision_at)}"
+        _set_label_text(
+            self._review_risk_reasons,
+            "; ".join(reasons) if reasons else "None",
+            tooltip=True,
         )
-        self._review_preview_countdown.setText(_format_countdown(preview_remaining))
+        _set_label_text(
+            self._review_provenance,
+            f"{preview.observation.provenance.value} · "
+            f"{_format_timestamp(preview.decision_at)}",
+            tooltip=True,
+        )
+        if preview_consumed:
+            _set_label_text(self._review_preview_countdown, "Consumed")
+        else:
+            _set_label_text(
+                self._review_preview_countdown, _format_countdown(preview_remaining)
+            )
 
         if "authorize" in self._busy:
             auth_state_text = "Authorizing…"
+        elif preview_consumed:
+            _outcome_badge, auth_state_text = _classify_dispatch_outcome(
+                matching_result
+            )
         elif auth_valid:
             auth_state_text = "Authorized (fake simulation only)"
         elif auth_expired:
             auth_state_text = "Expired"
         elif not running:
             auth_state_text = "Stopped"
-        elif snapshot.synthetic_pilot_result is not None and (
-            snapshot.synthetic_pilot_result.preview_id == preview.preview_id
-        ):
-            auth_state_text = "Consumed / Executed"
         else:
             auth_state_text = "Not authorized"
-        self._review_auth_state.setText(auth_state_text)
-        self._review_auth_countdown.setText(
-            _format_countdown(auth_remaining) if authorization is not None else "—"
-        )
+        _set_label_text(self._review_auth_state, auth_state_text)
+        if preview_consumed:
+            _set_label_text(self._review_auth_countdown, "Consumed")
+        else:
+            _set_label_text(
+                self._review_auth_countdown,
+                _format_countdown(auth_remaining) if authorization is not None else "—",
+            )
 
     def _render_observed_orders(self, observation: PortfolioObservation | None) -> None:
         if observation is None:
@@ -1597,27 +2012,32 @@ class PortfolioManagerWindow(QMainWindow):
     def _render_arch149(
         self, preview: Arch149PreviewDisplay | None, *, active: bool
     ) -> None:
-        self._arch149_heading.setVisible(active)
-        self._arch149_summary.setVisible(active)
-        self._arch149_details.setVisible(active)
-        self._arch149_table.setVisible(active)
-        self._recommendations_heading.setVisible(not active)
-        self._recommendations.setVisible(not active)
-        self._previews_heading.setVisible(not active)
-        self._previews.setVisible(not active)
+        _set_visible(self._arch149_heading, active)
+        _set_visible(self._arch149_summary, active)
+        _set_visible(self._arch149_details, active)
+        _set_visible(self._arch149_table, active)
+        _set_visible(self._recommendations_heading, not active)
+        _set_visible(self._previews_heading, not active)
+        if active:
+            _set_visible(self._recommendations, False)
+            _set_visible(self._recommendations_empty, False)
+            _set_visible(self._previews, False)
+            _set_visible(self._previews_empty, False)
         if not active:
-            self._arch149_table.setRowCount(0)
+            _set_rows(self._arch149_table, [])
             return
         if preview is None:
-            self._arch149_summary.setText(
+            _set_label_text(
+                self._arch149_summary,
                 "A149 synthetic diagnostic selected; target and hypothetical legs "
-                "appear after Start."
+                "appear after Start.",
             )
-            self._arch149_details.setText(
+            _set_label_text(
+                self._arch149_details,
                 "Unadmitted research evidence only. No provider, brokerage, or "
-                "dispatch is used."
+                "dispatch is used.",
             )
-            self._arch149_table.setRowCount(0)
+            _set_rows(self._arch149_table, [])
             return
         self._arch149_summary.setText(
             f"{preview.strategy_id} · {preview.classification} · "
@@ -1750,19 +2170,41 @@ class PortfolioManagerWindow(QMainWindow):
             ),
         )
 
-    def _submit_background(self, label: str, function) -> None:  # noqa: ANN001
-        if label in self._busy or self._closing:
+    def _submit_background(
+        self,
+        label: str,
+        function,  # noqa: ANN001
+        *,
+        passive: bool = False,
+    ) -> None:
+        busy_set = self._passive_busy if passive else self._busy
+        if label in busy_set or self._closing:
             return
-        self._busy.add(label)
-        self._set_action_message(f"{label.title()} in progress…")
-        task = _BackgroundCall(function, label)
+        busy_set.add(label)
+        if not passive:
+            self._set_action_message(f"{label.title()} in progress…")
+        task = _BackgroundCall(function, label, passive=passive)
         task.signals.finished.connect(self._background_finished)
         self._background_calls.add(task)
-        self._refresh()
+        if not passive:
+            self._refresh()
         QThreadPool.globalInstance().start(task)
 
     def _background_finished(self, task, result, error) -> None:  # noqa: ANN001
         self._background_calls.discard(task)
+        if task.passive:
+            self._passive_busy.discard(task.label)
+            if error is not None:
+                _set_label_text(
+                    self._simulation_status_summary,
+                    "Simulation history refresh failed; retained status may be stale.",
+                    tooltip=True,
+                )
+            elif task.label == "simulation-status":
+                self._simulation_records = tuple(result)
+            self._refresh()
+            return
+
         self._busy.discard(task.label)
         if error is not None:
             self._set_action_message(_sanitize_action_error(task.label, error))
@@ -1777,16 +2219,16 @@ class PortfolioManagerWindow(QMainWindow):
         elif task.label == "dispatch":
             self._set_action_message(_dispatch_message(result))
             self._load_simulation_status_async()
-        elif task.label == "simulation-status":
-            self._simulation_records = tuple(result)
         self._refresh()
 
     def _load_simulation_status_async(self) -> None:
-        if "simulation-status" in self._busy or self._closing:
+        if "simulation-status" in self._passive_busy or self._closing:
             return
         try:
             self._submit_background(
-                "simulation-status", self._service.simulation_status
+                "simulation-status",
+                self._service.simulation_status,
+                passive=True,
             )
         except RuntimeError:
             return
@@ -1851,8 +2293,9 @@ class PortfolioManagerWindow(QMainWindow):
         )
 
     def _set_action_message(self, message: str) -> None:
+        self._owner_action_message = message
         if hasattr(self, "_simulation_action_message"):
-            self._simulation_action_message.setText(message)
+            _set_label_text(self._simulation_action_message, message, tooltip=True)
 
     def resizeEvent(self, event) -> None:  # noqa: N802, ANN001
         super().resizeEvent(event)
@@ -1911,28 +2354,48 @@ def _display_a149_score(value: str) -> str:
         return value
 
 
-def _table(headers: tuple[str, ...], parent: QWidget) -> QTableWidget:
-    table = QTableWidget(parent)
-    table.setColumnCount(len(headers))
-    table.setHorizontalHeaderLabels(headers)
-    table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-    table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-    table.setSortingEnabled(False)
-    table.setAlternatingRowColors(True)
-    table.setWordWrap(True)
-    table.setTextElideMode(Qt.TextElideMode.ElideNone)
-    table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-    table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-    table.verticalHeader().setVisible(False)
-    header = table.horizontalHeader()
-    header.setStretchLastSection(True)
-    header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-    _size_table_columns(table)
-    _size_table_height(table)
-    return table
+def _classify_dispatch_outcome(result) -> tuple[str, str]:  # noqa: ANN001
+    status = getattr(result, "status", None)
+    status_value = str(getattr(status, "value", status or ""))
+    inner = getattr(result, "result", None)
+    recovery_required = bool(getattr(inner, "recovery_required", False))
+    if status_value == "FILLED" and not recovery_required:
+        return "Completed", "Consumed / Executed"
+    if recovery_required or status_value in {"PENDING", "UNKNOWN"}:
+        return "Recovery required", "Consumed / Recovery required"
+    return "Held or blocked", "Consumed / Held"
+
+
+def _set_label_text(label: QLabel, text: str, *, tooltip: bool = False) -> None:
+    if label.text() != text:
+        label.setText(text)
+    if tooltip and label.toolTip() != text:
+        label.setToolTip(text)
+
+
+def _set_visible(widget: QWidget, visible: bool) -> None:
+    if widget.isHidden() == visible:
+        widget.setVisible(visible)
+
+
+def _set_enabled(widget: QWidget, enabled: bool) -> None:
+    if widget.isEnabled() != enabled:
+        widget.setEnabled(enabled)
+
+
+def _table(
+    headers: tuple[str, ...],
+    parent: QWidget,
+    *,
+    max_height: int = 360,
+) -> _StableTableWidget:
+    return _StableTableWidget(headers, parent, max_height=max_height)
 
 
 def _size_table_columns(table: QTableWidget) -> None:
+    if isinstance(table, _StableTableWidget):
+        table.size_columns(force=True)
+        return
     header = table.horizontalHeader()
     metrics = QFontMetrics(header.font())
     table.resizeColumnsToContents()
@@ -1949,6 +2412,9 @@ def _size_table_columns(table: QTableWidget) -> None:
 
 
 def _size_table_height(table: QTableWidget) -> None:
+    if isinstance(table, _StableTableWidget):
+        table.update_height()
+        return
     header_height = max(32, table.horizontalHeader().height())
     rows_height = sum(table.rowHeight(row) for row in range(table.rowCount()))
     total = header_height + rows_height + 6
@@ -1961,6 +2427,9 @@ def _set_rows(
     *,
     empty_label: QLabel | None = None,
 ) -> None:
+    if isinstance(table, _StableTableWidget):
+        table.set_rows(rows, empty_label=empty_label)
+        return
     table.setRowCount(len(rows))
     for row_index, values in enumerate(rows):
         for column_index, value in enumerate(values):

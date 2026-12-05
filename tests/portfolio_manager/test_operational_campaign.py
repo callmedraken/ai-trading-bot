@@ -12,13 +12,15 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QPoint, QPointF, Qt, QTimer
+from PySide6.QtGui import QWheelEvent
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
     QLabel,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QTableWidget,
 )
 
@@ -566,6 +568,458 @@ def test_execution_review_panel_and_owner_gui_improvements_at_1440x920(tmp_path)
         _button(window, "pmThemeToggle").click()
         application.processEvents()
         assert "QScrollBar:vertical" in window.styleSheet()
+    finally:
+        service.stop()
+        _wait(application, service.shutdown_complete)
+        window.close()
+
+
+def _send_wheel(target, delta_y: int) -> None:
+    pos = QPointF(10.0, 10.0)
+    event = QWheelEvent(
+        pos,
+        pos,
+        QPoint(0, 0),
+        QPoint(0, delta_y),
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+        Qt.ScrollPhase.NoScrollPhase,
+        False,
+    )
+    QApplication.sendEvent(target, event)
+
+
+def test_refresh_preserves_items_column_widths_selection_and_scroll_positions(tmp_path):
+    arguments = _parser().parse_args(["--mode", "simulation"])
+    application = QApplication.instance() or QApplication([])
+    service = build_application_service(arguments, state_root_override=tmp_path)
+    window = build_application_window(service)
+    window.resize(1280, 800)
+    window.show()
+    try:
+        _button(window, "pmNavActivity").click()
+        _button(window, "pmStart").click()
+        _wait(application, lambda: service.snapshot().latest is not None)
+        window._refresh()
+        application.processEvents()
+
+        history_table = window.findChild(QTableWidget, "portfolioManagerHistory")
+        activity_scroll = window.findChild(QScrollArea, "pmPageActivity")
+        assert history_table is not None and activity_scroll is not None
+        assert history_table.rowCount() >= 1
+
+        # Capture exact QTableWidgetItem identities before repeated identical refreshes.
+        original_items = [
+            history_table.item(0, col) for col in range(history_table.columnCount())
+        ]
+        assert all(item is not None for item in original_items)
+
+        # User-resized column width and row height.
+        history_table.setColumnWidth(0, 222)
+        original_row_height = history_table.rowHeight(0)
+
+        # Scroll the Activity page down if scrollable.
+        if activity_scroll.verticalScrollBar().maximum() > 0:
+            activity_scroll.verticalScrollBar().setValue(
+                min(40, activity_scroll.verticalScrollBar().maximum())
+            )
+        saved_page_scroll = activity_scroll.verticalScrollBar().value()
+
+        # Repeated identical refreshes must not rebuild items or reset layout/scroll.
+        for _ in range(5):
+            window._refresh()
+            application.processEvents()
+
+        for col, original in enumerate(original_items):
+            assert history_table.item(0, col) is original
+        assert history_table.columnWidth(0) == 222
+        assert history_table.rowHeight(0) == original_row_height
+        assert activity_scroll.verticalScrollBar().value() == saved_page_scroll
+
+        # Changed rows update visible text in place and preserve selection & user width.
+        from trading_bot.portfolio_manager.operational_window import _set_rows
+
+        rows = [
+            (
+                f"2026-01-{day:02d} 16:00 UTC",
+                f"strat-{day}",
+                "Recorded",
+                "1",
+                "1",
+                "SPY",
+            )
+            for day in range(1, 26)
+        ]
+        _set_rows(history_table, rows, empty_label=window._history_empty)
+        application.processEvents()
+        history_table.selectRow(3)
+        history_table.verticalScrollBar().setValue(
+            min(50, history_table.verticalScrollBar().maximum())
+        )
+        saved_table_vscroll = history_table.verticalScrollBar().value()
+        item_before = history_table.item(3, 1)
+
+        updated_rows = list(rows)
+        updated_rows[3] = (
+            "2026-01-04 16:00 UTC",
+            "strat-4-updated",
+            "Preview ready",
+            "2",
+            "1",
+            "QQQ",
+        )
+        _set_rows(history_table, updated_rows, empty_label=window._history_empty)
+        application.processEvents()
+
+        assert history_table.item(3, 1) is item_before
+        assert history_table.item(3, 1).text() == "strat-4-updated"
+        assert history_table.item(3, 1).toolTip() == "strat-4-updated"
+        assert history_table.columnWidth(0) == 222
+        assert history_table.verticalScrollBar().value() == saved_table_vscroll
+        assert [idx.row() for idx in history_table.selectionModel().selectedRows()] == [
+            3
+        ]
+    finally:
+        service.stop()
+        _wait(application, service.shutdown_complete)
+        window.close()
+
+
+def test_table_wheel_propagation_bounded_height_and_hscroll_geometry(tmp_path):
+    from trading_bot.portfolio_manager.operational_window import _set_rows
+
+    arguments = _parser().parse_args(["--mode", "simulation"])
+    application = QApplication.instance() or QApplication([])
+    service = build_application_service(arguments, state_root_override=tmp_path)
+    window = build_application_window(service)
+    window.resize(900, 640)
+    window.show()
+    try:
+        _button(window, "pmNavActivity").click()
+        _button(window, "pmStart").click()
+        _wait(application, lambda: service.snapshot().latest is not None)
+        application.processEvents()
+
+        activity_scroll = window.findChild(QScrollArea, "pmPageActivity")
+        history_table = window.findChild(QTableWidget, "portfolioManagerHistory")
+        assert activity_scroll is not None and history_table is not None
+
+        # 1. Short table forwards QWheelEvent to parent QScrollArea.
+        assert activity_scroll.verticalScrollBar().maximum() > 0
+        activity_scroll.verticalScrollBar().setValue(0)
+        assert (
+            history_table.verticalScrollBarPolicy()
+            is Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        _send_wheel(history_table.viewport(), -120)
+        application.processEvents()
+        assert activity_scroll.verticalScrollBar().value() > 0
+
+        # 2. Horizontal scrollbar on a short table must NOT clip the last row.
+        wide_rows = [
+            (
+                "2026-01-01 16:00 UTC",
+                "very-long-strategy-identifier-for-horizontal-scroll-verification-0001",
+                "Preview ready",
+                "12",
+                "4",
+                "SPY @ 2026-01-01 — diagnostic payload requiring horizontal scrollbar",
+            ),
+            (
+                "2026-01-02 16:00 UTC",
+                "very-long-strategy-identifier-for-horizontal-scroll-verification-0002",
+                "Recorded",
+                "10",
+                "2",
+                "QQQ @ 2026-01-02 — second row must remain fully unclipped above hbar",
+            ),
+        ]
+        _set_rows(history_table, wide_rows, empty_label=window._history_empty)
+        for col in range(history_table.columnCount()):
+            history_table.setColumnWidth(col, 260)
+        application.processEvents()
+        assert history_table.horizontalScrollBar().maximum() > 0
+        last_row = history_table.rowCount() - 1
+        last_rect = history_table.visualRect(history_table.model().index(last_row, 0))
+        assert last_rect.isValid()
+        assert last_rect.bottom() < history_table.viewport().height()
+
+        # 3. Long history table has bounded height, internal vscroll, and boundary
+        # wheel propagation to parent QScrollArea.
+        long_rows = [
+            (
+                f"2026-02-{idx:02d} 16:00 UTC",
+                f"strategy-{idx}",
+                "Recorded",
+                "1",
+                "1",
+                "SPY",
+            )
+            for idx in range(1, 41)
+        ]
+        _set_rows(history_table, long_rows, empty_label=window._history_empty)
+        application.processEvents()
+        assert history_table.height() <= history_table._max_height
+        assert (
+            history_table.verticalScrollBarPolicy()
+            is Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+        assert history_table.verticalScrollBar().maximum() > 0
+
+        # At top of table, downward wheel scrolls table internally first.
+        activity_scroll.verticalScrollBar().setValue(0)
+        history_table.verticalScrollBar().setValue(0)
+        _send_wheel(history_table.viewport(), -120)
+        application.processEvents()
+        assert history_table.verticalScrollBar().value() > 0
+        assert activity_scroll.verticalScrollBar().value() == 0
+
+        # At bottom boundary of table, downward wheel propagates to page scroll.
+        history_table.verticalScrollBar().setValue(
+            history_table.verticalScrollBar().maximum()
+        )
+        _send_wheel(history_table.viewport(), -120)
+        application.processEvents()
+        assert activity_scroll.verticalScrollBar().value() > 0
+
+        # At top boundary of table, upward wheel propagates to page scroll.
+        before_up = activity_scroll.verticalScrollBar().value()
+        history_table.verticalScrollBar().setValue(0)
+        _send_wheel(history_table.viewport(), 120)
+        application.processEvents()
+        assert activity_scroll.verticalScrollBar().value() < before_up
+    finally:
+        service.stop()
+        _wait(application, service.shutdown_complete)
+        window.close()
+
+
+def test_completed_execution_survives_refresh_ttl_and_resets_on_fresh_preview(
+    tmp_path,
+):
+    fixture = build_synthetic_a149_operational_fixture(
+        held_positions=(("QQQ", Decimal(10)),)
+    )
+    account = synthetic_account_binding()
+    elapsed = 0
+
+    def monotonic_ns() -> int:
+        return elapsed
+
+    controller = OperationalSyntheticPilotController(
+        PortfolioManagerStore(tmp_path, account.fingerprint),
+        fixture,
+        monotonic_ns=monotonic_ns,
+    )
+    arguments = _parser().parse_args(["--mode", "simulation"])
+    service = build_application_service(
+        arguments, state_root_override=tmp_path, synthetic_pilot_controller=controller
+    )
+    application = QApplication.instance() or QApplication([])
+    window = build_application_window(service)
+    window.show()
+    try:
+        _button(window, "pmNavActivity").click()
+        _button(window, "pmStart").click()
+        _wait(application, lambda: service.snapshot().latest is not None)
+
+        preview_btn = _button(window, "pmPreviewSimulation")
+        auth_btn = _button(window, "pmAuthorizeSimulation")
+        dispatch_btn = _button(window, "pmDispatchSimulation")
+        badge = window.findChild(QLabel, "pmExecutionStateBadge")
+        action_msg = window.findChild(QLabel, "pmSimulationActionMessage")
+        preview_cd = window.findChild(QLabel, "pmReviewPreviewCountdown")
+        auth_state = window.findChild(QLabel, "pmReviewAuthState")
+        auth_cd = window.findChild(QLabel, "pmReviewAuthCountdown")
+        assert all(
+            w is not None for w in (badge, action_msg, preview_cd, auth_state, auth_cd)
+        )
+
+        # Preview -> Authorize -> Dispatch (FILLED).
+        _wait(application, preview_btn.isEnabled)
+        preview_btn.click()
+        _wait(application, auth_btn.isEnabled)
+        application.processEvents()
+
+        # Check badge width stability: message x-coordinate does not jump on countdown.
+        msg_x_before = action_msg.geometry().x()
+        elapsed = 21_000_000_000
+        window._refresh()
+        application.processEvents()
+        assert action_msg.geometry().x() == msg_x_before
+
+        _schedule_messagebox_response(
+            application, button=QMessageBox.StandardButton.Yes
+        )
+        auth_btn.click()
+        _wait(application, dispatch_btn.isEnabled)
+        dispatch_btn.click()
+        _wait(application, lambda: len(window._simulation_records) == 1)
+        _wait(application, lambda: not window._passive_busy and not window._busy)
+        application.processEvents()
+
+        # 1. Terminal message survives async simulation-status refresh.
+        assert "Simulation FILLED" in action_msg.text()
+        assert "Simulation-Status in progress" not in action_msg.text()
+        assert badge.text() == "Completed"
+        assert auth_state.text() == "Consumed / Executed"
+        assert preview_cd.text() == "Consumed"
+        assert auth_cd.text() == "Consumed"
+        assert not auth_btn.isEnabled()
+        assert not dispatch_btn.isEnabled()
+
+        # Explicit re-trigger of passive history refresh must not clobber message.
+        window._load_simulation_status_async()
+        _wait(application, lambda: not window._passive_busy)
+        application.processEvents()
+        assert "Simulation FILLED" in action_msg.text()
+        assert "Simulation-Status in progress" not in action_msg.text()
+
+        # 2. Advancing past 30s TTL must NOT regress Completed to Preview expired.
+        elapsed = 90_000_000_000
+        for _ in range(3):
+            window._refresh()
+            application.processEvents()
+        assert badge.text() == "Completed"
+        assert "Simulation FILLED" in action_msg.text()
+        assert "Preview expired" not in action_msg.text()
+        assert preview_cd.text() == "Consumed"
+        assert auth_cd.text() == "Consumed"
+        assert auth_state.text() == "Consumed / Executed"
+        assert not auth_btn.isEnabled()
+        assert not dispatch_btn.isEnabled()
+
+        # 3. Building a fresh preview cleanly resets review presentation.
+        preview_btn.click()
+        _wait(application, auth_btn.isEnabled)
+        application.processEvents()
+        assert badge.text() == "Preview ready"
+        assert "remaining" in preview_cd.text()
+        assert auth_state.text() == "Not authorized"
+        assert auth_cd.text() == "—"
+        assert "Fresh preview READY" in action_msg.text()
+    finally:
+        service.stop()
+        _wait(application, service.shutdown_complete)
+        window.close()
+
+
+def test_recovery_required_execution_survives_ttl_expiry(tmp_path):
+    fixture = build_synthetic_a149_operational_fixture()
+    account = synthetic_account_binding()
+    elapsed = 0
+
+    def monotonic_ns() -> int:
+        return elapsed
+
+    def lose_response(_instruction):
+        raise SimulatedResponseLost
+
+    controller = OperationalSyntheticPilotController(
+        PortfolioManagerStore(tmp_path, account.fingerprint),
+        fixture,
+        fake_response=lose_response,
+        monotonic_ns=monotonic_ns,
+    )
+    arguments = _parser().parse_args(["--mode", "simulation"])
+    service = build_application_service(
+        arguments, state_root_override=tmp_path, synthetic_pilot_controller=controller
+    )
+    application = QApplication.instance() or QApplication([])
+    window = build_application_window(service)
+    window.show()
+    try:
+        _button(window, "pmNavActivity").click()
+        _button(window, "pmStart").click()
+        _wait(application, lambda: service.snapshot().latest is not None)
+        _wait(application, _button(window, "pmPreviewSimulation").isEnabled)
+        _button(window, "pmPreviewSimulation").click()
+        _wait(application, _button(window, "pmAuthorizeSimulation").isEnabled)
+        _schedule_messagebox_response(
+            application, button=QMessageBox.StandardButton.Yes
+        )
+        _button(window, "pmAuthorizeSimulation").click()
+        _wait(application, _button(window, "pmDispatchSimulation").isEnabled)
+        _button(window, "pmDispatchSimulation").click()
+        _wait(application, lambda: len(window._simulation_records) == 1)
+        _wait(application, lambda: not window._passive_busy and not window._busy)
+
+        elapsed = 90_000_000_000
+        window._refresh()
+        application.processEvents()
+
+        assert (
+            window.findChild(QLabel, "pmExecutionStateBadge").text()
+            == "Recovery required"
+        )
+        assert (
+            window.findChild(QLabel, "pmReviewAuthState").text()
+            == "Consumed / Recovery required"
+        )
+        assert window.findChild(QLabel, "pmReviewPreviewCountdown").text() == "Consumed"
+        assert not _button(window, "pmAuthorizeSimulation").isEnabled()
+        assert not _button(window, "pmDispatchSimulation").isEnabled()
+    finally:
+        service.stop()
+        _wait(application, service.shutdown_complete)
+        window.close()
+
+
+def test_responsive_resizing_and_theme_switching_across_all_pages(tmp_path):
+    arguments = _parser().parse_args(["--mode", "simulation"])
+    application = QApplication.instance() or QApplication([])
+    service = build_application_service(arguments, state_root_override=tmp_path)
+    window = build_application_window(service)
+    window.show()
+    try:
+        _button(window, "pmStart").click()
+        _wait(application, lambda: service.snapshot().latest is not None)
+
+        nav_names = (
+            "pmNavOverview",
+            "pmNavHoldings",
+            "pmNavAIResearch",
+            "pmNavActivity",
+            "pmNavRiskSafety",
+            "pmNavSettings",
+            "pmNavDiagnostics",
+        )
+        for width, height in ((900, 640), (1280, 800), (1440, 920), (1920, 1080)):
+            window.resize(width, height)
+            application.processEvents()
+            for control_name in ("pmStart", "pmStop", "pmRefresh"):
+                control = _button(window, control_name)
+                assert control.isVisible()
+                assert control.width() > 0 and control.height() > 0
+                assert control.geometry().right() <= control.parentWidget().width()
+            for nav_name in nav_names:
+                nav = _button(window, nav_name)
+                nav.click()
+                application.processEvents()
+                assert nav.isVisible() and nav.width() > 0 and nav.height() > 0
+            # Verify simulation action buttons remain accessible on Activity page.
+            _button(window, "pmNavActivity").click()
+            application.processEvents()
+            for action_name in (
+                "pmPreviewSimulation",
+                "pmAuthorizeSimulation",
+                "pmDispatchSimulation",
+                "portfolioManagerSimulationExportButton",
+            ):
+                action = _button(window, action_name)
+                assert action.isVisible()
+                assert action.width() > 0 and action.height() > 0
+                assert action.geometry().right() <= action.parentWidget().width()
+
+        # Verify theme switching updates coherent scrollbar & focus styles.
+        for _ in range(2):
+            _button(window, "pmThemeToggle").click()
+            application.processEvents()
+            stylesheet = window.styleSheet()
+            assert "QScrollBar::add-page:vertical" in stylesheet
+            assert "QScrollBar::sub-page:vertical" in stylesheet
+            assert "QAbstractScrollArea::corner" in stylesheet
+            assert "QTableWidget:focus" in stylesheet
     finally:
         service.stop()
         _wait(application, service.shutdown_complete)

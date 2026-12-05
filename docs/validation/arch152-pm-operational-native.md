@@ -77,7 +77,8 @@ containment cleanup of an already-created Job or process:
 ## Source-authority deadline cost note
 
 Along the synthetic native qualification path, `_capture_source_identity` /
-`pm_operational_native_synthetic_source_is_current` is invoked at:
+`pm_operational_native_synthetic_source_is_current` is invoked at five
+acceptance-path boundaries:
 (1) `prepare_pm_operational_native_synthetic_attempt`,
 (2) `supervise_synthetic_native_qualification` before `create_job`,
 (3) `WindowsMetadataNativeApi.create_suspended_worker` before native process
@@ -85,14 +86,41 @@ creation, (4) `create_pm_operational_native_synthetic_worker_claim`, and
 (5) `supervise_synthetic_native_qualification` before `resume_thread`.
 `persist_pm_operational_native_synthetic_outcome` does **not** invoke
 `_capture_source_identity`; it validates reservation/evidence schema and
-monotonic deadline only. Read-only timing diagnostics on `e6c1b5c7` measured
-local Git checks (`rev-parse`, `show`, `status`) at ~0.20s and `git ls-remote`
-at ~0.38s (0.58s combined), whereas full `_capture_source_identity` includes
-GitHub retained-proof verification (~8.4s+) plus FEATURE and
-PROSPECTIVE_DEVELOP authority checks; five+ full evaluations within a single
-60-second acceptance budget represent a measured architectural cost constraint
-for live native execution. Source authority is not bypassed or cached across
-required fresh boundaries and the 60-second deadline is preserved.
+monotonic deadline only.
+
+### Accepted cold preparation and warm acceptance-path boundaries
+
+Before reservation or native side effects begin, the operator runs one
+read-only cold preparation phase under a separate 120-second monotonic budget
+via `SourceAuthorityEvaluationSession`. Cold preparation authenticates the
+exact retained feature FULL proof (including the authenticated
+`checkpoint-source-gate-active-coverage-from-full` artifact) and validates
+immutable source authority once for the session. The 60-second acceptance
+deadline begins only after cold preparation completes and remains unchanged.
+At each of the five warm acceptance-path boundaries inside the 60-second
+window, the session re-verifies live mutable state (local checkout cleanliness,
+HEAD/tree, remote refs, workflow/run/job/artifact metadata) without
+re-downloading already-authenticated immutable archives. Source authority is
+never bypassed or cached across required fresh boundaries, and any drift or
+deadline expiry fails closed.
+
+Read-only timing diagnostics on `9380b451` (run `47496088873`):
+- Cold preparation (120 s read-only monotonic budget): `42.934 s`.
+- Five warm acceptance-path boundaries (60 s acceptance deadline):
+  `5.684 s`, `5.709 s`, `5.748 s`, `5.636 s`, `5.863 s`.
+- Aggregate warm acceptance-path time: `28.640 s` (remaining headroom:
+  `31.360 s` within the 60-second acceptance deadline).
+
+### Historical pre-session baseline (`e6c1b5c7`)
+
+Prior to `SourceAuthorityEvaluationSession`, read-only timing diagnostics on
+`e6c1b5c7` measured local Git checks (`rev-parse`, `show`, `status`) at ~0.20s
+and `git ls-remote` at ~0.38s (0.58s combined), whereas full
+`_capture_source_identity` included GitHub retained-proof verification (~8.4s+)
+plus FEATURE and PROSPECTIVE_DEVELOP authority checks; five+ full cold
+evaluations within a single 60-second acceptance budget represented a measured
+architectural cost constraint for live native execution. This historical
+baseline is retained for provenance.
 
 ## Owner-only command after source acceptance
 

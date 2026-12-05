@@ -643,12 +643,21 @@ def source_requires_authenticated_active_coverage(
         source = git_output(
             repo_root, "show", f"{source_head}:scripts/distributed_full.py"
         )
-        return (
-            f'ACTIVE_COVERAGE_SCHEMA = "{ACTIVE_COVERAGE_SCHEMA}"' in source
-            and f'ACTIVE_COVERAGE_JOB_NAME = "{ACTIVE_COVERAGE_JOB_NAME}"' in source
-        )
-    except (OSError, RuntimeError, ValueError, TypeError):
+    except (OSError, RuntimeError, ValueError, TypeError) as error:
+        raise ValueError(
+            "active-coverage source proof version is unavailable"
+        ) from error
+    if (
+        f'ACTIVE_COVERAGE_SCHEMA = "{ACTIVE_COVERAGE_SCHEMA}"' in source
+        and f'ACTIVE_COVERAGE_JOB_NAME = "{ACTIVE_COVERAGE_JOB_NAME}"' in source
+    ):
+        return True
+    if (
+        f'ACTIVE_COVERAGE_SCHEMA = "{HISTORICAL_ACTIVE_COVERAGE_SCHEMA}"' in source
+        and f'ACTIVE_COVERAGE_JOB_NAME = "{ACTIVE_COVERAGE_JOB_NAME}"' in source
+    ):
         return False
+    raise ValueError("active-coverage source proof version is unrecognized")
 
 
 def _project_pm_sync_route_for_topology(workflow: str) -> str:
@@ -742,6 +751,7 @@ def _find_reusable_topology(predecessor: Callable, specs: Any, **kwargs: Any) ->
     originals = {}
     runs = {}
     topology_by_run: dict[int, tuple[str, ...]] = {}
+    active_coverage_by_run: dict[int, dict[str, Any]] = {}
 
     def adapted(path: str) -> object:
         value = lookup(path)
@@ -976,6 +986,75 @@ def _find_reusable_topology(predecessor: Callable, specs: Any, **kwargs: Any) ->
                         raise ValueError(
                             "Missing active-coverage-from-full step success"
                         )
+                    requires_authenticated_active_coverage = (
+                        source_requires_authenticated_active_coverage(
+                            repo_root,
+                            source_run["head_sha"],
+                            expected_tree=source_tree,
+                            git_output=topology_git_output,
+                        )
+                    )
+                    repository_info = source_run.get("repository")
+                    repository_id = (
+                        repository_info.get("id")
+                        if type(repository_info) is dict
+                        else None
+                    )
+                    workflow_id = source_run.get("workflow_id")
+                    workflow_name = source_run.get("name")
+                    publication_route = source_run.get(
+                        "_source_static_publication_route"
+                    )
+                    actual_attempt = source_run.get(
+                        "_actual_run_attempt", source_run.get("run_attempt")
+                    )
+                    route_range = (
+                        publication_route.get("range")
+                        if type(publication_route) is dict
+                        else None
+                    )
+                    if (
+                        type(repository_info) is not dict
+                        or repository_info.get("full_name") != SOURCE_REPOSITORY
+                        or type(repository_id) is not int
+                        or repository_id <= 0
+                        or type(workflow_id) is not int
+                        or workflow_id <= 0
+                        or type(workflow_name) is not str
+                        or not workflow_name
+                        or type(publication_route) is not dict
+                        or type(route_range) is not dict
+                        or route_range.get("head") != source_run["head_sha"]
+                        or route_range.get("tree") != source_tree
+                        or route_range.get("branch") != source_run["head_branch"]
+                        or type(actual_attempt) is not int
+                        or actual_attempt not in (1, 2)
+                    ):
+                        raise ValueError(
+                            "Missing active-coverage proof identity for exact reuse"
+                        )
+                    from scripts.develop_reuse_successor import (
+                        _active_coverage_report_from_artifact,
+                    )
+
+                    active_coverage_by_run[run_id] = (
+                        _active_coverage_report_from_artifact(
+                            lookup,
+                            prefix=f"repos/{SOURCE_REPOSITORY}",
+                            workflow={"id": workflow_id, "name": workflow_name},
+                            repository=SOURCE_REPOSITORY,
+                            repository_id=repository_id,
+                            head=source_run["head_sha"],
+                            tree=source_tree,
+                            branch=source_run["head_branch"],
+                            run_id=run_id,
+                            full_lanes=lane_names,
+                            require_v2=requires_authenticated_active_coverage,
+                            publication_route=publication_route,
+                            jobs={job["name"]: job for job in canonical},
+                            run_attempt=actual_attempt,
+                        )
+                    )
                     projected_active = deepcopy(ac_job)
                     projected_active["name"] = "active-tests"
                     projected_active["steps"] = [
@@ -1024,6 +1103,10 @@ def _find_reusable_topology(predecessor: Callable, specs: Any, **kwargs: Any) ->
                         if lane_names == FULL_LANE_NAMES
                         else HISTORICAL_FULL_TOPOLOGY_VERSION
                     )
+                if result["run_id"] in active_coverage_by_run:
+                    result["active_coverage_evidence"] = active_coverage_by_run[
+                        result["run_id"]
+                    ]
     return result
 
 
@@ -1052,6 +1135,11 @@ def find_reusable(predecessor: Callable, specs: Any, **kwargs: Any) -> dict:
     )
 
     lookup = kwargs["lookup"]
+    route_lookup = (
+        _github_ci_source_static_lookup
+        if lookup is _HISTORICAL_GITHUB_CI_METADATA
+        else lookup
+    )
     repo_root = kwargs.get("repo_root", Path(__file__).resolve().parents[1])
     predecessor_kwargs = {
         key: value for key, value in kwargs.items() if key != "repo_root"
@@ -1118,11 +1206,6 @@ def find_reusable(predecessor: Callable, specs: Any, **kwargs: Any) -> dict:
             )
             route = route_proofs.get(cache_key)
             if route is None:
-                route_lookup = (
-                    _github_ci_source_static_lookup
-                    if lookup is _HISTORICAL_GITHUB_CI_METADATA
-                    else lookup
-                )
                 commit = lookup(f"repos/{SOURCE_REPOSITORY}/git/commits/{head}")
                 if (
                     type(commit) is not dict
@@ -1151,7 +1234,7 @@ def find_reusable(predecessor: Callable, specs: Any, **kwargs: Any) -> dict:
             and run["run_attempt"] == 2
             and resolve_ci_certification_profile(checkpoint) in {"full", "robinhood"}
         ):
-            return {**run, "run_attempt": 1}
+            return {**run, "run_attempt": 1, "_actual_run_attempt": 2}
         return run
 
     def current_attempt_view(path: str) -> object:
@@ -1177,6 +1260,9 @@ def find_reusable(predecessor: Callable, specs: Any, **kwargs: Any) -> dict:
                 raise ValueError("Current-attempt job provenance mismatch")
             job_views[run_id] = jobs
             return {**value, "jobs": [{**job, "run_attempt": 1} for job in jobs]}
+
+        if "/actions/artifacts/" in path or path.endswith("/artifacts?per_page=100"):
+            return route_lookup(path)
 
         value = lookup(path)
         if type(value) is dict and type(value.get("workflow_runs")) is list:
@@ -1207,7 +1293,15 @@ def find_reusable(predecessor: Callable, specs: Any, **kwargs: Any) -> dict:
                 "_full_topology_repo_root": repo_root,
             },
         )
-    except (KeyError, ValueError, TypeError, IndexError):
+    except (
+        KeyError,
+        ValueError,
+        TypeError,
+        IndexError,
+        zipfile.BadZipFile,
+        OSError,
+        RuntimeError,
+    ):
         return {"reuse": False, "reason": "provenance_not_proven"}
     if result.get("reuse"):
         run_id = result["run_id"]

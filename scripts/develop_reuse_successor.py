@@ -145,9 +145,12 @@ def _hosted_artifact_record(
     run_id: int,
     head: str,
     branch: str,
+    run_attempt: int = 1,
 ) -> dict[str, Any]:
     _require(
-        type(artifact.get("id")) is int
+        type(run_attempt) is int
+        and run_attempt in (1, 2)
+        and type(artifact.get("id")) is int
         and artifact["id"] > 0
         and artifact.get("name") == name
         and type(artifact.get("digest")) is str
@@ -172,7 +175,7 @@ def _hosted_artifact_record(
         "size_in_bytes": artifact["size_in_bytes"],
         "expired": False,
         "run_id": run_id,
-        "run_attempt": 1,
+        "run_attempt": run_attempt,
         "repository_id": repository_id,
         "head": head,
         "branch": branch,
@@ -194,8 +197,10 @@ def _active_coverage_report_from_artifact(
     require_v2: bool,
     publication_route: Mapping[str, Any],
     jobs: Mapping[str, Mapping[str, Any]],
+    run_attempt: int = 1,
 ) -> dict[str, Any]:
     """Authenticate and validate the v2 active-coverage artifact exactly once."""
+    _require(type(run_attempt) is int and run_attempt in (1, 2))
     artifacts = _page(
         lookup(f"{prefix}/actions/runs/{run_id}/artifacts?per_page=100"),
         "artifacts",
@@ -218,6 +223,7 @@ def _active_coverage_report_from_artifact(
             run_id=run_id,
             head=head,
             branch=branch,
+            run_attempt=run_attempt,
         )
         for name, item in selected.items()
     }
@@ -284,7 +290,7 @@ def _active_coverage_report_from_artifact(
         and report.get("repository") == repository
         and report.get("workflow") == workflow.get("name")
         and report.get("run_id") == run_id
-        and report.get("run_attempt") == 1
+        and report.get("run_attempt") == run_attempt
         and report.get("head") == head
         and report.get("tree") == tree
         and report.get("branch") == branch
@@ -597,11 +603,6 @@ def _prove_feature_full(
     uses_active_coverage = source_uses_active_coverage_from_full(
         source_root, head, expected_tree=tree
     )
-    requires_authenticated_active_coverage = (
-        source_requires_authenticated_active_coverage(
-            source_root, head, expected_tree=tree
-        )
-    )
     jobs = _jobs_for_run(lookup, prefix=prefix, run_id=run_id, head=head)
     expected = {
         "source-static",
@@ -707,6 +708,11 @@ def _prove_feature_full(
         proof["publication_route"] = publication_route
     if uses_active_coverage and checkpoint == runner.ARCH152_PM_PAR2_NAME:
         _require(publication_route is not None)
+        requires_authenticated_active_coverage = (
+            source_requires_authenticated_active_coverage(
+                source_root, head, expected_tree=tree
+            )
+        )
         proof["active_coverage_evidence"] = _active_coverage_report_from_artifact(
             lookup,
             prefix=prefix,

@@ -1921,3 +1921,461 @@ def test_active_coverage_from_full_rejects_invalid_artifacts(
         kwargs["expected_lane_inventories"] = lane_inventories
     with pytest.raises(ValueError):
         verify_active_coverage_from_full(**kwargs)
+
+
+def _exact_reuse_active_coverage_fixture(
+    monkeypatch,
+    *,
+    attempt: int = 1,
+    proof_mutation: str | None = None,
+    source_schema: str = "v2",
+):
+    from scripts.distributed_full import (
+        ACTIVE_COVERAGE_JOB_NAME,
+        ACTIVE_COVERAGE_SCHEMA,
+        ACTIVE_COVERAGE_STEP_NAME,
+        FULL_LANE_NAMES,
+        HISTORICAL_ACTIVE_COVERAGE_SCHEMA,
+    )
+
+    repository_id = 700
+    run_id = 777
+    current_run_id = 999
+    head = "a" * 40
+    tree = "b" * 40
+    branch = runner.ARCH152_PM2D_B1_BRANCH
+    publication_range = {
+        "base": "c" * 40,
+        "head": head,
+        "tree": tree,
+        "branch": branch,
+        "source": "GITHUB_PUSH",
+        "changed_paths": ["tests/portfolio_manager/test_case.py"],
+    }
+
+    def metadata(name: str, artifact_id: int) -> dict:
+        return {
+            "id": artifact_id,
+            "name": name,
+            "digest": "sha256:" + f"{artifact_id:064x}",
+            "size_in_bytes": 100 + artifact_id,
+            "expired": False,
+            "run_id": run_id,
+            "run_attempt": attempt,
+            "repository_id": repository_id,
+            "head": head,
+            "branch": branch,
+        }
+
+    source_static = metadata("checkpoint-source-gate-static", 10)
+    lane_artifacts = {
+        lane: metadata(f"canonical-certification-full-{lane}", 20 + index)
+        for index, lane in enumerate(FULL_LANE_NAMES)
+    }
+    lane_jobs = {lane: 200 + index for index, lane in enumerate(FULL_LANE_NAMES)}
+    proof_artifact = metadata("checkpoint-source-gate-active-coverage-from-full", 50)
+    active_module = "tests/portfolio_manager/test_case.py"
+    case_id = f"{active_module}::test_required_case"
+    report_schema = (
+        HISTORICAL_ACTIVE_COVERAGE_SCHEMA
+        if source_schema == "v1" or proof_mutation == "downgrade_v1"
+        else ACTIVE_COVERAGE_SCHEMA
+    )
+    report: dict = {
+        "schema": report_schema,
+        "status": "passed",
+        "repository": REPOSITORY,
+        "workflow": "Checkpoint Source Gates",
+        "run_id": run_id,
+        "run_attempt": attempt,
+        "head": head,
+        "tree": tree,
+        "branch": branch,
+        "checkpoint": runner.ARCH152_PM_PAR2_NAME,
+        "full_topology_version": "distributed-full-v2",
+        "expected_active_modules": [active_module],
+        "verified_active_modules": [active_module],
+        "totals": {
+            "expected_active_modules": 1,
+            "verified_active_modules": 1,
+            "active_cases": 1,
+        },
+        "lanes": {
+            lane: {
+                "job_id": lane_jobs[lane],
+                "artifact": lane_artifacts[lane],
+            }
+            for lane in FULL_LANE_NAMES
+        },
+    }
+    if report_schema == ACTIVE_COVERAGE_SCHEMA:
+        report.update(
+            {
+                "publication_range": publication_range,
+                "source_static_artifact": source_static,
+                "full_lane_jobs": lane_jobs,
+                "full_lane_artifacts": lane_artifacts,
+                "expected_testcases": {active_module: [case_id]},
+                "verified_testcases": {active_module: [case_id]},
+                "active_module_lanes": {active_module: "broad-1"},
+            }
+        )
+    if proof_mutation == "attempt":
+        report["run_attempt"] = 2 if attempt == 1 else 1
+    elif proof_mutation == "range":
+        report["publication_range"] = {**publication_range, "base": "d" * 40}
+    elif proof_mutation == "lane_artifact":
+        report["full_lane_artifacts"]["broad-1"] = {
+            **lane_artifacts["broad-1"],
+            "digest": "sha256:" + "0" * 64,
+        }
+    elif proof_mutation == "missing_case":
+        report["verified_testcases"][active_module] = []
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as zipped:
+        zipped.writestr("report.json", json.dumps(report, sort_keys=True))
+    archive = buffer.getvalue()
+    proof_artifact["digest"] = "sha256:" + hashlib.sha256(archive).hexdigest()
+    proof_artifact["size_in_bytes"] = len(archive)
+    if proof_mutation == "digest":
+        proof_artifact["digest"] = "sha256:" + "0" * 64
+    elif proof_mutation == "expired":
+        proof_artifact["expired"] = True
+    elif proof_mutation == "malformed_zip":
+        archive = b"not-a-zip"
+        proof_artifact["digest"] = "sha256:" + hashlib.sha256(archive).hexdigest()
+        proof_artifact["size_in_bytes"] = len(archive)
+
+    route = {
+        "artifact": source_static,
+        "range": publication_range,
+        "checkpoint": runner.ARCH152_PM_PAR2_NAME,
+        "profile": "full",
+    }
+    artifacts = [source_static, *lane_artifacts.values()]
+    if proof_mutation != "missing_artifact":
+        artifacts.append(proof_artifact)
+    artifact_items = [
+        {
+            "id": record["id"],
+            "name": record["name"],
+            "digest": record["digest"],
+            "size_in_bytes": record["size_in_bytes"],
+            "expired": record["expired"],
+            "workflow_run": {
+                "id": run_id,
+                "repository_id": repository_id,
+                "head_repository_id": repository_id,
+                "head_sha": head,
+                "head_branch": branch,
+            },
+        }
+        for record in artifacts
+    ]
+    repository_identity = {"full_name": REPOSITORY, "id": repository_id}
+    run = {
+        "id": run_id,
+        "run_attempt": attempt,
+        "repository": repository_identity,
+        "head_repository": repository_identity,
+        "name": "Checkpoint Source Gates",
+        "workflow_id": WORKFLOW_ID,
+        "path": ".github/workflows/checkpoint-source-gates.yml",
+        "head_sha": head,
+        "head_branch": branch,
+        "event": "push",
+        "status": "completed",
+        "conclusion": "success",
+    }
+    jobs = [
+        {
+            "id": 100,
+            "name": "source-static",
+            "status": "completed",
+            "conclusion": "success",
+            "run_id": run_id,
+            "run_attempt": attempt,
+            "head_sha": head,
+            "steps": [
+                _step("Resolve source gate route"),
+                _step("Verify active checkpoint static authority"),
+            ],
+        },
+        {
+            "id": 101,
+            "name": "active-tests",
+            "status": "completed",
+            "conclusion": "skipped",
+            "run_id": run_id,
+            "run_attempt": attempt,
+            "head_sha": head,
+            "steps": [],
+        },
+        {
+            "id": 102,
+            "name": ACTIVE_COVERAGE_JOB_NAME,
+            "status": "completed",
+            "conclusion": "success",
+            "run_id": run_id,
+            "run_attempt": attempt,
+            "head_sha": head,
+            "steps": [_step(ACTIVE_COVERAGE_STEP_NAME)],
+        },
+        *[
+            {
+                "id": lane_jobs[lane],
+                "name": f"certification-full ({lane})",
+                "status": "completed",
+                "conclusion": "success",
+                "run_id": run_id,
+                "run_attempt": attempt,
+                "head_sha": head,
+                "steps": [
+                    _step("Run canonical certification profile"),
+                    _step("Enforce canonical certification hygiene budget"),
+                ],
+            }
+            for lane in FULL_LANE_NAMES
+        ],
+        {
+            "id": 103,
+            "name": "full-tests",
+            "status": "completed",
+            "conclusion": "skipped",
+            "run_id": run_id,
+            "run_attempt": attempt,
+            "head_sha": head,
+            "steps": [],
+        },
+        {
+            "id": 104,
+            "name": runner.REVIEWED_SKIPPED_CERTIFICATION_JOB,
+            "status": "completed",
+            "conclusion": "skipped",
+            "run_id": run_id,
+            "run_attempt": attempt,
+            "head_sha": head,
+            "steps": [],
+        },
+        {
+            "id": 105,
+            "name": "source-gates",
+            "status": "completed",
+            "conclusion": "success",
+            "run_id": run_id,
+            "run_attempt": attempt,
+            "head_sha": head,
+            "steps": [_step("Require source gate success")],
+        },
+    ]
+    workflow = {
+        "id": WORKFLOW_ID,
+        "name": "Checkpoint Source Gates",
+        "path": ".github/workflows/checkpoint-source-gates.yml",
+        "state": "active",
+    }
+    prefix = f"repos/{REPOSITORY}"
+    responses = {
+        prefix: {"id": repository_id, "full_name": REPOSITORY},
+        f"{prefix}/git/ref/heads/develop": {
+            "ref": "refs/heads/develop",
+            "object": {"type": "commit", "sha": head},
+        },
+        f"{prefix}/actions/workflows/checkpoint-source-gates.yml": workflow,
+        (
+            f"{prefix}/actions/workflows/{WORKFLOW_ID}/runs"
+            f"?head_sha={head}&event=push&per_page=100"
+        ): {
+            "total_count": 1,
+            "workflow_runs": [run],
+        },
+        f"{prefix}/actions/runs/{run_id}": run,
+        f"{prefix}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100": {
+            "total_count": len(jobs),
+            "jobs": jobs,
+        },
+        f"{prefix}/git/commits/{head}": {"sha": head, "tree": {"sha": tree}},
+        f"{prefix}/actions/runs/{run_id}/artifacts?per_page=100": {
+            "total_count": len(artifact_items),
+            "artifacts": artifact_items,
+        },
+        f"{prefix}/actions/artifacts/{proof_artifact['id']}/zip": archive,
+    }
+
+    def lookup(endpoint: str):
+        if endpoint in responses:
+            return responses[endpoint]
+        raise AssertionError(f"unexpected exact-reuse endpoint: {endpoint}")
+
+    repo_root = Path(runner.__file__).resolve().parents[1]
+    workflow_text = (
+        repo_root / ".github/workflows/checkpoint-source-gates.yml"
+    ).read_text(encoding="utf-8")
+    cert_source = (repo_root / "scripts/run_test_certification.py").read_text(
+        encoding="utf-8"
+    )
+    if source_schema == "v1":
+        dist_source = (
+            f'ACTIVE_COVERAGE_SCHEMA = "{HISTORICAL_ACTIVE_COVERAGE_SCHEMA}"\n'
+            f'ACTIVE_COVERAGE_JOB_NAME = "{ACTIVE_COVERAGE_JOB_NAME}"\n'
+        )
+    elif source_schema == "v2":
+        dist_source = (
+            f'ACTIVE_COVERAGE_SCHEMA = "{ACTIVE_COVERAGE_SCHEMA}"\n'
+            f'ACTIVE_COVERAGE_JOB_NAME = "{ACTIVE_COVERAGE_JOB_NAME}"\n'
+        )
+    elif source_schema == "unrecognized":
+        dist_source = (
+            'ACTIVE_COVERAGE_SCHEMA = "arch152-active-coverage-from-full/v99"\n'
+        )
+    else:
+        dist_source = None
+
+    def fake_git(_repo, *args):
+        if args == ("show", "-s", "--format=%T", head):
+            return tree
+        if args == ("show", f"{head}:scripts/run_test_certification.py"):
+            return cert_source
+        if args == ("show", f"{head}:.github/workflows/checkpoint-source-gates.yml"):
+            return workflow_text
+        if args == ("show", f"{head}:scripts/distributed_full.py"):
+            if source_schema == "lookup_error":
+                raise RuntimeError("git show distributed_full.py failed")
+            assert dist_source is not None
+            return dist_source
+        raise AssertionError(f"unexpected git args: {args}")
+
+    monkeypatch.setattr(runner, "_git_output", fake_git)
+    monkeypatch.setattr(
+        runner,
+        "verify_source_static_publication_route",
+        lambda *_args, **_kwargs: route,
+    )
+    return {
+        "head": head,
+        "tree": tree,
+        "repository": REPOSITORY,
+        "repository_id": repository_id,
+        "current_run_id": current_run_id,
+        "lookup": lookup,
+        "repo_root": repo_root,
+    }
+
+
+@pytest.mark.parametrize(
+    ("attempt", "source_schema", "expected_schema"),
+    [
+        (1, "v2", "arch152-active-coverage-from-full/v2"),
+        (2, "v2", "arch152-active-coverage-from-full/v2"),
+        (1, "v1", "arch152-active-coverage-from-full/v1"),
+    ],
+)
+def test_exact_develop_reuse_authenticates_active_coverage_proof(
+    monkeypatch, attempt, source_schema, expected_schema
+):
+    fixture = _exact_reuse_active_coverage_fixture(
+        monkeypatch, attempt=attempt, source_schema=source_schema
+    )
+    result = runner.find_reusable_ci_certification(
+        runner._checkpoint_specs(),
+        head=fixture["head"],
+        tree=fixture["tree"],
+        repository_id=fixture["repository_id"],
+        current_run_id=fixture["current_run_id"],
+        lookup=fixture["lookup"],
+        repo_root=fixture["repo_root"],
+    )
+    assert result["reuse"] is True
+    assert result["run_attempt"] == attempt
+    assert result["checkpoint"] == runner.ARCH152_PM_PAR2_NAME
+    assert result["active_coverage_evidence"]["proof_schema"] == expected_schema
+    assert result["active_coverage_evidence"]["active_coverage_artifact"]["id"] == 50
+    if source_schema == "v1":
+        assert result["active_coverage_evidence"]["historical_gaps"]
+    else:
+        assert result["active_coverage_evidence"]["historical_gaps"] == []
+
+
+@pytest.mark.parametrize(
+    ("proof_mutation", "source_schema"),
+    [
+        ("missing_artifact", "v2"),
+        ("expired", "v2"),
+        ("digest", "v2"),
+        ("malformed_zip", "v2"),
+        ("attempt", "v2"),
+        ("range", "v2"),
+        ("lane_artifact", "v2"),
+        ("missing_case", "v2"),
+        ("downgrade_v1", "v2"),
+        (None, "lookup_error"),
+        (None, "unrecognized"),
+    ],
+)
+def test_exact_develop_reuse_rejects_unauthenticated_or_invalid_active_coverage(
+    monkeypatch, proof_mutation, source_schema
+):
+    fixture = _exact_reuse_active_coverage_fixture(
+        monkeypatch,
+        proof_mutation=proof_mutation,
+        source_schema=source_schema,
+    )
+    result = runner.find_reusable_ci_certification(
+        runner._checkpoint_specs(),
+        head=fixture["head"],
+        tree=fixture["tree"],
+        repository_id=fixture["repository_id"],
+        current_run_id=fixture["current_run_id"],
+        lookup=fixture["lookup"],
+        repo_root=fixture["repo_root"],
+    )
+    assert result["reuse"] is False
+    assert result["reason"] == "provenance_not_proven"
+
+
+def test_resolve_develop_ci_reuse_exact_short_circuit_blocks_missing_active_proof(
+    tmp_path, monkeypatch
+):
+    fixture = _exact_reuse_active_coverage_fixture(
+        monkeypatch, proof_mutation="missing_artifact", source_schema="v2"
+    )
+    result = successor.resolve_develop_ci_reuse(
+        tmp_path,
+        "FULL",
+        exact_resolver=lambda _root, _mode: runner.find_reusable_ci_certification(
+            runner._checkpoint_specs(),
+            head=fixture["head"],
+            tree=fixture["tree"],
+            repository_id=fixture["repository_id"],
+            current_run_id=fixture["current_run_id"],
+            lookup=fixture["lookup"],
+            repo_root=fixture["repo_root"],
+        ),
+    )
+    assert result["reuse"] is False
+
+
+def test_source_requires_authenticated_active_coverage_fails_closed_on_lookup_error():
+    from scripts.distributed_full import source_requires_authenticated_active_coverage
+
+    head = "a" * 40
+    tree = "b" * 40
+    repo_root = Path(runner.__file__).resolve().parents[1]
+    workflow_text = (
+        repo_root / ".github/workflows/checkpoint-source-gates.yml"
+    ).read_text(encoding="utf-8")
+
+    def failing_git(_repo, *args):
+        if args == ("show", "-s", "--format=%T", head):
+            return tree
+        if args == ("show", f"{head}:.github/workflows/checkpoint-source-gates.yml"):
+            return workflow_text
+        if args == ("show", f"{head}:scripts/distributed_full.py"):
+            raise RuntimeError("blob unavailable")
+        raise AssertionError(args)
+
+    with pytest.raises(ValueError, match="unavailable"):
+        source_requires_authenticated_active_coverage(
+            repo_root, head, expected_tree=tree, git_output=failing_git
+        )

@@ -290,7 +290,7 @@ jobs:
 
   active-tests:
     needs: source-static
-    if: needs.source-static.outputs.mode != 'DOCS_ONLY' && needs.source-static.outputs.route == 'ACTIVE' && needs.source-static.outputs.reuse_evidence_class != 'pm_feature_synchronization'
+    if: needs.source-static.outputs.mode != 'DOCS_ONLY' && needs.source-static.outputs.route == 'ACTIVE' && needs.source-static.outputs.reuse_evidence_class != 'pm_feature_synchronization' && !(needs.source-static.outputs.certification_profile == 'full' && needs.source-static.outputs.checkpoint == 'arch152-pm-parallel-portfolio-manager-completion')
     runs-on: windows-latest
     timeout-minutes: 20
 
@@ -688,8 +688,73 @@ jobs:
             ${{ runner.temp }}/canonical-certification-evidence/**
           if-no-files-found: error
 
+  active-coverage-from-full:
+    needs: [source-static, certification-full]
+    permissions:
+      contents: read
+      actions: read
+    if: needs.source-static.outputs.mode != 'DOCS_ONLY' && needs.source-static.outputs.route == 'ACTIVE' && needs.source-static.outputs.certification_profile == 'full' && needs.source-static.outputs.checkpoint == 'arch152-pm-parallel-portfolio-manager-completion' && needs.source-static.outputs.reuse_evidence_class != 'pm_feature_synchronization'
+    runs-on: windows-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Download canonical FULL lane artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: canonical-certification-full-broad-*
+          path: ${{ runner.temp }}/active-coverage-from-full-lanes
+
+      - name: Verify active coverage from FULL certification
+        env:
+          EXPECTED_REPOSITORY: ${{ github.repository }}
+          EXPECTED_WORKFLOW: ${{ github.workflow }}
+          EXPECTED_RUN_ID: ${{ github.run_id }}
+          EXPECTED_RUN_ATTEMPT: ${{ github.run_attempt }}
+          EXPECTED_HEAD: ${{ github.sha }}
+          EXPECTED_BRANCH: ${{ github.ref_name }}
+          EXPECTED_CHECKPOINT: ${{ needs.source-static.outputs.checkpoint }}
+          SOURCE_STATIC_RESULT: ${{ needs.source-static.result }}
+          LANES_DIR: ${{ runner.temp }}/active-coverage-from-full-lanes
+          REPORT_PATH: ${{ runner.temp }}/active-coverage-from-full/report.json
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & python -B -m scripts.distributed_full verify-active-coverage `
+              --root . `
+              --lanes-dir $env:LANES_DIR `
+              --output $env:REPORT_PATH `
+              --expected-repository $env:EXPECTED_REPOSITORY `
+              --expected-workflow $env:EXPECTED_WORKFLOW `
+              --expected-run-id $env:EXPECTED_RUN_ID `
+              --expected-run-attempt $env:EXPECTED_RUN_ATTEMPT `
+              --expected-head $env:EXPECTED_HEAD `
+              --expected-branch $env:EXPECTED_BRANCH `
+              --expected-checkpoint $env:EXPECTED_CHECKPOINT `
+              --source-static-result $env:SOURCE_STATIC_RESULT
+          exit $LASTEXITCODE
+
+      - name: Upload active coverage proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: checkpoint-source-gate-active-coverage-from-full
+          path: |
+            ${{ runner.temp }}/active-coverage-from-full/report.json
+          if-no-files-found: error
+
   source-gates:
-    needs: [source-static, active-tests, full-tests, certification-tests, certification-full]
+    needs: [source-static, active-tests, active-coverage-from-full, full-tests, certification-tests, certification-full]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -700,6 +765,7 @@ jobs:
         env:
           STATIC_RESULT: ${{ needs.source-static.result }}
           ACTIVE_RESULT: ${{ needs.active-tests.result }}
+          ACTIVE_COVERAGE_RESULT: ${{ needs.active-coverage-from-full.result }}
           FULL_RESULT: ${{ needs.full-tests.result }}
           CERT_RESULT: ${{ needs.certification-tests.result }}
           FULL_CERT_RESULT: ${{ needs.certification-full.result }}
@@ -724,11 +790,13 @@ jobs:
             test "$CHECKPOINT" = "arch152-pm-parallel-portfolio-manager-completion"
             test "$CERT_PROFILE" = "full"
             test "$ACTIVE_RESULT" = "skipped"
+            test "$ACTIVE_COVERAGE_RESULT" = "skipped"
             test "$FULL_RESULT" = "skipped"
             test "$CERT_RESULT" = "skipped"
             test "$FULL_CERT_RESULT" = "skipped"
           elif [ "$MODE" = "DOCS_ONLY" ]; then
             test "$ACTIVE_RESULT" = "skipped"
+            test "$ACTIVE_COVERAGE_RESULT" = "skipped"
             test "$FULL_RESULT" = "skipped"
             test "$CERT_RESULT" = "skipped"
             test "$FULL_CERT_RESULT" = "skipped"
@@ -738,16 +806,25 @@ jobs:
             test "$ROUTE" = "FULL"
             test -z "$CERT_PROFILE"
             test "$ACTIVE_RESULT" = "skipped"
+            test "$ACTIVE_COVERAGE_RESULT" = "skipped"
             test "$FULL_RESULT" = "skipped"
             test "$CERT_RESULT" = "skipped"
             test "$FULL_CERT_RESULT" = "skipped"
           elif [ "$ROUTE" = "ACTIVE" ] && [ -n "$CERT_PROFILE" ]; then
-            test "$ACTIVE_RESULT" = "success"
             test "$FULL_RESULT" = "skipped"
-            if [ "$CERT_PROFILE" = "full" ]; then
+            if [ "$CERT_PROFILE" = "full" ] && [ "$CHECKPOINT" = "arch152-pm-parallel-portfolio-manager-completion" ]; then
+              test "$ACTIVE_RESULT" = "skipped"
+              test "$ACTIVE_COVERAGE_RESULT" = "success"
+              test "$CERT_RESULT" = "skipped"
+              test "$FULL_CERT_RESULT" = "success"
+            elif [ "$CERT_PROFILE" = "full" ]; then
+              test "$ACTIVE_RESULT" = "success"
+              test "$ACTIVE_COVERAGE_RESULT" = "skipped"
               test "$CERT_RESULT" = "skipped"
               test "$FULL_CERT_RESULT" = "success"
             elif [ "$CERT_PROFILE" = "robinhood" ]; then
+              test "$ACTIVE_RESULT" = "success"
+              test "$ACTIVE_COVERAGE_RESULT" = "skipped"
               test "$CERT_RESULT" = "success"
               test "$FULL_CERT_RESULT" = "skipped"
             else
@@ -755,11 +832,13 @@ jobs:
             fi
           elif [ "$ROUTE" = "ACTIVE" ]; then
             test "$ACTIVE_RESULT" = "success"
+            test "$ACTIVE_COVERAGE_RESULT" = "skipped"
             test "$FULL_RESULT" = "success"
             test "$CERT_RESULT" = "skipped"
             test "$FULL_CERT_RESULT" = "skipped"
           else
             test "$ACTIVE_RESULT" = "skipped"
+            test "$ACTIVE_COVERAGE_RESULT" = "skipped"
             test "$FULL_RESULT" = "success"
             test "$CERT_RESULT" = "skipped"
             test "$FULL_CERT_RESULT" = "skipped"

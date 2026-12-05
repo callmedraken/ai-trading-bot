@@ -858,3 +858,192 @@ def test_reconcile_keeps_pipe_handle_retained_while_io_owns_it() -> None:
             if pending in native._PENDING_IO:
                 native._PENDING_IO.remove(pending)
         del native._RETAINED_NATIVE_HANDLES[before_handles:]
+
+
+def test_settle_quarantined_io_removes_first_record_before_interrupt_on_second() -> (
+    None
+):
+    calls = _low_level_calls()
+    calls._k32.pending = False
+    calls._k32.wait_signaled = True
+
+    def close_with_interrupt(handle) -> bool:
+        value = calls._k32._value(handle)
+        calls._k32.close_calls.append(value)
+        if value == 503:
+            raise KeyboardInterrupt
+        return True
+
+    calls._k32.CloseHandle = close_with_interrupt
+    op1 = (501, 502, ctypes.c_int(), ctypes.create_string_buffer(4), "READ", 4, False)
+    op2 = (503, 504, ctypes.c_int(), ctypes.create_string_buffer(4), "READ", 4, False)
+    rec1 = native._PendingNativeIO(calls, op1, close_requested=True)
+    rec2 = native._PendingNativeIO(calls, op2, close_requested=True)
+    before = len(native._PENDING_IO)
+    with native._PENDING_IO_LOCK:
+        native._PENDING_IO.extend((rec1, rec2))
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            calls._settle_quarantined_io()
+        assert calls._k32.close_calls == [502, 501, 504, 503]
+        remaining = native._PENDING_IO[before:]
+        assert remaining == [rec2]
+        assert rec2.event_closed is True
+        assert rec2.operation[1] == 0
+        assert rec2.handle_release_uncertain is True
+        # Subsequent settlement must never double-close 501, 502, 504, or 503.
+        assert calls._settle_quarantined_io() == set()
+        assert calls._k32.close_calls == [502, 501, 504, 503]
+    finally:
+        with native._PENDING_IO_LOCK:
+            del native._PENDING_IO[before:]
+
+
+def test_create_suspended_process_retains_handles_on_interrupt_after_createprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = native._CtypesWin32Calls.__new__(native._CtypesWin32Calls)
+    import ctypes.wintypes
+
+    calls._w = ctypes.wintypes
+    deleted_attr_list: list[int] = []
+
+    def init_attr_list(buf, _count, _flags, size_ptr):
+        ctypes.cast(size_ptr, ctypes.POINTER(ctypes.c_size_t)).contents.value = 32
+        return buf is not None
+
+    def create_process_w(
+        _app, _cmd, _pa, _ta, _inherit, _flags, _env, _cwd, _si, pi_ptr
+    ):
+        # Populate PROCESS_INFORMATION (hProcess, hThread, dwProcessId, dwThreadId)
+        class _PI(ctypes.Structure):
+            _fields_ = [
+                ("hProcess", ctypes.wintypes.HANDLE),
+                ("hThread", ctypes.wintypes.HANDLE),
+                ("dwProcessId", ctypes.wintypes.DWORD),
+                ("dwThreadId", ctypes.wintypes.DWORD),
+            ]
+
+        pi = ctypes.cast(pi_ptr, ctypes.POINTER(_PI)).contents
+        pi.hProcess = 701
+        pi.hThread = 702
+        pi.dwProcessId = 777
+        pi.dwThreadId = 778
+        return True
+
+    calls._k32 = SimpleNamespace(
+        InitializeProcThreadAttributeList=init_attr_list,
+        UpdateProcThreadAttribute=lambda *_args: True,
+        DeleteProcThreadAttributeList=lambda ptr: deleted_attr_list.append(1),
+        CreateProcessW=create_process_w,
+    )
+
+    def interrupt_native_process(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(native, "NativeProcess", interrupt_native_process)
+    before = len(native._RETAINED_NATIVE_HANDLES)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            calls.create_suspended_process(
+                application_name=str(tmp_path / "python.exe"),
+                arguments=("-I",),
+                environment={"SystemRoot": str(tmp_path)},
+                current_directory=str(tmp_path),
+                inherited_handles=(101, 102),
+            )
+        retained = native._RETAINED_NATIVE_HANDLES[before:]
+        assert {(r.handle, r.kind, r.process.process_id) for r in retained} == {
+            (701, native._NativeResourceKind.PROCESS, 777),
+            (702, native._NativeResourceKind.PRIMARY_THREAD, 777),
+        }
+        assert (
+            retained[0].process.termination_state
+            is native._ProcessTerminationState.NOT_ATTEMPTED
+        )
+        assert deleted_attr_list == [1]
+    finally:
+        del native._RETAINED_NATIVE_HANDLES[before:]
+
+
+def test_termination_state_lifecycle_and_safe_cleanup_continuation() -> None:
+    # 1. Clean exception -> FAILED -> safe retry on same process -> REQUESTED -> closed
+    class _RetryTerminateApi:
+        def __init__(self) -> None:
+            self.terminate_calls: list[int] = []
+            self.close_calls: list[int] = []
+            self.exited = False
+
+        def terminate_process(self, handle: int) -> None:
+            self.terminate_calls.append(handle)
+            if len(self.terminate_calls) == 1:
+                raise OSError("transient terminate failure")
+            self.exited = True
+
+        def wait_process(self, _handle: int, *, timeout_ms: int) -> bool:
+            del timeout_ms
+            return self.exited
+
+        def get_exit_code(self, _handle: int) -> int:
+            return 1 if self.exited else 259
+
+        def close_handle(self, handle: int) -> None:
+            self.close_calls.append(handle)
+
+    api = _RetryTerminateApi()
+    before = len(native._RETAINED_NATIVE_HANDLES)
+    try:
+        ownership = native._retain_native_process_handles(
+            api, process_handle=801, primary_thread_handle=802, process_id=888
+        )
+        assert (
+            ownership.termination_state is native._ProcessTerminationState.NOT_ATTEMPTED
+        )
+        assert native.reconcile_retained_native_handles(wait_timeout_ms=10) == 2
+        assert ownership.termination_state is native._ProcessTerminationState.FAILED
+        assert api.terminate_calls == [801]
+        assert api.close_calls == []
+        # Safe mandatory cleanup continuation retries on the same retained process
+        assert native.reconcile_retained_native_handles(wait_timeout_ms=10) == 0
+        assert ownership.termination_state is native._ProcessTerminationState.REQUESTED
+        assert api.terminate_calls == [801, 801]
+        assert sorted(api.close_calls) == [801, 802]
+    finally:
+        del native._RETAINED_NATIVE_HANDLES[before:]
+
+    # 2. KeyboardInterrupt -> AMBIGUOUS -> no second terminate, wait/close completes
+    class _InterruptTerminateApi:
+        def __init__(self) -> None:
+            self.terminate_calls: list[int] = []
+            self.close_calls: list[int] = []
+
+        def terminate_process(self, handle: int) -> None:
+            self.terminate_calls.append(handle)
+            raise KeyboardInterrupt
+
+        def wait_process(self, _handle: int, *, timeout_ms: int) -> bool:
+            del timeout_ms
+            return True
+
+        def get_exit_code(self, _handle: int) -> int:
+            return 1
+
+        def close_handle(self, handle: int) -> None:
+            self.close_calls.append(handle)
+
+    api2 = _InterruptTerminateApi()
+    before = len(native._RETAINED_NATIVE_HANDLES)
+    try:
+        ownership2 = native._retain_native_process_handles(
+            api2, process_handle=803, primary_thread_handle=804, process_id=889
+        )
+        with pytest.raises(KeyboardInterrupt):
+            native.reconcile_retained_native_handles(wait_timeout_ms=10)
+        assert ownership2.termination_state is native._ProcessTerminationState.AMBIGUOUS
+        assert api2.terminate_calls == [803]
+        # Subsequent reconciliation must not re-issue terminate_process
+        assert native.reconcile_retained_native_handles(wait_timeout_ms=10) == 0
+        assert api2.terminate_calls == [803]
+        assert sorted(api2.close_calls) == [803, 804]
+    finally:
+        del native._RETAINED_NATIVE_HANDLES[before:]

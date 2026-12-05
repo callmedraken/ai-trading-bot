@@ -18,10 +18,13 @@ from typing import Any
 from urllib.parse import quote
 
 from scripts.distributed_full import (
+    ACTIVE_COVERAGE_JOB_NAME,
+    ACTIVE_COVERAGE_STEP_NAME,
     FULL_LANE_NAMES,
     FULL_TOPOLOGY_VERSION,
     HISTORICAL_FULL_TOPOLOGY_VERSION,
     checked_full_topology_for_source,
+    source_uses_active_coverage_from_full,
 )
 
 REASON = "certified_feature_source_with_docs_only_descendant"
@@ -215,6 +218,9 @@ def _prove_feature_full(
     if full_lanes is None:
         return None
     full_jobs = tuple(f"certification-full ({lane})" for lane in full_lanes)
+    uses_active_coverage = source_uses_active_coverage_from_full(
+        source_root, head, expected_tree=tree
+    )
     jobs = _jobs_for_run(lookup, prefix=prefix, run_id=run_id, head=head)
     expected = {
         "source-static",
@@ -224,6 +230,8 @@ def _prove_feature_full(
         runner.REVIEWED_SKIPPED_CERTIFICATION_JOB,
         "source-gates",
     }
+    if uses_active_coverage:
+        expected.add(ACTIVE_COVERAGE_JOB_NAME)
     _require(set(jobs) == expected)
     lane_ids = [jobs[name].get("id") for name in full_jobs]
     _require(
@@ -240,13 +248,35 @@ def _prove_feature_full(
             "Verify active checkpoint static authority",
         ),
     )
-    _job_success(
-        jobs,
-        "active-tests",
-        run_id=run_id,
-        head=head,
-        steps=("Verify active checkpoint tests",),
-    )
+    if uses_active_coverage and checkpoint == runner.ARCH152_PM_PAR2_NAME:
+        skipped_active = jobs["active-tests"]
+        _require(
+            skipped_active.get("status") == "completed"
+            and skipped_active.get("conclusion") == "skipped"
+            and skipped_active.get("steps") == []
+        )
+        _job_success(
+            jobs,
+            ACTIVE_COVERAGE_JOB_NAME,
+            run_id=run_id,
+            head=head,
+            steps=(ACTIVE_COVERAGE_STEP_NAME,),
+        )
+    else:
+        _job_success(
+            jobs,
+            "active-tests",
+            run_id=run_id,
+            head=head,
+            steps=("Verify active checkpoint tests",),
+        )
+        if uses_active_coverage:
+            skipped_ac = jobs[ACTIVE_COVERAGE_JOB_NAME]
+            _require(
+                skipped_ac.get("status") == "completed"
+                and skipped_ac.get("conclusion") == "skipped"
+                and skipped_ac.get("steps") == []
+            )
     for lane in full_jobs:
         _job_success(
             jobs,

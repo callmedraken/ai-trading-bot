@@ -29771,14 +29771,19 @@ def _project_current_pm_sync_workflow_to_predecessor(workflow: str) -> str:
 
 def _arch147_current_batch_workflow_is_reviewed(workflow: str) -> bool:
     """Project the current route onto the frozen R3M predecessor predicate."""
-    from scripts.distributed_full import predecessor_workflow
+    from scripts.distributed_full import (
+        predecessor_workflow,
+        project_active_coverage_workflow_to_predecessor,
+    )
 
     if workflow.count("  certification-full:\n") != 1:
         return False
     try:
         predecessor = _project_current_hosted_route_to_predecessor(
             predecessor_workflow(
-                _project_current_pm_sync_workflow_to_predecessor(workflow)
+                _project_current_pm_sync_workflow_to_predecessor(
+                    project_active_coverage_workflow_to_predecessor(workflow)
+                )
             )
         )
     except ValueError:

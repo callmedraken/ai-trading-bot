@@ -20,6 +20,7 @@ from trading_bot.portfolio_manager.qualification_attempt import (
     persist_pm_operational_native_synthetic_outcome,
     pm_operational_native_synthetic_source_is_current,
     prepare_pm_operational_native_synthetic_attempt,
+    prepare_pm_operational_native_synthetic_cold_source,
 )
 from trading_bot.portfolio_manager.synthetic_native_qualification_protocol import (
     SyntheticLoopbackEndpoint,
@@ -32,6 +33,7 @@ from trading_bot.portfolio_manager.windows_metadata_native import (
     WindowsPythonRuntimeIdentity,
 )
 
+PREPARATION_TOTAL_NS = 120_000_000_000
 TOTAL_NS = 60_000_000_000
 
 
@@ -102,12 +104,30 @@ def supervise_synthetic_native_qualification(
     The synchronous OS boundary may overrun. An overrun consumes the attempt and
     can never become clean acceptance or trigger automatic retry.
     """
-    started = monotonic_ns()
+    prep_started = monotonic_ns()
     if (
-        type(started) is not int
-        or started < 0
+        type(prep_started) is not int
+        or prep_started < 0
         or type(runtime) is not WindowsPythonRuntimeIdentity
     ):
+        raise ValueError("synthetic native clock or runtime rejected")
+    prep_deadline = prep_started + PREPARATION_TOTAL_NS
+    cold = prepare_pm_operational_native_synthetic_cold_source(
+        attempt_id=attempt_id,
+        expected_source_head=expected_source_head,
+        expected_source_tree=expected_source_tree,
+        source_certification_run_id=source_certification_run_id,
+        preparation_deadline_monotonic_ns=prep_deadline,
+        monotonic_ns=monotonic_ns,
+    )
+    if cold.session is None:
+        return PMOperationalNativeSyntheticPreparation(
+            cold.status,
+            cold.reason,
+            None,
+        )
+    started = monotonic_ns()
+    if type(started) is not int or started < 0:
         raise ValueError("synthetic native clock or runtime rejected")
     deadline = started + TOTAL_NS
     prepared = prepare_pm_operational_native_synthetic_attempt(
@@ -117,6 +137,7 @@ def supervise_synthetic_native_qualification(
         source_certification_run_id=source_certification_run_id,
         deadline_monotonic_ns=deadline,
         monotonic_ns=monotonic_ns,
+        authority_session=cold.session,
     )
     if prepared.reservation is None:
         return prepared

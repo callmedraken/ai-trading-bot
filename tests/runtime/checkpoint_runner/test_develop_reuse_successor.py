@@ -412,6 +412,16 @@ def _context(
     if run_mutation == "docs_failed":
         docs_run["conclusion"] = "failure"
     feature_jobs = _feature_jobs(head=certified_head, job_names=job_names)
+    if topology == "current":
+        feature_jobs.append(
+            _job(
+                "active-coverage-from-full",
+                head=certified_head,
+                run_id=FEATURE_RUN,
+                steps=[],
+                conclusion="skipped",
+            )
+        )
     if job_mutation is not None:
         feature_jobs = _mutate_feature_jobs(
             feature_jobs, job_mutation, job_names=job_names
@@ -894,3 +904,204 @@ def test_workflow_projection_skips_canonical_and_fallback_routes():
     ) in text
     assert "needs.source-static.outputs.certification_profile == 'robinhood'" in text
     assert "needs.source-static.outputs.certification_profile == 'full'" in text
+    assert "  active-coverage-from-full:\n" in text
+    assert runner._arch147_current_batch_workflow_is_reviewed(text)
+
+
+def _write_fake_full_lanes(
+    lanes_dir: Path,
+    *,
+    head: str,
+    tree: str,
+    branch: str,
+    active_modules: tuple[str, ...],
+    extra_modules: tuple[str, ...] = ("tests/extra/test_non_active.py",),
+) -> None:
+    from scripts.distributed_full import FULL_LANE_NAMES, FULL_TOPOLOGY_VERSION
+
+    lanes_dir.mkdir(parents=True, exist_ok=True)
+    buckets: dict[str, list[str]] = {lane: [] for lane in FULL_LANE_NAMES}
+    for idx, mod in enumerate(active_modules):
+        buckets[FULL_LANE_NAMES[idx % len(FULL_LANE_NAMES)]].append(mod)
+    for idx, mod in enumerate(extra_modules):
+        buckets[FULL_LANE_NAMES[idx % len(FULL_LANE_NAMES)]].append(mod)
+    for idx, lane in enumerate(FULL_LANE_NAMES, start=1):
+        if not buckets[lane]:
+            buckets[lane].append(f"tests/extra/test_filler_{idx}.py")
+        lane_dir = lanes_dir / f"canonical-certification-full-{lane}"
+        lane_dir.mkdir(parents=True, exist_ok=True)
+        mods = buckets[lane]
+        summary = {
+            "profile": "full",
+            "status": "passed",
+            "full_topology_version": FULL_TOPOLOGY_VERSION,
+            "executed_lanes": [lane],
+            "executed_modules": mods,
+            "hygiene_passed": True,
+            "wall_seconds": 12.5 + idx,
+            "final_source": {"head": head, "tree": tree, "branch": branch},
+            "children": {lane: {"exit_code": 0}},
+        }
+        (lane_dir / "results.json").write_text(
+            json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+        )
+        cases = []
+        for mod in mods:
+            classname = mod[:-3].replace("/", ".")
+            cases.append(
+                f'  <testcase classname="{classname}" '
+                f'name="test_ok_{idx}" time="0.01" />'
+            )
+        xml = (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            f'<testsuite name="{lane}" tests="{len(cases)}">\n'
+            + "\n".join(cases)
+            + "\n</testsuite>\n"
+        )
+        (lane_dir / f"{lane}.xml").write_text(xml, encoding="utf-8")
+
+
+def test_active_coverage_from_full_passes_with_exact_nine_lane_artifacts(tmp_path):
+    from scripts.distributed_full import (
+        ACTIVE_COVERAGE_SCHEMA,
+        verify_active_coverage_from_full,
+    )
+
+    head = "a" * 40
+    tree = "b" * 40
+    branch = runner.ARCH152_PM_PAR2_BRANCH
+    active = (
+        "tests/portfolio_manager/test_window.py",
+        "tests/portfolio_manager/test_brokerage.py",
+        "tests/runtime/checkpoint_runner/test_ci.py",
+    )
+    lanes_dir = tmp_path / "lanes"
+    _write_fake_full_lanes(
+        lanes_dir, head=head, tree=tree, branch=branch, active_modules=active
+    )
+    out = tmp_path / "out" / "report.json"
+    report = verify_active_coverage_from_full(
+        repo_root=tmp_path,
+        lanes_dir=lanes_dir,
+        expected_repository=REPOSITORY,
+        expected_workflow="Checkpoint Source Gates",
+        expected_run_id=101,
+        expected_run_attempt=1,
+        expected_head=head,
+        expected_branch=branch,
+        expected_checkpoint=runner.ARCH152_PM_PAR2_NAME,
+        source_static_result="success",
+        expected_active_modules=active,
+        expected_tree=tree,
+        output_path=out,
+    )
+    assert report["schema"] == ACTIVE_COVERAGE_SCHEMA
+    assert report["status"] == "passed"
+    assert report["totals"]["expected_active_modules"] == len(active)
+    assert report["totals"]["verified_active_modules"] == len(active)
+    assert report["totals"]["active_cases"] == len(active)
+    assert out.is_file()
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "missing_lane",
+        "duplicate_active_module",
+        "zero_case_active_module",
+        "digest_duplicate",
+        "head_mismatch",
+        "source_static_failed",
+        "wrong_checkpoint",
+        "skipped_active_case",
+        "failed_active_case",
+    ],
+)
+def test_active_coverage_from_full_rejects_invalid_artifacts(tmp_path, mutation):
+    import shutil
+
+    from scripts.distributed_full import verify_active_coverage_from_full
+
+    head = "a" * 40
+    tree = "b" * 40
+    branch = runner.ARCH152_PM_PAR2_BRANCH
+    active = (
+        "tests/portfolio_manager/test_window.py",
+        "tests/portfolio_manager/test_brokerage.py",
+    )
+    lanes_dir = tmp_path / "lanes"
+    _write_fake_full_lanes(
+        lanes_dir, head=head, tree=tree, branch=branch, active_modules=active
+    )
+    kwargs = dict(
+        repo_root=tmp_path,
+        lanes_dir=lanes_dir,
+        expected_repository=REPOSITORY,
+        expected_workflow="Checkpoint Source Gates",
+        expected_run_id=101,
+        expected_run_attempt=1,
+        expected_head=head,
+        expected_branch=branch,
+        expected_checkpoint=runner.ARCH152_PM_PAR2_NAME,
+        source_static_result="success",
+        expected_active_modules=active,
+        expected_tree=tree,
+    )
+    if mutation == "missing_lane":
+        shutil.rmtree(lanes_dir / "canonical-certification-full-broad-9")
+    elif mutation == "duplicate_active_module":
+        r2 = lanes_dir / "canonical-certification-full-broad-2" / "results.json"
+        data = json.loads(r2.read_text(encoding="utf-8"))
+        data["executed_modules"].append(active[0])
+        r2.write_text(json.dumps(data), encoding="utf-8")
+        x2 = lanes_dir / "canonical-certification-full-broad-2" / "broad-2.xml"
+        x2.write_text(
+            x2.read_text(encoding="utf-8").replace(
+                "</testsuite>",
+                '  <testcase classname="tests.portfolio_manager.test_window" '
+                'name="test_dup" />\n</testsuite>',
+            ),
+            encoding="utf-8",
+        )
+    elif mutation == "zero_case_active_module":
+        x1 = lanes_dir / "canonical-certification-full-broad-1" / "broad-1.xml"
+        x1.write_text(
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<testsuite name="broad-1" tests="1">\n'
+            '  <testcase classname="tests.extra.test_non_active" name="test_ok" />\n'
+            "</testsuite>\n",
+            encoding="utf-8",
+        )
+    elif mutation == "digest_duplicate":
+        src = lanes_dir / "canonical-certification-full-broad-1" / "broad-1.xml"
+        dst = lanes_dir / "canonical-certification-full-broad-2" / "broad-2.xml"
+        dst.write_bytes(src.read_bytes())
+    elif mutation == "head_mismatch":
+        r1 = lanes_dir / "canonical-certification-full-broad-1" / "results.json"
+        data = json.loads(r1.read_text(encoding="utf-8"))
+        data["final_source"]["head"] = "c" * 40
+        r1.write_text(json.dumps(data), encoding="utf-8")
+    elif mutation == "source_static_failed":
+        kwargs["source_static_result"] = "failure"
+    elif mutation == "wrong_checkpoint":
+        kwargs["expected_checkpoint"] = "arch152-portfolio-manager-foundation"
+    elif mutation == "skipped_active_case":
+        x1 = lanes_dir / "canonical-certification-full-broad-1" / "broad-1.xml"
+        x1.write_text(
+            x1.read_text(encoding="utf-8").replace(
+                'name="test_ok_1" time="0.01" />',
+                'name="test_ok_1" time="0.01"><skipped message="skip" /></testcase>',
+            ),
+            encoding="utf-8",
+        )
+    elif mutation == "failed_active_case":
+        x1 = lanes_dir / "canonical-certification-full-broad-1" / "broad-1.xml"
+        x1.write_text(
+            x1.read_text(encoding="utf-8").replace(
+                'name="test_ok_1" time="0.01" />',
+                'name="test_ok_1" time="0.01"><failure message="boom" /></testcase>',
+            ),
+            encoding="utf-8",
+        )
+    with pytest.raises(ValueError):
+        verify_active_coverage_from_full(**kwargs)

@@ -575,12 +575,19 @@ fail-closed; there is no heuristic profile selection.
 For a mapped non-docs push:
 
 - `source-static` runs first and emits the exact checkpoint plus selected profile;
-- `active-tests` still runs the checkpoint-specific fast/current integration gate;
+- `active-tests` still runs the checkpoint-specific fast/current integration gate,
+  except on the exact `arch152-pm-parallel-portfolio-manager-completion` ACTIVE/FULL
+  mapped publication route where `active-tests` is skipped and replaced by the
+  fail-closed `active-coverage-from-full` job that proves every expected active test
+  module executed with zero failures/errors/skips across the 9 canonical FULL lane
+  artifacts (`checkpoint-source-gate-active-coverage-from-full`, schema
+  `arch152-active-coverage-from-full/v1`);
 - the canonical profile runs through `scripts/run_test_certification.py` in
   GitHub Actions with the unchanged profile inventory and lane semantics;
 - the redundant four-shard checkpoint-union `full-tests` job is skipped;
-- `source-gates` requires source-static + active-tests + canonical certification
-  success before the source may advance.
+- `source-gates` requires source-static + active-tests (or `active-coverage-from-full`
+  on the exact PM ACTIVE/FULL route) + canonical certification success before the
+  source may advance.
 
 For an unmapped active non-docs push, retain active-tests plus the four-shard
 broad checkpoint-union safety net. FULL fallback retains the four-shard broad

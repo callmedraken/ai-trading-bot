@@ -235,6 +235,15 @@ def test_supervisor_consumes_one_attempt_and_requires_full_witness(
     )
     monkeypatch.setattr(
         supervisor,
+        "prepare_pm_operational_native_synthetic_cold_source",
+        lambda **_kwargs: SimpleNamespace(
+            status=custody.PMOperationalNativeSyntheticPreparationStatus.READY,
+            reason="READY",
+            session=object(),
+        ),
+    )
+    monkeypatch.setattr(
+        supervisor,
         "prepare_pm_operational_native_synthetic_attempt",
         lambda **_kwargs: SimpleNamespace(reservation=reservation),
     )
@@ -307,6 +316,15 @@ def test_supervisor_distinguishes_interrupt_and_still_runs_cleanup(
         expected_source_tree=TREE,
         attempt_record_sha256=DIGEST,
         source=SimpleNamespace(source_certification_run_id=42),
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "prepare_pm_operational_native_synthetic_cold_source",
+        lambda **_kwargs: SimpleNamespace(
+            status=custody.PMOperationalNativeSyntheticPreparationStatus.READY,
+            reason="READY",
+            session=object(),
+        ),
     )
     monkeypatch.setattr(
         supervisor,
@@ -594,6 +612,15 @@ def _run_synthetic_with_native_api(
         source=source,
         attempt_directory=attempt_dir,
         attempt_record_sha256=attempt_record_sha256,
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "prepare_pm_operational_native_synthetic_cold_source",
+        lambda **_kwargs: SimpleNamespace(
+            status=custody.PMOperationalNativeSyntheticPreparationStatus.READY,
+            reason="READY",
+            session=object(),
+        ),
     )
     monkeypatch.setattr(
         supervisor,
@@ -1272,3 +1299,283 @@ def test_c2_timely_acceptance_and_late_persistence_are_distinguished(
         assert result.acceptance is None
         assert receipt["parent_acceptance"] == "NOT_ASSERTED_ON_DISK"
         assert receipt["accepted_before_deadline"] is False
+
+
+def test_cold_preparation_timeout_blocks_without_reservation_or_native_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _InjectedClock(1_000)
+    monkeypatch.setattr(custody, "_resolve_attempt_root", lambda: tmp_path)
+    native_called: list[bool] = []
+    source_proof = {
+        "schema": "arch152-pm-par7-retained-source-proof/v1",
+        "repository": "callmedraken/ai-trading-bot",
+        "repository_id": 7,
+        "artifact_id": 7003,
+        "branch": "feature/robinhood-portfolio-manager-current",
+        "run_id": 42,
+        "run_attempt": 1,
+        "checkpoint": "arch152-pm-parallel-portfolio-manager-completion",
+        "profile": "full",
+        "certified_head": HEAD,
+        "certified_tree": TREE,
+        "publication_range": {
+            "base": "f" * 40,
+            "head": HEAD,
+            "tree": TREE,
+            "branch": "feature/robinhood-portfolio-manager-current",
+            "source": "GITHUB_PUSH",
+            "changed_paths": ["src/example.py"],
+        },
+        "current_head": HEAD,
+        "current_tree": TREE,
+        "docs_only_descendants": [],
+        "docs_only_path_digest": hashlib.sha256(b"[]").hexdigest(),
+    }
+    source = custody._SourceIdentity(
+        repository=str(tmp_path),
+        branch="feature/robinhood-portfolio-manager-current",
+        head=HEAD,
+        tree=TREE,
+        origin="https://github.com/callmedraken/ai-trading-bot.git",
+        remote_feature_head=HEAD,
+        remote_develop_head="e" * 40,
+        feature_authority="PASS",
+        prospective_develop_authority="PASS",
+        source_certification_run_id=42,
+        retained_source_proof_json=json.dumps(
+            source_proof, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ),
+    )
+
+    def slow_capture(*_args, **_kwargs):
+        # Exceed 120s cold preparation bound
+        clock.now += supervisor.PREPARATION_TOTAL_NS + 1
+        return source
+
+    monkeypatch.setattr(custody, "_capture_source_identity", slow_capture)
+    from scripts import current_source_authority
+
+    monkeypatch.setattr(
+        current_source_authority,
+        "_runtime_authority_identity",
+        lambda _root: ("runtime-id",),
+    )
+    runtime = WindowsPythonRuntimeIdentity(
+        "python", "launcher", DIGEST, "3.14.0", str(tmp_path), (str(tmp_path / "src"),)
+    )
+    result = supervisor.supervise_synthetic_native_qualification(
+        attempt_id=ATTEMPT,
+        expected_source_head=HEAD,
+        expected_source_tree=TREE,
+        source_certification_run_id=42,
+        runtime=runtime,
+        native_api_factory=lambda *_args: native_called.append(True),  # type: ignore[arg-type,return-value]
+        monotonic_ns=clock,
+    )
+    prep_status = custody.PMOperationalNativeSyntheticPreparationStatus
+    assert result.status is prep_status.SOURCE_AUTHORITY_BLOCKED
+    assert result.reason == "PREPARATION_DEADLINE_EXCEEDED"
+    assert result.reservation is None
+    assert native_called == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_cold_preparation_separates_120s_prep_from_60s_acceptance_timer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _InjectedClock(1_000)
+    observed_prep_deadlines: list[int] = []
+    observed_accept_deadlines: list[int] = []
+
+    def fake_cold_prep(**kwargs):
+        observed_prep_deadlines.append(kwargs["preparation_deadline_monotonic_ns"])
+        # Simulate 75s cold source proof (>60s acceptance timer, <120s prep timer)
+        clock.now += 75_000_000_000
+        return SimpleNamespace(
+            status=custody.PMOperationalNativeSyntheticPreparationStatus.READY,
+            reason="READY",
+            session=object(),
+        )
+
+    def fake_reserve(**kwargs):
+        observed_accept_deadlines.append(kwargs["deadline_monotonic_ns"])
+        return custody.PMOperationalNativeSyntheticPreparation(
+            custody.PMOperationalNativeSyntheticPreparationStatus.RESERVATION_FAILED,
+            "STOP_AFTER_DEADLINE_CHECK",
+            None,
+        )
+
+    monkeypatch.setattr(
+        supervisor,
+        "prepare_pm_operational_native_synthetic_cold_source",
+        fake_cold_prep,
+    )
+    monkeypatch.setattr(
+        supervisor, "prepare_pm_operational_native_synthetic_attempt", fake_reserve
+    )
+    runtime = WindowsPythonRuntimeIdentity(
+        "python", "launcher", DIGEST, "3.14.0", "root", ("src",)
+    )
+    result = supervisor.supervise_synthetic_native_qualification(
+        attempt_id=ATTEMPT,
+        expected_source_head=HEAD,
+        expected_source_tree=TREE,
+        source_certification_run_id=42,
+        runtime=runtime,
+        native_api_factory=lambda *_args: pytest.fail("should stop at reserve"),
+        monotonic_ns=clock,
+    )
+    assert result.reason == "STOP_AFTER_DEADLINE_CHECK"
+    assert observed_prep_deadlines == [1_000 + supervisor.PREPARATION_TOTAL_NS]
+    assert observed_accept_deadlines == [1_000 + 75_000_000_000 + supervisor.TOTAL_NS]
+
+
+def test_attempt_scoped_session_reuses_cold_proof_and_invalidates_on_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts import checkpoint_runner as runner
+    from scripts import current_source_authority
+
+    clock = _InjectedClock(1_000)
+    source_proof = {
+        "schema": "arch152-pm-par7-retained-source-proof/v1",
+        "repository": "callmedraken/ai-trading-bot",
+        "repository_id": 7,
+        "artifact_id": 7003,
+        "branch": "feature/robinhood-portfolio-manager-current",
+        "run_id": 42,
+        "run_attempt": 1,
+        "checkpoint": "arch152-pm-parallel-portfolio-manager-completion",
+        "profile": "full",
+        "certified_head": HEAD,
+        "certified_tree": TREE,
+        "publication_range": {
+            "base": "f" * 40,
+            "head": HEAD,
+            "tree": TREE,
+            "branch": "feature/robinhood-portfolio-manager-current",
+            "source": "GITHUB_PUSH",
+            "changed_paths": ["src/example.py"],
+        },
+        "current_head": HEAD,
+        "current_tree": TREE,
+        "docs_only_descendants": [],
+        "docs_only_path_digest": hashlib.sha256(b"[]").hexdigest(),
+    }
+    repo_root = Path(current_source_authority.__file__).resolve().parents[1]
+    source = custody._SourceIdentity(
+        repository=str(repo_root),
+        branch="feature/robinhood-portfolio-manager-current",
+        head=HEAD,
+        tree=TREE,
+        origin="https://github.com/callmedraken/ai-trading-bot.git",
+        remote_feature_head=HEAD,
+        remote_develop_head="e" * 40,
+        feature_authority="PASS",
+        prospective_develop_authority="PASS",
+        source_certification_run_id=42,
+        retained_source_proof_json=json.dumps(
+            source_proof, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ),
+    )
+    auth_session = current_source_authority.SourceAuthorityEvaluationSession()
+    session = custody._SyntheticNativeAuthoritySession(
+        attempt_id=ATTEMPT,
+        expected_source_head=HEAD,
+        expected_source_tree=TREE,
+        source_certification_run_id=42,
+        source=source,
+        authority_session=auth_session,
+        runtime_authority_identity=("rt-v1",),
+        acceptance_deadline_monotonic_ns=1_000 + supervisor.TOTAL_NS,
+        monotonic_ns=clock,
+    )
+    dirty = {"porcelain": ""}
+    rt_id = {"value": ("rt-v1",)}
+    eval_sessions: list[object] = []
+
+    def fake_git_text(_root, *args):
+        if args[:2] == ("rev-parse", "--show-toplevel"):
+            return str(repo_root)
+        if args == ("branch", "--show-current"):
+            return "feature/robinhood-portfolio-manager-current"
+        if args[:2] == ("rev-parse", "--verify"):
+            return HEAD
+        if args[:2] == ("show", "-s"):
+            return TREE
+        if args[0] == "status":
+            return dirty["porcelain"]
+        if args[:2] == ("remote", "get-url"):
+            return "https://github.com/callmedraken/ai-trading-bot.git"
+        if args[0] == "ls-remote":
+            return (
+                f"{HEAD}\trefs/heads/feature/robinhood-portfolio-manager-current\n"
+                f"{'e' * 40}\trefs/heads/develop"
+            )
+        raise AssertionError(f"unexpected git call: {args}")
+
+    monkeypatch.setattr(custody, "_git_text", fake_git_text)
+    monkeypatch.setattr(custody, "_git_status", lambda *_args: 0)
+    monkeypatch.setattr(
+        custody,
+        "_OPERATIONAL_NATIVE_SYNTHETIC_PROFILE",
+        custody._AttemptProfile(
+            custody._AttemptProfileName.OPERATIONAL_NATIVE_SYNTHETIC,
+            repo_root,
+            "feature/robinhood-portfolio-manager-current",
+            "refs/heads/feature/robinhood-portfolio-manager-current",
+            "arch152-pm-operational-native-synthetic-",
+            "arch152-pm-operational-native-synthetic-reservation/v1",
+            False,
+        ),
+    )
+    monkeypatch.setattr(
+        custody,
+        "_retained_pm_metadata_source_proof",
+        lambda *_args, **_kwargs: pytest.fail("must not re-download FULL artifacts"),
+    )
+    monkeypatch.setattr(
+        current_source_authority,
+        "_runtime_authority_identity",
+        lambda _root: rt_id["value"],
+    )
+    monkeypatch.setattr(
+        runner,
+        "_checkpoint_specs",
+        lambda: {
+            runner.ARCH152_PM1_NAME: SimpleNamespace(name=runner.ARCH152_PM1_NAME),
+            runner.ARCH152_PM2D_B1_NAME: SimpleNamespace(
+                name=runner.ARCH152_PM2D_B1_NAME
+            ),
+            runner.ARCH152_PM_PAR2_NAME: SimpleNamespace(
+                name=runner.ARCH152_PM_PAR2_NAME
+            ),
+        },
+    )
+
+    def fake_evaluate(_root, *, publication_context, checkpoints=None, session=None):
+        del checkpoints
+        eval_sessions.append(session)
+        return current_source_authority.AuthorityResult(
+            publication_context, HEAD, TREE, ("ok",), ()
+        )
+
+    monkeypatch.setattr(
+        current_source_authority, "evaluate_source_authority", fake_evaluate
+    )
+
+    # Fresh mutable revalidation passes and reuses the attempt-scoped session
+    assert custody._revalidate_synthetic_native_authority_session(session) == source
+    assert eval_sessions == [auth_session, auth_session]
+
+    # Drift in _runtime_authority_identity invalidates the session permanently
+    rt_id["value"] = ("rt-v2",)
+    with pytest.raises(custody._SourceChanged):
+        custody._revalidate_synthetic_native_authority_session(session)
+    assert session.invalidated_reason is not None
+
+    # Even if runtime identity is restored, invalidated session remains closed
+    rt_id["value"] = ("rt-v1",)
+    with pytest.raises(custody._SourceChanged):
+        custody._revalidate_synthetic_native_authority_session(session)

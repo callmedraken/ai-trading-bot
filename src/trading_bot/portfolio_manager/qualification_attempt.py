@@ -229,6 +229,31 @@ class PM2AMetadataAttemptReservation:
     attempt_record_sha256: str
 
 
+@dataclass(slots=True)
+class _SyntheticNativeAuthoritySession:
+    """In-memory attempt-scoped authority session for synthetic native checks.
+
+    Never persisted to disk and never reused across attempts.
+    """
+
+    attempt_id: str
+    expected_source_head: str
+    expected_source_tree: str
+    source_certification_run_id: int
+    source: _SourceIdentity
+    authority_session: object
+    runtime_authority_identity: tuple[object, ...]
+    acceptance_deadline_monotonic_ns: int | None = None
+    monotonic_ns: Callable[[], int] | None = None
+    invalidated_reason: str | None = None
+
+    def invalidate(self, reason: str) -> None:
+        self.invalidated_reason = reason
+        invalidate_fn = getattr(self.authority_session, "invalidate", None)
+        if callable(invalidate_fn):
+            invalidate_fn(reason)
+
+
 @dataclass(frozen=True, slots=True)
 class PMOperationalNativeSyntheticReservation:
     """One-shot source custody for a synthetic-only native containment check."""
@@ -239,6 +264,18 @@ class PMOperationalNativeSyntheticReservation:
     source: _SourceIdentity
     attempt_directory: Path
     attempt_record_sha256: str
+    _authority_session: _SyntheticNativeAuthoritySession | None = field(
+        default=None, repr=False, compare=False
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PMOperationalNativeSyntheticColdPreparation:
+    """Read-only cold source-proof result before the 60s acceptance timer."""
+
+    status: PMOperationalNativeSyntheticPreparationStatus
+    reason: str
+    session: _SyntheticNativeAuthoritySession | None
 
 
 class PMOperationalNativeSyntheticPreparationStatus(StrEnum):
@@ -691,6 +728,7 @@ def _capture_source_identity(
     profile: _AttemptProfile = _PM2A_READ_PROFILE,
     *,
     source_certification_run_id: int | None = None,
+    authority_session: object | None = None,
 ) -> _SourceIdentity:
     root = Path(_git_text(_REPO_ROOT, "rev-parse", "--show-toplevel")).resolve(
         strict=True
@@ -752,10 +790,14 @@ def _capture_source_identity(
 
     if Path(current_source_authority.__file__).resolve().parents[1] != root:
         raise _SourceChanged
+    session_kwargs = (
+        {"session": authority_session} if authority_session is not None else {}
+    )
     if retained_source_proof_json is None:
         feature = current_source_authority.evaluate_source_authority(
             _REPO_ROOT,
             publication_context=current_source_authority.PublicationContext.FEATURE,
+            **session_kwargs,
         )
     else:
         from scripts import checkpoint_runner as runner
@@ -770,10 +812,12 @@ def _capture_source_identity(
             root,
             publication_context=current_source_authority.PublicationContext.FEATURE,
             checkpoints=tuple(specs[name] for name in required_feature_checkpoints),
+            **session_kwargs,
         )
     prospective = current_source_authority.evaluate_source_authority(
         root,
         publication_context=current_source_authority.PublicationContext.PROSPECTIVE_DEVELOP,
+        **session_kwargs,
     )
     if (
         not feature.passed
@@ -1140,6 +1184,239 @@ def pm2a_metadata_source_is_current(
     )
 
 
+def prepare_pm_operational_native_synthetic_cold_source(
+    *,
+    attempt_id: str,
+    expected_source_head: str,
+    expected_source_tree: str,
+    source_certification_run_id: int,
+    preparation_deadline_monotonic_ns: int,
+    monotonic_ns: Callable[[], int],
+) -> PMOperationalNativeSyntheticColdPreparation:
+    """Read-only cold source proof bounded separately from 60s native acceptance."""
+    if not isinstance(attempt_id, str) or _ATTEMPT_ID.fullmatch(attempt_id) is None:
+        raise ValueError("attempt_id must be 32 lowercase hexadecimal characters")
+    if (
+        not isinstance(expected_source_head, str)
+        or _OBJECT_ID.fullmatch(expected_source_head) is None
+        or not isinstance(expected_source_tree, str)
+        or _OBJECT_ID.fullmatch(expected_source_tree) is None
+        or type(source_certification_run_id) is not int
+        or source_certification_run_id <= 0
+        or type(preparation_deadline_monotonic_ns) is not int
+        or preparation_deadline_monotonic_ns <= 0
+        or not callable(monotonic_ns)
+    ):
+        raise ValueError("synthetic native cold preparation inputs rejected")
+
+    def within_prep() -> bool:
+        now = _native_monotonic_value(monotonic_ns)
+        return now is not None and now < preparation_deadline_monotonic_ns
+
+    if not within_prep():
+        return PMOperationalNativeSyntheticColdPreparation(
+            PMOperationalNativeSyntheticPreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+            "PREPARATION_DEADLINE_EXCEEDED",
+            None,
+        )
+
+    from scripts import current_source_authority
+
+    authority_session = current_source_authority.SourceAuthorityEvaluationSession()
+    try:
+        source = _capture_source_identity(
+            _OPERATIONAL_NATIVE_SYNTHETIC_PROFILE,
+            source_certification_run_id=source_certification_run_id,
+            authority_session=authority_session,
+        )
+        runtime_identity = current_source_authority._runtime_authority_identity(
+            Path(source.repository)
+        )
+    except Exception:
+        authority_session.invalidate("cold source authority preparation failed")
+        return PMOperationalNativeSyntheticColdPreparation(
+            PMOperationalNativeSyntheticPreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+            "SOURCE_AUTHORITY_BLOCKED",
+            None,
+        )
+    if source.head != expected_source_head or source.tree != expected_source_tree:
+        authority_session.invalidate("cold source head/tree mismatch")
+        return PMOperationalNativeSyntheticColdPreparation(
+            PMOperationalNativeSyntheticPreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+            "REVIEWED_SOURCE_MISMATCH",
+            None,
+        )
+    if not within_prep():
+        authority_session.invalidate("cold preparation deadline exceeded")
+        return PMOperationalNativeSyntheticColdPreparation(
+            PMOperationalNativeSyntheticPreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+            "PREPARATION_DEADLINE_EXCEEDED",
+            None,
+        )
+    session = _SyntheticNativeAuthoritySession(
+        attempt_id=attempt_id,
+        expected_source_head=expected_source_head,
+        expected_source_tree=expected_source_tree,
+        source_certification_run_id=source_certification_run_id,
+        source=source,
+        authority_session=authority_session,
+        runtime_authority_identity=runtime_identity,
+    )
+    return PMOperationalNativeSyntheticColdPreparation(
+        PMOperationalNativeSyntheticPreparationStatus.READY,
+        "READY",
+        session,
+    )
+
+
+def _revalidate_synthetic_native_authority_session(
+    session: _SyntheticNativeAuthoritySession,
+    *,
+    deadline_monotonic_ns: int | None = None,
+    monotonic_ns: Callable[[], int] | None = None,
+) -> _SourceIdentity:
+    """Revalidate all mutable authority inputs for an attempt-scoped session."""
+    if type(session) is not _SyntheticNativeAuthoritySession:
+        raise _SourceChanged
+    if session.invalidated_reason is not None:
+        raise _SourceChanged
+    effective_deadline = (
+        deadline_monotonic_ns
+        if deadline_monotonic_ns is not None
+        else session.acceptance_deadline_monotonic_ns
+    )
+    effective_clock = monotonic_ns if monotonic_ns is not None else session.monotonic_ns
+    if effective_deadline is not None and effective_clock is not None:
+        now = _native_monotonic_value(effective_clock)
+        if now is None or now >= effective_deadline:
+            session.invalidate("acceptance deadline expired")
+            raise _SourceChanged
+    profile = _OPERATIONAL_NATIVE_SYNTHETIC_PROFILE
+    expected = session.source
+    try:
+        if (
+            expected.source_certification_run_id != session.source_certification_run_id
+            or expected.head != session.expected_source_head
+            or expected.tree != session.expected_source_tree
+            or not _valid_retained_source_proof(expected)
+        ):
+            raise _SourceChanged
+        root = Path(_git_text(_REPO_ROOT, "rev-parse", "--show-toplevel")).resolve(
+            strict=True
+        )
+        branch = _git_text(_REPO_ROOT, "branch", "--show-current")
+        head = _git_text(_REPO_ROOT, "rev-parse", "--verify", "HEAD").lower()
+        tree = _git_text(_REPO_ROOT, "show", "-s", "--format=%T", "HEAD").lower()
+        porcelain = _git_text(
+            _REPO_ROOT, "status", "--porcelain=v1", "--untracked-files=all"
+        )
+        origin = _git_text(_REPO_ROOT, "remote", "get-url", "origin")
+        if (
+            root != profile.expected_worktree
+            or str(root) != expected.repository
+            or branch != profile.expected_branch
+            or branch != expected.branch
+            or origin != _EXPECTED_ORIGIN
+            or origin != expected.origin
+            or porcelain
+            or head != expected.head
+            or tree != expected.tree
+        ):
+            raise _SourceChanged
+        remote = _git_text(
+            _REPO_ROOT,
+            "ls-remote",
+            "--refs",
+            "origin",
+            profile.feature_ref,
+            _DEVELOP_REF,
+        )
+        refs: dict[str, str] = {}
+        for line in remote.splitlines():
+            parts = line.split("\t")
+            if len(parts) != 2 or parts[1] in refs:
+                raise _SourceChanged
+            refs[parts[1]] = parts[0].lower()
+        feature_head = refs.get(profile.feature_ref)
+        develop_head = refs.get(_DEVELOP_REF)
+        if (
+            set(refs) != {profile.feature_ref, _DEVELOP_REF}
+            or feature_head != head
+            or feature_head != expected.remote_feature_head
+            or develop_head != expected.remote_develop_head
+            or _git_status(
+                _REPO_ROOT, "merge-base", "--is-ancestor", develop_head, head
+            )
+            != 0
+        ):
+            raise _SourceChanged
+
+        from scripts import checkpoint_runner as runner
+        from scripts import current_source_authority
+
+        if Path(current_source_authority.__file__).resolve().parents[1] != root:
+            raise _SourceChanged
+        runtime_identity = current_source_authority._runtime_authority_identity(root)
+        if runtime_identity != session.runtime_authority_identity:
+            raise _SourceChanged
+
+        specs = runner._checkpoint_specs()
+        required_feature_checkpoints = (
+            runner.ARCH152_PM1_NAME,
+            runner.ARCH152_PM2D_B1_NAME,
+            runner.ARCH152_PM_PAR2_NAME,
+        )
+        feature = current_source_authority.evaluate_source_authority(
+            root,
+            publication_context=current_source_authority.PublicationContext.FEATURE,
+            checkpoints=tuple(specs[name] for name in required_feature_checkpoints),
+            session=session.authority_session,
+        )
+        prospective = current_source_authority.evaluate_source_authority(
+            root,
+            publication_context=current_source_authority.PublicationContext.PROSPECTIVE_DEVELOP,
+            session=session.authority_session,
+        )
+        if (
+            not feature.passed
+            or not prospective.passed
+            or feature.head != head
+            or feature.tree != tree
+            or prospective.head != head
+            or prospective.tree != tree
+        ):
+            raise _SourceChanged
+
+        refs_after = _git_text(
+            root,
+            "ls-remote",
+            "--refs",
+            "origin",
+            profile.feature_ref,
+            _DEVELOP_REF,
+        )
+        if refs_after != remote:
+            raise _SourceChanged
+        final_state = _git_text(
+            root, "status", "--porcelain=v1", "--untracked-files=all"
+        )
+        if (
+            _git_text(root, "rev-parse", "--verify", "HEAD").lower() != head
+            or _git_text(root, "show", "-s", "--format=%T", "HEAD").lower() != tree
+            or final_state
+            or _git_text(root, "remote", "get-url", "origin") != origin
+        ):
+            raise _SourceChanged
+        if effective_deadline is not None and effective_clock is not None:
+            now = _native_monotonic_value(effective_clock)
+            if now is None or now >= effective_deadline:
+                raise _SourceChanged
+    except Exception:
+        session.invalidate("mutable source authority drift detected")
+        raise _SourceChanged from None
+    return expected
+
+
 def prepare_pm_operational_native_synthetic_attempt(
     *,
     attempt_id: str,
@@ -1148,6 +1425,7 @@ def prepare_pm_operational_native_synthetic_attempt(
     source_certification_run_id: int,
     deadline_monotonic_ns: int,
     monotonic_ns: Callable[[], int],
+    authority_session: _SyntheticNativeAuthoritySession | None = None,
 ) -> PMOperationalNativeSyntheticPreparation:
     """Reserve a separate synthetic-only native attempt after exact source proof."""
     if not isinstance(attempt_id, str) or _ATTEMPT_ID.fullmatch(attempt_id) is None:
@@ -1172,18 +1450,51 @@ def prepare_pm_operational_native_synthetic_attempt(
             return False
         return type(now) is int and 0 <= now < deadline_monotonic_ns
 
-    try:
-        source = _capture_source_identity(
-            _OPERATIONAL_NATIVE_SYNTHETIC_PROFILE,
-            source_certification_run_id=source_certification_run_id,
-        )
-    except Exception:
-        return PMOperationalNativeSyntheticPreparation(
-            PMOperationalNativeSyntheticPreparationStatus.SOURCE_AUTHORITY_BLOCKED,
-            "SOURCE_AUTHORITY_BLOCKED",
-            None,
-        )
+    if authority_session is not None:
+        if (
+            type(authority_session) is not _SyntheticNativeAuthoritySession
+            or authority_session.attempt_id != attempt_id
+            or authority_session.expected_source_head != expected_source_head
+            or authority_session.expected_source_tree != expected_source_tree
+            or authority_session.source_certification_run_id
+            != source_certification_run_id
+        ):
+            if type(authority_session) is _SyntheticNativeAuthoritySession:
+                authority_session.invalidate("attempt identity mismatch")
+            return PMOperationalNativeSyntheticPreparation(
+                PMOperationalNativeSyntheticPreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+                "SOURCE_AUTHORITY_BLOCKED",
+                None,
+            )
+        try:
+            source = _revalidate_synthetic_native_authority_session(
+                authority_session,
+                deadline_monotonic_ns=deadline_monotonic_ns,
+                monotonic_ns=monotonic_ns,
+            )
+        except Exception:
+            return PMOperationalNativeSyntheticPreparation(
+                PMOperationalNativeSyntheticPreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+                "SOURCE_AUTHORITY_BLOCKED",
+                None,
+            )
+        authority_session.acceptance_deadline_monotonic_ns = deadline_monotonic_ns
+        authority_session.monotonic_ns = monotonic_ns
+    else:
+        try:
+            source = _capture_source_identity(
+                _OPERATIONAL_NATIVE_SYNTHETIC_PROFILE,
+                source_certification_run_id=source_certification_run_id,
+            )
+        except Exception:
+            return PMOperationalNativeSyntheticPreparation(
+                PMOperationalNativeSyntheticPreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+                "SOURCE_AUTHORITY_BLOCKED",
+                None,
+            )
     if source.head != expected_source_head or source.tree != expected_source_tree:
+        if authority_session is not None:
+            authority_session.invalidate("reviewed source mismatch")
         return PMOperationalNativeSyntheticPreparation(
             PMOperationalNativeSyntheticPreparationStatus.SOURCE_AUTHORITY_BLOCKED,
             "REVIEWED_SOURCE_MISMATCH",
@@ -1223,6 +1534,7 @@ def prepare_pm_operational_native_synthetic_attempt(
         source,
         directory,
         record_digest,
+        _authority_session=authority_session,
     )
     return PMOperationalNativeSyntheticPreparation(
         PMOperationalNativeSyntheticPreparationStatus.READY,
@@ -1236,6 +1548,26 @@ def pm_operational_native_synthetic_source_is_current(
 ) -> bool:
     if not _valid_operational_native_synthetic_reservation(reservation):
         return False
+    session = reservation._authority_session
+    if session is not None:
+        if (
+            session.attempt_id != reservation.attempt_id
+            or session.expected_source_head != reservation.expected_source_head
+            or session.expected_source_tree != reservation.expected_source_tree
+            or session.source_certification_run_id
+            != reservation.source.source_certification_run_id
+        ):
+            session.invalidate("reservation session identity mismatch")
+            return False
+        try:
+            current = _revalidate_synthetic_native_authority_session(session)
+        except Exception:
+            return False
+        return (
+            current == reservation.source
+            and current.head == reservation.expected_source_head
+            and current.tree == reservation.expected_source_tree
+        )
     try:
         current = _capture_source_identity(
             _OPERATIONAL_NATIVE_SYNTHETIC_PROFILE,

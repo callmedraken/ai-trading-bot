@@ -228,125 +228,157 @@ def test_hosted_b1_route_uses_reported_full_push_range_and_fails_closed(
     }
 
 
+_PAR2_OCTOPUS_TEMPLATES: dict[bool, tuple[Path, str, str, object, dict]] = {}
+_PM_SYNC_TEMPLATES: dict[tuple[bool, str], tuple[Path, dict[str, object]]] = {}
+_CI_TEMPLATE_ROOT: Path | None = None
+
+
+def _ci_template_root() -> Path:
+    global _CI_TEMPLATE_ROOT
+    if _CI_TEMPLATE_ROOT is None:
+        import atexit
+        import shutil
+        import tempfile
+
+        root = Path(tempfile.mkdtemp(prefix="wsA-ci-templates-"))
+        atexit.register(shutil.rmtree, root, True)
+        _CI_TEMPLATE_ROOT = root
+    return _CI_TEMPLATE_ROOT
+
+
 def _par2_octopus_repo(tmp_path, *, with_full_topology=False):
+    import shutil
+
+    cached = _PAR2_OCTOPUS_TEMPLATES.get(with_full_topology)
+    if cached is None:
+        template = _ci_template_root() / f"par2-octopus-{int(with_full_topology)}"
+        template.mkdir(parents=True, exist_ok=True)
+
+        def git(*args):
+            return subprocess.run(
+                ("git", *args),
+                cwd=template,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+        git("init", "--quiet")
+        git("config", "user.name", "PAR2 routing test")
+        git("config", "user.email", "par2-routing@example.invalid")
+        git(
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/callmedraken/ai-trading-bot.git",
+        )
+        git("checkout", "-b", runner.ARCH152_PM_PAR2_BRANCH)
+        (template / "README.md").write_text("accepted base\n", encoding="utf-8")
+        base_paths = ["README.md"]
+        if with_full_topology:
+            historical_head = "01b837b6646d443a4bab118d47133be29c2aa5a8"
+            source_root = Path(runner.__file__).resolve().parents[1]
+            for relative in (
+                ".github/workflows/checkpoint-source-gates.yml",
+                "scripts/run_test_certification.py",
+            ):
+                path = template / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(
+                    runner._git_output(
+                        source_root, "show", f"{historical_head}:{relative}"
+                    ),
+                    encoding="utf-8",
+                )
+                base_paths.append(relative)
+        git("add", "--", *base_paths)
+        git("commit", "--quiet", "-m", "accepted PM base")
+        base = git("rev-parse", "HEAD")
+
+        stream_paths = (
+            (
+                runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[0],
+                runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[0],
+            ),
+            (
+                runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[1],
+                runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[1],
+            ),
+            (
+                runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[2],
+                runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[2],
+            ),
+            (
+                runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[3],
+                runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[3],
+            ),
+            (
+                runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[4],
+                runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[4],
+            ),
+            (
+                *runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[5:],
+                *runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[5:],
+            ),
+        )
+        tips = []
+        for index, paths in enumerate(stream_paths):
+            branch = f"par2-workstream-{index}"
+            git("checkout", "-b", branch, base)
+            for relative in paths:
+                target = template / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(f"workstream {index}\n", encoding="utf-8")
+            git("add", "--", *paths)
+            git("commit", "--quiet", "-m", branch)
+            tips.append(git("rev-parse", "HEAD"))
+            git("checkout", runner.ARCH152_PM_PAR2_BRANCH)
+
+        git("merge", "--no-ff", "--no-edit", *tips)
+        octopus = git("rev-parse", "HEAD")
+        assert len(git("rev-list", "--parents", "-n", "1", octopus).split()) == 8
+
+        application = template / "src/trading_bot/portfolio_manager/application.py"
+        application.write_text(
+            application.read_text(encoding="utf-8") + "completion wiring\n",
+            encoding="utf-8",
+        )
+        campaign = template / "src/trading_bot/portfolio_manager/campaign_simulation.py"
+        campaign.write_text("campaign wiring\n", encoding="utf-8")
+        campaign_test = template / "tests/portfolio_manager/test_campaign_simulation.py"
+        campaign_test.parent.mkdir(parents=True, exist_ok=True)
+        campaign_test.write_text("def test_campaign_wiring(): pass\n", encoding="utf-8")
+        git("add", "--", *runner.ARCH152_PM_PAR2_CAMPAIGN_PATHS)
+        git("commit", "--quiet", "-m", "descendant completion wiring")
+        head = git("rev-parse", "HEAD")
+        tree = git("rev-parse", "HEAD^{tree}")
+        ref = f"refs/heads/{runner.ARCH152_PM_PAR2_BRANCH}"
+        event = {
+            "before": base,
+            "after": head,
+            "ref": ref,
+            "created": False,
+            "deleted": False,
+            "forced": False,
+            "head_commit": {"id": head, "tree_id": tree},
+        }
+        route_range = current_source_authority.hosted_push_range(
+            template,
+            event=event,
+            event_name="push",
+            github_ref=ref,
+            github_ref_name=runner.ARCH152_PM_PAR2_BRANCH,
+            github_sha=head,
+            allowed_origins={"https://github.com/callmedraken/ai-trading-bot.git"},
+        )
+        source_state = runner._git_state(template)
+        git("checkout", "-b", "develop", head)
+        cached = (template, base, head, route_range, source_state)
+        _PAR2_OCTOPUS_TEMPLATES[with_full_topology] = cached
+    template, base, head, route_range, source_state = cached
     repo = tmp_path / "par2-octopus"
-    repo.mkdir()
-
-    def git(*args):
-        return subprocess.run(
-            ("git", *args),
-            cwd=repo,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-
-    git("init", "--quiet")
-    git("config", "user.name", "PAR2 routing test")
-    git("config", "user.email", "par2-routing@example.invalid")
-    git("remote", "add", "origin", "https://github.com/callmedraken/ai-trading-bot.git")
-    git("checkout", "-b", runner.ARCH152_PM_PAR2_BRANCH)
-    (repo / "README.md").write_text("accepted base\n", encoding="utf-8")
-    base_paths = ["README.md"]
-    if with_full_topology:
-        historical_head = "01b837b6646d443a4bab118d47133be29c2aa5a8"
-        source_root = Path(runner.__file__).resolve().parents[1]
-        for relative in (
-            ".github/workflows/checkpoint-source-gates.yml",
-            "scripts/run_test_certification.py",
-        ):
-            path = repo / relative
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(
-                runner._git_output(
-                    source_root, "show", f"{historical_head}:{relative}"
-                ),
-                encoding="utf-8",
-            )
-            base_paths.append(relative)
-    git("add", "--", *base_paths)
-    git("commit", "--quiet", "-m", "accepted PM base")
-    base = git("rev-parse", "HEAD")
-
-    stream_paths = (
-        (
-            runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[0],
-            runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[0],
-        ),
-        (
-            runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[1],
-            runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[1],
-        ),
-        (
-            runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[2],
-            runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[2],
-        ),
-        (
-            runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[3],
-            runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[3],
-        ),
-        (
-            runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[4],
-            runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[4],
-        ),
-        (
-            *runner.ARCH152_PM_PAR2_WORKSTREAM_SOURCE_PATHS[5:],
-            *runner.ARCH152_PM_PAR2_WORKSTREAM_TEST_PATHS[5:],
-        ),
-    )
-    tips = []
-    for index, paths in enumerate(stream_paths):
-        branch = f"par2-workstream-{index}"
-        git("checkout", "-b", branch, base)
-        for relative in paths:
-            target = repo / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(f"workstream {index}\n", encoding="utf-8")
-        git("add", "--", *paths)
-        git("commit", "--quiet", "-m", branch)
-        tips.append(git("rev-parse", "HEAD"))
-        git("checkout", runner.ARCH152_PM_PAR2_BRANCH)
-
-    git("merge", "--no-ff", "--no-edit", *tips)
-    octopus = git("rev-parse", "HEAD")
-    assert len(git("rev-list", "--parents", "-n", "1", octopus).split()) == 8
-
-    application = repo / "src/trading_bot/portfolio_manager/application.py"
-    application.write_text(
-        application.read_text(encoding="utf-8") + "completion wiring\n",
-        encoding="utf-8",
-    )
-    campaign = repo / "src/trading_bot/portfolio_manager/campaign_simulation.py"
-    campaign.write_text("campaign wiring\n", encoding="utf-8")
-    campaign_test = repo / "tests/portfolio_manager/test_campaign_simulation.py"
-    campaign_test.parent.mkdir(parents=True, exist_ok=True)
-    campaign_test.write_text("def test_campaign_wiring(): pass\n", encoding="utf-8")
-    git("add", "--", *runner.ARCH152_PM_PAR2_CAMPAIGN_PATHS)
-    git("commit", "--quiet", "-m", "descendant completion wiring")
-    head = git("rev-parse", "HEAD")
-    tree = git("rev-parse", "HEAD^{tree}")
-    ref = f"refs/heads/{runner.ARCH152_PM_PAR2_BRANCH}"
-    event = {
-        "before": base,
-        "after": head,
-        "ref": ref,
-        "created": False,
-        "deleted": False,
-        "forced": False,
-        "head_commit": {"id": head, "tree_id": tree},
-    }
-    route_range = current_source_authority.hosted_push_range(
-        repo,
-        event=event,
-        event_name="push",
-        github_ref=ref,
-        github_ref_name=runner.ARCH152_PM_PAR2_BRANCH,
-        github_sha=head,
-        allowed_origins={"https://github.com/callmedraken/ai-trading-bot.git"},
-    )
-    source_state = runner._git_state(repo)
-    git("checkout", "-b", "develop", head)
-    return repo, base, head, route_range, source_state
+    shutil.copytree(template, repo)
+    return repo, base, head, route_range, dict(source_state)
 
 
 def _par2_source_static_archive(
@@ -3706,23 +3738,137 @@ PM_SYNC_DOCS_CLOSEOUT_PATHS = (
 
 
 def _pm_sync_resolver_fixture(tmp_path, monkeypatch, *, mutation=None, suffix="docs"):
+    import shutil
+
     from scripts.distributed_full import SKIPPED_FULL_JOB
 
     from scripts import develop_reuse_successor as successor
 
+    pm_branch = runner.ARCH152_PM2D_B1_BRANCH
+    source_branch = runner.ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_BRANCH
+    is_non_ancestor = mutation == "non_ancestor"
+    cache_key = (is_non_ancestor, suffix)
+    cached = _PM_SYNC_TEMPLATES.get(cache_key)
+    if cached is None:
+        template = _ci_template_root() / f"pm-sync-{int(is_non_ancestor)}-{suffix}"
+        template.mkdir(parents=True, exist_ok=True)
+        topology_source_head = "01b837b6646d443a4bab118d47133be29c2aa5a8"
+        source_repo_root = Path(runner.__file__).resolve().parents[1]
+        historical_topology_sources = {
+            relative: runner._git_output(
+                source_repo_root, "show", f"{topology_source_head}:{relative}"
+            )
+            for relative in (
+                ".github/workflows/checkpoint-source-gates.yml",
+                "scripts/run_test_certification.py",
+            )
+        }
+
+        def tgit(*args):
+            result = subprocess.run(
+                ("git", *args), cwd=template, check=True, capture_output=True, text=True
+            )
+            return result.stdout.strip()
+
+        tgit("init")
+        tgit("config", "user.name", "PM sync fixture")
+        tgit("config", "user.email", "pm-sync@example.invalid")
+        tgit("checkout", "-b", pm_branch)
+        tgit("remote", "add", "origin", sorted(runner.SOURCE_ORIGIN_URLS)[0])
+        (template / "README.md").write_text("base\n", encoding="utf-8")
+        tgit("add", "README.md")
+        tgit("commit", "-m", "base")
+        base = tgit("rev-parse", "HEAD")
+
+        for source_path in PM_SYNC_A149_SOURCE_PATHS:
+            source_file = template / source_path
+            source_file.parent.mkdir(parents=True, exist_ok=True)
+            source_file.write_text(
+                historical_topology_sources.get(
+                    source_path, f"accepted source: {source_path}\n"
+                ),
+                encoding="utf-8",
+            )
+        source_path = PM_SYNC_A149_SOURCE_PATHS[2]
+        source_file = template / source_path
+        tgit("add", "--", *PM_SYNC_A149_SOURCE_PATHS)
+        tgit("commit", "-m", "A149 accepted source")
+        candidate = tgit("rev-parse", "HEAD")
+        non_ancestor_candidate = None
+        if is_non_ancestor:
+            tgit("checkout", "-b", "fixture-non-ancestor", base)
+            for unrelated_path in PM_SYNC_A149_SOURCE_PATHS:
+                unrelated_file = template / unrelated_path
+                unrelated_file.parent.mkdir(parents=True, exist_ok=True)
+                unrelated_file.write_text(
+                    historical_topology_sources.get(
+                        unrelated_path,
+                        f"unrelated source candidate: {unrelated_path}\n",
+                    ),
+                    encoding="utf-8",
+                )
+            tgit("add", "--", *PM_SYNC_A149_SOURCE_PATHS)
+            tgit("commit", "-m", "unrelated A149 candidate")
+            non_ancestor_candidate = tgit("rev-parse", "HEAD")
+            tgit("checkout", pm_branch)
+
+        for docs_path in PM_SYNC_DOCS_CLOSEOUT_PATHS:
+            docs_file = template / docs_path
+            docs_file.parent.mkdir(parents=True, exist_ok=True)
+            docs_file.write_text(f"docs closeout: {docs_path}\n", encoding="utf-8")
+        tgit("add", "--", *PM_SYNC_DOCS_CLOSEOUT_PATHS)
+        tgit("commit", "-m", "docs successor")
+        head = tgit("rev-parse", "HEAD")
+        if suffix == "executable":
+            source_file.write_text("unreviewed executable suffix\n", encoding="utf-8")
+            tgit("add", "-f", "--", source_path)
+            tgit("commit", "-m", "executable suffix")
+            head = tgit("rev-parse", "HEAD")
+        elif suffix == "merge":
+            tgit("checkout", "-b", "fixture-docs-side", candidate)
+            (template / "docs").mkdir(parents=True, exist_ok=True)
+            (template / "docs" / "side.md").write_text("side docs\n", encoding="utf-8")
+            tgit("add", "--", "docs/side.md")
+            tgit("commit", "-m", "side docs")
+            tgit("checkout", pm_branch)
+            tgit("merge", "--no-ff", "fixture-docs-side", "-m", "docs merge")
+            head = tgit("rev-parse", "HEAD")
+
+        push_commits = tgit("rev-list", "--reverse", f"{base}..{head}").splitlines()
+        for branch in ("develop", pm_branch, source_branch):
+            ref = f"refs/remotes/origin/{branch}"
+            tgit("update-ref", ref, head)
+        trees = {
+            c: tgit("rev-parse", f"{c}^{{tree}}")
+            for c in (
+                base,
+                candidate,
+                head,
+                *(c for c in (non_ancestor_candidate,) if c),
+            )
+        }
+        meta = {
+            "base": base,
+            "candidate": candidate,
+            "non_ancestor_candidate": non_ancestor_candidate,
+            "head": head,
+            "push_commits": push_commits,
+            "trees": trees,
+        }
+        cached = (template, meta)
+        _PM_SYNC_TEMPLATES[cache_key] = cached
+
+    template, meta = cached
     repo = tmp_path / "pm-sync-resolver"
-    repo.mkdir()
-    topology_source_head = "01b837b6646d443a4bab118d47133be29c2aa5a8"
-    source_repo_root = Path(runner.__file__).resolve().parents[1]
-    historical_topology_sources = {
-        relative: runner._git_output(
-            source_repo_root, "show", f"{topology_source_head}:{relative}"
-        )
-        for relative in (
-            ".github/workflows/checkpoint-source-gates.yml",
-            "scripts/run_test_certification.py",
-        )
-    }
+    shutil.copytree(template, repo)
+    base = meta["base"]
+    candidate = meta["candidate"]
+    non_ancestor_candidate = meta["non_ancestor_candidate"]
+    head = meta["head"]
+    push_commits = list(meta["push_commits"])
+    source_path = PM_SYNC_A149_SOURCE_PATHS[2]
+    source_file = repo / source_path
+    docs_file = repo / PM_SYNC_DOCS_CLOSEOUT_PATHS[0]
 
     def git(*args):
         result = subprocess.run(
@@ -3730,79 +3876,12 @@ def _pm_sync_resolver_fixture(tmp_path, monkeypatch, *, mutation=None, suffix="d
         )
         return result.stdout.strip()
 
-    pm_branch = runner.ARCH152_PM2D_B1_BRANCH
-    source_branch = runner.ARCH149_MONTHLY_DEFENSIVE_ROTATION_CONFIRMATION_BRANCH
-    git("init")
-    git("config", "user.name", "PM sync fixture")
-    git("config", "user.email", "pm-sync@example.invalid")
-    git("checkout", "-b", pm_branch)
-    git("remote", "add", "origin", sorted(runner.SOURCE_ORIGIN_URLS)[0])
-    (repo / "README.md").write_text("base\n", encoding="utf-8")
-    git("add", "README.md")
-    git("commit", "-m", "base")
-    base = git("rev-parse", "HEAD")
-
-    for source_path in PM_SYNC_A149_SOURCE_PATHS:
-        source_file = repo / source_path
-        source_file.parent.mkdir(parents=True, exist_ok=True)
-        source_file.write_text(
-            historical_topology_sources.get(
-                source_path, f"accepted source: {source_path}\n"
-            ),
-            encoding="utf-8",
-        )
-    source_path = PM_SYNC_A149_SOURCE_PATHS[2]
-    source_file = repo / source_path
-    git("add", "--", *PM_SYNC_A149_SOURCE_PATHS)
-    git("commit", "-m", "A149 accepted source")
-    candidate = git("rev-parse", "HEAD")
-    non_ancestor_candidate = None
-    if mutation == "non_ancestor":
-        git("checkout", "-b", "fixture-non-ancestor", base)
-        for unrelated_path in PM_SYNC_A149_SOURCE_PATHS:
-            unrelated_file = repo / unrelated_path
-            unrelated_file.parent.mkdir(parents=True, exist_ok=True)
-            unrelated_file.write_text(
-                historical_topology_sources.get(
-                    unrelated_path, f"unrelated source candidate: {unrelated_path}\n"
-                ),
-                encoding="utf-8",
-            )
-        git("add", "--", *PM_SYNC_A149_SOURCE_PATHS)
-        git("commit", "-m", "unrelated A149 candidate")
-        non_ancestor_candidate = git("rev-parse", "HEAD")
-        git("checkout", pm_branch)
-
-    for docs_path in PM_SYNC_DOCS_CLOSEOUT_PATHS:
-        docs_file = repo / docs_path
-        docs_file.parent.mkdir(parents=True, exist_ok=True)
-        docs_file.write_text(f"docs closeout: {docs_path}\n", encoding="utf-8")
-    docs_file = repo / PM_SYNC_DOCS_CLOSEOUT_PATHS[0]
-    git("add", "--", *PM_SYNC_DOCS_CLOSEOUT_PATHS)
-    git("commit", "-m", "docs successor")
-    head = git("rev-parse", "HEAD")
-    if suffix == "executable":
-        source_file.write_text("unreviewed executable suffix\n", encoding="utf-8")
-        git("add", "-f", "--", source_path)
-        git("commit", "-m", "executable suffix")
-        head = git("rev-parse", "HEAD")
-    elif suffix == "merge":
-        git("checkout", "-b", "fixture-docs-side", candidate)
-        (repo / "docs").mkdir(parents=True, exist_ok=True)
-        (repo / "docs" / "side.md").write_text("side docs\n", encoding="utf-8")
-        git("add", "--", "docs/side.md")
-        git("commit", "-m", "side docs")
-        git("checkout", pm_branch)
-        git("merge", "--no-ff", "fixture-docs-side", "-m", "docs merge")
-        head = git("rev-parse", "HEAD")
-
     def tree_at(commit):
-        return git("rev-parse", f"{commit}^{{tree}}")
+        return meta["trees"].get(commit) or git("rev-parse", f"{commit}^{{tree}}")
 
     def changed_paths(start, end):
         return git("diff", "--name-only", start, end, "--").splitlines()
 
-    push_commits = git("rev-list", "--reverse", f"{base}..{head}").splitlines()
     event = {
         "before": base,
         "after": head,
@@ -3815,9 +3894,6 @@ def _pm_sync_resolver_fixture(tmp_path, monkeypatch, *, mutation=None, suffix="d
     }
     event_path = tmp_path / "pm-sync-event.json"
     event_path.write_text(json.dumps(event), encoding="utf-8")
-    for branch in ("develop", pm_branch, source_branch):
-        ref = f"refs/remotes/origin/{branch}"
-        git("update-ref", ref, head)
     env = {
         "GITHUB_EVENT_PATH": str(event_path),
         "GITHUB_EVENT_NAME": "push",

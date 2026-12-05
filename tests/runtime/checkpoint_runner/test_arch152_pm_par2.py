@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import atexit
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import replace
 from pathlib import Path
 from xml.etree import ElementTree
@@ -32,57 +35,97 @@ def _git(root: Path, *arguments: str) -> str:
     return completed.stdout.strip()
 
 
+_PAR3_TEMPLATE_ROOT: Path | None = None
+_PAR3_BASE_TEMPLATE: Path | None = None
+_PAR3_RANGE_TEMPLATES: dict[
+    tuple[tuple[str, ...], tuple[str, ...]], tuple[Path, dict[str, object]]
+] = {}
+
+
+def _par3_template_root() -> Path:
+    global _PAR3_TEMPLATE_ROOT
+    if _PAR3_TEMPLATE_ROOT is None:
+        root = Path(tempfile.mkdtemp(prefix="wsA-par3-templates-"))
+        atexit.register(shutil.rmtree, root, True)
+        _PAR3_TEMPLATE_ROOT = root
+    return _PAR3_TEMPLATE_ROOT
+
+
+def _par3_base_template() -> Path:
+    global _PAR3_BASE_TEMPLATE
+    if _PAR3_BASE_TEMPLATE is None:
+        base_dir = _par3_template_root() / "base"
+        base_dir.mkdir(parents=True, exist_ok=True)
+        _git(base_dir, "init", "--quiet")
+        _git(base_dir, "config", "user.email", "par3@example.invalid")
+        _git(base_dir, "config", "user.name", "PAR3 tests")
+        _git(
+            base_dir,
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/callmedraken/ai-trading-bot.git",
+        )
+        _git(base_dir, "checkout", "-b", runner.ARCH152_PM_PAR2_BRANCH)
+        (base_dir / "README.md").write_text("base\n", encoding="utf-8")
+        _git(base_dir, "add", "README.md")
+        _git(base_dir, "commit", "--quiet", "-m", "base")
+        _PAR3_BASE_TEMPLATE = base_dir
+    return _PAR3_BASE_TEMPLATE
+
+
 def _par3_range(
     root: Path,
     paths: tuple[str, ...],
     *,
     prior_paths: tuple[str, ...] = (),
 ) -> current.PublicationRange:
-    _git(root, "init", "--quiet")
-    _git(root, "config", "user.email", "par3@example.invalid")
-    _git(root, "config", "user.name", "PAR3 tests")
-    _git(
-        root,
-        "remote",
-        "add",
-        "origin",
-        "https://github.com/callmedraken/ai-trading-bot.git",
-    )
-    _git(root, "checkout", "-b", runner.ARCH152_PM_PAR2_BRANCH)
-    (root / "README.md").write_text("base\n", encoding="utf-8")
-    _git(root, "add", "README.md")
-    _git(root, "commit", "--quiet", "-m", "base")
-    _git(root, "rev-parse", "HEAD")
-    if prior_paths:
-        for relative in prior_paths:
-            target = root / relative
+    key = (tuple(paths), tuple(prior_paths))
+    cached = _PAR3_RANGE_TEMPLATES.get(key)
+    if cached is None:
+        template_dir = _par3_template_root() / f"range-{len(_PAR3_RANGE_TEMPLATES)}"
+        shutil.copytree(_par3_base_template(), template_dir)
+        if prior_paths:
+            for relative in prior_paths:
+                target = template_dir / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("prior publication fixture\n", encoding="utf-8")
+            _git(template_dir, "add", "--", *prior_paths)
+            _git(template_dir, "commit", "--quiet", "-m", "prior publication")
+        base = _git(template_dir, "rev-parse", "HEAD")
+        for relative in paths:
+            target = template_dir / relative
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text("prior publication fixture\n", encoding="utf-8")
-        _git(root, "add", "--", *prior_paths)
-        _git(root, "commit", "--quiet", "-m", "prior publication")
-    base = _git(root, "rev-parse", "HEAD")
-    for relative in paths:
-        target = root / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        contents = (
-            "def test_par3_fixture():\n    assert True\n"
-            if relative.startswith("tests/")
-            else "PAR3 fixture\n"
+            contents = (
+                "def test_par3_fixture():\n    assert True\n"
+                if relative.startswith("tests/")
+                else "PAR3 fixture\n"
+            )
+            target.write_text(contents, encoding="utf-8")
+        _git(template_dir, "add", "--", *paths)
+        _git(template_dir, "commit", "--quiet", "-m", "PAR3 completion")
+        changed_paths = tuple(
+            _git(template_dir, "diff", "--name-only", base, "HEAD").splitlines()
         )
-        target.write_text(contents, encoding="utf-8")
-    _git(root, "add", "--", *paths)
-    _git(root, "commit", "--quiet", "-m", "PAR3 completion")
-    changed_paths = tuple(_git(root, "diff", "--name-only", base, "HEAD").splitlines())
-    return current.range_from_git_objects(
-        root,
-        {
+        record = {
             "base": base,
-            "head": _git(root, "rev-parse", "HEAD"),
-            "tree": _git(root, "rev-parse", "HEAD^{tree}"),
+            "head": _git(template_dir, "rev-parse", "HEAD"),
+            "tree": _git(template_dir, "rev-parse", "HEAD^{tree}"),
             "branch": runner.ARCH152_PM_PAR2_BRANCH,
             "source": "LOCAL_LIVE_FEATURE",
             "changed_paths": list(changed_paths),
-        },
+        }
+        _PAR3_RANGE_TEMPLATES[key] = (template_dir, record)
+        cached = (template_dir, record)
+    template_dir, record = cached
+    shutil.copytree(template_dir, root, dirs_exist_ok=True)
+    return current.PublicationRange(
+        base=str(record["base"]),
+        head=str(record["head"]),
+        tree=str(record["tree"]),
+        branch=str(record["branch"]),
+        source=str(record["source"]),
+        changed_paths=tuple(record["changed_paths"]),
     )
 
 

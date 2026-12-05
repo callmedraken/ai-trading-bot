@@ -1,8 +1,13 @@
 "Current distributed FULL workflow and exact integration-reuse adapter."
 
+import argparse
 import ast
+import hashlib
+import json
 import re
-from collections.abc import Callable
+import sys
+import xml.etree.ElementTree as ET
+from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -21,6 +26,9 @@ HISTORICAL_FULL_JOB_NAMES = tuple(
     f"certification-full ({lane})" for lane in HISTORICAL_FULL_LANE_NAMES
 )
 SKIPPED_FULL_JOB = "certification-full (broad-${{ matrix.lane }})"
+ACTIVE_COVERAGE_SCHEMA = "arch152-active-coverage-from-full/v1"
+ACTIVE_COVERAGE_JOB_NAME = "active-coverage-from-full"
+ACTIVE_COVERAGE_STEP_NAME = "Verify active coverage from FULL certification"
 WORKFLOW_PATH = ".github/workflows/checkpoint-source-gates.yml"
 CERTIFICATION_SOURCE_PATH = "scripts/run_test_certification.py"
 
@@ -340,8 +348,252 @@ def _source_full_topology(
         return None
 
 
+def project_active_coverage_workflow_to_predecessor(workflow: str) -> str:
+    """Strip the exact reviewed active-coverage-from-full job and route gates."""
+    job_block = (
+        "\n".join(
+            (
+                "  active-coverage-from-full:",
+                "    needs: [source-static, certification-full]",
+                "    permissions:",
+                "      contents: read",
+                "      actions: read",
+                "    if: needs.source-static.outputs.mode != 'DOCS_ONLY' && "
+                "needs.source-static.outputs.route == 'ACTIVE' && "
+                "needs.source-static.outputs.certification_profile == 'full' && "
+                "needs.source-static.outputs.checkpoint == "
+                "'arch152-pm-parallel-portfolio-manager-completion' && "
+                "needs.source-static.outputs.reuse_evidence_class != "
+                "'pm_feature_synchronization'",
+                "    runs-on: windows-latest",
+                "    timeout-minutes: 10",
+                "",
+                "    steps:",
+                "      - name: Check out repository",
+                "        uses: actions/checkout@v4",
+                "        with:",
+                "          fetch-depth: 0",
+                "          ref: ${{ github.sha }}",
+                "",
+                "      - name: Set up Python 3.14",
+                "        uses: actions/setup-python@v5",
+                "        with:",
+                '          python-version: "3.14"',
+                "",
+                "      - name: Download canonical FULL lane artifacts",
+                "        uses: actions/download-artifact@v4",
+                "        with:",
+                "          pattern: canonical-certification-full-broad-*",
+                "          path: ${{ runner.temp }}/active-coverage-from-full-lanes",
+                "",
+                "      - name: Verify active coverage from FULL certification",
+                "        env:",
+                "          EXPECTED_REPOSITORY: ${{ github.repository }}",
+                "          EXPECTED_WORKFLOW: ${{ github.workflow }}",
+                "          EXPECTED_RUN_ID: ${{ github.run_id }}",
+                "          EXPECTED_RUN_ATTEMPT: ${{ github.run_attempt }}",
+                "          EXPECTED_HEAD: ${{ github.sha }}",
+                "          EXPECTED_BRANCH: ${{ github.ref_name }}",
+                "          EXPECTED_CHECKPOINT: "
+                "${{ needs.source-static.outputs.checkpoint }}",
+                "          SOURCE_STATIC_RESULT: ${{ needs.source-static.result }}",
+                "          LANES_DIR: "
+                "${{ runner.temp }}/active-coverage-from-full-lanes",
+                "          REPORT_PATH: "
+                "${{ runner.temp }}/active-coverage-from-full/report.json",
+                "        shell: powershell",
+                "        run: |",
+                "          $ErrorActionPreference = 'Stop'",
+                "          & python -B -m scripts.distributed_full "
+                "verify-active-coverage `",
+                "              --root . `",
+                "              --lanes-dir $env:LANES_DIR `",
+                "              --output $env:REPORT_PATH `",
+                "              --expected-repository $env:EXPECTED_REPOSITORY `",
+                "              --expected-workflow $env:EXPECTED_WORKFLOW `",
+                "              --expected-run-id $env:EXPECTED_RUN_ID `",
+                "              --expected-run-attempt $env:EXPECTED_RUN_ATTEMPT `",
+                "              --expected-head $env:EXPECTED_HEAD `",
+                "              --expected-branch $env:EXPECTED_BRANCH `",
+                "              --expected-checkpoint $env:EXPECTED_CHECKPOINT `",
+                "              --source-static-result $env:SOURCE_STATIC_RESULT",
+                "          exit $LASTEXITCODE",
+                "",
+                "      - name: Upload active coverage proof",
+                "        if: always()",
+                "        uses: actions/upload-artifact@v4",
+                "        with:",
+                "          name: checkpoint-source-gate-active-coverage-from-full",
+                "          path: |",
+                "            ${{ runner.temp }}/active-coverage-from-full/report.json",
+                "          if-no-files-found: error",
+                "",
+            )
+        )
+        + "\n"
+    )
+    if workflow.count(job_block) != 1:
+        raise ValueError("active-coverage-from-full job block drift")
+    projected = workflow.replace(job_block, "", 1)
+    replacements = (
+        (
+            "    if: needs.source-static.outputs.mode != 'DOCS_ONLY' && "
+            "needs.source-static.outputs.route == 'ACTIVE' && "
+            "needs.source-static.outputs.reuse_evidence_class != "
+            "'pm_feature_synchronization' && "
+            "!(needs.source-static.outputs.certification_profile == 'full' && "
+            "needs.source-static.outputs.checkpoint == "
+            "'arch152-pm-parallel-portfolio-manager-completion')\n",
+            "    if: needs.source-static.outputs.mode != 'DOCS_ONLY' && "
+            "needs.source-static.outputs.route == 'ACTIVE' && "
+            "needs.source-static.outputs.reuse_evidence_class != "
+            "'pm_feature_synchronization'\n",
+        ),
+        (
+            "    needs: [source-static, active-tests, active-coverage-from-full, "
+            "full-tests, certification-tests, certification-full]\n",
+            "    needs: [source-static, active-tests, full-tests, "
+            "certification-tests, certification-full]\n",
+        ),
+        (
+            "          ACTIVE_COVERAGE_RESULT: "
+            "${{ needs.active-coverage-from-full.result }}\n",
+            "",
+        ),
+        (
+            '            test "$ACTIVE_RESULT" = "skipped"\n'
+            '            test "$ACTIVE_COVERAGE_RESULT" = "skipped"\n'
+            '            test "$FULL_RESULT" = "skipped"\n'
+            '            test "$CERT_RESULT" = "skipped"\n'
+            '            test "$FULL_CERT_RESULT" = "skipped"\n'
+            '          elif [ "$MODE" = "DOCS_ONLY" ]; then\n',
+            '            test "$ACTIVE_RESULT" = "skipped"\n'
+            '            test "$FULL_RESULT" = "skipped"\n'
+            '            test "$CERT_RESULT" = "skipped"\n'
+            '            test "$FULL_CERT_RESULT" = "skipped"\n'
+            '          elif [ "$MODE" = "DOCS_ONLY" ]; then\n',
+        ),
+        (
+            '          elif [ "$MODE" = "DOCS_ONLY" ]; then\n'
+            '            test "$ACTIVE_RESULT" = "skipped"\n'
+            '            test "$ACTIVE_COVERAGE_RESULT" = "skipped"\n'
+            '            test "$FULL_RESULT" = "skipped"\n'
+            '            test "$CERT_RESULT" = "skipped"\n'
+            '            test "$FULL_CERT_RESULT" = "skipped"\n',
+            '          elif [ "$MODE" = "DOCS_ONLY" ]; then\n'
+            '            test "$ACTIVE_RESULT" = "skipped"\n'
+            '            test "$FULL_RESULT" = "skipped"\n'
+            '            test "$CERT_RESULT" = "skipped"\n'
+            '            test "$FULL_CERT_RESULT" = "skipped"\n',
+        ),
+        (
+            '            test -z "$CERT_PROFILE"\n'
+            '            test "$ACTIVE_RESULT" = "skipped"\n'
+            '            test "$ACTIVE_COVERAGE_RESULT" = "skipped"\n'
+            '            test "$FULL_RESULT" = "skipped"\n',
+            '            test -z "$CERT_PROFILE"\n'
+            '            test "$ACTIVE_RESULT" = "skipped"\n'
+            '            test "$FULL_RESULT" = "skipped"\n',
+        ),
+        (
+            '          elif [ "$ROUTE" = "ACTIVE" ] && [ -n "$CERT_PROFILE" ]; then\n'
+            '            test "$FULL_RESULT" = "skipped"\n'
+            '            if [ "$CERT_PROFILE" = "full" ] && [ "$CHECKPOINT" = '
+            '"arch152-pm-parallel-portfolio-manager-completion" ]; then\n'
+            '              test "$ACTIVE_RESULT" = "skipped"\n'
+            '              test "$ACTIVE_COVERAGE_RESULT" = "success"\n'
+            '              test "$CERT_RESULT" = "skipped"\n'
+            '              test "$FULL_CERT_RESULT" = "success"\n'
+            '            elif [ "$CERT_PROFILE" = "full" ]; then\n'
+            '              test "$ACTIVE_RESULT" = "success"\n'
+            '              test "$ACTIVE_COVERAGE_RESULT" = "skipped"\n'
+            '              test "$CERT_RESULT" = "skipped"\n'
+            '              test "$FULL_CERT_RESULT" = "success"\n'
+            '            elif [ "$CERT_PROFILE" = "robinhood" ]; then\n'
+            '              test "$ACTIVE_RESULT" = "success"\n'
+            '              test "$ACTIVE_COVERAGE_RESULT" = "skipped"\n'
+            '              test "$CERT_RESULT" = "success"\n'
+            '              test "$FULL_CERT_RESULT" = "skipped"\n'
+            "            else\n"
+            "              exit 1\n"
+            "            fi\n",
+            '          elif [ "$ROUTE" = "ACTIVE" ] && [ -n "$CERT_PROFILE" ]; then\n'
+            '            test "$ACTIVE_RESULT" = "success"\n'
+            '            test "$FULL_RESULT" = "skipped"\n'
+            '            if [ "$CERT_PROFILE" = "full" ]; then\n'
+            '              test "$CERT_RESULT" = "skipped"\n'
+            '              test "$FULL_CERT_RESULT" = "success"\n'
+            '            elif [ "$CERT_PROFILE" = "robinhood" ]; then\n'
+            '              test "$CERT_RESULT" = "success"\n'
+            '              test "$FULL_CERT_RESULT" = "skipped"\n'
+            "            else\n"
+            "              exit 1\n"
+            "            fi\n",
+        ),
+        (
+            '          elif [ "$ROUTE" = "ACTIVE" ]; then\n'
+            '            test "$ACTIVE_RESULT" = "success"\n'
+            '            test "$ACTIVE_COVERAGE_RESULT" = "skipped"\n'
+            '            test "$FULL_RESULT" = "success"\n',
+            '          elif [ "$ROUTE" = "ACTIVE" ]; then\n'
+            '            test "$ACTIVE_RESULT" = "success"\n'
+            '            test "$FULL_RESULT" = "success"\n',
+        ),
+        (
+            "          else\n"
+            '            test "$ACTIVE_RESULT" = "skipped"\n'
+            '            test "$ACTIVE_COVERAGE_RESULT" = "skipped"\n'
+            '            test "$FULL_RESULT" = "success"\n',
+            "          else\n"
+            '            test "$ACTIVE_RESULT" = "skipped"\n'
+            '            test "$FULL_RESULT" = "success"\n',
+        ),
+    )
+    for current, predecessor in replacements:
+        if projected.count(current) != 1:
+            raise ValueError("active-coverage-from-full workflow projection drift")
+        projected = projected.replace(current, predecessor, 1)
+    return projected
+
+
+def source_uses_active_coverage_from_full(
+    repo_root: Path,
+    source_head: str,
+    *,
+    expected_tree: str | None = None,
+    git_output: Callable[..., str] | None = None,
+) -> bool:
+    """Return True iff the exact source workflow uses active-coverage-from-full."""
+    if (
+        type(source_head) is not str
+        or re.fullmatch(r"[0-9a-f]{40}", source_head) is None
+    ):
+        return False
+    if git_output is None:
+        from scripts.checkpoint_runner import _git_output
+
+        git_output = _git_output
+    try:
+        source_tree = git_output(repo_root, "show", "-s", "--format=%T", source_head)
+        if re.fullmatch(r"[0-9a-f]{40}", source_tree) is None or (
+            expected_tree is not None and expected_tree != source_tree
+        ):
+            return False
+        workflow_source = git_output(
+            repo_root, "show", f"{source_head}:{WORKFLOW_PATH}"
+        )
+        if f"  {ACTIVE_COVERAGE_JOB_NAME}:\n" not in workflow_source:
+            return False
+        project_active_coverage_workflow_to_predecessor(workflow_source)
+        return True
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return False
+
+
 def _project_pm_sync_route_for_topology(workflow: str) -> str:
     """Strip the current PM adapter before checking its shared FULL job block."""
+    if f"  {ACTIVE_COVERAGE_JOB_NAME}:\n" in workflow:
+        workflow = project_active_coverage_workflow_to_predecessor(workflow)
     try:
         from scripts.checkpoint_runner import (
             _project_current_pm_sync_workflow_to_predecessor,
@@ -454,6 +706,26 @@ def _find_reusable_topology(predecessor: Callable, specs: Any, **kwargs: Any) ->
                 for name in names
             ):
                 raise ValueError("Missing distributed FULL jobs")
+            ac_jobs = [job for job in jobs if job["name"] == ACTIVE_COVERAGE_JOB_NAME]
+            if ac_jobs:
+                ac_job = ac_jobs[0]
+                if (
+                    ac_job["status"] != "completed"
+                    or ac_job["conclusion"] != "skipped"
+                    or ac_job.get("steps") not in (None, [])
+                ):
+                    raise ValueError("Skipped active-coverage-from-full drift")
+                bindings = [item for item in jobs if item is not ac_job]
+                if not bindings or not all(
+                    ac_job[key] == bindings[0][key]
+                    for key in ("run_id", "run_attempt", "head_sha")
+                ):
+                    raise ValueError(
+                        "Skipped active-coverage-from-full identity mismatch"
+                    )
+                originals[path] = jobs
+                normalized = [item for item in jobs if item is not ac_job]
+                return {**value, "jobs": normalized, "total_count": len(normalized)}
             return value
         if len(canonical) == 1 and canonical[0]["name"] == SKIPPED_FULL_JOB:
             job = canonical[0]
@@ -472,6 +744,22 @@ def _find_reusable_topology(predecessor: Callable, specs: Any, **kwargs: Any) ->
                 raise ValueError("Skipped FULL matrix identity mismatch")
             originals[path] = jobs
             normalized = [value for value in jobs if value is not job]
+            ac_jobs = [
+                item for item in normalized if item["name"] == ACTIVE_COVERAGE_JOB_NAME
+            ]
+            if ac_jobs:
+                ac_job = ac_jobs[0]
+                if (
+                    ac_job["status"] != "completed"
+                    or ac_job["conclusion"] != "skipped"
+                    or ac_job.get("steps") not in (None, [])
+                    or not all(
+                        ac_job[key] == bindings[0][key]
+                        for key in ("run_id", "run_attempt", "head_sha")
+                    )
+                ):
+                    raise ValueError("Skipped active-coverage-from-full drift")
+                normalized = [item for item in normalized if item is not ac_job]
             return {**value, "jobs": normalized, "total_count": len(normalized)}
         run_ids = {job.get("run_id") for job in jobs if type(job) is dict}
         if len(run_ids) != 1 or type(next(iter(run_ids))) is not int:
@@ -574,6 +862,83 @@ def _find_reusable_topology(predecessor: Callable, specs: Any, **kwargs: Any) ->
             combined["name"] = expected
             normalized.remove(binding)
             normalized.append(combined)
+            uses_active_coverage = source_uses_active_coverage_from_full(
+                repo_root,
+                source_run["head_sha"],
+                expected_tree=source_tree,
+                git_output=topology_git_output,
+            )
+            active_coverage_jobs = [
+                job for job in normalized if job["name"] == ACTIVE_COVERAGE_JOB_NAME
+            ]
+            from scripts.checkpoint_runner import ARCH152_PM_PAR2_NAME
+
+            if uses_active_coverage:
+                if len(active_coverage_jobs) != 1:
+                    raise ValueError("Missing active-coverage-from-full job")
+                ac_job = active_coverage_jobs[0]
+                if not all(
+                    ac_job.get(key) == binding[key]
+                    for key in ("run_id", "run_attempt", "head_sha")
+                ):
+                    raise ValueError("active-coverage-from-full identity mismatch")
+                if checkpoint == ARCH152_PM_PAR2_NAME:
+                    active_jobs = [
+                        job for job in normalized if job["name"] == "active-tests"
+                    ]
+                    if (
+                        len(active_jobs) != 1
+                        or active_jobs[0]["status"] != "completed"
+                        or active_jobs[0]["conclusion"] != "skipped"
+                        or active_jobs[0].get("steps") != []
+                    ):
+                        raise ValueError(
+                            "active-tests was not skipped on PM FULL route"
+                        )
+                    ac_steps = ac_job.get("steps")
+                    if (
+                        ac_job["status"] != "completed"
+                        or ac_job["conclusion"] != "success"
+                        or type(ac_steps) is not list
+                    ):
+                        raise ValueError("Incomplete active-coverage-from-full success")
+                    ac_step_map = {step["name"]: step for step in ac_steps}
+                    if (
+                        len(ac_step_map) != len(ac_steps)
+                        or ac_step_map.get(ACTIVE_COVERAGE_STEP_NAME, {}).get("status")
+                        != "completed"
+                        or ac_step_map.get(ACTIVE_COVERAGE_STEP_NAME, {}).get(
+                            "conclusion"
+                        )
+                        != "success"
+                    ):
+                        raise ValueError(
+                            "Missing active-coverage-from-full step success"
+                        )
+                    projected_active = deepcopy(ac_job)
+                    projected_active["name"] = "active-tests"
+                    projected_active["steps"] = [
+                        {
+                            "name": "Verify active checkpoint tests",
+                            "status": "completed",
+                            "conclusion": "success",
+                        }
+                    ]
+                    normalized.remove(active_jobs[0])
+                    normalized.remove(ac_job)
+                    normalized.append(projected_active)
+                else:
+                    if (
+                        ac_job["status"] != "completed"
+                        or ac_job["conclusion"] != "skipped"
+                        or ac_job.get("steps") != []
+                    ):
+                        raise ValueError(
+                            "active-coverage-from-full was not skipped on non-PM route"
+                        )
+                    normalized.remove(ac_job)
+            elif active_coverage_jobs:
+                raise ValueError("Unexpected active-coverage-from-full job")
         else:
             raise ValueError("Missing, malformed or extra FULL lane identity")
         originals[path] = jobs
@@ -801,3 +1166,342 @@ def find_reusable(predecessor: Callable, specs: Any, **kwargs: Any) -> dict:
                 return {"reuse": False, "reason": "provenance_not_proven"}
             result["publication_route"] = proof
     return result
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _junit_classname_to_module(
+    classname: str | None,
+    file_attr: str | None,
+    known_modules: set[str],
+) -> str | None:
+    if type(file_attr) is str and file_attr.strip():
+        normalized = file_attr.strip().replace("\\", "/")
+        if normalized in known_modules:
+            return normalized
+    if type(classname) is not str or not classname.strip():
+        return None
+    parts = classname.strip().split(".")
+    for length in range(len(parts), 0, -1):
+        candidate = "/".join(parts[:length]) + ".py"
+        if candidate in known_modules:
+            return candidate
+    return None
+
+
+def _parse_lane_junit(
+    junit_path: Path, known_modules: set[str]
+) -> dict[str, dict[str, int]]:
+    try:
+        tree = ET.parse(junit_path)
+    except (OSError, ET.ParseError) as error:
+        raise ValueError(f"Malformed JUnit XML {junit_path.name}: {error}") from None
+    root = tree.getroot()
+    testcases = list(root.iter("testcase"))
+    if not testcases:
+        raise ValueError(f"Empty JUnit XML {junit_path.name}")
+    per_module: dict[str, dict[str, int]] = {}
+    for case in testcases:
+        has_failure = case.find("failure") is not None
+        has_error = case.find("error") is not None
+        has_skipped = case.find("skipped") is not None
+        if has_failure or has_error:
+            raise ValueError(
+                f"JUnit XML {junit_path.name} contains failing or errored testcase"
+            )
+        module = _junit_classname_to_module(
+            case.attrib.get("classname"),
+            case.attrib.get("file"),
+            known_modules,
+        )
+        if module is None:
+            raise ValueError(
+                f"JUnit XML {junit_path.name} testcase cannot be mapped to an "
+                f"executed module: {case.attrib.get('classname')!r}"
+            )
+        counts = per_module.setdefault(
+            module, {"cases": 0, "passed": 0, "skipped": 0, "failed": 0, "errors": 0}
+        )
+        counts["cases"] += 1
+        if has_skipped:
+            counts["skipped"] += 1
+        else:
+            counts["passed"] += 1
+    return per_module
+
+
+def verify_active_coverage_from_full(
+    *,
+    repo_root: Path,
+    lanes_dir: Path,
+    expected_repository: str,
+    expected_workflow: str,
+    expected_run_id: int,
+    expected_run_attempt: int,
+    expected_head: str,
+    expected_branch: str,
+    expected_checkpoint: str,
+    source_static_result: str,
+    expected_active_modules: Sequence[str] | None = None,
+    expected_tree: str | None = None,
+    output_path: Path | None = None,
+) -> dict[str, Any]:
+    """Fail-closed verifier proving PM active coverage from 9 FULL lane artifacts."""
+    from scripts.checkpoint_runner import (
+        ARCH152_PM_PAR2_NAME,
+        _active_checkpoint_tests,
+        _checkpoint_specs,
+        _git_output,
+    )
+
+    if source_static_result != "success":
+        raise ValueError("source-static did not succeed")
+    if expected_checkpoint != ARCH152_PM_PAR2_NAME:
+        raise ValueError(
+            f"active-coverage-from-full is scoped to {ARCH152_PM_PAR2_NAME}, "
+            f"got {expected_checkpoint!r}"
+        )
+    if type(expected_repository) is not str or not expected_repository.strip():
+        raise ValueError("expected_repository is required")
+    if type(expected_workflow) is not str or not expected_workflow.strip():
+        raise ValueError("expected_workflow is required")
+    if type(expected_run_id) is not int or expected_run_id <= 0:
+        raise ValueError("expected_run_id must be a positive integer")
+    if type(expected_run_attempt) is not int or expected_run_attempt not in (1, 2):
+        raise ValueError("expected_run_attempt must be 1 or 2")
+    if (
+        type(expected_head) is not str
+        or re.fullmatch(r"[0-9a-f]{40}", expected_head) is None
+    ):
+        raise ValueError("expected_head must be a 40-char hex SHA")
+    if type(expected_branch) is not str or not expected_branch.strip():
+        raise ValueError("expected_branch is required")
+
+    if expected_tree is None:
+        actual_head = _git_output(repo_root, "rev-parse", "HEAD").strip()
+        if actual_head != expected_head:
+            raise ValueError(
+                f"Checked-out HEAD {actual_head} != expected {expected_head}"
+            )
+        expected_tree = _git_output(
+            repo_root, "show", "-s", "--format=%T", "HEAD"
+        ).strip()
+    if (
+        type(expected_tree) is not str
+        or re.fullmatch(r"[0-9a-f]{40}", expected_tree) is None
+    ):
+        raise ValueError("expected_tree must be a 40-char hex SHA")
+
+    if expected_active_modules is None:
+        spec = _checkpoint_specs()[ARCH152_PM_PAR2_NAME]
+        expected_active = tuple(
+            _active_checkpoint_tests(spec, repo_root=repo_root, phase="tests")
+        )
+    else:
+        expected_active = tuple(expected_active_modules)
+    if not expected_active or len(expected_active) != len(set(expected_active)):
+        raise ValueError("expected_active_modules must be non-empty and unique")
+    expected_active_set = set(expected_active)
+
+    if not lanes_dir.is_dir():
+        raise ValueError(f"Lanes directory does not exist: {lanes_dir}")
+    expected_lane_dirs = {
+        f"canonical-certification-full-{lane}": lane for lane in FULL_LANE_NAMES
+    }
+    actual_entries = {entry.name: entry for entry in lanes_dir.iterdir()}
+    if set(actual_entries) != set(expected_lane_dirs) or any(
+        not entry.is_dir() for entry in actual_entries.values()
+    ):
+        raise ValueError(
+            "Lanes directory must contain exactly the 9 canonical FULL lane "
+            "artifact directories"
+        )
+
+    seen_results_digests: set[str] = set()
+    seen_junit_digests: set[str] = set()
+    active_module_lanes: dict[str, str] = {}
+    lane_reports: dict[str, dict[str, Any]] = {}
+    total_active_cases = 0
+
+    for dir_name, lane_name in expected_lane_dirs.items():
+        lane_dir = actual_entries[dir_name]
+        results_path = lane_dir / "results.json"
+        junit_path = lane_dir / f"{lane_name}.xml"
+        if not results_path.is_file() or not junit_path.is_file():
+            raise ValueError(f"Missing results.json or {lane_name}.xml in {dir_name}")
+        results_sha = _sha256_file(results_path)
+        junit_sha = _sha256_file(junit_path)
+        if results_sha in seen_results_digests or junit_sha in seen_junit_digests:
+            raise ValueError(f"Duplicate lane artifact digest detected in {lane_name}")
+        seen_results_digests.add(results_sha)
+        seen_junit_digests.add(junit_sha)
+
+        try:
+            summary = json.loads(results_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            raise ValueError(
+                f"Malformed results.json in {lane_name}: {error}"
+            ) from None
+        if type(summary) is not dict:
+            raise ValueError(f"results.json in {lane_name} must be a JSON object")
+        if summary.get("profile") != "full":
+            raise ValueError(f"Lane {lane_name} profile is not 'full'")
+        if summary.get("status") != "passed":
+            raise ValueError(f"Lane {lane_name} status is not 'passed'")
+        if summary.get("full_topology_version") != FULL_TOPOLOGY_VERSION:
+            raise ValueError(f"Lane {lane_name} full_topology_version mismatch")
+        if summary.get("executed_lanes") != [lane_name]:
+            raise ValueError(f"Lane {lane_name} executed_lanes mismatch")
+        if summary.get("source_error"):
+            raise ValueError(f"Lane {lane_name} reported source_error")
+        if summary.get("hygiene_passed") is not True:
+            raise ValueError(f"Lane {lane_name} hygiene_passed is not True")
+        wall = summary.get("wall_seconds")
+        if type(wall) not in (int, float) or wall >= 300:
+            raise ValueError(f"Lane {lane_name} exceeded wall_seconds hygiene budget")
+        final_source = summary.get("final_source")
+        if (
+            type(final_source) is not dict
+            or final_source.get("head") != expected_head
+            or final_source.get("tree") != expected_tree
+            or final_source.get("branch") != expected_branch
+        ):
+            raise ValueError(f"Lane {lane_name} final_source identity mismatch")
+        children = summary.get("children")
+        if (
+            type(children) is not dict
+            or set(children) != {lane_name}
+            or type(children[lane_name]) is not dict
+            or children[lane_name].get("exit_code") != 0
+            or "error" in children[lane_name]
+        ):
+            raise ValueError(f"Lane {lane_name} child execution failed or malformed")
+
+        executed_modules = summary.get("executed_modules")
+        if (
+            type(executed_modules) is not list
+            or not executed_modules
+            or any(type(m) is not str for m in executed_modules)
+            or len(executed_modules) != len(set(executed_modules))
+        ):
+            raise ValueError(f"Lane {lane_name} executed_modules is malformed")
+
+        executed_set = set(executed_modules)
+        junit_counts = _parse_lane_junit(junit_path, executed_set)
+        lane_active = [m for m in executed_modules if m in expected_active_set]
+        lane_active_cases = 0
+        for module in lane_active:
+            if module in active_module_lanes:
+                raise ValueError(
+                    f"Duplicate active module {module!r} across lanes "
+                    f"{active_module_lanes[module]} and {lane_name}"
+                )
+            active_module_lanes[module] = lane_name
+            mod_counts = junit_counts.get(module)
+            if (
+                mod_counts is None
+                or mod_counts["cases"] <= 0
+                or mod_counts["passed"] <= 0
+                or mod_counts["skipped"] != 0
+                or mod_counts["failed"] != 0
+                or mod_counts["errors"] != 0
+            ):
+                raise ValueError(
+                    f"Active module {module!r} in {lane_name} failed JUnit "
+                    f"coverage check: {mod_counts!r}"
+                )
+            lane_active_cases += mod_counts["cases"]
+
+        total_active_cases += lane_active_cases
+        lane_reports[lane_name] = {
+            "artifact": dir_name,
+            "results_sha256": results_sha,
+            "junit_sha256": junit_sha,
+            "wall_seconds": wall,
+            "executed_modules_count": len(executed_modules),
+            "active_modules": lane_active,
+            "active_cases": lane_active_cases,
+        }
+
+    missing_active = sorted(expected_active_set - set(active_module_lanes))
+    if missing_active:
+        raise ValueError(
+            f"Missing expected active modules in FULL lane artifacts: {missing_active}"
+        )
+
+    report: dict[str, Any] = {
+        "schema": ACTIVE_COVERAGE_SCHEMA,
+        "status": "passed",
+        "repository": expected_repository,
+        "workflow": expected_workflow,
+        "run_id": expected_run_id,
+        "run_attempt": expected_run_attempt,
+        "head": expected_head,
+        "tree": expected_tree,
+        "branch": expected_branch,
+        "checkpoint": expected_checkpoint,
+        "full_topology_version": FULL_TOPOLOGY_VERSION,
+        "expected_active_modules": list(expected_active),
+        "verified_active_modules": sorted(active_module_lanes),
+        "active_module_lanes": active_module_lanes,
+        "lanes": lane_reports,
+        "totals": {
+            "expected_active_modules": len(expected_active),
+            "verified_active_modules": len(active_module_lanes),
+            "active_cases": total_active_cases,
+        },
+    }
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(
+            json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+    return report
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="distributed_full")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    verify = subparsers.add_parser("verify-active-coverage")
+    verify.add_argument("--root", type=Path, required=True)
+    verify.add_argument("--lanes-dir", type=Path, required=True)
+    verify.add_argument("--output", type=Path, required=True)
+    verify.add_argument("--expected-repository", required=True)
+    verify.add_argument("--expected-workflow", required=True)
+    verify.add_argument("--expected-run-id", type=int, required=True)
+    verify.add_argument("--expected-run-attempt", type=int, required=True)
+    verify.add_argument("--expected-head", required=True)
+    verify.add_argument("--expected-branch", required=True)
+    verify.add_argument("--expected-checkpoint", required=True)
+    verify.add_argument("--source-static-result", required=True)
+    args = parser.parse_args(argv)
+    if args.command == "verify-active-coverage":
+        try:
+            verify_active_coverage_from_full(
+                repo_root=args.root.resolve(),
+                lanes_dir=args.lanes_dir.resolve(),
+                output_path=args.output.resolve(),
+                expected_repository=args.expected_repository,
+                expected_workflow=args.expected_workflow,
+                expected_run_id=args.expected_run_id,
+                expected_run_attempt=args.expected_run_attempt,
+                expected_head=args.expected_head,
+                expected_branch=args.expected_branch,
+                expected_checkpoint=args.expected_checkpoint,
+                source_static_result=args.source_static_result,
+            )
+        except ValueError as error:
+            print(f"ACTIVE_COVERAGE_FROM_FULL_FAILED: {error}", file=sys.stderr)
+            return 1
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

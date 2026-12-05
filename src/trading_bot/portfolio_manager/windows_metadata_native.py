@@ -70,12 +70,19 @@ class _NativeResourceKind(StrEnum):
     PRIMARY_THREAD = "PRIMARY_THREAD"
 
 
+class _ProcessTerminationState(StrEnum):
+    NOT_ATTEMPTED = "NOT_ATTEMPTED"
+    FAILED = "FAILED"
+    REQUESTED = "REQUESTED"
+    AMBIGUOUS = "AMBIGUOUS"
+
+
 @dataclass(slots=True, eq=False)
 class _NativeProcessOwnership:
     process_handle: int | None
     process_id: int | None
     exit_confirmed: bool = False
-    termination_requested: bool = False
+    termination_state: _ProcessTerminationState = _ProcessTerminationState.NOT_ATTEMPTED
     primary_thread_handle: int | None = None
     process_handle_released: bool = False
     primary_thread_handle_released: bool = False
@@ -95,6 +102,8 @@ class _PendingNativeIO:
     owner: object
     operation: tuple[object, ...]
     close_requested: bool = False
+    event_closed: bool = False
+    handle_closed: bool = False
     event_release_uncertain: bool = False
     handle_release_uncertain: bool = False
 
@@ -561,10 +570,17 @@ class WindowsMetadataNativeApi:
             interrupt_during_cleanup = False
             if process is not None:
                 terminated = False
-                termination_attempted = False
+                termination_state = _ProcessTerminationState.NOT_ATTEMPTED
                 try:
-                    termination_attempted = True
-                    self._win32.terminate_process(process.process_handle)
+                    try:
+                        self._win32.terminate_process(process.process_handle)
+                    except KeyboardInterrupt:
+                        termination_state = _ProcessTerminationState.AMBIGUOUS
+                        raise
+                    except Exception:
+                        termination_state = _ProcessTerminationState.FAILED
+                        raise
+                    termination_state = _ProcessTerminationState.REQUESTED
                     signaled = self._win32.wait_process(
                         process.process_handle,
                         timeout_ms=_cleanup_wait_ms(
@@ -598,7 +614,7 @@ class WindowsMetadataNativeApi:
                         process_handle=process.process_handle,
                         primary_thread_handle=process.primary_thread_handle,
                         process_id=process.process_id,
-                        termination_requested=termination_attempted,
+                        termination_state=termination_state,
                     )
                 for handle in process_handles:
                     owned_handles.discard(handle)
@@ -1125,7 +1141,9 @@ def _retain_native_process_handles(
     primary_thread_handle: int | None,
     process_id: int | None,
     exit_confirmed: bool = False,
-    termination_requested: bool = False,
+    termination_state: _ProcessTerminationState = (
+        _ProcessTerminationState.NOT_ATTEMPTED
+    ),
 ) -> _NativeProcessOwnership:
     with _PENDING_IO_LOCK:
         process = _NativeProcessOwnership(
@@ -1134,7 +1152,7 @@ def _retain_native_process_handles(
             else None,
             process_id if type(process_id) is int and process_id > 0 else None,
             exit_confirmed=exit_confirmed,
-            termination_requested=termination_requested,
+            termination_state=termination_state,
             primary_thread_handle=(
                 primary_thread_handle
                 if type(primary_thread_handle) is int and primary_thread_handle > 0
@@ -1281,12 +1299,19 @@ def _confirm_process_exit(
     terminate_fn = getattr(api, "terminate_process", None)
     wait_fn = getattr(api, "wait_process", None)
     exit_code_fn = getattr(api, "get_exit_code", None)
-    if callable(terminate_fn) and not process.termination_requested:
-        process.termination_requested = True
+    if callable(terminate_fn) and process.termination_state in {
+        _ProcessTerminationState.NOT_ATTEMPTED,
+        _ProcessTerminationState.FAILED,
+    }:
         try:
             terminate_fn(handle)
+        except KeyboardInterrupt:
+            process.termination_state = _ProcessTerminationState.AMBIGUOUS
+            raise
         except Exception:
-            pass
+            process.termination_state = _ProcessTerminationState.FAILED
+        else:
+            process.termination_state = _ProcessTerminationState.REQUESTED
     if not callable(wait_fn) or not callable(exit_code_fn):
         return False
     try:
@@ -1921,44 +1946,103 @@ class _CtypesWin32Calls:
             )
             environment_buffer = ctypes.create_unicode_buffer(environment_block)
             process_info = PROCESS_INFORMATION()
-            if not self._k32.CreateProcessW(
-                application_name,
-                command_buffer,
-                None,
-                None,
-                True,
-                CREATE_PROCESS_FLAGS,
-                environment_buffer,
-                current_directory,
-                ctypes.byref(startup),
-                ctypes.byref(process_info),
-            ):
-                raise self._error("CreateProcessW")
-            process_handle = _raw_valid_handle(process_info.hProcess)
-            thread_handle = _raw_valid_handle(process_info.hThread)
+            created = False
             try:
-                if process_handle is None or thread_handle is None:
+                created = bool(
+                    self._k32.CreateProcessW(
+                        application_name,
+                        command_buffer,
+                        None,
+                        None,
+                        True,
+                        CREATE_PROCESS_FLAGS,
+                        environment_buffer,
+                        current_directory,
+                        ctypes.byref(startup),
+                        ctypes.byref(process_info),
+                    )
+                )
+            except BaseException:
+                raw_ph = _raw_valid_handle(process_info.hProcess)
+                raw_th = _raw_valid_handle(process_info.hThread)
+                if raw_ph is not None or raw_th is not None:
+                    try:
+                        raw_pid = int(process_info.dwProcessId)
+                    except Exception:
+                        raw_pid = 0
+                    _retain_native_process_handles(
+                        self,
+                        process_handle=raw_ph,
+                        primary_thread_handle=raw_th,
+                        process_id=raw_pid if raw_pid > 0 else None,
+                    )
+                raise
+            if not created:
+                raise self._error("CreateProcessW")
+            process_handle: int | None = None
+            thread_handle: int | None = None
+            process_id: int | None = None
+            try:
+                process_handle = _raw_valid_handle(process_info.hProcess)
+                thread_handle = _raw_valid_handle(process_info.hThread)
+                raw_pid = int(process_info.dwProcessId)
+                process_id = raw_pid if raw_pid > 0 else None
+                if (
+                    process_handle is None
+                    or thread_handle is None
+                    or process_id is None
+                ):
                     raise WindowsMetadataNativeError(
                         "CreateProcessW returned a partial handle set"
                     )
                 return NativeProcess(
-                    int(process_info.dwProcessId),
+                    process_id,
                     process_handle,
                     thread_handle,
                 )
-            except Exception:
+            except KeyboardInterrupt:
+                if process_handle is None:
+                    process_handle = _raw_valid_handle(process_info.hProcess)
+                if thread_handle is None:
+                    thread_handle = _raw_valid_handle(process_info.hThread)
+                if process_id is None:
+                    try:
+                        raw_pid = int(process_info.dwProcessId)
+                        process_id = raw_pid if raw_pid > 0 else None
+                    except Exception:
+                        process_id = None
+                _retain_native_process_handles(
+                    self,
+                    process_handle=process_handle,
+                    primary_thread_handle=thread_handle,
+                    process_id=process_id,
+                )
+                raise
+            except BaseException as exc:
+                if process_handle is None:
+                    process_handle = _raw_valid_handle(process_info.hProcess)
+                if thread_handle is None:
+                    thread_handle = _raw_valid_handle(process_info.hThread)
+                if process_id is None:
+                    try:
+                        raw_pid = int(process_info.dwProcessId)
+                        process_id = raw_pid if raw_pid > 0 else None
+                    except Exception:
+                        process_id = None
                 cleanup_complete = self._cleanup_partial_createprocess_handles(
                     process_handle,
                     thread_handle,
-                    int(process_info.dwProcessId),
+                    process_id,
                 )
-                if not cleanup_complete:
+                if isinstance(exc, Exception):
+                    if not cleanup_complete:
+                        raise WindowsMetadataNativeError(
+                            "CreateProcessW partial handle cleanup unresolved"
+                        ) from None
                     raise WindowsMetadataNativeError(
-                        "CreateProcessW partial handle cleanup unresolved"
+                        "CreateProcessW returned a partial handle set"
                     ) from None
-                raise WindowsMetadataNativeError(
-                    "CreateProcessW returned a partial handle set"
-                ) from None
+                raise
         finally:
             if initialized:
                 self._k32.DeleteProcThreadAttributeList(attributes)
@@ -1990,20 +2074,26 @@ class _CtypesWin32Calls:
             )
             return False
         try:
-            ownership.termination_requested = True
-            self.terminate_process(valid_process_handle)
+            try:
+                self.terminate_process(valid_process_handle)
+            except KeyboardInterrupt:
+                ownership.termination_state = _ProcessTerminationState.AMBIGUOUS
+                raise
+            except Exception:
+                ownership.termination_state = _ProcessTerminationState.FAILED
+                raise
+            ownership.termination_state = _ProcessTerminationState.REQUESTED
             signaled = self.wait_process(
                 valid_process_handle, timeout_ms=_CLEANUP_WAIT_TIMEOUT_MS
             )
             exit_code = self.get_exit_code(valid_process_handle) if signaled else None
         except KeyboardInterrupt:
-            ownership.termination_requested = True
             _retain_native_process_handles(
                 self,
                 process_handle=valid_process_handle,
                 primary_thread_handle=valid_thread_handle,
                 process_id=ownership.process_id,
-                termination_requested=True,
+                termination_state=ownership.termination_state,
             )
             raise
         except Exception:
@@ -2021,7 +2111,7 @@ class _CtypesWin32Calls:
             process_handle=valid_process_handle,
             primary_thread_handle=valid_thread_handle,
             process_id=ownership.process_id,
-            termination_requested=ownership.termination_requested,
+            termination_state=ownership.termination_state,
         )
         return False
 
@@ -2377,45 +2467,52 @@ class _CtypesWin32Calls:
         closed_handles: set[int] = set()
         close_failed = False
         with _PENDING_IO_LOCK:
-            settled: list[_PendingNativeIO] = []
-            for record in _PENDING_IO:
+            for record in tuple(_PENDING_IO):
                 if record.owner is not self:
                     continue
                 operation = record.operation
                 close_handle_when_settled = record.close_requested
-                handle, event, overlapped, _buffer, _kind, _requested, _settled = (
-                    operation
-                )
+                handle, event, overlapped, buffer, kind, requested, _settled = operation
                 try:
                     if (
                         record.event_release_uncertain
                         or record.handle_release_uncertain
                     ):
                         continue
-                    if (
-                        int(self._k32.WaitForSingleObject(self._w.HANDLE(event), 0))
-                        != 0
-                    ):
-                        continue
-                    transferred = self._w.DWORD()
-                    completed = self._k32.GetOverlappedResult(
-                        self._w.HANDLE(handle),
-                        ctypes.byref(overlapped),
-                        ctypes.byref(transferred),
-                        False,
-                    )
-                    if not completed and ctypes.get_last_error() == 996:
-                        continue
-                    try:
-                        self._close_raw_handle(event)
+                    if not record.event_closed:
+                        if (
+                            int(self._k32.WaitForSingleObject(self._w.HANDLE(event), 0))
+                            != 0
+                        ):
+                            continue
+                        transferred = self._w.DWORD()
+                        completed = self._k32.GetOverlappedResult(
+                            self._w.HANDLE(handle),
+                            ctypes.byref(overlapped),
+                            ctypes.byref(transferred),
+                            False,
+                        )
+                        if not completed and ctypes.get_last_error() == 996:
+                            continue
+                        try:
+                            self._close_raw_handle(event)
+                        except KeyboardInterrupt:
+                            record.event_release_uncertain = True
+                            raise
+                        record.event_closed = True
+                        record.operation = (
+                            handle,
+                            0,
+                            overlapped,
+                            buffer,
+                            kind,
+                            requested,
+                            True,
+                        )
                         closed_handles.add(event)
-                    except KeyboardInterrupt:
-                        record.event_release_uncertain = True
-                        raise
-                    if close_handle_when_settled:
+                    if close_handle_when_settled and not record.handle_closed:
                         try:
                             self._close_raw_handle(handle)
-                            closed_handles.add(handle)
                         except KeyboardInterrupt:
                             record.handle_release_uncertain = True
                             raise
@@ -2424,12 +2521,22 @@ class _CtypesWin32Calls:
                                 self, handle, _NativeResourceKind.PIPE
                             )
                             close_failed = True
-                    settled.append(record)
+                        else:
+                            record.handle_closed = True
+                            record.operation = (
+                                0,
+                                0,
+                                overlapped,
+                                buffer,
+                                kind,
+                                requested,
+                                True,
+                            )
+                            closed_handles.add(handle)
+                    if record in _PENDING_IO:
+                        _PENDING_IO.remove(record)
                 except Exception:
                     continue
-            for record in settled:
-                if record in _PENDING_IO:
-                    _PENDING_IO.remove(record)
         if close_failed:
             raise WindowsMetadataNativeError("quarantined handle cleanup unresolved")
         return closed_handles

@@ -2213,7 +2213,10 @@ def _hosted_full_lane_identity(
     run_id = environment.get("GITHUB_RUN_ID", "")
     run_attempt = environment.get("GITHUB_RUN_ATTEMPT", "")
     repository = environment.get("GITHUB_REPOSITORY", "")
-    branch = identity.get("branch", "")
+    branch = environment.get("GITHUB_REF_NAME", "")
+    local_branch = identity.get("branch")
+    hosted_ref = environment.get("GITHUB_REF", "")
+    expected_branch = getattr(args, "expected_branch", "") or ""
     lane_names = tuple(execution_lanes)
     if not (
         getattr(args, "profile", None) == "full"
@@ -2224,16 +2227,16 @@ def _hosted_full_lane_identity(
         and re.fullmatch(r"[1-9][0-9]*", run_id)
         and run_attempt in {"1", "2"}
         and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
+        and type(local_branch) is str
+        and bool(branch)
+        and (not local_branch or local_branch == branch)
+        and (not expected_branch or expected_branch == branch)
         and environment.get("GITHUB_SHA") == identity.get("head")
-        and environment.get("GITHUB_REF") == f"refs/heads/{branch}"
-        and environment.get("GITHUB_REF_NAME") == branch
+        and hosted_ref == f"refs/heads/{branch}"
         and environment.get("GITHUB_WORKFLOW") == "Checkpoint Source Gates"
         and environment.get("GITHUB_JOB") == "certification-full"
         and environment.get("GITHUB_WORKFLOW_REF")
-        == (
-            f"{repository}/.github/workflows/checkpoint-source-gates.yml"
-            f"@refs/heads/{branch}"
-        )
+        == (f"{repository}/.github/workflows/checkpoint-source-gates.yml@{hosted_ref}")
         and type(identity.get("tree")) is str
     ):
         raise CertificationError("Hosted FULL lane identity is incomplete")

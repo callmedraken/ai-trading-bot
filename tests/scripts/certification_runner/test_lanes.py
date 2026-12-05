@@ -2629,24 +2629,32 @@ def test_supported_future_modules_grow_without_current_inventory_repins(
     )
 
 
-def test_hosted_full_lane_identity_binds_exact_run_attempt_and_lane():
-    environment = {
+def _hosted_full_lane_identity_environment():
+    branch = "feature/robinhood-portfolio-manager-current"
+    return {
         "GITHUB_ACTIONS": "true",
         "GITHUB_RUN_ID": "12345",
         "GITHUB_RUN_ATTEMPT": "2",
         "GITHUB_REPOSITORY": "callmedraken/ai-trading-bot",
         "GITHUB_SHA": "a" * 40,
-        "GITHUB_REF": "refs/heads/feature/robinhood-portfolio-manager-current",
-        "GITHUB_REF_NAME": "feature/robinhood-portfolio-manager-current",
+        "GITHUB_REF": f"refs/heads/{branch}",
+        "GITHUB_REF_NAME": branch,
         "GITHUB_WORKFLOW": "Checkpoint Source Gates",
         "GITHUB_JOB": "certification-full",
         "GITHUB_WORKFLOW_REF": (
             "callmedraken/ai-trading-bot/.github/workflows/"
-            "checkpoint-source-gates.yml@refs/heads/"
-            "feature/robinhood-portfolio-manager-current"
+            f"checkpoint-source-gates.yml@refs/heads/{branch}"
         ),
     }
-    args = SimpleNamespace(profile="full", lane=["3"])
+
+
+def test_hosted_full_lane_identity_binds_exact_run_attempt_and_lane():
+    environment = _hosted_full_lane_identity_environment()
+    args = SimpleNamespace(
+        profile="full",
+        lane=["3"],
+        expected_branch=environment["GITHUB_REF_NAME"],
+    )
     identity = {
         "head": "a" * 40,
         "tree": "b" * 40,
@@ -2674,5 +2682,91 @@ def test_hosted_full_lane_identity_binds_exact_run_attempt_and_lane():
             args,
             identity=identity,
             execution_lanes={"broad-2": ("tests/test_example.py",)},
+            environment=environment,
+        )
+
+
+def test_hosted_full_lane_identity_binds_detached_checkout_to_verified_ref():
+    environment = _hosted_full_lane_identity_environment()
+    environment["GITHUB_RUN_ATTEMPT"] = "1"
+    identity = {
+        "head": environment["GITHUB_SHA"],
+        "tree": "b" * 40,
+        "branch": "",
+    }
+    args = SimpleNamespace(
+        profile="full",
+        lane=["4"],
+        expected_branch=environment["GITHUB_REF_NAME"],
+    )
+
+    result = runner._hosted_full_lane_identity(
+        args,
+        identity=identity,
+        execution_lanes={"broad-4": ("tests/test_example.py",)},
+        environment=environment,
+    )
+
+    assert result["branch"] == environment["GITHUB_REF_NAME"]
+    assert identity["branch"] == ""
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        ("GITHUB_REF", ""),
+        ("GITHUB_REF_NAME", ""),
+        ("GITHUB_WORKFLOW_REF", ""),
+        ("GITHUB_REF", "refs/heads/feature/other"),
+        (
+            "GITHUB_WORKFLOW_REF",
+            "callmedraken/ai-trading-bot/.github/workflows/"
+            "checkpoint-source-gates.yml@refs/heads/feature/other",
+        ),
+    ),
+)
+def test_hosted_full_lane_identity_rejects_empty_or_mismatched_detached_refs(
+    field, value
+):
+    environment = _hosted_full_lane_identity_environment()
+    environment[field] = value
+    identity = {
+        "head": environment["GITHUB_SHA"],
+        "tree": "b" * 40,
+        "branch": "",
+    }
+    args = SimpleNamespace(
+        profile="full",
+        lane=["4"],
+        expected_branch="feature/robinhood-portfolio-manager-current",
+    )
+
+    with pytest.raises(runner.CertificationError, match="identity is incomplete"):
+        runner._hosted_full_lane_identity(
+            args,
+            identity=identity,
+            execution_lanes={"broad-4": ("tests/test_example.py",)},
+            environment=environment,
+        )
+
+
+def test_hosted_full_lane_identity_rejects_nonempty_local_branch_mismatch():
+    environment = _hosted_full_lane_identity_environment()
+    identity = {
+        "head": environment["GITHUB_SHA"],
+        "tree": "b" * 40,
+        "branch": "feature/other",
+    }
+    args = SimpleNamespace(
+        profile="full",
+        lane=["4"],
+        expected_branch=environment["GITHUB_REF_NAME"],
+    )
+
+    with pytest.raises(runner.CertificationError, match="identity is incomplete"):
+        runner._hosted_full_lane_identity(
+            args,
+            identity=identity,
+            execution_lanes={"broad-4": ("tests/test_example.py",)},
             environment=environment,
         )

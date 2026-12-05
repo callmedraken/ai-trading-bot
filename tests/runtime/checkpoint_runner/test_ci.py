@@ -1245,8 +1245,8 @@ def test_ci_workflow_fast_route_full_fallback_and_slim_artifacts():
     assert "SOURCE_GATE_REPORT: ${{ steps.changes.outputs.evidence }}" in workflow
     assert (
         "  source-gates:\n"
-        "    needs: [source-static, active-tests, full-tests, certification-tests, "
-        "certification-full]\n"
+        "    needs: [source-static, active-tests, active-coverage-from-full, "
+        "full-tests, certification-tests, certification-full]\n"
         "    if: always()\n" in workflow
     )
     assert "decision['profile']" in workflow
@@ -3604,6 +3604,7 @@ def test_r3m_terminal_aggregator_executes_exact_route_policy(
         "REUSE_CLASS": "",
         "CHECKPOINT": "",
         "ACTIVE_RESULT": active,
+        "ACTIVE_COVERAGE_RESULT": "skipped",
         "FULL_RESULT": broad,
         "CERT_RESULT": "skipped" if profile == "full" else canonical,
         "FULL_CERT_RESULT": canonical if profile == "full" else "skipped",
@@ -3653,6 +3654,7 @@ def test_pm_sync_aggregate_dispatch_requires_typed_evidence_and_exact_route():
         **os.environ,
         "STATIC_RESULT": "success",
         "ACTIVE_RESULT": "skipped",
+        "ACTIVE_COVERAGE_RESULT": "skipped",
         "FULL_RESULT": "skipped",
         "CERT_RESULT": "skipped",
         "FULL_CERT_RESULT": "skipped",
@@ -3674,7 +3676,9 @@ def test_pm_sync_aggregate_dispatch_requires_typed_evidence_and_exact_route():
         **good,
         "REUSE": "false",
         "REUSE_CLASS": "",
+        "CHECKPOINT": "",
         "ACTIVE_RESULT": "success",
+        "ACTIVE_COVERAGE_RESULT": "skipped",
         "FULL_RESULT": "skipped",
         "CERT_RESULT": "skipped",
         "FULL_CERT_RESULT": "success",
@@ -5751,7 +5755,9 @@ def test_actual_full_aggregate_requires_every_matrix_lane(matrix_result, passed)
         "CERT_PROFILE": "full",
         "REUSE": "false",
         "REUSE_CLASS": "",
+        "CHECKPOINT": "",
         "ACTIVE_RESULT": "success",
+        "ACTIVE_COVERAGE_RESULT": "skipped",
         "FULL_RESULT": "skipped",
         "CERT_RESULT": "skipped",
         "FULL_CERT_RESULT": matrix_result,
@@ -5955,6 +5961,17 @@ def _current_distributed_reuse_fixture():
             }
         )
         jobs.append(lane)
+    skipped_ac = deepcopy(canonical)
+    skipped_ac.update(
+        {
+            "id": 2999,
+            "name": "active-coverage-from-full",
+            "status": "completed",
+            "conclusion": "skipped",
+            "steps": [],
+        }
+    )
+    jobs.append(skipped_ac)
     responses[jobs_path]["total_count"] = len(jobs)
     return args, responses, run, jobs, runs_path, jobs_path
 

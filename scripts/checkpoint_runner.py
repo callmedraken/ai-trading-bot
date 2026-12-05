@@ -29648,6 +29648,13 @@ def _project_current_hosted_route_to_predecessor(workflow: str) -> str:
 
 def _project_current_pm_sync_workflow_to_predecessor(workflow: str) -> str:
     """Remove the current PM-sync adapter before frozen workflow projection."""
+    from scripts.distributed_full import (
+        ACTIVE_COVERAGE_JOB_NAME,
+        project_active_coverage_workflow_to_predecessor,
+    )
+
+    if f"  {ACTIVE_COVERAGE_JOB_NAME}:\n" in workflow:
+        workflow = project_active_coverage_workflow_to_predecessor(workflow)
     route_step = (
         "\n".join(
             (

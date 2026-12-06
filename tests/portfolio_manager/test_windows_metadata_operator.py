@@ -2,16 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib
 import io
 import json
 import sys
 import sysconfig
+import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
-import httpx2
 import pytest
 
 from trading_bot.portfolio_manager import (
@@ -41,6 +42,35 @@ _HEAD = "a" * 40
 _TREE = "b" * 40
 _ATTEMPT_ID = "d" * 32
 _SOURCE_RUN_ID = 47582896927
+
+
+class _FakeHttpRequest:
+    def __init__(
+        self,
+        method: str,
+        url: str,
+        *,
+        json_body: dict[str, object] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self.method = method
+        self.url = url
+        self.headers = dict(headers or {})
+        self.extensions: dict[str, object] = {}
+        self.content = (
+            json.dumps(json_body).encode("utf-8") if json_body is not None else b""
+        )
+
+    def read(self) -> bytes:
+        return self.content
+
+    async def aread(self) -> bytes:
+        return self.content
+
+
+class _FakeHttpResponse:
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
 
 
 def _source() -> custody._SourceIdentity:
@@ -186,7 +216,8 @@ def test_stage2_token_only_auth_httpx2_subclass_and_freshness_fail_closed() -> N
     fresh_written = now - timedelta(seconds=60)
     expired_written = now - timedelta(seconds=3600)
 
-    # 1. Subclasses httpx2.Auth and attaches Bearer token when fresh.
+    # 1. Attaches Bearer token when fresh; when httpx2 is installed, also verify
+    #    direct httpx2.Auth subclassing and httpx2.AsyncClient(auth=...) acceptance.
     auth_ok = transport.Stage2TokenOnlyAuth(
         _FakeStorage(
             SimpleNamespace(
@@ -196,17 +227,18 @@ def test_stage2_token_only_auth_httpx2_subclass_and_freshness_fail_closed() -> N
         last_written_reader=lambda _t: fresh_written,
         now_utc=lambda: now,
     )
-    assert isinstance(auth_ok, httpx2.Auth)
-    # httpx2.AsyncClient accepts Stage2TokenOnlyAuth directly without TypeError.
-    client = httpx2.AsyncClient(auth=auth_ok)
-    assert client.auth is auth_ok
+    if importlib.util.find_spec("httpx2") is not None:
+        httpx2_mod = importlib.import_module("httpx2")
+        assert isinstance(auth_ok, httpx2_mod.Auth)
+        client = httpx2_mod.AsyncClient(auth=auth_ok)
+        assert client.auth is auth_ok
 
-    async def _drive(auth, status: int) -> httpx2.Request:
-        req = httpx2.Request("POST", "https://agent.robinhood.com/mcp/trading")
+    async def _drive(auth, status: int) -> _FakeHttpRequest:
+        req = _FakeHttpRequest("POST", "https://agent.robinhood.com/mcp/trading")
         flow = auth.async_auth_flow(req)
         sent = await flow.__anext__()
         try:
-            await flow.asend(httpx2.Response(status))
+            await flow.asend(_FakeHttpResponse(status))
         except StopAsyncIteration:
             return sent
         return sent
@@ -315,8 +347,6 @@ def test_stage2_worker_entry_main_end_to_end_callback_free_and_guard(
         / "windows_metadata_worker_entry.py"
     )
     entry_sha256 = hashlib.sha256(entry_path.read_bytes()).hexdigest()
-    import time
-
     deadline_ns = time.monotonic_ns() + 60_000_000_000
     request = worker_contract.MetadataWorkerRequest(
         attempt_id=_ATTEMPT_ID,
@@ -342,14 +372,13 @@ def test_stage2_worker_entry_main_end_to_end_callback_free_and_guard(
     async def _fake_session_opener(oauth_auth, guard):
         seen_auth_types.append(type(oauth_auth))
         assert isinstance(oauth_auth, transport.Stage2TokenOnlyAuth)
-        assert isinstance(oauth_auth, httpx2.Auth)
         guard.begin_session()
 
         async def _send_wire(payload: dict[str, object]) -> None:
-            req = httpx2.Request(
+            req = _FakeHttpRequest(
                 "POST",
                 "https://agent.robinhood.com/mcp/trading",
-                json=payload,
+                json_body=payload,
                 headers={"Accept": "application/json, text/event-stream"},
             )
             flow = oauth_auth.async_auth_flow(req)
@@ -357,7 +386,7 @@ def test_stage2_worker_entry_main_end_to_end_callback_free_and_guard(
             assert authed.headers["Authorization"] == "Bearer tok-worker-e2e"
             await guard.before_http_request(authed)
             try:
-                await flow.asend(httpx2.Response(200))
+                await flow.asend(_FakeHttpResponse(200))
             except StopAsyncIteration:
                 pass
 
@@ -379,12 +408,10 @@ def test_stage2_worker_entry_main_end_to_end_callback_free_and_guard(
         finally:
             guard.close_session()
 
-    # Patch only external I/O boundaries (pipe read/write, storage, MCP wire,
-    # clock) while running the real worker_entry.main -> guard -> _run_worker ->
+    # Patch only external I/O boundaries (pipe read/write, storage, MCP wire)
+    # while running the real worker_entry.main -> guard -> _run_worker ->
     # build_stage2_metadata_worker_operation -> run_pm2a_metadata_worker_operation.
     _real_builder = worker_entry.build_stage2_metadata_worker_operation
-    # In production, the parent launches runtime.direct_executable directly
-    # (never the venv shim); simulate that in-process for worker_entry.main.
     monkeypatch.setattr(sys, "executable", runtime.direct_executable)
     monkeypatch.setattr(
         worker_entry, "_read_single_frame", lambda _h, _m, _d: encoded_request

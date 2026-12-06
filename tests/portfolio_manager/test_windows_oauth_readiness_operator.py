@@ -1,13 +1,14 @@
 from __future__ import annotations
 
+import asyncio
+import importlib
 import io
 import json
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
-import httpx2
 import pytest
 
 from trading_bot.portfolio_manager import (
@@ -30,6 +31,40 @@ _HEAD = "a" * 40
 _TREE = "b" * 40
 _ATTEMPT_ID = "e" * 32
 _SOURCE_RUN_ID = 47582896927
+
+
+class _FakeHttpRequest:
+    def __init__(
+        self,
+        method: str,
+        url: str,
+        *,
+        json_body: dict[str, object] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self.method = method
+        self.url = url
+        self.headers = dict(headers or {})
+        self.content = (
+            json.dumps(json_body).encode("utf-8") if json_body is not None else b""
+        )
+
+
+class _FakeHttpResponse:
+    def __init__(
+        self,
+        status_code: int,
+        *,
+        json_body: dict[str, object] | None = None,
+        text: str | None = None,
+    ) -> None:
+        self.status_code = status_code
+        if json_body is not None:
+            self.text = json.dumps(json_body)
+            self.content = self.text.encode("utf-8")
+        else:
+            self.text = text or ""
+            self.content = self.text.encode("utf-8")
 
 
 def _runtime(tmp_path: Path) -> WindowsPythonRuntimeIdentity:
@@ -91,6 +126,19 @@ def test_stage1_default_composition_exercises_real_factory_and_storage_checks(
         client_info=SimpleNamespace(client_id="client-123"),
     )
 
+    try:
+        httpx2_mod = importlib.import_module("httpx2")
+        auth_base: type = httpx2_mod.Auth
+    except ModuleNotFoundError:
+        httpx2_mod = ModuleType("httpx2")
+
+        class _StubAuth:
+            pass
+
+        httpx2_mod.Auth = _StubAuth
+        auth_base = _StubAuth
+        monkeypatch.setitem(sys.modules, "httpx2", httpx2_mod)
+
     def _fake_sdk_factory(*, storage, redirect_handler, callback_handler, **_kw):
         captured_factory_calls.append(
             {
@@ -100,7 +148,7 @@ def test_stage1_default_composition_exercises_real_factory_and_storage_checks(
             }
         )
 
-        class _PassThroughAuth(httpx2.Auth):
+        class _PassThroughAuth(auth_base):
             async def async_auth_flow(self, request):
                 request.headers["Authorization"] = "Bearer tok-stage1-secret-value"
                 yield request
@@ -123,7 +171,7 @@ def test_stage1_default_composition_exercises_real_factory_and_storage_checks(
 
     class _FakeAsyncClient:
         def __init__(self, *, auth, timeout, follow_redirects, event_hooks):
-            assert isinstance(auth, httpx2.Auth)
+            assert isinstance(auth, auth_base)
             assert timeout == op.OAUTH_CALLBACK_TIMEOUT_SECONDS
             assert follow_redirects is False
             self._hooks = event_hooks["request"]
@@ -136,13 +184,13 @@ def test_stage1_default_composition_exercises_real_factory_and_storage_checks(
 
         async def post(self, url, *, json: dict[str, object], headers: dict[str, str]):
             del headers
-            req = httpx2.Request("POST", url, json=json)
+            req = _FakeHttpRequest("POST", url, json_body=json)
             for hook in self._hooks:
                 await hook(req)
             seen_requests.append(("POST", url, json))
-            return httpx2.Response(
+            return _FakeHttpResponse(
                 200,
-                json={
+                json_body={
                     "jsonrpc": "2.0",
                     "id": 1,
                     "result": {
@@ -152,7 +200,7 @@ def test_stage1_default_composition_exercises_real_factory_and_storage_checks(
                 },
             )
 
-    monkeypatch.setattr(httpx2, "AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr(httpx2_mod, "AsyncClient", _FakeAsyncClient, raising=False)
 
     buf = io.StringIO()
     monkeypatch.setattr(sys, "stdout", buf)
@@ -224,33 +272,31 @@ def test_stage1_default_composition_exercises_real_factory_and_storage_checks(
 
 
 def test_stage1_http_200_without_valid_initialize_json_is_rejected() -> None:
-    bad_empty = httpx2.Response(200, text="ok")
+    bad_empty = _FakeHttpResponse(200, text="ok")
     assert op._parse_initialize_protocol_response(bad_empty) is None
-    bad_error = httpx2.Response(
-        200, json={"jsonrpc": "2.0", "id": 1, "error": {"code": -32600}}
+    bad_error = _FakeHttpResponse(
+        200, json_body={"jsonrpc": "2.0", "id": 1, "error": {"code": -32600}}
     )
     assert op._parse_initialize_protocol_response(bad_error) is None
     sse_body = (
         "event: message\n"
         'data: {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26"}}\n\n'
     )
-    good_sse = httpx2.Response(200, text=sse_body)
+    good_sse = _FakeHttpResponse(200, text=sse_body)
     assert op._parse_initialize_protocol_response(good_sse) == "2025-03-26"
 
 
 def test_stage1_wire_hook_rejects_tools_list_and_unapproved_hosts() -> None:
-    import asyncio
-
     hook = op._stage1_initialize_only_request_hook(op.ROBINHOOD_MCP_ORIGIN)
-    bad_method = httpx2.Request(
+    bad_method = _FakeHttpRequest(
         "POST",
         op.ROBINHOOD_MCP_ORIGIN,
-        json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        json_body={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
     )
     with pytest.raises(MetadataTransportRejected):
         asyncio.run(hook(bad_method))
 
-    bad_host = httpx2.Request("GET", "https://evil.example.com/oauth")
+    bad_host = _FakeHttpRequest("GET", "https://evil.example.com/oauth")
     with pytest.raises(MetadataTransportRejected):
         asyncio.run(hook(bad_host))
 

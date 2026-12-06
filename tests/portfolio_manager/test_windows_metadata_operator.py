@@ -327,7 +327,14 @@ def test_stage2_worker_entry_main_end_to_end_callback_free_and_guard(
 
     source_root = Path(__file__).resolve().parents[2]
     stdlib = str(Path(sysconfig.get_path("stdlib")).resolve(strict=True))
-    site_packages = str(Path(sysconfig.get_path("purelib")).resolve(strict=True))
+    real_sp = Path(sysconfig.get_path("purelib")).resolve(strict=True)
+    if (real_sp / "win32" / "lib").is_dir() and (real_sp / "pywin32_system32").is_dir():
+        site_packages = str(real_sp)
+    else:
+        fake_sp = tmp_path / "site-packages"
+        (fake_sp / "win32" / "lib").mkdir(parents=True, exist_ok=True)
+        (fake_sp / "pywin32_system32").mkdir(parents=True, exist_ok=True)
+        site_packages = str(fake_sp.resolve(strict=True))
     dlls_path = Path(sys.base_prefix, "DLLs")
     dlls = str(dlls_path.resolve(strict=True)) if dlls_path.is_dir() else None
     roots = native.stage2_metadata_trusted_import_roots(

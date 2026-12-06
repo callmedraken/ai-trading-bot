@@ -1,6 +1,31 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-HISTORICAL-Q1 actual warmup acquisition and replay accepted
+## Current milestone — PM-HISTORICAL-Q2 actual confirmation candidate accepted
+
+The frozen A149 monthly defensive rotation passed the actual 2024–2025
+confirmation screen with separately acquired daily SIP adjusted-all data.
+Both practical research packets admitted: 16,096 warmup bars and 4,016
+confirmation bars. Confirmation starts each cost case with 100,000 cash;
+BASE +112.06675297%, STRESS +111.32671139%, full STRESS maximum drawdown
+12.9956395053%, annual STRESS +31.76983139% (2024) and +60.3756407372%
+(2025). Descriptive adjusted-price SPY +47.99422547%, QQQ +53.03969603%;
+the strategy exceeded both on that basis. Classification
+CONFIRMATION_CANDIDATE_ONLY; no official SPTR benchmark, production or
+trading approval. Two-year historical evidence, not a future return
+guarantee. Freeze candidate and consumed confirmation; no retuning,
+repeat acquisition or additional backtest needed for this screen.
+
+Next: terminal docs-only closeout integration, then independently reviewed
+owner Robinhood Stage 1 OAuth readiness, followed by separate Stage 2
+contained metadata qualification. Account/order scope, current adjusted
+signal and raw execution pricing, operational strategy admission, adoption,
+risk preview and supervised execution remain separate gates. Practical
+research admission is not the operational strategy facade's eligibility.
+No FINAL_HOLDOUT, real-money trading or production/scheduler activation.
+Keep intraday separate. Preserve all historical packets, native evidence
+and prior worktree custody; no new source admission or FULL for closeout.
+
+## Historical milestone — PM-HISTORICAL-Q1 actual warmup acquisition and replay accepted
 
 Actual Alpaca daily SIP adjusted-all warmup [2016-01-01, 2024-01-01)
 acquired with eight successful HTTP requests, 2,012 sessions per ETF,

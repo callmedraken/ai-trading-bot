@@ -1,5 +1,25 @@
 # PM-COMPLETION B — A149 market-input source contract
 
+## Actual PM-HISTORICAL-Q2 confirmation result
+
+The accepted replacement warmup and separately acquired confirmation are
+research-admitted under practical_alpaca_acquisition. Confirmation acquisition
+returned eight successful requests, 502 sessions per ETF, 4,016 bars,
+with exact bound warmup identity and fingerprints. Combined local replay
+exit 0 in 2.7466271 s, both packets 4/4 unchanged, source stable, warmup
+replay identities stable. Pair e415b7ad-16e1-5e13-a58c-3cef6ee0ca80.
+Exact fingerprints, paths and decimal evidence retained in handoff.
+BASE +112.06675297%, STRESS +111.32671139%, full STRESS maximum drawdown
+12.9956395053%, 2024 +31.76983139%, 2025 +60.3756407372%:
+CONFIRMATION_CANDIDATE_ONLY. Descriptive SPY +47.99422547% and
+QQQ +53.03969603% on adjusted-price first scoring open to last scoring
+close. The strategy exceeded both on this basis, not an official SPTR
+claim. No retuning on the consumed confirmation; no repeated download or
+replay needed. Actual owner report accepted, local prices not independently
+accessed. Revised historical prices and adjusted-price execution are
+research conventions; no current session, raw execution, operating
+strategy or live trading qualification. Official SPTR still unavailable.
+
 ## Actual PM-HISTORICAL-Q1 evidence and frozen continuation
 
 The practical research route above/below is now exercised with actual

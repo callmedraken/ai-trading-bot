@@ -1,5 +1,21 @@
 # Portfolio Manager operating strategy and market inputs
 
+## Current research disposition — PM-HISTORICAL-Q2
+
+The practical research route in practical_alpaca_acquisition now has actual
+accepted replacement warmup and 2024–2025 confirmation evidence. Both
+packets research-admitted, pair e415b7ad-16e1-5e13-a58c-3cef6ee0ca80,
+CONFIRMATION_CANDIDATE_ONLY. BASE +112.06675297%, STRESS +111.32671139%,
+STRESS maximum drawdown 12.9956395053%, both annual STRESS returns positive.
+Descriptive SPY/QQQ comparisons exceeded; official SPTR absent. This
+supersedes the historical unavailability statements below ONLY for the
+separate practical research route. The original A147 pin is unchanged.
+The operational strategy facade's separate input/approval contract is not
+altered or satisfied by this research result. Current adjusted signal
+bars, raw execution prices, operating eligibility, account and order
+scope, risk and execution remain unqualified. No retuning or live-money
+approval. See market-input validation and handoff for exact evidence.
+
 The launchable research and simulation profiles use an in-memory A149 session
 fixture. The accepted monthly rotation evaluator determines its target. The
 account-aware PM adapter emits BUY, SELL, HOLD, CASH, or REBALANCE and binds

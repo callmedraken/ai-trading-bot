@@ -1,6 +1,96 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-HISTORICAL-Q1 accepted; freeze confirmation
+## Current transition — PM-HISTORICAL-Q2 confirmation candidate accepted; brokerage next
+
+Accepted executable d374af490a99431f4d99b5316bc72c2e80fa41c3 /
+487e5bd0f105eefec44338f184a86ae5bcbb5e22, feature FULL 47611082157 and
+develop 47612146301 SUCCESS with exact reuse. Q1 docs successor
+aab488ca77f7e0953e36885d3f957dbe55db3320 /
+94d9953a2c0c4ad71f27e57de60868146b85d209, feature 47618668932 and develop
+47621474922 DOCS_ONLY SUCCESS attempt 1. Both remote refs independently
+verified at Q1 docs successor before this publication. Owner Q1 integration
+reported canonical 17/17, native prep 14/14, native attempts 12/12, warmup
+4/4 preserved, 31 worktrees, no removals. Local bytes not independently
+accessed. No additional source certification or synthetic qualification.
+
+### Accepted actual confirmation acquisition and replay
+
+Owner consent and agreement acknowledgement; confirmation acquisition exit
+0 in 4.8886926 s, reserved 2026-12-06T08:26:20.440848+00:00,
+terminal COMPLETED 2026-12-06T08:26:24.456365+00:00. Eight successful
+HTTP 200 single-page requests in frozen ETF order, 502 sessions each,
+4,016 bars. Exact daily SIP all-adjusted targets [2024-01-01, 2026-01-01),
+distinct request IDs, matching manifest/outcome receipts; metadata reviewed.
+Raw response bytes not retained. Owner reports source stable and warmup
+4/4 before/after. Dataset UUID 6249b065-fd6b-56fa-849b-a7e7b883f49a,
+387545 bytes; manifest UUID 0ce54907-f7ad-5cfe-a892-03e90f347a02.
+Packet:
+F:\AI\temp\alpaca-confirmation-2024-2025-bc0b488458394d2da30b0be8225963f8
+Four SHA-256 fingerprints:
+- acquisition-request.json: bd9c1a30d66accd617a152f994c8f8249566857faba84a994180231909a9d8b4
+- acquisition-outcome.json: 74ed55a76a06f34a0ecd2397ba99b8ff42e1c0cbb5a663da5964755a45f6d142
+- confirmation-dataset.json: 068f9d969cda4271a7732e2a02d93ebcf4698eb748e19c070e12875b7af535d6
+- practical-alpaca-confirmation-provenance.json: 661dc836eb9f6c02704ba7bfb4123737fc3d661427a9f3a06351c196767c51cc
+
+Bound warmup UUID d0382670-14e0-5ff2-93b2-50c89a37e1c2,
+dataset SHA db8fa02afde0651c59bc04da798308400c8438d62ced4d2f6b65cd1acfd1a176,
+manifest SHA 6d3b7b5e37c0c58aec9a31fd0cc981cddee7ce6ae162a784b840ffb3b52328c2.
+All four warmup hashes and original A147 pin retained in Q1 historical
+transition below. Both packet admissions true, replacement rebind true,
+original digest match false. Owner combined replay exit 0, 2.7466271 s,
+all eight files unchanged before/after, source stable, warmup identities
+stable, binding PASS, terminal PM_HISTORICAL_Q2_CONFIRMATION_REPLAY=PASS.
+Pair UUID e415b7ad-16e1-5e13-a58c-3cef6ee0ca80. Source-generated decimal ratios:
+BASE full 1.1206675297; STRESS full 1.1132671139; STRESS full drawdown
+0.12995639505333658089845945175677267338332628901138;
+2024 STRESS 0.3176983139, drawdown same as full;
+2025 STRESS 0.6037564073716919400544737996875416659057470468848,
+drawdown 0.098057606746187747582738640993023886073062364556208.
+SPY 0.4799422546918062907388774662058707729996937748808,
+QQQ 0.5303969603039696030396960303969603039696030396960,
+ADJUSTED_PRICE_FIRST_SCORING_OPEN_TO_LAST_SCORING_CLOSE,
+2024-01-02 through 2025-12-31. Classification CONFIRMATION_CANDIDATE_ONLY
+matches frozen positive full/both annual/median and <=0.35 drawdown screen.
+Research-only, official_sptr_benchmark_available false,
+official_sp500_outperformance_claimed false, production_or_trading_approved
+false. Actual results are owner-reported; normalized local prices were
+not independently accessed. No claim of independent provider signatures,
+point-in-time vintage, realistic live fills or future profitability.
+Do not retune candidate against consumed confirmation, repeat acquisition,
+or replay merely for confidence. No 2026 data or FINAL_HOLDOUT authority.
+The practical route does not make pm_operational_strategy's separately
+gated operating eligibility true; operational admission and current
+signal/execution price qualification still required.
+
+### Next owner boundary
+
+Terminal docs-only feature gate, guarded local feature catch-up and
+develop fast-forward, terminal develop docs gate. Preserve all eight
+packet files plus previous 43 protected files. No recursive closeout.
+After synchronization ChatGPT independently reviews and supplies exact
+Stage 1 owner command for windows_oauth_readiness_operator, using current
+docs HEAD/tree with executable FULL run 47611082157 (retained proof
+supports verified docs-only descendants). Explicit owner consent, fresh
+attempt ID, reviewed loopback 127.0.0.1:8765/robinhood/callback if available
+and applicable, canonical interpreter, temporary import environment.
+Stage 1 may read/write reviewed Robinhood OAuth token/client storage,
+perform OAuth discovery/exchange and open external browser, initialize-only
+MCP; no tools/list or tools/call, account/order reads, trading. Browser
+navigation/termination not contained; owner must inspect consent and
+cancel unexpected requests. 120 s cold preparation and 120 s readiness
+budget do not prove hard interruption of external browser or synchronous
+operations. No automatic retry. Review exact attempt/evidence hashes and
+sanitized token freshness/initialize status before separate Stage 2
+token-only metadata attempt. No credentials or tokens in report.
+Stage 2 remains gated, no refresh/OAuth fallback. Subsequent selected-account
+and order scope, adoption/reconciliation, current market inputs,
+operating strategy/risk and supervised pilot remain separately reviewed.
+No actual provider operation authorized by documentation alone.
+31 registered worktrees reported retained; no new eligible retirement
+candidate established. Preserve original native prep, failed/smoke/diagnostic
+evidence and prior exceptions. No deletion or cleanup campaign.
+
+## Historical transition — PM-HISTORICAL-Q1 accepted; freeze confirmation
 
 Executable HEAD d374af490a99431f4d99b5316bc72c2e80fa41c3, tree
 487e5bd0f105eefec44338f184a86ae5bcbb5e22, feature FULL 47611082157 and

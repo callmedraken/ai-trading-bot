@@ -4,14 +4,19 @@ import asyncio
 import json
 import sys
 import types
+from pathlib import Path
 
 import pytest
 
 from trading_bot.portfolio_manager.windows_metadata_transport import (
+    METADATA_LIST_ATTEMPTS,
     LoopbackEndpoint,
     MetadataTransportRejected,
     MetadataWireGuard,
     open_guarded_robinhood_client,
+)
+from trading_bot.portfolio_manager.windows_metadata_worker_entry import (
+    install_stage2_import_closure_guard,
 )
 from trading_bot.robinhood_mcp.sdk_transport import ROBINHOOD_TRADING_MCP_URL
 
@@ -157,6 +162,95 @@ def test_single_sse_get_is_allowed_without_resume_header() -> None:
             b"",
             headers={"Last-Event-ID": "cursor"},
         )
+
+
+@pytest.mark.parametrize("metadata", [{"unexpected": True}, None, [], ""])
+def test_initialize_rejects_any_nonempty_or_nonobject_sdk_metadata(metadata) -> None:
+    guard = MetadataWireGuard(
+        deadline_monotonic_ns=20_000_000_000, monotonic_ns=_Clock()
+    )
+    guard.begin_session()
+
+    with pytest.raises(MetadataTransportRejected):
+        guard.validate_wire_request(
+            "POST",
+            ROBINHOOD_TRADING_MCP_URL,
+            _body("initialize", 1, {"_meta": metadata}),
+        )
+    assert guard.failure_reason == "METADATA_WIRE_POLICY_REJECTED"
+
+
+@pytest.mark.parametrize(
+    ("http_method", "url", "rpc_method"),
+    [
+        ("POST", "https://other.invalid/mcp/trading", "initialize"),
+        ("POST", "https://agent.robinhood.com/mcp/other", "initialize"),
+        ("DELETE", ROBINHOOD_TRADING_MCP_URL, "initialize"),
+        ("POST", ROBINHOOD_TRADING_MCP_URL, "server/discover"),
+        ("POST", ROBINHOOD_TRADING_MCP_URL, "notifications/cancelled"),
+    ],
+)
+def test_alternate_request_is_rejected_before_any_initialize(
+    http_method: str, url: str, rpc_method: str
+) -> None:
+    guard = MetadataWireGuard(
+        deadline_monotonic_ns=20_000_000_000, monotonic_ns=_Clock()
+    )
+    guard.begin_session()
+    with pytest.raises(MetadataTransportRejected):
+        guard.validate_wire_request(http_method, url, _body(rpc_method, 1, {}))
+    assert guard.failure_reason == "METADATA_WIRE_POLICY_REJECTED"
+
+
+def test_wire_policy_rejects_a_page_beyond_the_ceiling() -> None:
+    guard, _clock = _ready_guard()
+    for index in range(METADATA_LIST_ATTEMPTS):
+        cursor = f"page-{index}" if index else None
+        guard.bounded_list_call(cursor)
+        guard.validate_wire_request(
+            "POST",
+            ROBINHOOD_TRADING_MCP_URL,
+            _body("tools/list", index + 2, {"cursor": cursor}),
+        )
+    with pytest.raises(MetadataTransportRejected):
+        guard.bounded_list_call("one-too-many")
+    assert guard.tools_list_attempts == METADATA_LIST_ATTEMPTS
+
+
+@pytest.mark.parametrize("dependency", ["httpx2", "mcp"])
+def test_missing_sdk_dependency_is_classified_without_opening_session(
+    dependency: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, dependency, None)
+    guard = MetadataWireGuard(
+        deadline_monotonic_ns=20_000_000_000, monotonic_ns=_Clock()
+    )
+
+    async def exercise() -> None:
+        with pytest.raises(RuntimeError, match="dependencies are unavailable"):
+            async with open_guarded_robinhood_client(object(), guard):
+                pytest.fail("a session opened without its SDK")
+
+    asyncio.run(exercise())
+    assert guard.failure_reason == "METADATA_DEPENDENCY_IMPORT_FAILED"
+    assert guard._session_closed
+    assert guard.tools_list_attempts == 0
+
+
+def test_allowed_dependency_name_cannot_load_from_an_untrusted_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trusted = tmp_path / "site-packages"
+    trusted.mkdir()
+    untrusted = tmp_path / "outside"
+    untrusted.mkdir()
+    (untrusted / "httpx2.py").write_text("raise AssertionError\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
+    finder = install_stage2_import_closure_guard((str(trusted),))
+
+    with pytest.raises(ImportError, match="outside trusted Stage 2 roots"):
+        finder.find_spec("httpx2", [str(untrusted)])
+    assert "httpx2" not in finder.verified_origins
 
 
 def test_sdk_session_disables_terminal_delete_and_installs_guard(

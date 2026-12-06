@@ -37,6 +37,11 @@ from trading_bot.portfolio_manager import (
     windows_metadata_worker_entry as worker_entry,
 )
 from trading_bot.robinhood_mcp.current_read_transport import READ_TOOLS
+from trading_bot.robinhood_mcp.windows_oauth import (
+    CLIENT_INFO_TARGET,
+    TOKEN_TARGET,
+    WindowsOAuthStorage,
+)
 
 _HEAD = "a" * 40
 _TREE = "b" * 40
@@ -316,10 +321,34 @@ def test_stage2_token_only_auth_httpx2_subclass_and_freshness_fail_closed() -> N
         asyncio.run(_drive(auth_future, 200))
 
 
+_REAL_SDK_SCENARIOS = (
+    (
+        ("real-sdk", "SCHEMAS_CAPTURED_FOR_REVIEW_ONLY"),
+        ("real-sdk-sse", "SCHEMAS_CAPTURED_FOR_REVIEW_ONLY"),
+        (401, "METADATA_HTTP_AUTHORIZATION_REJECTED"),
+        (403, "METADATA_HTTP_AUTHORIZATION_REJECTED"),
+        ("expired", "METADATA_CREDENTIAL_REJECTED"),
+        ("read-error", "METADATA_HTTP_TRANSPORT_FAILED"),
+        ("redirect", "METADATA_WIRE_POLICY_REJECTED"),
+        ("protocol", "METADATA_MCP_INITIALIZE_FAILED"),
+        ("list-error", "METADATA_PAGINATION_FAILED"),
+    )
+    # The hosted FULL verifier requires every collected active test to run.
+    if all(importlib.util.find_spec(name) for name in ("httpx2", "mcp"))
+    else ()
+)
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_reason"),
+    [("injected", "SCHEMAS_CAPTURED_FOR_REVIEW_ONLY"), *_REAL_SDK_SCENARIOS],
+)
 def test_stage2_worker_entry_main_end_to_end_callback_free_and_guard(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario, expected_reason: str
 ) -> None:
-    """5C, 5D, 5E: actual worker_entry.main -> guard -> claim -> callback-free op."""
+    """Run callback-free worker entry with synthetic storage and external I/O."""
+    if scenario != "injected":
+        httpx2 = importlib.import_module("httpx2")
     monkeypatch.setattr(
         custody, "_resolve_attempt_root", lambda: tmp_path.resolve(strict=True)
     )
@@ -389,6 +418,111 @@ def test_stage2_worker_entry_main_end_to_end_callback_free_and_guard(
             )
 
     seen_auth_types: list[type] = []
+    dispatches: list[tuple[str, str | None]] = []
+    seen_protocol_headers: list[str] = []
+
+    class _SyntheticCredentialApi:
+        def read_generic(self, target: str) -> bytearray:
+            material = {
+                TOKEN_TARGET: {
+                    "access_token": "synthetic-stage2",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "refresh_token": "synthetic-unused-refresh",
+                },
+                CLIENT_INFO_TARGET: {"client_id": "synthetic-client"},
+            }
+            return bytearray(json.dumps(material[target]).encode())
+
+        def write_generic(self, _target: str, _blob: bytearray) -> None:
+            pytest.fail("Stage 2 attempted a credential write")
+
+    if scenario != "injected":
+        sse_started = asyncio.Event()
+
+        class _HeldEventStream(httpx2.AsyncByteStream):
+            async def __aiter__(self):
+                sse_started.set()
+                yield b": synthetic keepalive\n\n"
+                await asyncio.Future()
+
+        async def _respond(_transport, request):
+            assert str(request.url) == "https://agent.robinhood.com/mcp/trading"
+            assert request.headers["Authorization"] == "Bearer synthetic-stage2"
+            if request.method == "GET":
+                assert scenario == "real-sdk-sse"
+                assert "last-event-id" not in request.headers
+                dispatches.append(("GET", None))
+                return httpx2.Response(
+                    200,
+                    headers={"Content-Type": "text/event-stream"},
+                    stream=_HeldEventStream(),
+                )
+            assert request.method == "POST"
+            message = json.loads(request.content)
+            method = message["method"]
+            cursor = message.get("params", {}).get("cursor")
+            dispatches.append((method, cursor))
+            headers: dict[str, str] = {}
+            if method == "initialize":
+                if scenario in (401, 403):
+                    return httpx2.Response(scenario, content=b"synthetic-private-body")
+                if scenario == "read-error":
+                    raise httpx2.ReadError("synthetic-private-transport-message")
+                if scenario == "redirect":
+                    return httpx2.Response(307, headers={"Location": "/mcp/other"})
+                if scenario == "real-sdk-sse":
+                    headers["Mcp-Session-Id"] = "synthetic-session"
+                result = {
+                    "protocolVersion": "unsupported"
+                    if scenario == "protocol"
+                    else "2025-03-26",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "synthetic", "version": "1"},
+                }
+            elif method == "notifications/initialized":
+                return httpx2.Response(202)
+            else:
+                assert method == "tools/list"
+                seen_protocol_headers.append(request.headers["MCP-Protocol-Version"])
+                if scenario == "real-sdk-sse":
+                    await sse_started.wait()
+                if scenario == "list-error":
+                    return httpx2.Response(
+                        200,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": message["id"],
+                            "error": {
+                                "code": -32603,
+                                "message": "synthetic-private-rpc",
+                            },
+                        },
+                    )
+                assert cursor in {None, "page-two"}
+                tools = [
+                    {
+                        "name": tool.name,
+                        "inputSchema": tool.input_schema,
+                        "outputSchema": tool.output_schema,
+                    }
+                    for tool in _complete_read_tools()
+                ]
+                result = (
+                    {"tools": tools[2:]}
+                    if cursor
+                    else {
+                        "tools": tools[:2],
+                        "nextCursor": "page-two",
+                    }
+                )
+            return httpx2.Response(
+                200,
+                headers=headers,
+                json={"jsonrpc": "2.0", "id": message["id"], "result": result},
+            )
+
+        monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", _respond)
 
     @asynccontextmanager
     async def _fake_session_opener(oauth_auth, guard):
@@ -447,9 +581,15 @@ def test_stage2_worker_entry_main_end_to_end_callback_free_and_guard(
         worker_entry,
         "build_stage2_metadata_worker_operation",
         lambda: _real_builder(
-            storage_factory=_FakeStorage,
-            session_opener=_fake_session_opener,
-            last_written_reader=lambda _t: datetime(2026, 12, 5, 18, 0, 0, tzinfo=UTC),
+            storage_factory=(
+                _FakeStorage
+                if scenario == "injected"
+                else lambda: WindowsOAuthStorage(native_api=_SyntheticCredentialApi())
+            ),
+            session_opener=_fake_session_opener if scenario == "injected" else None,
+            last_written_reader=lambda _t: datetime(
+                2026, 12, 5, 16 if scenario == "expired" else 18, 0, 0, tzinfo=UTC
+            ),
             now_utc=lambda: datetime(2026, 12, 5, 18, 1, 0, tzinfo=UTC),
             monotonic_ns=time.monotonic_ns,
         ),
@@ -500,12 +640,38 @@ def test_stage2_worker_entry_main_end_to_end_callback_free_and_guard(
         sys.path[:] = saved_path
         sys.meta_path[:] = saved_meta_path
 
-    assert seen_auth_types == [transport.Stage2TokenOnlyAuth]
+    assert seen_auth_types == (
+        [transport.Stage2TokenOnlyAuth] if scenario == "injected" else []
+    )
     assert len(captured_reply) == 1
+    assert b"synthetic-private" not in captured_reply[0]
+    assert b"synthetic-stage2" not in captured_reply[0]
     reply = worker_contract.decode_metadata_worker_reply(captured_reply[0])
     assert reply.attempt_id == _ATTEMPT_ID
-    assert reply.outcome.status == "CAPTURED_FOR_REVIEW"
-    assert reply.outcome.reason == "SCHEMAS_CAPTURED_FOR_REVIEW_ONLY"
+    assert reply.outcome.reason == expected_reason
+    if expected_reason == "SCHEMAS_CAPTURED_FOR_REVIEW_ONLY":
+        assert reply.outcome.status == "CAPTURED_FOR_REVIEW"
+        assert reply.outcome.provider_attempts_complete
+        if scenario != "injected":
+            assert [call for call in dispatches if call[0] != "GET"] == [
+                ("initialize", None),
+                ("notifications/initialized", None),
+                ("tools/list", None),
+                ("tools/list", "page-two"),
+            ]
+            assert dispatches.count(("GET", None)) == (scenario == "real-sdk-sse")
+            assert seen_protocol_headers == ["2025-03-26", "2025-03-26"]
+            assert reply.outcome.tools_list_call_attempts == 2
+            assert reply.outcome.tools_list_pages_received == 2
+    else:
+        assert reply.outcome.status == "AMBIGUOUS"
+        assert not reply.outcome.provider_attempts_complete
+        assert reply.outcome.tools_list_pages_received == 0
+        assert reply.outcome.session_contexts_opened == (scenario == "list-error")
+        if scenario != "list-error":
+            assert dispatches == (
+                [] if scenario == "expired" else [("initialize", None)]
+            )
 
 
 def test_stage2_operator_cli_supervisor_and_exact_owner_command(

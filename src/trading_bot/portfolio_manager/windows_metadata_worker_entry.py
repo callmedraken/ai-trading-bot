@@ -106,15 +106,26 @@ def build_stage2_metadata_worker_operation(
             run_pm2a_metadata_worker_operation,
         )
         from trading_bot.portfolio_manager.windows_metadata_transport import (
+            MetadataCredentialRejected,
             Stage2TokenOnlyAuth,
             open_guarded_robinhood_client,
         )
-        from trading_bot.robinhood_mcp.windows_oauth import WindowsOAuthStorage
+        from trading_bot.robinhood_mcp.windows_oauth import (
+            WindowsOAuthStorage,
+            WindowsOAuthStorageError,
+        )
 
         def _oauth_factory():
-            storage = (
-                WindowsOAuthStorage() if storage_factory is None else storage_factory()
-            )
+            try:
+                storage = (
+                    WindowsOAuthStorage()
+                    if storage_factory is None
+                    else storage_factory()
+                )
+            except (WindowsOAuthStorageError, OSError):
+                raise MetadataCredentialRejected(
+                    "stage 2 credential store unavailable"
+                ) from None
             return Stage2TokenOnlyAuth(
                 storage,
                 last_written_reader=last_written_reader,

@@ -30,6 +30,7 @@ from trading_bot.portfolio_manager.qualification_attempt import (
 )
 from trading_bot.portfolio_manager.windows_metadata_transport import (
     LoopbackEndpoint,
+    MetadataCredentialRejected,
     MetadataWireGuard,
 )
 from trading_bot.portfolio_manager.windows_metadata_worker import (
@@ -747,6 +748,12 @@ async def _observe_metadata_session(
             "PROVIDER_SESSION_OR_LIST_FAILED",
             trace.schema_qualification,
         )
+    except MetadataCredentialRejected:
+        return _SessionOutcome(
+            MetadataObservationStatus.AMBIGUOUS,
+            "METADATA_CREDENTIAL_REJECTED",
+            trace.schema_qualification,
+        )
     except Exception:
         if total_scope.expired() or trace.total_deadline_exceeded:
             trace.total_deadline_exceeded = True
@@ -829,6 +836,23 @@ def run_pm2a_metadata_worker_operation(
             "PROVIDER_SESSION_OR_LIST_FAILED",
             trace.schema_qualification,
         )
+    failure_reason = guard.failure_reason
+    if failure_reason is not None:
+        session_outcome = _SessionOutcome(
+            MetadataObservationStatus.AMBIGUOUS,
+            failure_reason,
+            session_outcome.schema_qualification,
+        )
+    elif (
+        session_outcome.reason == "PROVIDER_SESSION_OR_LIST_FAILED"
+        and trace.list_operation_failed
+        and trace.counters.session_contexts_opened
+    ):
+        session_outcome = replace(session_outcome, reason="METADATA_PAGINATION_FAILED")
+
+    wire_counts_match = (
+        trace.counters.tools_list_call_attempts == guard.tools_list_attempts
+    )
     trace.counters.tools_list_call_attempts = guard.tools_list_attempts
     outcome = _make_evidence_outcome(
         trace,
@@ -839,8 +863,9 @@ def run_pm2a_metadata_worker_operation(
     )
     final_now = _clock_ns(monotonic_ns)
     provider_complete = (
-        not guard.failed
-        and trace.counters.tools_list_call_attempts == guard.tools_list_attempts
+        session_outcome.status is not MetadataObservationStatus.AMBIGUOUS
+        and not guard.failed
+        and wire_counts_match
         and final_now is not None
         and final_now < deadline_monotonic_ns
     )

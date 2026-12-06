@@ -18,6 +18,7 @@ from typing import Final
 from urllib.parse import urlsplit
 
 from trading_bot.robinhood_mcp.sdk_transport import ROBINHOOD_TRADING_MCP_URL
+from trading_bot.robinhood_mcp.windows_oauth import WindowsOAuthStorageError
 
 METADATA_LIST_ATTEMPTS: Final = 20
 METADATA_REQUEST_SECONDS: Final = 10.0
@@ -27,6 +28,14 @@ _MCP_ENDPOINT = urlsplit(ROBINHOOD_TRADING_MCP_URL)
 
 class MetadataTransportRejected(RuntimeError):
     """A PM metadata MCP request crossed the one-shot wire policy."""
+
+
+class MetadataCredentialRejected(MetadataTransportRejected):
+    """A token could not be loaded or failed the Stage 2 freshness policy."""
+
+
+class MetadataHttpAuthorizationRejected(MetadataTransportRejected):
+    """The provider returned HTTP 401 or 403."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +96,7 @@ class MetadataWireGuard:
         "_session_started",
         "_session_closed",
         "_failed",
+        "_failure_reason",
         "_initialized",
         "_ready",
         "_request_ids",
@@ -108,6 +118,7 @@ class MetadataWireGuard:
         self._session_started = False
         self._session_closed = False
         self._failed = False
+        self._failure_reason: str | None = None
         self._initialized = False
         self._ready = False
         self._request_ids: set[tuple[type, object]] = set()
@@ -124,6 +135,10 @@ class MetadataWireGuard:
     def failed(self) -> bool:
         return self._failed
 
+    @property
+    def failure_reason(self) -> str | None:
+        return self._failure_reason
+
     def begin_session(self) -> None:
         if self._session_started or self._session_closed or self._failed:
             self._reject()
@@ -132,8 +147,10 @@ class MetadataWireGuard:
     def close_session(self) -> None:
         self._session_closed = True
 
-    def fail(self) -> None:
+    def fail(self, reason: str | None = None) -> None:
         self._failed = True
+        if self._failure_reason is None:
+            self._failure_reason = reason
 
     def request_timeout_seconds(self) -> float:
         remaining = self._remaining_seconds()
@@ -149,18 +166,8 @@ class MetadataWireGuard:
             headers = request.headers
             body = await request.aread()
         except Exception:
-            self._failed = True
             self._reject()
-        try:
-            self._require_mcp_endpoint(url)
-        except MetadataTransportRejected:
-            self._failed = True
-            raise
-        try:
-            self._accept_mcp_request(method, body, headers)
-        except MetadataTransportRejected:
-            self._failed = True
-            raise
+        self._validate_request(method, url, body, headers)
         extensions = getattr(request, "extensions", None)
         if isinstance(extensions, dict):
             remaining = self.request_timeout_seconds()
@@ -182,15 +189,16 @@ class MetadataWireGuard:
         """Pure seam used by fake-only tests before dispatch."""
         if not self._session_started or self._session_closed or self._failed:
             self._reject()
+        self._validate_request(method, url, body, {} if headers is None else headers)
+
+    def _validate_request(
+        self, method: str, url: str, body: bytes, headers: object
+    ) -> None:
         try:
             self._require_mcp_endpoint(url)
+            self._accept_mcp_request(method, body, headers)
         except MetadataTransportRejected:
-            self._failed = True
-            raise
-        try:
-            self._accept_mcp_request(method, body, {} if headers is None else headers)
-        except MetadataTransportRejected:
-            self._failed = True
+            self.fail("METADATA_WIRE_POLICY_REJECTED")
             raise
 
     def bounded_list_call(self, cursor: str | None) -> float:
@@ -202,19 +210,17 @@ class MetadataWireGuard:
             or len(self._reserved_cursors) >= METADATA_LIST_ATTEMPTS
             or cursor in self._reserved_cursors
         ):
-            self._failed = True
             self._reject()
         try:
             self._validate_cursor(cursor)
         except MetadataTransportRejected:
-            self._failed = True
+            self.fail("METADATA_WIRE_POLICY_REJECTED")
             raise
         self._reserved_cursors.add(cursor)
         return self.request_timeout_seconds()
 
     def _accept_mcp_request(self, method: str, body: bytes, headers: object) -> None:
         if type(method) is not str:
-            self._failed = True
             self._reject()
         if method.upper() == "GET":
             if (
@@ -222,41 +228,35 @@ class MetadataWireGuard:
                 or self._sse_get_count != 0
                 or _contains_header(headers, "last-event-id")
             ):
-                self._failed = True
                 self._reject()
             self._sse_get_count += 1
             self._remaining_seconds()
             return
-        if type(method) is not str or method.upper() != "POST":
-            self._failed = True
+        if method.upper() != "POST":
             self._reject()
         if type(body) is not bytes or not body or len(body) > 16_384:
-            self._failed = True
             self._reject()
         try:
             message = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_object)
         except (UnicodeDecodeError, ValueError):
-            self._failed = True
             self._reject()
         if type(message) is not dict or message.get("jsonrpc") != "2.0":
-            self._failed = True
             self._reject()
         name = message.get("method")
         if name == "initialize":
             if set(message) != {"jsonrpc", "method", "id", "params"}:
-                self._failed = True
                 self._reject()
             params = message.get("params")
-            if type(params) is not dict or set(params) - {
-                "protocolVersion",
-                "capabilities",
-                "clientInfo",
-            }:
-                self._failed = True
+            # MCP 2.2 emits an empty _meta even in legacy handshake mode.
+            if (
+                type(params) is not dict
+                or set(params)
+                - {"protocolVersion", "capabilities", "clientInfo", "_meta"}
+                or ("_meta" in params and params["_meta"] != {})
+            ):
                 self._reject()
             request_id = _request_id(message.get("id"))
             if self._initialized or self._ready:
-                self._failed = True
                 self._reject()
             self._remember_id(request_id)
             self._initialized = True
@@ -267,26 +267,22 @@ class MetadataWireGuard:
                 or not self._initialized
                 or self._ready
             ):
-                self._failed = True
                 self._reject()
             self._ready = True
             return
         if name != "tools/list" or not self._ready:
             # This rejects tools/call, resume/reconnect methods, and all future
             # SDK methods before the HTTP request is sent.
-            self._failed = True
             self._reject()
         request_id = _request_id(message.get("id"))
         if set(message) not in (
             {"jsonrpc", "method", "id"},
             {"jsonrpc", "method", "id", "params"},
         ):
-            self._failed = True
             self._reject()
         self._remember_id(request_id)
         params = message.get("params", {})
         if type(params) is not dict or set(params) - {"cursor", "_meta"}:
-            self._failed = True
             self._reject()
         cursor = params.get("cursor")
         self._validate_cursor(cursor)
@@ -295,7 +291,6 @@ class MetadataWireGuard:
             or cursor not in self._reserved_cursors
             or cursor in self._wire_cursors
         ):
-            self._failed = True
             self._reject()
         self._wire_cursors.add(cursor)
         self._list_count += 1
@@ -303,7 +298,6 @@ class MetadataWireGuard:
 
     def _remember_id(self, request_id: tuple[type, object]) -> None:
         if request_id in self._request_ids:
-            self._failed = True
             self._reject()
         self._request_ids.add(request_id)
 
@@ -311,11 +305,10 @@ class MetadataWireGuard:
         try:
             now = self._monotonic_ns()
         except Exception:
-            self._failed = True
-            self._reject()
+            now = None
         if type(now) is not int or now < 0 or now >= self._deadline_ns:
-            self._failed = True
-            self._reject()
+            self.fail("TOTAL_DEADLINE_EXCEEDED")
+            raise MetadataTransportRejected("PM metadata deadline exceeded")
         return (self._deadline_ns - now) / 1_000_000_000
 
     @staticmethod
@@ -344,8 +337,8 @@ class MetadataWireGuard:
         ):
             raise MetadataTransportRejected("MCP endpoint rejected")
 
-    @staticmethod
-    def _reject() -> None:
+    def _reject(self) -> None:
+        self.fail("METADATA_WIRE_POLICY_REJECTED")
         raise MetadataTransportRejected("PM metadata wire request rejected")
 
 
@@ -464,11 +457,11 @@ def evaluate_stage2_token_freshness(
         or type(token_type) is not str
         or token_type.lower() != "bearer"
     ):
-        raise MetadataTransportRejected(
+        raise MetadataCredentialRejected(
             "stage 2 pre-authorized bearer token missing or invalid"
         )
     if not isinstance(now_utc, datetime):
-        raise MetadataTransportRejected("stage 2 clock unavailable")
+        raise MetadataCredentialRejected("stage 2 clock unavailable")
     now = (
         now_utc.replace(tzinfo=UTC)
         if now_utc.tzinfo is None
@@ -483,25 +476,25 @@ def evaluate_stage2_token_freshness(
             else last_written_utc.astimezone(UTC)
         )
         if written_utc > now + timedelta(seconds=_TOKEN_FUTURE_SKEW_SECONDS):
-            raise MetadataTransportRejected(
+            raise MetadataCredentialRejected(
                 "stage 2 credential timestamp is in the future; refresh is disabled"
             )
     elif require_freshness_timestamp:
-        raise MetadataTransportRejected(
+        raise MetadataCredentialRejected(
             "stage 2 token freshness timestamp unavailable; refresh is disabled"
         )
 
     expires_in = getattr(tokens, "expires_in", None)
     if expires_in is not None:
         if type(expires_in) is not int or expires_in <= 0:
-            raise MetadataTransportRejected(
+            raise MetadataCredentialRejected(
                 "stage 2 token expires_in is non-positive; refresh is disabled"
             )
         if written_utc is not None:
             skew = min(_TOKEN_EXPIRY_SKEW_SECONDS, max(0, expires_in // 10))
             expires_at = written_utc + timedelta(seconds=expires_in - skew)
             if now >= expires_at:
-                raise MetadataTransportRejected(
+                raise MetadataCredentialRejected(
                     "stage 2 stored access token expired; run Stage 1 OAuth readiness"
                 )
             return expires_in, "WINDOWS_CREDENTIAL_LAST_WRITTEN_PLUS_EXPIRES_IN"
@@ -509,7 +502,7 @@ def evaluate_stage2_token_freshness(
 
     if written_utc is not None:
         if (now - written_utc).total_seconds() >= max_unknown_expiry_age_seconds:
-            raise MetadataTransportRejected(
+            raise MetadataCredentialRejected(
                 "stage 2 token without expires_in exceeded max age; run Stage 1"
             )
         return (
@@ -564,14 +557,16 @@ class Stage2TokenOnlyAuth(_Httpx2AuthBase):
         )
 
     async def async_auth_flow(self, request):
-        tokens = await self._storage.get_tokens()
-        self._validate_token_freshness(tokens)
-        access_token = tokens.access_token
-        request.headers["Authorization"] = f"Bearer {access_token}"
+        try:
+            tokens = await self._storage.get_tokens()
+            self._validate_token_freshness(tokens)
+            request.headers["Authorization"] = f"Bearer {tokens.access_token}"
+        except (WindowsOAuthStorageError, OSError, UnicodeError):
+            raise MetadataCredentialRejected("stage 2 credential rejected") from None
         response = yield request
         status = getattr(response, "status_code", None)
         if status in {401, 403}:
-            raise MetadataTransportRejected(
+            raise MetadataHttpAuthorizationRejected(
                 "stage 2 bearer token rejected; refresh is disabled"
             )
 
@@ -585,13 +580,35 @@ async def open_guarded_robinhood_client(oauth_auth: object, guard: MetadataWireG
         from mcp import Client
         from mcp.client.streamable_http import streamable_http_client
     except ImportError:
-        guard.fail()
+        guard.fail("METADATA_DEPENDENCY_IMPORT_FAILED")
+        guard.close_session()
         raise RuntimeError("reviewed MCP dependencies are unavailable") from None
 
+    class _GuardedAsyncClient(httpx2.AsyncClient):
+        async def send(self, request, **kwargs):
+            # SDK background tasks may handle HTTP errors without re-raising
+            # them at the session boundary. Record only fixed reason codes.
+            try:
+                return await super().send(request, **kwargs)
+            except MetadataCredentialRejected:
+                guard.fail("METADATA_CREDENTIAL_REJECTED")
+                raise
+            except MetadataHttpAuthorizationRejected:
+                guard.fail("METADATA_HTTP_AUTHORIZATION_REJECTED")
+                raise
+            except httpx2.TransportError:
+                guard.fail("METADATA_HTTP_TRANSPORT_FAILED")
+                raise
+            except ImportError:
+                guard.fail("METADATA_DEPENDENCY_IMPORT_FAILED")
+                raise
+
+    phase = "METADATA_SDK_COMPOSITION_FAILED"
     try:
-        async with httpx2.AsyncClient(
+        async with _GuardedAsyncClient(
             auth=oauth_auth,
             event_hooks={"request": [guard.before_http_request]},
+            trust_env=False,
         ) as http_client:
             stream = streamable_http_client(
                 ROBINHOOD_TRADING_MCP_URL,
@@ -607,8 +624,19 @@ async def open_guarded_robinhood_client(oauth_auth: object, guard: MetadataWireG
             client_kwargs: dict[str, object] = {}
             if "mode" in inspect.signature(Client).parameters:
                 client_kwargs["mode"] = "legacy"
-            async with Client(stream, **client_kwargs) as client:
+            client_context = Client(stream, **client_kwargs)
+            phase = "METADATA_MCP_INITIALIZE_FAILED"
+            async with client_context as client:
+                phase = "METADATA_PAGINATION_FAILED"
                 yield client
+    except ImportError:
+        guard.fail("METADATA_DEPENDENCY_IMPORT_FAILED")
+        raise
+    except Exception as exc:
+        if isinstance(exc, BaseExceptionGroup) and exc.subgroup(ImportError):
+            phase = "METADATA_DEPENDENCY_IMPORT_FAILED"
+        guard.fail(phase)
+        raise
     except BaseException:
         guard.fail()
         raise

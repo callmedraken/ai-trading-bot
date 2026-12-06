@@ -1,8 +1,65 @@
 # PM-COMPLETION B — A149 market-input source contract
 
-Status: **SOURCE-ONLY SYNTHETIC INTERFACES; NO REAL INPUT IS QUALIFIED OR
-ADMITTED. The replacement protocol below is a pre-data proposal only; it has
-not been independently accepted and grants no acquisition authority.**
+## Accepted practical private-research route — PM-REAL-READINESS-C3
+
+The historical proposal below is retained for provenance, not the current
+owner acquisition contract. C3 executable source
+`d374af490a99431f4d99b5316bc72c2e80fa41c3`, tree `487e5bd0f105eefec44338f184a86ae5bcbb5e22`, FULL
+47611082157 and develop 47612146301 SUCCESS. The current practical route is
+`portfolio_manager.practical_alpaca_acquisition`. This source acceptance
+does not itself grant actual acquisition authority or admit market data.
+
+For this bounded private-research route, the earlier one-page-only and
+provider-signed/external trust-verifier proposal is superseded by standard
+authenticated HTTPS acquisition using the existing Alpaca transport and
+scoped credentials, local integrity/provenance, complete session validation
+and independent owner packet review. Legacy A147 replacement and operational
+dual-basis contracts are unchanged; no operating eligibility follows.
+
+Warmup remains [2016-01-01, 2024-01-01), frozen eight-ETF order, 2,012 XNYS
+sessions/symbol, 16,096 bars, daily SIP adjustment=all, asof=-, USD, ascending,
+limit 10000, exact provider date bounds below. Up to 16 pages per symbol
+(128 requests per stage), 4 MiB per response, continuation-cycle rejection,
+no automatic retry, fallback, symbol/date widening, raw execution panel or
+corporate-action endpoint. The usual single-page case is eight requests,
+not a guaranteed count. Confirmation is separate [2024-01-01, 2026-01-01)
+with the exact same ordered universe and A149 adjusted-price convention.
+No data acquisition during implementation.
+
+Owner must acknowledge applicable account agreements permit private research
+and normalized dataset retention; no bespoke support letter unless material
+rights uncertainty remains. Actual account entitlement is not established
+by public API docs or fake tests. The practical manifest records the
+acknowledgement, not independent legal proof. Raw response bytes not retained;
+request targets, response status, request ID, byte length and SHA-256 plus
+normalized bytes retained locally. These are not provider signatures, cannot
+reconstruct raw responses or prove adversarial tamper resistance. Revised
+capture-time history, not point-in-time correction vintage. No redistribution
+or official total-return inference from adjusted bars.
+
+Create-once directory/request record before credentials; terminal outcome,
+dataset and manifest on completion. Owner review must require complete
+COMPLETED outcome, exact receipt counts/scope/coverage and file hashes.
+Admission validates manifest UUID5 and dataset identity/digest but does not
+independently require the terminal outcome or fully reconstruct receipt
+pagination. Do not admit incomplete packets even if the helper accepts
+their two data/manifest files. No automatic retry after failure/cancellation.
+Record reviewed executable identity externally in guarded owner evidence.
+
+Freeze exact replacement warmup UUID, dataset SHA and manifest SHA before
+separate confirmation acquisition. The code validates reference shape at
+acquisition and matches it at replay; owner review is the approval boundary.
+The original A147 pin is historical, not silently substituted. C3 synthetic
+regression reports parity with existing A149 evaluator for classification,
+BASE/STRESS full returns, drawdown, annual STRESS returns and passive
+comparisons. Real returns not yet observed. Official SPTR absence does not
+block private descriptive replay; no official S&P 500 total-return claim.
+No production/trading approval, FINAL_HOLDOUT or actual provider acquisition
+authorized by this document alone. See current handoff for owner sequencing.
+
+## Historical source-only proposal (superseded for practical research only)
+
+Status at original publication: **SOURCE-ONLY SYNTHETIC INTERFACES; NO REAL INPUT QUALIFIED OR ADMITTED.**
 
 ## Purpose and ownership
 

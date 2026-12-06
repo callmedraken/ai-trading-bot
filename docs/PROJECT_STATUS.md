@@ -1,6 +1,42 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM native synthetic qualification accepted and integrated
+## Current milestone — PM-REAL-READINESS-C3 executable integration accepted
+
+Feature and develop executable HEAD `d374af490a99431f4d99b5316bc72c2e80fa41c3`, tree
+`487e5bd0f105eefec44338f184a86ae5bcbb5e22`. Feature FULL 47611082157 and develop
+47612146301 terminal SUCCESS attempt 1; develop exact feature certification
+reuse verified in logs. The seven-commit readiness range is integrated.
+Owner reports canonical 17/17, native preparation 14/14, consumed native
+attempt files 12/12 preserved. No new disposable checkout reported; 31
+registered worktrees retained, no deletion authorized.
+
+Practical Alpaca research acquisition now uses the actual existing HTTPS
+transport and scoped Windows credentials; synthetic external-boundary tests
+verify acquisition, admission and A149 replay parity. Source accepted, not
+actual data qualification. Robinhood Stage 1 and Stage 2 default composition
+and shared token freshness are source accepted, not actual authentication
+or metadata qualification. Existing native synthetic acceptance remains
+valid; do not repeat it. No additional local FULL/admission.
+
+Next: certify and integrate this docs-only closeout, then one explicitly
+authorized owner warmup acquisition after confirming applicable personal
+research/normalized-data retention terms. Use [2016-01-01, 2024-01-01),
+eight frozen ETFs, daily SIP adjustment=all, bounded pagination (16 pages
+per symbol), no retry. Review the completed acquisition record and freeze
+the exact dataset/manifest fingerprints before confirmation acquisition.
+Use the existing A149 evaluator for [2024-01-01, 2026-01-01), fixed strategy
+and costs. SPY/QQQ descriptive comparisons permitted; official SPTR claim
+remains gated. No bespoke provider-signed receipt requirement for this
+bounded private-research route. No actual market data yet admitted.
+
+Robinhood owner OAuth and metadata remain a separate reviewed workstream;
+no account/order tools, execution, FINAL_HOLDOUT, scheduler/production or
+real trading authority. External browser navigation/termination not
+contained. Intraday remains a separate product. Keep admission optimization
+secondary to functional work and verify optional-dependency portability
+with focused tests before publication.
+
+## Historical milestone — PM native synthetic qualification accepted and integrated
 
 The operational Portfolio Manager desktop, synthetic A149 research/execution,
 durable simulation and restart recovery, and C4 authorization expiry/GUI

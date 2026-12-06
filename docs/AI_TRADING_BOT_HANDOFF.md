@@ -1,6 +1,101 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-NATIVE-Q1 accepted; docs closeout then real-input readiness
+## Current transition — C3 accepted; docs closeout then first real warmup acquisition
+
+Accepted executable HEAD `d374af490a99431f4d99b5316bc72c2e80fa41c3` / tree
+`487e5bd0f105eefec44338f184a86ae5bcbb5e22`; exact feature
+`feature/robinhood-portfolio-manager-current` and develop synchronized
+at this executable SHA before docs publication. Feature FULL 47611082157
+terminal SUCCESS attempt 1 (435 s), all nine lanes/hygiene, authenticated
+active coverage and aggregate gates. Develop 47612146301 terminal SUCCESS
+attempt 1 (70 s), source-static and aggregate passed, logs
+DEVELOP_CERTIFICATION_REUSE=True REASON=exact_feature_certification.
+Feature active coverage artifact 15971287126, develop static 15970993692,
+unexpired at review. No duplicate FULL. Owner integration PASS exact
+seven-commit FF from 0df545415f145bd5dda5373ee981bd1b5038126e, 17 changed
+paths, canonical 17/17, original prep 14/14, native attempt files 12/12
+preserved. Local evidence reported by owner, not independently accessed.
+No additional native attempt, GUI smoke, admission or FULL required.
+
+Readiness lineage: 752ec43a300a44e5ddc7bf9c4c9395f32e61c39e (FULL
+47579258334), a12c7b07a9f4c6ea45e784c5093577f1977007eb (FULL 47582896927),
+f0a97df547bce20af561488ba271ec0843d33c49 (47597197018 red, optional httpx2
+test collection), 485251219a616e2b1d02b2d897b4897564821832 (47598619611 red,
+pywin32 fixture assumption), 65a061307be0ee4794829a1eede2ca70cb251924
+(47599823818 red, hardcoded checkout root), 60d57edb0907bab79fc208f2684b751ad9d9f35d
+(FULL 47600950849 green), C3 final above. Preserve red runs and admission
+evidence. C3 corrected concrete default Alpaca constructor/method mismatch,
+used actual ScopedAlpacaSecrets and StdlibAlpacaHistoricalBarsTransport.execute
+with synthetic external HTTPS boundary, added reservation/outcome records,
+warmup reference binding and shared OAuth freshness. Reported 17 focused
+tests in 7.99 s and 17 optional-dependency fallback tests in 7.64 s, zero
+skips, Ruff/diff pass, one admission 421.582 s, stable FEATURE3/
+PROSPECTIVE_DEVELOP97 OVERALL PASS. Report:
+F:\AI\temp\arch152-pm-real-readiness-c3-admit-4105fdc60d9a41a9b6df77c141e8a379\arch132-r3n-prepublication-admission\source-gate-20261206T045500.594218Z\report.json
+SHA-256 5d473ae8245bd1fc3e141205d010bfdcc02f27837f80fb1f4316fb0e91e75f08.
+Four C2 admissions total 1725.747 s; C3 portability checks avoided repeated
+hosted corrections. No standalone runner optimization. Keep test fixtures
+independent of optional packages and hardcoded checkout paths.
+
+### Next owner boundary: practical historical research
+
+After terminal docs-only synchronization, ChatGPT supplies exact guarded
+PowerShell owner command for the accepted docs descendant and executable
+ancestor. Use canonical Python F:\AI\ai-trading-bot\.venv\Scripts\python.exe,
+temporary PYTHONPATH to persistent PM worktree src, -B, exact clean source
+identity/origin/remote checks. Module
+trading_bot.portfolio_manager.practical_alpaca_acquisition, --stage warmup,
+--execute-alpaca-acquisition, --owner-consent, --agreement-acknowledged,
+--output-dir a fresh GUID-named directory under F:\AI\temp. The owner must
+actually confirm applicable account terms permit personal research and
+normalized local retention; flags are acknowledgement, not proof of rights.
+No automatic bespoke support letter or subscription prerequisite. Fixed two
+Windows Alpaca MarketData v3 credential targets; no secret output. Eight
+single-symbol daily SIP adjusted-all series, [2016-01-01, 2024-01-01),
+2,012 sessions each, 16,096 bars; max 16 pages per symbol, 128 GET requests,
+4 MiB per response, no retry/fallback/trading endpoints. No raw response
+bytes retained. Preserve request/outcome/manifest/dataset files. Return
+exit status, full sanitized acquisition metadata and hashes, not dataset
+payloads. STOP on nonzero, missing/incomplete outcome, coverage mismatch,
+source drift or ambiguous custody; no automatic replay.
+
+Review complete terminal outcome and exact request/receipt coverage, manifest
+and dataset hashes/identity before binding replacement. Admission by itself
+does not require terminal outcome or independently reconstruct every
+pagination chain; owner review supplies those checks. No claim of provider
+signature or adversarial tamper resistance; source correction-vintage
+limitations persist. Original missing A147 pin preserved, never equated to
+new data. Warmup-only replay permitted after acceptance; confirmation must
+use exact reviewed warmup UUID/dataset SHA/manifest SHA and separately
+approved command, [2024-01-01, 2026-01-01). Code checks reference structure
+at acquisition, equality at replay, not independent prior approval; enforce
+through owner review. Do not combine confirmation acquisition and replay
+before confirmation custody review. Fixed A149 evaluator and cost thresholds,
+no tuning or 2026 data. Official SPTR benchmark remains required for official
+S&P 500 total-return claim; descriptive SPY/QQQ research not blocked.
+Practical research-only admission does not admit production data/strategy.
+
+### Brokerage and custody
+
+Separate Stage 1 owner OAuth and Stage 2 contained token-only metadata
+remain pending independently reviewed provider execution. Shared freshness
+policy source accepted; no expiry certainty for opaque token with no
+expires_in, max age ceiling and 401/403 fail closed. Stage 1 HTTP hook is
+not external browser policy/termination proof; no actual provider evidence.
+No tools/call, account/order reads or orders authorized. No replay of native
+synthetic attempts. Preserve prior native closeout evidence and all manifests
+and fingerprints in historical transition below. 31 registered worktrees
+reported unchanged; retain prior exceptions, original prep, diagnostics,
+unique/dirty/uncertain checkouts and smoke/failed evidence. No new eligible
+temporary worktree established; no deletion/prune. Continue scoped backlog
+review when relevant, not a separate broad cleanup milestone.
+
+Next action is terminal docs-only certification, guarded local feature
+catch-up and develop FF, terminal develop docs gate. No recursive closeout
+solely to record this docs commit's own CI. Exact warmup command follows
+that terminal acceptance; no protected operation authorized by this text.
+
+## Historical transition — PM-NATIVE-Q1 accepted; docs closeout then real-input readiness
 
 Executable source `c0abe900d1d38e6e6a52717954b2869a4dc6f3e1` / tree
 `a388276858ae5853f627dd06d42da584f0e8c0fb`, feature

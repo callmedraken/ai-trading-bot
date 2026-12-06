@@ -1,5 +1,36 @@
 # Portfolio Manager brokerage operating boundary
 
+## Current source disposition — PM-REAL-READINESS-C3
+
+C3 executable source `d374af490a99431f4d99b5316bc72c2e80fa41c3`, feature FULL 47611082157,
+develop 47612146301 terminal SUCCESS. Explicit Stage 1 OAuth and Stage 2
+contained metadata operator wiring now exists and is source accepted.
+Actual OAuth and metadata have not been executed. The native synthetic
+acceptance is not provider qualification.
+
+Stage 1: explicit owner consent, create-once attempt, initialize-only MCP
+challenge using existing SDK OAuth factory and reviewed Windows token/client
+storage. Shared Stage 2 freshness policy verifies stored token availability
+and LastWritten/expiry constraints; 120 s readiness deadline with remaining
+timeout passed to the runner, not a guarantee every external action is
+interruptible at that instant. HTTPX request hook and callback URI policy
+do not constrain external browser navigation; browser termination NOT_CLAIMED.
+Cancellation/partial credential writes can be ambiguous. No automatic replay.
+
+Stage 2: separately authorized reservation-bound Windows native worker,
+callback-free token-only mode, reviewed import-name/origin guard installed,
+no refresh or OAuth fallback, bounded initialize and tools/list, no tools/call.
+No-listener evidence is not external browser cleanup proof. Missing/expired
+token and 401/403 fail closed. Unknown expires_in uses max-age ceiling rather
+than claiming server expiration is known. Import-origin checking is not
+cryptographic dependency content attestation. Actual metadata deadline and
+provider schema remain unqualified. Preserve mandatory native cleanup and
+foreground ownership hold. Both operators need exact independently reviewed
+owner commands; this source closeout does not authorize execution.
+
+All selected-account/order, account-wide scope, adoption, risk and actual
+execution boundaries below remain gated. No live-money authority.
+
 The application presents a fixed progression in Risk & Safety. Independently
 qualify native process containment, provider metadata schema, selected-account
 and order observation, adoption and reconciliation, read-only risk preview,

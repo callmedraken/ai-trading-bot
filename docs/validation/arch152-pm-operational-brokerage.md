@@ -1,5 +1,22 @@
 # Portfolio Manager brokerage operating boundary
 
+## Actual PM-BROKERAGE-OAUTH-Q1 acceptance
+
+Actual Stage 1 owner attempt 5214b4aa9e7641759a23a86664c98c32 returned
+READY, exit 0, one OAuth challenge, verified initialize protocol
+2025-03-26, stored token and client information, zero tools/list or
+tools/call, zero remaining callback listeners. Wall time 90.0912511 s;
+reservation-to-observation 34.049969 s. Exact sanitized attempt and
+evidence hashes independently reconstructed; paths and freshness
+evidence in handoff. Browser termination and external navigation
+containment not claimed. No ambiguity/partial credential writes
+reported. Token LastWritten plus expires_in freshness passed at
+observation, not proof of future validity. Stage 2 must separately
+validate token and actual metadata within native containment, with
+zero OAuth/refresh/browser or tools/call. No account, order or
+execution authority follows. Prior source-only descriptions below
+are historical for Stage 1; Stage 2 remains unqualified.
+
 ## Current source disposition — PM-REAL-READINESS-C3
 
 C3 executable source `d374af490a99431f4d99b5316bc72c2e80fa41c3`, feature FULL 47611082157,

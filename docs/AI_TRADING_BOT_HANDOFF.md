@@ -1,6 +1,87 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-HISTORICAL-Q2 confirmation candidate accepted; brokerage next
+## Current transition — PM-BROKERAGE-OAUTH-Q1 accepted; Stage 2 metadata next
+
+Accepted executable d374af490a99431f4d99b5316bc72c2e80fa41c3 /
+487e5bd0f105eefec44338f184a86ae5bcbb5e22, feature FULL 47611082157 and
+develop 47612146301 SUCCESS. Q2 docs successor
+810072f3e99f84ce8cb34d3df8a6b9963d8b1eea /
+f929ef5e67d2cf1da18d778c84df9ebffc71afbf, feature 47637340034 and
+develop 47640075005 DOCS_ONLY SUCCESS attempt 1. Both remote refs
+independently verified at Q2 successor. Owner integration PASS,
+canonical 17/17, prep 14/14, native attempts 12/12, warmup and confirmation
+4/4 each. Prior wrapper STOP was ChatGPT transcription of the second
+native worker-claim SHA ending 865b instead of canonical 865e;
+corrected wrapper passed, no evidence mutation established. Keep
+all 51 protected files and prior worktree exceptions. Future substantive
+implementation may add a reusable source-owned custody checker; do not
+create a separate optimization milestone.
+
+### Accepted Stage 1 actual OAuth attempt
+
+Owner consent YES, source stable, exit 0, wall time 90.0912511 s.
+Attempt ID 5214b4aa9e7641759a23a86664c98c32, permanently consumed.
+F:\AI\temp\arch152-pm-oauth-readiness-5214b4aa9e7641759a23a86664c98c32
+- attempt.json: 578 bytes, SHA-256 18b752ca1a659b97ed2a83cab9f6636b6887561bc15fd855145155610084bcef
+- evidence.json: 1670 bytes, SHA-256 b298c26ccdc6dbc894354d927403da5a30f02379887e87694d6cec439c364b9f
+
+Reconstructed supplied sanitized JSON with sorted compact keys and trailing
+LF; both lengths and hashes independently matched. Local files not accessed
+independently. Source HEAD/tree Q2 above, runtime fingerprint
+ab8501860b192260c2bec8bd2de5125344eb2db6f40f6da800c4e75ee31b53e7,
+FULL run 47611082157. Reservation 2026-12-06T10:50:37.289672+00:00,
+observed 2026-12-06T10:51:11.339641+00:00 (34.049969 s).
+READY / OAUTH_TOKEN_READY_FOR_STAGE_2, initialize verified protocol
+2025-03-26, token_stored and client_info_stored true, one challenge,
+tools_list_calls=0, tools_call_attempts=0, ambiguous_effect_possible
+false, partial_credential_write_possible false, remaining callback
+listeners 0. Browser termination NOT_CLAIMED; HTTPX hook/callback URI
+only, external browser navigation unconstrained. Endpoint
+https://agent.robinhood.com/mcp/trading, redirect
+http://127.0.0.1:8765/robinhood/callback.
+Credential targets AITradingBot/Brokerage/Robinhood/MCP/OAuthTokens/v1
+and AITradingBot/Brokerage/Robinhood/MCP/OAuthClientInfo/v1.
+No secret/token values retained in the report.
+
+Freshness basis WINDOWS_CREDENTIAL_LAST_WRITTEN_PLUS_EXPIRES_IN,
+LastWritten 2026-12-06T10:51:11.138220+00:00, expires_in 721758 s.
+Published shared policy subtracts 30 s safety margin; calculated local
+cutoff 2026-12-14T19:19:59.138220+00:00, not guaranteed provider validity.
+Stage 2 rechecks actual stored token and timestamp, fails closed on
+401/403, never refreshes. Do not rerun Stage 1 unless a separately
+reviewed new attempt is necessary.
+
+### Next owner boundary
+
+Terminal docs-only feature certification, guarded feature catch-up and
+develop fast-forward, then terminal develop docs review. Preserve the
+two new OAuth records plus prior 51 files (53 total). No recursive
+closeout. Next owner command uses exact synchronized docs HEAD/tree,
+FULL run 47611082157 retained executable authority, canonical Python
+and temporary PYTHONPATH. Fresh 32-hex attempt ID; explicit owner
+consent in wrapper. Module
+trading_bot.portfolio_manager.windows_metadata_operator
+--execute-pm2a-metadata --attempt-id --expected-source-head
+--expected-source-tree --source-certification-run-id. No callback-port
+or owner-consent CLI argument for Stage 2. 120 s read-only cold prep,
+60 s acceptance. Reservation-bound Windows one-process Job with
+callback-free no-listener mode, token-only auth; no OAuth discovery,
+registration, refresh, browser, tools/call or account/order reads.
+Bounded initialize, initialized notification, optional one SSE GET,
+up to 20 tools/list pages and 10 s per call, no reconnect/resume/retry.
+Preserve mandatory cleanup and foreground hold: do not kill or close
+operator during unresolved native ownership. Exit 0 requires
+CAPTURED_FOR_REVIEW and live verified acceptance; disk receipt alone
+does not establish it. Review exact emitted evidence/receipt, hashes,
+attempt/claim custody, actual schema and provider effects before further
+authority. No Stage 2 execution by this documentation alone.
+Subsequent account/order scope, operational strategy and current market
+inputs, adoption, risk preview and supervised pilot remain separately
+gated. Preserve frozen A149 research and consumed confirmation; no
+new data acquisition or replay. No retirement candidate or cleanup
+campaign authorized.
+
+## Historical transition — PM-HISTORICAL-Q2 confirmation candidate accepted; brokerage next
 
 Accepted executable d374af490a99431f4d99b5316bc72c2e80fa41c3 /
 487e5bd0f105eefec44338f184a86ae5bcbb5e22, feature FULL 47611082157 and

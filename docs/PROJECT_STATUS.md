@@ -1,6 +1,33 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-HISTORICAL-Q2 actual confirmation candidate accepted
+## Current milestone — PM-BROKERAGE-OAUTH-Q1 actual Stage 1 accepted
+
+Actual Robinhood initialize-only OAuth readiness returned READY, exit 0,
+with token/client information stored, shared freshness policy passed,
+one challenge, zero tools/list and tools/call, zero remaining callback
+listeners. Browser termination remains NOT_CLAIMED. Owner wall time
+90.0912511 s, reservation-to-observation 34.049969 s. Both sanitized
+evidence fingerprints independently reconstructed and matched. No repeat
+of Stage 1 required while the token remains usable.
+
+Next: terminal docs-only closeout integration, then one separately
+authorized Stage 2 contained metadata-only attempt using the existing
+token, callback-free worker, no refresh, OAuth, browser, account/order
+reads or tools/call. 120 s cold preparation, 60 s acceptance, bounded
+metadata pagination and mandatory native ownership cleanup. Token
+freshness independently enforced again; no guarantee of provider validity
+until calculated expiry. Review actual metadata/schema evidence before
+selected-account/order observation.
+
+Historical A149 confirmation candidate remains frozen: BASE +112.07%,
+STRESS +111.33%, STRESS maximum drawdown 13.00%, descriptive SPY/QQQ
+comparisons exceeded. Research-only, official SPTR unavailable. Current
+adjusted signal/raw execution pricing, operating eligibility, adoption,
+risk preview and supervised execution remain gated. No FINAL_HOLDOUT,
+production, scheduler or trading authority. No additional local FULL,
+source admission, synthetic qualification or historical replay.
+
+## Historical milestone — PM-HISTORICAL-Q2 actual confirmation candidate accepted
 
 The frozen A149 monthly defensive rotation passed the actual 2024–2025
 confirmation screen with separately acquired daily SIP adjusted-all data.

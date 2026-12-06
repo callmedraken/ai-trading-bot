@@ -1,5 +1,31 @@
 # PM-COMPLETION B — A149 market-input source contract
 
+## Actual PM-HISTORICAL-Q1 evidence and frozen continuation
+
+The practical research route above/below is now exercised with actual
+owner-acquired Alpaca history. On 2026-12-06 UTC eight single-symbol
+requests completed successfully in 5.930188 s, 2,012 sessions per symbol,
+16,096 bars, no continuation tokens, no missing sessions. The replacement
+UUID d0382670-14e0-5ff2-93b2-50c89a37e1c2 is not the missing A147 original.
+Exact packet paths and four fingerprints are in the current handoff.
+Owner-reported source stability and local custody accepted; metadata
+reviewed, raw provider bytes not retained.
+
+Actual local replay exit 0 (2.1350244 s), research-admitted true, 4/4 packet
+fingerprints unchanged. BASE 186213.76076575 and STRESS 182548.2190980 from
+100000, both 41 fills. The wrapper STOP was a wrong JSON nesting check
+confirmed against PracticalResearchAdmission.to_dict; replay accepted
+without repeat. Warmup is exploratory; confirmation not opened, official
+SPTR absent, no outperformance or operating approval claimed.
+
+Freeze the accepted replacement fingerprints and unchanged evaluator
+before separately authorized [2024-01-01, 2026-01-01) confirmation
+acquisition. The next owner command supplies the three exact warmup
+binding arguments and verifies complete packet custody. No new source
+qualification or acquisition of 2026 data. Retain historical limitations:
+adjusted-price replay, capture-time revised history, no provider signature,
+no execution or official benchmark qualification.
+
 ## Accepted practical private-research route — PM-REAL-READINESS-C3
 
 The historical proposal below is retained for provenance, not the current

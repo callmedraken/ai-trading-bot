@@ -1,6 +1,95 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — C3 accepted; docs closeout then first real warmup acquisition
+## Current transition — PM-HISTORICAL-Q1 accepted; freeze confirmation
+
+Executable HEAD d374af490a99431f4d99b5316bc72c2e80fa41c3, tree
+487e5bd0f105eefec44338f184a86ae5bcbb5e22, feature FULL 47611082157 and
+develop 47612146301 terminal SUCCESS attempt 1, exact reuse.
+Docs successor acd636b82910be321f0d2da2cf9c3226922914ca, tree
+edcfc60363367320c45867c1807b702e359b392b, feature 47612979294 and develop
+47614919856 DOCS_ONLY terminal SUCCESS attempt 1. Both remote refs verified
+at that successor before this closeout. Owner synchronization reported
+17/17 canonical, 14/14 native preparation, 12/12 native attempt files
+preserved and 31 registered worktrees, no removals. Preserve all previous
+certification, failure and native evidence. No new checkout reported.
+
+### Accepted practical replacement warmup
+
+Owner explicitly acknowledged applicable agreement scope. Source preflight
+and post-acquisition stability PASS. Actual acquisition exit 0, reserved
+2026-12-06T06:30:40.679336+00:00, completed
+2026-12-06T06:30:46.609524+00:00 (5.930188 s). Eight HTTP 200 responses,
+one per ordered SPY, QQQ, IWM, EFA, EEM, TLT, GLD, PDBC; distinct request IDs,
+exact frozen targets, 2,012 sessions each, 16,096 daily bars. Request/outcome
+and manifest metadata reviewed; receipts identical. No raw response bytes
+retained. Owner normalized dataset hash verified locally; local bytes not
+accessed independently. No account-specific legal certification beyond
+owner acknowledgement, no provider signature or PIT vintage claim.
+
+Packet directory:
+F:\AI\temp\alpaca-warmup-2016-2023-b3d9e1a441db4640a0f0f8804f870f6c
+Dataset UUID d0382670-14e0-5ff2-93b2-50c89a37e1c2, bytes 1552984.
+Manifest UUID 01f4f591-9d12-50ef-a03e-195d68fda26a.
+Four exact SHA-256 fingerprints:
+- acquisition-request.json: 242d4e59125d39c03d77de1b0c014f80971cdffd31d5aa6a486e9e5278ba39dc
+- acquisition-outcome.json: f4715803c0419b0f0351f9640671d6700d4502438c9f76abea751c663abf9e14
+- warmup-dataset.json: db8fa02afde0651c59bc04da798308400c8438d62ced4d2f6b65cd1acfd1a176
+- practical-alpaca-provenance.json: 6d3b7b5e37c0c58aec9a31fd0cc981cddee7ce6ae162a784b840ffb3b52328c2
+
+Warmup admission/replay used exact reviewed source, exit 0 in 2.1350244 s;
+pre/post packet 4/4, post-source guard completed before wrapper STOP.
+Report schema arch152-pm-practical-research-replay/v1, research_admitted
+true, replacement_rebind_applied true, historical_a147_pin_preserved.
+matches_original_a147_digest false, confirmation_opened false, no
+confirmation_admission/replay, official_sptr_benchmark_available false,
+official_sp500_outperformance_claimed false, production_or_trading_approved
+false. The ChatGPT wrapper erroneously read matches_original_a147_digest
+at the top level of warmup_admission, not within historical_a147_pin_preserved;
+the resulting STOP prevented its own success markers, not Python replay.
+Published PracticalResearchAdmission.to_dict confirms nested shape.
+Independent report review accepts the replay; no rerun, new source or
+retrospective owner PASS marker required. Original A147 pin remains
+d5aa8ed7-b5cd-53a3-8671-5370f976e8e3 /
+ebe1839d510db0f24f58f9ebe02b7efb09221d4b8c06c23122f84912c3225214.
+
+BASE replay UUID b4ee8a9f-ca40-530f-97f4-1d531e771c17, initial 100000,
+final 186213.76076575, 41 fills, turnover
+35.752970632092634260609232232229116385783118066141.
+STRESS UUID 668645fb-d61f-5d8c-b360-c637e9a9c704, initial 100000,
+final 182548.2190980, 41 fills, turnover
+35.852789055909902538642631420529656492438899872610.
+Exploratory only; CLI does not supply annual warmup drawdown/benchmark
+diagnostics. No official benchmark or operating approval.
+
+### Next exact boundary
+
+Terminal docs-only feature gate, guarded local feature catch-up and develop
+fast-forward, then independent terminal develop docs review. No recursive
+closeout. Next owner command uses exact docs successor with certified
+executable unchanged, verifies all four warmup packet hashes before/after,
+explicit consent for separate confirmation acquisition, fresh GUID packet
+directory, canonical Python and temporary PYTHONPATH restoration.
+Module trading_bot.portfolio_manager.practical_alpaca_acquisition,
+--stage confirmation --execute-alpaca-acquisition --owner-consent
+--agreement-acknowledged --output-dir (fresh directory),
+--warmup-dataset-identity d0382670-14e0-5ff2-93b2-50c89a37e1c2
+--warmup-dataset-sha256 db8fa02afde0651c59bc04da798308400c8438d62ced4d2f6b65cd1acfd1a176
+--warmup-manifest-sha256 6d3b7b5e37c0c58aec9a31fd0cc981cddee7ce6ae162a784b840ffb3b52328c2.
+Exact [2024-01-01, 2026-01-01) daily SIP adjusted-all eight-symbol scope,
+same 16 pages/symbol ceiling, no retry/fallback. Owner must acknowledge
+applicable terms again. Review returned terminal outcome and all receipt
+targets/counts, binding, file fingerprints before combined replay.
+Do not open confirmation results for tuning or admit an incomplete packet.
+Freeze existing A149 evaluator and screening: positive full and both annual
+STRESS returns, positive median annual return and maximum drawdown <=35%;
+candidate only if passed, not live approval. Official SPTR absent; report
+descriptive SPY/QQQ comparisons. No 2026 data. No actual OAuth, metadata,
+account/order tools, production/scheduler activation or trading authorized
+by this closeout. No new retirement candidates established; retain original
+prep and existing diagnostics/unique/uncertain worktrees, prior exceptions.
+No deletion. No source edits, new admission or FULL required.
+
+## Historical transition — C3 accepted; docs closeout then first real warmup acquisition
 
 Accepted executable HEAD `d374af490a99431f4d99b5316bc72c2e80fa41c3` / tree
 `487e5bd0f105eefec44338f184a86ae5bcbb5e22`; exact feature

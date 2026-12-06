@@ -1,6 +1,31 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-REAL-READINESS-C3 executable integration accepted
+## Current milestone — PM-HISTORICAL-Q1 actual warmup acquisition and replay accepted
+
+Actual Alpaca daily SIP adjusted-all warmup [2016-01-01, 2024-01-01)
+acquired with eight successful HTTP requests, 2,012 sessions per ETF,
+16,096 bars, no missing sessions or pagination. Owner acknowledged
+applicable personal research/retention terms. Replacement dataset is
+research-admitted, distinct from the missing original A147 pin. Actual
+frozen A149 exploratory replay from 100,000 initial equity returned
+186,213.76076575 BASE (+86.2138%) and 182,548.2190980 STRESS (+82.5482%),
+41 fills each. These are exploratory results, not independent confirmation,
+official S&P 500 outperformance or trading approval. Python exit 0 and
+4/4 before/after packet custody; subsequent owner-wrapper STOP was a
+wrong JSON field path, not a replay failure. No repeat required.
+
+Next: terminal docs-only closeout integration, then separately authorized
+[2024-01-01, 2026-01-01) Alpaca confirmation acquisition bound to the exact
+accepted warmup UUID, dataset SHA and manifest SHA. Review complete
+confirmation packet before local replay. Frozen strategy, BASE/STRESS
+costs and screening thresholds unchanged. No 2026 data or retuning.
+Official SPTR still unavailable; descriptive SPY/QQQ comparisons permitted.
+Robinhood actual OAuth and metadata remain independent pending gates;
+account/order scope, production, scheduler, FINAL_HOLDOUT and trading
+remain NO-GO. No new source milestone, admission, local FULL or synthetic
+qualification. Preserve all historical packets and existing custody.
+
+## Historical milestone — PM-REAL-READINESS-C3 executable integration accepted
 
 Feature and develop executable HEAD `d374af490a99431f4d99b5316bc72c2e80fa41c3`, tree
 `487e5bd0f105eefec44338f184a86ae5bcbb5e22`. Feature FULL 47611082157 and develop

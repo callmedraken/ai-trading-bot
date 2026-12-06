@@ -766,7 +766,7 @@ def run_pm2a_metadata_worker_operation(
     reservation: PM2AMetadataAttemptReservation,
     deadline_monotonic_ns: int,
     *,
-    loopback_redirect_uri: str,
+    loopback_redirect_uri: str | None,
     source_witness: _MetadataWorkerSourceWitness,
     oauth_factory: Callable[[], object],
     session_opener: Callable[[object, MetadataWireGuard], object],
@@ -790,7 +790,8 @@ def run_pm2a_metadata_worker_operation(
         or not callable(monotonic_ns)
     ):
         raise TypeError("metadata worker operation dependencies rejected")
-    LoopbackEndpoint.from_redirect_uri(loopback_redirect_uri)
+    if loopback_redirect_uri is not None:
+        LoopbackEndpoint.from_redirect_uri(loopback_redirect_uri)
     now = _clock_ns(monotonic_ns)
     if now is None or now >= deadline_monotonic_ns:
         return _make_evidence_outcome(

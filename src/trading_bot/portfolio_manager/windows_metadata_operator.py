@@ -287,13 +287,18 @@ def _safe_emit(stream: TextIO, value: dict[str, object]) -> None:
         return
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--execute-pm2a-metadata", action="store_true")
     parser.add_argument("--attempt-id", required=True)
     parser.add_argument("--expected-source-head", required=True)
     parser.add_argument("--expected-source-tree", required=True)
     parser.add_argument("--source-certification-run-id", type=int, required=True)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_argument_parser()
     args = parser.parse_args(argv)
     if not args.execute_pm2a_metadata or sys.platform != "win32":
         parser.error("explicit Windows PM2A metadata execution flag required")

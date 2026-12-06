@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import ipaddress
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Final
 from urllib.parse import urlsplit
 
@@ -369,19 +370,153 @@ def _contains_header(headers: object, name: str) -> bool:
     return any(type(key) is str and key.casefold() == name for key in headers)
 
 
-class Stage2TokenOnlyAuth:
-    """Token-only, refresh-disabled httpx2 Auth for Stage 2 metadata workers.
+_REVIEWED_TOKEN_TARGET: Final = "AITradingBot/Brokerage/Robinhood/MCP/OAuthTokens/v1"
+_TOKEN_EXPIRY_SKEW_SECONDS: Final = 30
+_DEFAULT_MAX_UNKNOWN_EXPIRY_AGE_SECONDS: Final = 3600
+_WINDOWS_FILETIME_EPOCH: Final = datetime(1601, 1, 1, tzinfo=UTC)
 
-    Reads a pre-authorized Bearer token once from an injected TokenStorage.
-    Fails closed on missing/malformed tokens or HTTP 401/403 with zero refresh,
+
+def read_windows_credential_last_written_utc(target: str) -> datetime | None:
+    """Read only the LastWritten UTC timestamp of a Windows generic credential.
+
+    Never returns, logs, or exposes the credential secret blob; immediately frees
+    the native CREDENTIALW allocation via CredFree.
+    """
+    import os
+
+    if os.name != "nt" or type(target) is not str or not target:
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class _CREDENTIALW(ctypes.Structure):
+        _fields_ = [
+            ("Flags", wintypes.DWORD),
+            ("Type", wintypes.DWORD),
+            ("TargetName", wintypes.LPWSTR),
+            ("Comment", wintypes.LPWSTR),
+            ("LastWritten", wintypes.FILETIME),
+            ("CredentialBlobSize", wintypes.DWORD),
+            ("CredentialBlob", ctypes.c_void_p),
+            ("Persist", wintypes.DWORD),
+            ("AttributeCount", wintypes.DWORD),
+            ("Attributes", ctypes.c_void_p),
+            ("TargetAlias", wintypes.LPWSTR),
+            ("UserName", wintypes.LPWSTR),
+        ]
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi32.CredReadW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.POINTER(_CREDENTIALW)),
+    ]
+    advapi32.CredReadW.restype = wintypes.BOOL
+    advapi32.CredFree.argtypes = [ctypes.c_void_p]
+    advapi32.CredFree.restype = None
+
+    cred_ptr = ctypes.POINTER(_CREDENTIALW)()
+    ok = advapi32.CredReadW(target, 1, 0, ctypes.byref(cred_ptr))
+    if not ok or not cred_ptr:
+        return None
+    try:
+        ft = cred_ptr.contents.LastWritten
+        ticks = (int(ft.dwHighDateTime) << 32) | int(ft.dwLowDateTime)
+        if ticks <= 0:
+            return None
+        return _WINDOWS_FILETIME_EPOCH + timedelta(microseconds=ticks / 10)
+    finally:
+        advapi32.CredFree(cred_ptr)
+
+
+try:
+    import httpx2 as _httpx2_mod
+
+    _Httpx2AuthBase: type = _httpx2_mod.Auth
+except Exception:  # pragma: no cover - fallback when httpx2 is absent
+    _Httpx2AuthBase = object
+
+
+class Stage2TokenOnlyAuth(_Httpx2AuthBase):
+    """Token-only, refresh-disabled httpx2.Auth for Stage 2 metadata workers.
+
+    Subclasses httpx2.Auth so httpx2.AsyncClient(auth=...) accepts it directly.
+    Reads a pre-authorized Bearer token from an injected TokenStorage, enforces
+    token freshness against actual OAuthToken.expires_in + Windows Credential
+    LastWritten metadata (never inventing expiry from an opaque token), and fails
+    closed on missing/expired/malformed tokens or HTTP 401/403 with zero refresh,
     zero OAuth discovery, zero client registration, and zero browser/loopback
     activity.
     """
 
-    def __init__(self, storage: object) -> None:
+    def __init__(
+        self,
+        storage: object,
+        *,
+        token_target: str = _REVIEWED_TOKEN_TARGET,
+        last_written_reader: Callable[[str], datetime | None] | None = None,
+        now_utc: Callable[[], datetime] | None = None,
+        require_freshness_timestamp: bool = True,
+        max_unknown_expiry_age_seconds: int = _DEFAULT_MAX_UNKNOWN_EXPIRY_AGE_SECONDS,
+    ) -> None:
         if not callable(getattr(storage, "get_tokens", None)):
             raise TypeError("token storage with async get_tokens() required")
         self._storage = storage
+        self._token_target = token_target
+        self._last_written_reader = (
+            read_windows_credential_last_written_utc
+            if last_written_reader is None
+            else last_written_reader
+        )
+        self._now_utc = (lambda: datetime.now(UTC)) if now_utc is None else now_utc
+        self._require_freshness_timestamp = bool(require_freshness_timestamp)
+        self._max_unknown_expiry_age_seconds = int(max_unknown_expiry_age_seconds)
+
+    def _validate_token_freshness(self, tokens: object) -> None:
+        expires_in = getattr(tokens, "expires_in", None)
+        last_written = self._last_written_reader(self._token_target)
+        now = self._now_utc()
+        if not isinstance(now, datetime):
+            raise MetadataTransportRejected("stage 2 clock unavailable")
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=UTC)
+        if expires_in is not None:
+            if type(expires_in) is not int or expires_in <= 0:
+                raise MetadataTransportRejected(
+                    "stage 2 token expires_in is non-positive; refresh is disabled"
+                )
+            if not isinstance(last_written, datetime):
+                if self._require_freshness_timestamp:
+                    raise MetadataTransportRejected(
+                        "stage 2 token freshness timestamp unavailable; "
+                        "refresh is disabled"
+                    )
+                return
+            written_utc = (
+                last_written.replace(tzinfo=UTC)
+                if last_written.tzinfo is None
+                else last_written.astimezone(UTC)
+            )
+            skew = min(_TOKEN_EXPIRY_SKEW_SECONDS, max(0, expires_in // 10))
+            expires_at = written_utc + timedelta(seconds=expires_in - skew)
+            if now >= expires_at:
+                raise MetadataTransportRejected(
+                    "stage 2 stored access token expired; run Stage 1 OAuth readiness"
+                )
+            return
+        if isinstance(last_written, datetime):
+            written_utc = (
+                last_written.replace(tzinfo=UTC)
+                if last_written.tzinfo is None
+                else last_written.astimezone(UTC)
+            )
+            if (now - written_utc).total_seconds() >= (
+                self._max_unknown_expiry_age_seconds
+            ):
+                raise MetadataTransportRejected(
+                    "stage 2 token without expires_in exceeded max age; run Stage 1"
+                )
 
     async def async_auth_flow(self, request):
         tokens = await self._storage.get_tokens()
@@ -399,6 +534,7 @@ class Stage2TokenOnlyAuth:
             raise MetadataTransportRejected(
                 "stage 2 pre-authorized bearer token missing or invalid"
             )
+        self._validate_token_freshness(tokens)
         request.headers["Authorization"] = f"Bearer {access_token}"
         response = yield request
         status = getattr(response, "status_code", None)

@@ -29,12 +29,13 @@ _ARGUMENTS: Final = {
     "--loopback-redirect-uri",
     "--trusted-import-root",
 }
-_FLAG_ARGUMENTS: Final = {"--no-loopback-listener"}
+_FLAG_ARGUMENTS: Final = {"--no-loopback-listener", "--stage2-metadata-operation"}
 _REQUIRED_ARGUMENTS = _ARGUMENTS - {"--trusted-import-root", "--loopback-redirect-uri"}
 _CHILD_IO_QUARANTINE: list[tuple[object, ...]] = []
 _STAGE2_ALLOWED_THIRD_PARTY: Final = frozenset(
     {
         "_cffi_backend",
+        "_win32sysloader",
         "annotated_types",
         "anyio",
         "click",
@@ -85,29 +86,92 @@ class _ValidatedRuntimeIdentity:
     executable_sha256: str
 
 
+def build_stage2_metadata_worker_operation(
+    *,
+    storage_factory=None,
+    session_opener=None,
+    last_written_reader=None,
+    now_utc=None,
+    monotonic_ns=time.monotonic_ns,
+):
+    """Build the reservation-bound Stage 2 callback-free metadata operation.
+
+    Connects reviewed WindowsOAuthStorage -> Stage2TokenOnlyAuth (refresh
+    disabled) -> open_guarded_robinhood_client -> run_pm2a_metadata_worker_operation
+    in callback-free mode (loopback_redirect_uri=None).
+    """
+
+    def _operation(reservation, deadline_monotonic_ns, source_witness):
+        from trading_bot.portfolio_manager.metadata_observation import (
+            run_pm2a_metadata_worker_operation,
+        )
+        from trading_bot.portfolio_manager.windows_metadata_transport import (
+            Stage2TokenOnlyAuth,
+            open_guarded_robinhood_client,
+        )
+        from trading_bot.robinhood_mcp.windows_oauth import WindowsOAuthStorage
+
+        def _oauth_factory():
+            storage = (
+                WindowsOAuthStorage() if storage_factory is None else storage_factory()
+            )
+            return Stage2TokenOnlyAuth(
+                storage,
+                last_written_reader=last_written_reader,
+                now_utc=now_utc,
+            )
+
+        opener = (
+            open_guarded_robinhood_client if session_opener is None else session_opener
+        )
+        return run_pm2a_metadata_worker_operation(
+            reservation,
+            deadline_monotonic_ns,
+            loopback_redirect_uri=None,
+            source_witness=source_witness,
+            oauth_factory=_oauth_factory,
+            session_opener=opener,
+            monotonic_ns=monotonic_ns,
+        )
+
+    return _operation
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         args = _parse_arguments(sys.argv[1:] if argv is None else argv)
         identity = _validate_runtime(args)
         sys.path[:] = list(identity.trusted_import_roots)
-        return _run_worker(args, runtime_identity=identity)
+        operation = None
+        if args.get("--stage2-metadata-operation") is True:
+            if args.get("--loopback-redirect-uri") is not None:
+                return 2
+            install_stage2_import_closure_guard(identity.trusted_import_roots)
+            operation = build_stage2_metadata_worker_operation()
+        return _run_worker(args, runtime_identity=identity, operation=operation)
     except Exception:
         return 2
 
 
 def _parse_arguments(argv: list[str]) -> dict[str, object]:
-    if type(argv) is not list or len(argv) < len(_REQUIRED_ARGUMENTS) * 2 + 2:
+    if type(argv) is not list or len(argv) < len(_REQUIRED_ARGUMENTS) * 2 + 1:
         raise _WorkerEntryError("worker arguments rejected")
     parsed: dict[str, object] = {}
     roots: list[str] = []
     no_listener = False
+    stage2_operation = False
     index = 0
     while index < len(argv):
         key = argv[index]
         if key in _FLAG_ARGUMENTS:
-            if no_listener:
-                raise _WorkerEntryError("duplicate worker argument")
-            no_listener = True
+            if key == "--no-loopback-listener":
+                if no_listener:
+                    raise _WorkerEntryError("duplicate worker argument")
+                no_listener = True
+            elif key == "--stage2-metadata-operation":
+                if stage2_operation:
+                    raise _WorkerEntryError("duplicate worker argument")
+                stage2_operation = True
             index += 1
             continue
         if key not in _ARGUMENTS or index + 1 >= len(argv):
@@ -125,6 +189,10 @@ def _parse_arguments(argv: list[str]) -> dict[str, object]:
     has_redirect = "--loopback-redirect-uri" in parsed
     if has_redirect == no_listener:
         raise _WorkerEntryError("loopback listener mode ambiguous")
+    if stage2_operation and not no_listener:
+        raise _WorkerEntryError(
+            "stage 2 metadata operation requires callback-free mode"
+        )
     expected_keys = (
         _REQUIRED_ARGUMENTS | {"--loopback-redirect-uri"}
         if has_redirect
@@ -134,6 +202,7 @@ def _parse_arguments(argv: list[str]) -> dict[str, object]:
         raise _WorkerEntryError("worker arguments incomplete")
     if no_listener:
         parsed["--loopback-redirect-uri"] = None
+    parsed["--stage2-metadata-operation"] = stage2_operation
     try:
         request_handle = int(parsed["--request-handle"])
         reply_handle = int(parsed["--reply-handle"])
@@ -157,16 +226,21 @@ def _parse_arguments(argv: list[str]) -> dict[str, object]:
 def install_stage2_import_closure_guard(
     trusted_import_roots: tuple[str, ...],
 ) -> object:
-    """Restrict third-party imports to the reviewed Stage 2 dependency closure.
+    """Restrict third-party imports to the reviewed Stage 2 dependency closure
+    and verify resolved module origins remain inside trusted roots.
 
     Also registers pywin32_system32 via os.add_dll_directory when present inside
     a trusted site-packages root so pywintypes loads under python -I -S -B.
     """
     import importlib.abc
+    import importlib.machinery
 
+    canonical_roots: list[str] = []
     site_roots: list[Path] = []
     for root in trusted_import_roots:
         p = Path(root)
+        resolved = str(p.resolve(strict=True))
+        canonical_roots.append(os.path.normcase(resolved))
         if p.name.casefold() == "site-packages" or (p / "pywin32_system32").is_dir():
             dll_dir = p / "pywin32_system32"
             if (
@@ -174,7 +248,9 @@ def install_stage2_import_closure_guard(
                 and not dll_dir.is_symlink()
                 and hasattr(os, "add_dll_directory")
             ):
-                os.add_dll_directory(str(dll_dir.resolve(strict=True)))
+                resolved_dll = str(dll_dir.resolve(strict=True))
+                os.add_dll_directory(resolved_dll)
+                canonical_roots.append(os.path.normcase(resolved_dll))
             site_roots.append(p)
         elif p.name.casefold() in {"win32", "lib"} and p.parent.name.casefold() in {
             "site-packages",
@@ -182,22 +258,72 @@ def install_stage2_import_closure_guard(
         }:
             site_roots.append(p)
 
+    def _within_trusted_roots(raw_path: str) -> bool:
+        try:
+            resolved = os.path.normcase(str(Path(raw_path).resolve(strict=True)))
+        except OSError:
+            return False
+        for root_norm in canonical_roots:
+            if resolved == root_norm or resolved.startswith(root_norm + os.sep):
+                return True
+        return False
+
     class _Stage2ClosureGuard(importlib.abc.MetaPathFinder):
+        def __init__(self) -> None:
+            self._active: set[str] = set()
+            self.verified_origins: dict[str, str] = {}
+
         def find_spec(self, fullname: str, path, target=None):
-            del path, target
+            del target
+            if fullname in self._active:
+                return None
             top = fullname.split(".", 1)[0]
-            if (
+            allowed = (
                 top in sys.stdlib_module_names
                 or top == "trading_bot"
                 or top in _STAGE2_ALLOWED_THIRD_PARTY
-            ):
+            )
+            if not allowed:
+                for sp in site_roots:
+                    if (
+                        (sp / top).exists()
+                        or (sp / f"{top}.py").exists()
+                        or any(sp.glob(f"{top}.*.pyd"))
+                        or (sp / f"{top}.pyd").exists()
+                    ):
+                        raise ModuleNotFoundError(
+                            f"blocked non-allowlisted third-party module: {top}",
+                            name=fullname,
+                        )
+                raise ModuleNotFoundError(
+                    f"blocked non-allowlisted module outside Stage 2 closure: {top}",
+                    name=fullname,
+                )
+            self._active.add(fullname)
+            try:
+                spec = importlib.machinery.PathFinder.find_spec(fullname, path)
+            finally:
+                self._active.discard(fullname)
+            if spec is None:
                 return None
-            for sp in site_roots:
-                if (sp / top).exists() or (sp / f"{top}.py").exists():
+            origin = getattr(spec, "origin", None)
+            if isinstance(origin, str) and origin not in {"built-in", "frozen"}:
+                if not _within_trusted_roots(origin):
                     raise ImportError(
-                        f"blocked non-allowlisted third-party module: {top}"
+                        f"module origin outside trusted Stage 2 roots: {fullname}"
                     )
-            return None
+                self.verified_origins[fullname] = os.path.normcase(
+                    str(Path(origin).resolve(strict=True))
+                )
+            locations = getattr(spec, "submodule_search_locations", None)
+            if locations is not None:
+                for loc in locations:
+                    if not _within_trusted_roots(str(loc)):
+                        raise ImportError(
+                            "package location outside trusted Stage 2 roots: "
+                            f"{fullname}"
+                        )
+            return spec
 
     guard = _Stage2ClosureGuard()
     sys.meta_path.insert(0, guard)

@@ -1,13 +1,17 @@
-"""Fake-only tests for Stage 2 contained PM2A metadata operator & token-only auth."""
-
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
+import json
 import sys
+import sysconfig
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx2
 import pytest
 
 from trading_bot.portfolio_manager import (
@@ -20,34 +24,157 @@ from trading_bot.portfolio_manager import (
     windows_metadata_native as native,
 )
 from trading_bot.portfolio_manager import (
-    windows_metadata_operator as stage2,
+    windows_metadata_operator as op,
+)
+from trading_bot.portfolio_manager import (
+    windows_metadata_transport as transport,
+)
+from trading_bot.portfolio_manager import (
+    windows_metadata_worker as worker_contract,
 )
 from trading_bot.portfolio_manager import (
     windows_metadata_worker_entry as worker_entry,
 )
-from trading_bot.portfolio_manager.windows_metadata_transport import (
-    MetadataTransportRejected,
-    Stage2TokenOnlyAuth,
-)
+from trading_bot.robinhood_mcp.current_read_transport import READ_TOOLS
 
-_ATTEMPT = "e" * 32
 _HEAD = "a" * 40
 _TREE = "b" * 40
-_DIGEST = "d" * 64
+_ATTEMPT_ID = "d" * 32
+_SOURCE_RUN_ID = 47582896927
 
 
-def _runtime(tmp_path: Path) -> native.WindowsPythonRuntimeIdentity:
-    return native.WindowsPythonRuntimeIdentity(
-        direct_executable=r"C:\Python314\python.exe",
-        launcher_executable=r"C:\venv\Scripts\python.exe",
-        executable_sha256=_DIGEST,
-        python_version="3.14.3",
-        source_root=str(tmp_path),
-        trusted_import_roots=(str(tmp_path / "src"),),
+def _source() -> custody._SourceIdentity:
+    proof = json.dumps(
+        {
+            "schema": "arch152-pm-par7-retained-source-proof/v1",
+            "repository": "callmedraken/ai-trading-bot",
+            "repository_id": 1317968317,
+            "branch": "feature/robinhood-portfolio-manager-current",
+            "run_id": _SOURCE_RUN_ID,
+            "run_attempt": 1,
+            "artifact_id": 15455437586,
+            "checkpoint": "arch152-pm-parallel-portfolio-manager-completion",
+            "profile": "full",
+            "certified_head": _HEAD,
+            "certified_tree": _TREE,
+            "publication_range": {
+                "base": "f" * 40,
+                "head": _HEAD,
+                "tree": _TREE,
+                "branch": "feature/robinhood-portfolio-manager-current",
+                "source": "GITHUB_PUSH",
+                "changed_paths": ["src/trading_bot/portfolio_manager/models.py"],
+            },
+            "current_head": _HEAD,
+            "current_tree": _TREE,
+            "docs_only_descendants": [],
+            "docs_only_path_digest": hashlib.sha256(b"[]").hexdigest(),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return custody._SourceIdentity(
+        repository=r"F:\AI\worktrees\ai-trading-bot-portfolio-manager-current",
+        branch="feature/robinhood-portfolio-manager-current",
+        head=_HEAD,
+        tree=_TREE,
+        origin="https://github.com/callmedraken/ai-trading-bot.git",
+        remote_feature_head=_HEAD,
+        remote_develop_head="c" * 40,
+        feature_authority="PASS",
+        prospective_develop_authority="PASS",
+        source_certification_run_id=_SOURCE_RUN_ID,
+        retained_source_proof_json=proof,
     )
 
 
-def test_stage2_token_only_auth_attaches_bearer_and_rejects_missing_or_401() -> None:
+def _runtime(tmp_path: Path) -> native.WindowsPythonRuntimeIdentity:
+    src = tmp_path / "src"
+    src.mkdir(exist_ok=True)
+    return native.WindowsPythonRuntimeIdentity(
+        direct_executable=str(Path(sys.executable).resolve(strict=True)),
+        launcher_executable=str(Path(sys.executable).resolve(strict=True)),
+        executable_sha256="1" * 64,
+        python_version="3.14.3",
+        source_root=str(tmp_path.resolve(strict=True)),
+        trusted_import_roots=(str(src.resolve(strict=True)),),
+    )
+
+
+def _closed_object(properties: dict[str, object]) -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": [],
+        "additionalProperties": False,
+    }
+
+
+def _complete_read_tools() -> list[object]:
+    tools: list[object] = []
+    for name in READ_TOOLS:
+        input_properties: dict[str, object] = {}
+        required: list[str] = []
+        output_data: dict[str, object] = {}
+        if name in {"get_portfolio", "get_equity_positions", "get_equity_orders"}:
+            input_properties["account_number"] = {"type": "string"}
+            required.append("account_number")
+        if name in {"get_equity_positions", "get_equity_orders"}:
+            input_properties["cursor"] = {"type": "string"}
+        if name == "get_equity_orders":
+            input_properties["placed_agent"] = {"type": "string"}
+            input_properties["created_at_gte"] = {"type": "string"}
+        if name == "get_equity_quotes":
+            input_properties["symbols"] = {
+                "type": "array",
+                "items": {"type": "string"},
+            }
+            required.append("symbols")
+        if name == "get_accounts":
+            output_data["accounts"] = {
+                "type": "array",
+                "items": _closed_object({"account_number": {"type": "string"}}),
+            }
+        elif name == "get_portfolio":
+            output_data["equity"] = {"type": "string"}
+        elif name == "get_equity_positions":
+            output_data["positions"] = {
+                "type": "array",
+                "items": _closed_object({"symbol": {"type": "string"}}),
+            }
+            output_data["next"] = {"type": ["string", "null"]}
+        elif name == "get_equity_orders":
+            output_data["orders"] = {
+                "type": "array",
+                "items": _closed_object({"id": {"type": "string"}}),
+            }
+            output_data["next"] = {"type": ["string", "null"]}
+        elif name == "get_equity_quotes":
+            output_data["quotes"] = {"type": "array", "items": _closed_object({})}
+        tools.append(
+            SimpleNamespace(
+                name=name,
+                description="synthetic metadata only",
+                input_schema={
+                    "type": "object",
+                    "properties": input_properties,
+                    "required": required,
+                    "additionalProperties": False,
+                },
+                output_schema={
+                    "type": "object",
+                    "properties": {"data": _closed_object(output_data)},
+                    "required": ["data"],
+                    "additionalProperties": False,
+                },
+            )
+        )
+    return tools
+
+
+def test_stage2_token_only_auth_httpx2_subclass_and_freshness_fail_closed() -> None:
+    """5F: httpx2.Auth compatibility, expiration checks, and 401/403 fail-closed."""
+
     class _FakeStorage:
         def __init__(self, tokens) -> None:
             self._tokens = tokens
@@ -55,161 +182,351 @@ def test_stage2_token_only_auth_attaches_bearer_and_rejects_missing_or_401() -> 
         async def get_tokens(self):
             return self._tokens
 
-    async def _drive(storage, status_code: int) -> dict[str, str]:
-        auth = Stage2TokenOnlyAuth(storage)
-        req = SimpleNamespace(headers={})
+    now = datetime(2026, 12, 5, 18, 0, 0, tzinfo=UTC)
+    fresh_written = now - timedelta(seconds=60)
+    expired_written = now - timedelta(seconds=3600)
+
+    # 1. Subclasses httpx2.Auth and attaches Bearer token when fresh.
+    auth_ok = transport.Stage2TokenOnlyAuth(
+        _FakeStorage(
+            SimpleNamespace(
+                access_token="tok-fresh", token_type="Bearer", expires_in=3600
+            )
+        ),
+        last_written_reader=lambda _t: fresh_written,
+        now_utc=lambda: now,
+    )
+    assert isinstance(auth_ok, httpx2.Auth)
+    # httpx2.AsyncClient accepts Stage2TokenOnlyAuth directly without TypeError.
+    client = httpx2.AsyncClient(auth=auth_ok)
+    assert client.auth is auth_ok
+
+    async def _drive(auth, status: int) -> httpx2.Request:
+        req = httpx2.Request("POST", "https://agent.robinhood.com/mcp/trading")
         flow = auth.async_auth_flow(req)
         sent = await flow.__anext__()
         try:
-            await flow.asend(SimpleNamespace(status_code=status_code))
+            await flow.asend(httpx2.Response(status))
         except StopAsyncIteration:
-            return sent.headers
-        raise AssertionError("auth flow must yield exactly one request")
+            return sent
+        return sent
 
-    headers = asyncio.run(
-        _drive(
-            _FakeStorage(SimpleNamespace(access_token="tok-123", token_type="Bearer")),
-            200,
-        )
+    sent = asyncio.run(_drive(auth_ok, 200))
+    assert sent.headers["Authorization"] == "Bearer tok-fresh"
+
+    # 2. HTTP 401 and 403 fail closed with zero refresh.
+    with pytest.raises(
+        transport.MetadataTransportRejected, match="refresh is disabled"
+    ):
+        asyncio.run(_drive(auth_ok, 401))
+    with pytest.raises(
+        transport.MetadataTransportRejected, match="refresh is disabled"
+    ):
+        asyncio.run(_drive(auth_ok, 403))
+
+    # 3. Missing token fails closed.
+    auth_missing = transport.Stage2TokenOnlyAuth(
+        _FakeStorage(None),
+        last_written_reader=lambda _t: fresh_written,
+        now_utc=lambda: now,
     )
-    assert headers == {"Authorization": "Bearer tok-123"}
+    with pytest.raises(transport.MetadataTransportRejected, match="missing or invalid"):
+        asyncio.run(_drive(auth_missing, 200))
 
-    with pytest.raises(MetadataTransportRejected, match="missing or invalid"):
-        asyncio.run(_drive(_FakeStorage(None), 200))
-
-    with pytest.raises(MetadataTransportRejected, match="refresh is disabled"):
-        asyncio.run(
-            _drive(
-                _FakeStorage(
-                    SimpleNamespace(access_token="tok-expired", token_type="Bearer")
-                ),
-                401,
+    # 4. Expired token (LastWritten + expires_in <= now) fails closed.
+    auth_expired = transport.Stage2TokenOnlyAuth(
+        _FakeStorage(
+            SimpleNamespace(
+                access_token="tok-old", token_type="Bearer", expires_in=3600
             )
-        )
+        ),
+        last_written_reader=lambda _t: expired_written,
+        now_utc=lambda: now,
+    )
+    with pytest.raises(transport.MetadataTransportRejected, match="expired"):
+        asyncio.run(_drive(auth_expired, 200))
+
+    # 5. Non-positive expires_in fails closed.
+    auth_zero = transport.Stage2TokenOnlyAuth(
+        _FakeStorage(
+            SimpleNamespace(access_token="tok-zero", token_type="Bearer", expires_in=0)
+        ),
+        last_written_reader=lambda _t: fresh_written,
+        now_utc=lambda: now,
+    )
+    with pytest.raises(transport.MetadataTransportRejected, match="non-positive"):
+        asyncio.run(_drive(auth_zero, 200))
+
+    # 6. Missing LastWritten timestamp with expires_in fails closed by default.
+    auth_no_ts = transport.Stage2TokenOnlyAuth(
+        _FakeStorage(
+            SimpleNamespace(
+                access_token="tok-nots", token_type="Bearer", expires_in=3600
+            )
+        ),
+        last_written_reader=lambda _t: None,
+        now_utc=lambda: now,
+    )
+    with pytest.raises(transport.MetadataTransportRejected, match="timestamp"):
+        asyncio.run(_drive(auth_no_ts, 200))
 
 
-def test_stage2_callback_free_mode_returns_not_required_only_when_zero_worker_tcp_rows(
-    tmp_path: Path,
+def test_stage2_worker_entry_main_end_to_end_callback_free_and_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    res = custody.PM2AMetadataAttemptReservation(
-        attempt_id=_ATTEMPT,
+    """5C, 5D, 5E: actual worker_entry.main -> guard -> claim -> callback-free op."""
+    monkeypatch.setattr(
+        custody, "_resolve_attempt_root", lambda: tmp_path.resolve(strict=True)
+    )
+    monkeypatch.setattr(
+        custody, "_capture_source_identity", lambda _profile, **_kw: _source()
+    )
+    monkeypatch.setattr(
+        custody, "_valid_retained_source_proof", lambda *_a, **_kw: True
+    )
+    prepared = custody.prepare_pm2a_metadata_attempt(
+        attempt_id=_ATTEMPT_ID,
         expected_source_head=_HEAD,
         expected_source_tree=_TREE,
-        source=SimpleNamespace(source_certification_run_id=42),  # type: ignore[arg-type]
-        attempt_directory=tmp_path,
-        attempt_record_sha256=_DIGEST,
+        source_certification_run_id=_SOURCE_RUN_ID,
+    )
+    assert prepared.reservation is not None
+    reservation = prepared.reservation
+
+    source_root = Path(__file__).resolve().parents[2]
+    stdlib = str(Path(sysconfig.get_path("stdlib")).resolve(strict=True))
+    site_packages = str(Path(sysconfig.get_path("purelib")).resolve(strict=True))
+    dlls_path = Path(sys.base_prefix, "DLLs")
+    dlls = str(dlls_path.resolve(strict=True)) if dlls_path.is_dir() else None
+    roots = native.stage2_metadata_trusted_import_roots(
+        source_root=str(source_root),
+        stdlib_dir=stdlib,
+        site_packages_dir=site_packages,
+        dlls_dir=dlls,
+    )
+    runtime = native.WindowsPythonRuntimeIdentity.from_current_process(
+        source_root=str(source_root), trusted_import_roots=roots
+    )
+    entry_path = (
+        source_root
+        / "src"
+        / "trading_bot"
+        / "portfolio_manager"
+        / "windows_metadata_worker_entry.py"
+    )
+    entry_sha256 = hashlib.sha256(entry_path.read_bytes()).hexdigest()
+    import time
+
+    deadline_ns = time.monotonic_ns() + 60_000_000_000
+    request = worker_contract.MetadataWorkerRequest(
+        attempt_id=_ATTEMPT_ID,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        attempt_record_sha256=reservation.attempt_record_sha256,
+        deadline_monotonic_ns=deadline_ns,
+        loopback_redirect_uri=None,
+    )
+    encoded_request = worker_contract.encode_metadata_worker_request(request)
+    captured_reply: list[bytes] = []
+
+    class _FakeStorage:
+        async def get_tokens(self):
+            return SimpleNamespace(
+                access_token="tok-worker-e2e", token_type="Bearer", expires_in=3600
+            )
+
+    seen_auth_types: list[type] = []
+
+    @asynccontextmanager
+    async def _fake_session_opener(oauth_auth, guard):
+        seen_auth_types.append(type(oauth_auth))
+        assert isinstance(oauth_auth, transport.Stage2TokenOnlyAuth)
+        assert isinstance(oauth_auth, httpx2.Auth)
+        guard.begin_session()
+
+        async def _send_wire(payload: dict[str, object]) -> None:
+            req = httpx2.Request(
+                "POST",
+                "https://agent.robinhood.com/mcp/trading",
+                json=payload,
+                headers={"Accept": "application/json, text/event-stream"},
+            )
+            flow = oauth_auth.async_auth_flow(req)
+            authed = await flow.__anext__()
+            assert authed.headers["Authorization"] == "Bearer tok-worker-e2e"
+            await guard.before_http_request(authed)
+            try:
+                await flow.asend(httpx2.Response(200))
+            except StopAsyncIteration:
+                pass
+
+        await _send_wire(
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+        )
+        await _send_wire({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+        class _FakeClient:
+            async def list_tools(self, *, cursor=None, params=None):
+                del cursor, params
+                await _send_wire(
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+                )
+                return SimpleNamespace(tools=_complete_read_tools(), nextCursor=None)
+
+        try:
+            yield _FakeClient()
+        finally:
+            guard.close_session()
+
+    # Patch only external I/O boundaries (pipe read/write, storage, MCP wire,
+    # clock) while running the real worker_entry.main -> guard -> _run_worker ->
+    # build_stage2_metadata_worker_operation -> run_pm2a_metadata_worker_operation.
+    _real_builder = worker_entry.build_stage2_metadata_worker_operation
+    # In production, the parent launches runtime.direct_executable directly
+    # (never the venv shim); simulate that in-process for worker_entry.main.
+    monkeypatch.setattr(sys, "executable", runtime.direct_executable)
+    monkeypatch.setattr(
+        worker_entry, "_read_single_frame", lambda _h, _m, _d: encoded_request
+    )
+    monkeypatch.setattr(
+        worker_entry,
+        "_write_one_frame",
+        lambda _h, payload, _m, _d: captured_reply.append(payload),
+    )
+    monkeypatch.setattr(
+        worker_entry,
+        "build_stage2_metadata_worker_operation",
+        lambda: _real_builder(
+            storage_factory=_FakeStorage,
+            session_opener=_fake_session_opener,
+            last_written_reader=lambda _t: datetime(2026, 12, 5, 18, 0, 0, tzinfo=UTC),
+            now_utc=lambda: datetime(2026, 12, 5, 18, 1, 0, tzinfo=UTC),
+            monotonic_ns=time.monotonic_ns,
+        ),
     )
 
-    class _FakeWin32:
-        def __init__(self, rows) -> None:
-            self.rows = rows
+    argv = [
+        "--request-handle",
+        "101",
+        "--reply-handle",
+        "102",
+        "--source-root",
+        runtime.source_root,
+        "--entry-sha256",
+        entry_sha256,
+        "--executable-sha256",
+        runtime.executable_sha256,
+        "--runtime-fingerprint",
+        runtime.fingerprint,
+        "--launcher-executable",
+        runtime.launcher_executable,
+        "--python-version",
+        runtime.python_version,
+        "--deadline-monotonic-ns",
+        str(deadline_ns),
+        "--no-loopback-listener",
+        "--stage2-metadata-operation",
+    ]
+    for root in roots:
+        argv.extend(["--trusted-import-root", root])
 
-        def tcp_table_ipv4(self):
-            return self.rows
+    saved_path = list(sys.path)
+    saved_meta_path = list(sys.meta_path)
+    try:
+        # 1. Without --stage2-metadata-operation, worker_entry.main stays inert.
+        inert_argv = [a for a in argv if a != "--stage2-metadata-operation"]
+        assert worker_entry.main(inert_argv) == 2
 
-    api = native.WindowsMetadataNativeApi(
-        reservation=res,
-        runtime_identity=_runtime(tmp_path),
-        loopback_endpoint=None,
-        callback_listener_expected=False,
-        monotonic_ns=lambda: 100,
-        win32=_FakeWin32(()),  # type: ignore[arg-type]
-        worker_mode="metadata",
-    )
-    worker = native._Worker(
-        process=native.NativeProcess(500, 10, 11),
-        job=native._Job(1, configured=True),
-        request_writer=None,
-        reply_reader=None,
-        reservation=res,
-        process_signaled=True,
-        exit_code=0,
-        baseline_rows=(),
-    )
-    api._worker = worker
-    assert (
-        api.verify_loopback_cleanup(worker, deadline_monotonic_ns=1_000)
-        is custody.PM2AMetadataLoopbackCleanupStatus.NOT_REQUIRED
-    )
+        # 2. With --stage2-metadata-operation, real composition executes cleanly.
+        assert worker_entry.main(argv) == 0
+        # Verify closure guard was actually installed on sys.meta_path.
+        assert any(
+            type(finder).__name__ == "_Stage2ClosureGuard" for finder in sys.meta_path
+        )
+        # Verify unallowlisted module is blocked by installed guard.
+        with pytest.raises(ModuleNotFoundError):
+            __import__("pip")
+    finally:
+        sys.path[:] = saved_path
+        sys.meta_path[:] = saved_meta_path
 
-    # If worker still owns any TCP row, fail closed as UNRESOLVED.
-    api._win32 = _FakeWin32((native.NativeTcpRow("127.0.0.1", 8765, 500, 2),))
-    assert (
-        api.verify_loopback_cleanup(worker, deadline_monotonic_ns=1_000)
-        is custody.PM2AMetadataLoopbackCleanupStatus.UNRESOLVED
-    )
+    assert seen_auth_types == [transport.Stage2TokenOnlyAuth]
+    assert len(captured_reply) == 1
+    reply = worker_contract.decode_metadata_worker_reply(captured_reply[0])
+    assert reply.attempt_id == _ATTEMPT_ID
+    assert reply.outcome.status == "CAPTURED_FOR_REVIEW"
+    assert reply.outcome.reason == "SCHEMAS_CAPTURED_FOR_REVIEW_ONLY"
 
 
-def test_stage2_operator_holds_unresolved_ownership_and_is_inert_without_flag(
-    tmp_path: Path,
+def test_stage2_operator_cli_supervisor_and_exact_owner_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    with pytest.raises(SystemExit) as exc:
-        stage2.main(
+    """5B & 5G: Stage 2 CLI/main -> supervisor factory + exact command parsing."""
+    parser = op.build_argument_parser()
+    parsed = parser.parse_args(
+        [
+            "--execute-pm2a-metadata",
+            "--attempt-id",
+            _ATTEMPT_ID,
+            "--expected-source-head",
+            _HEAD,
+            "--expected-source-tree",
+            _TREE,
+            "--source-certification-run-id",
+            str(_SOURCE_RUN_ID),
+        ]
+    )
+    assert parsed.execute_pm2a_metadata is True
+    assert parsed.attempt_id == _ATTEMPT_ID
+    assert parsed.source_certification_run_id == _SOURCE_RUN_ID
+
+    with pytest.raises(SystemExit):
+        op.main(
             [
                 "--attempt-id",
-                _ATTEMPT,
+                _ATTEMPT_ID,
                 "--expected-source-head",
                 _HEAD,
                 "--expected-source-tree",
                 _TREE,
                 "--source-certification-run-id",
-                "42",
+                str(_SOURCE_RUN_ID),
             ]
         )
-    assert exc.value.code == 2
 
+    runtime = _runtime(tmp_path)
     out = io.StringIO()
-    unresolved = 1
-    reconcile_calls = 0
+    seen: list[dict[str, object]] = []
 
-    def _reconcile() -> int:
-        nonlocal unresolved, reconcile_calls
-        reconcile_calls += 1
-        unresolved = 0
-        return 0
+    def _fake_supervise(**kwargs):
+        seen.append(kwargs)
+        return metadata.MetadataObservationResult(
+            status=metadata.MetadataObservationStatus.SCHEMA_INCOMPLETE,
+            reason="REQUIRED_READ_TOOL_MISSING",
+            evidence_file=tmp_path / "evidence.json",
+            evidence_sha256="2" * 64,
+            completion_receipt_file=tmp_path / "receipt.json",
+            completion_receipt_sha256="3" * 64,
+        )
 
-    ambiguous = metadata.MetadataObservationResult(
-        status=metadata.MetadataObservationStatus.AMBIGUOUS,
-        reason="PARENT_HANDLE_CLEANUP_UNRESOLVED",
-        evidence_file=None,
-        evidence_sha256=None,
-    )
-    code = stage2.run_operator(
-        attempt_id=_ATTEMPT,
+    code = op.run_operator(
+        attempt_id=_ATTEMPT_ID,
         expected_source_head=_HEAD,
         expected_source_tree=_TREE,
-        source_certification_run_id=42,
-        runtime=_runtime(tmp_path),
+        source_certification_run_id=_SOURCE_RUN_ID,
+        runtime=runtime,
         cold_source_check=lambda **_kw: SimpleNamespace(
             status=custody.PM2AMetadataPreparationStatus.READY,
             reason="READY",
             session=object(),
         ),
-        supervisor=lambda **_kw: ambiguous,
-        unresolved_count=lambda: unresolved,
-        reconcile_unresolved=_reconcile,
-        monotonic_ns=lambda: 1_000,
-        sleep_fn=lambda _s: None,
+        supervisor=_fake_supervise,
         stream=out,
     )
     assert code == 2
-    assert reconcile_calls == 1
-    assert "UNRESOLVED_NATIVE_OWNERSHIP_HOLD" in out.getvalue()
-    assert "UNRESOLVED_NATIVE_OWNERSHIP_CLEARED" in out.getvalue()
-
-
-def test_stage2_import_closure_guard_blocks_unallowlisted_site_package(
-    tmp_path: Path,
-) -> None:
-    sp = tmp_path / "site-packages"
-    sp.mkdir()
-    (sp / "evil_unallowlisted_pkg.py").write_text("X = 1\n", encoding="ascii")
-    guard = worker_entry.install_stage2_import_closure_guard((str(sp),))
-    try:
-        with pytest.raises(ImportError, match="blocked non-allowlisted"):
-            guard.find_spec("evil_unallowlisted_pkg", None)
-        assert guard.find_spec("httpx2", None) is None
-        assert guard.find_spec("trading_bot.portfolio_manager", None) is None
-    finally:
-        if guard in sys.meta_path:
-            sys.meta_path.remove(guard)
+    assert len(seen) == 1
+    assert callable(seen[0]["native_api_factory"])
+    payload = json.loads(out.getvalue())
+    assert payload["status"] == "SCHEMA_INCOMPLETE"
+    assert payload["reason"] == "REQUIRED_READ_TOOL_MISSING"

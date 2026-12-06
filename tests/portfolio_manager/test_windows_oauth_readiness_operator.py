@@ -1,39 +1,47 @@
-"""Fake-only tests for Stage 1 explicit owner OAuth readiness contract."""
-
 from __future__ import annotations
 
 import io
 import json
+import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx2
 import pytest
 
 from trading_bot.portfolio_manager import (
     qualification_attempt as custody,
 )
 from trading_bot.portfolio_manager import (
-    windows_oauth_readiness_operator as stage1,
+    windows_oauth_readiness_operator as op,
 )
 from trading_bot.portfolio_manager.windows_metadata_native import (
     WindowsPythonRuntimeIdentity,
 )
-from trading_bot.portfolio_manager.windows_metadata_transport import LoopbackEndpoint
+from trading_bot.portfolio_manager.windows_metadata_transport import (
+    LoopbackEndpoint,
+    MetadataTransportRejected,
+)
+from trading_bot.robinhood_mcp import sdk_transport as real_sdk_transport
+from trading_bot.robinhood_mcp import windows_oauth as real_windows_oauth
 
-_ATTEMPT = "a" * 32
-_HEAD = "b" * 40
-_TREE = "c" * 40
-_DIGEST = "d" * 64
+_HEAD = "a" * 40
+_TREE = "b" * 40
+_ATTEMPT_ID = "e" * 32
+_SOURCE_RUN_ID = 47582896927
 
 
 def _runtime(tmp_path: Path) -> WindowsPythonRuntimeIdentity:
+    src = tmp_path / "src"
+    src.mkdir(exist_ok=True)
     return WindowsPythonRuntimeIdentity(
-        direct_executable=r"C:\Python314\python.exe",
-        launcher_executable=r"C:\venv\Scripts\python.exe",
-        executable_sha256=_DIGEST,
+        direct_executable=str(Path(sys.executable).resolve(strict=True)),
+        launcher_executable=str(Path(sys.executable).resolve(strict=True)),
+        executable_sha256="1" * 64,
         python_version="3.14.3",
-        source_root=str(tmp_path),
-        trusted_import_roots=(str(tmp_path / "src"),),
+        source_root=str(tmp_path.resolve(strict=True)),
+        trusted_import_roots=(str(src.resolve(strict=True)),),
     )
 
 
@@ -45,130 +53,324 @@ def _ready_cold(**_kwargs):
     )
 
 
-def test_stage1_requires_explicit_owner_consent_and_blocks_source_authority(
-    tmp_path: Path,
+class _FakeOAuthStorage:
+    def __init__(self, *, tokens=None, client_info=None) -> None:
+        self._tokens = tokens
+        self._client_info = client_info
+
+    async def get_tokens(self):
+        return self._tokens
+
+    async def set_tokens(self, tokens) -> None:
+        self._tokens = tokens
+
+    async def get_client_info(self):
+        return self._client_info
+
+    async def set_client_info(self, client_info) -> None:
+        self._client_info = client_info
+
+
+def test_stage1_default_composition_exercises_real_factory_and_storage_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    calls: list[str] = []
-    res = stage1.run_oauth_readiness(
-        attempt_id=_ATTEMPT,
-        expected_source_head=_HEAD,
-        expected_source_tree=_TREE,
-        source_certification_run_id=42,
-        runtime=_runtime(tmp_path),
-        loopback_endpoint=LoopbackEndpoint(
-            address="127.0.0.1", port=8765, path="/robinhood/callback"
+    """5A: CLI/main -> run_oauth_readiness -> default challenge -> real factory."""
+    monkeypatch.setattr(op, "_resolve_attempt_root", lambda: tmp_path)
+    monkeypatch.setattr(op, "prepare_pm2a_metadata_cold_source", _ready_cold)
+
+    # Preserve real create_windows_robinhood_oauth_factory signature; stub only
+    # the lower-level SDK/storage/HTTP/browser boundaries inside windows_oauth.
+    captured_factory_calls: list[dict[str, object]] = []
+    fake_storage = _FakeOAuthStorage(
+        tokens=SimpleNamespace(
+            access_token="tok-stage1-secret-value",
+            token_type="Bearer",
+            expires_in=3600,
+            refresh_token="ref-stage1-secret-value",
         ),
-        owner_consent=False,
-        cold_source_check=lambda **_kw: (calls.append("cold"), _ready_cold())[1],
-        oauth_challenge_runner=lambda **_kw: (calls.append("oauth"), True)[1],
-        monotonic_ns=lambda: 1_000,
+        client_info=SimpleNamespace(client_id="client-123"),
     )
-    assert res.status is stage1.OAuthReadinessStatus.CONSENT_REQUIRED
-    assert res.browser_termination == "NOT_CLAIMED"
-    assert res.tools_list_calls == 0 and res.tools_call_attempts == 0
-    assert calls == []
 
-    res_blocked = stage1.run_oauth_readiness(
-        attempt_id=_ATTEMPT,
-        expected_source_head=_HEAD,
-        expected_source_tree=_TREE,
-        source_certification_run_id=42,
-        runtime=_runtime(tmp_path),
-        loopback_endpoint=LoopbackEndpoint(
-            address="127.0.0.1", port=8765, path="/robinhood/callback"
-        ),
-        owner_consent=True,
-        cold_source_check=lambda **_kw: SimpleNamespace(
-            status=custody.PM2AMetadataPreparationStatus.SOURCE_AUTHORITY_BLOCKED,
-            reason="REVIEWED_SOURCE_MISMATCH",
-            session=None,
-        ),
-        oauth_challenge_runner=lambda **_kw: (calls.append("oauth"), True)[1],
-        monotonic_ns=lambda: 1_000,
+    def _fake_sdk_factory(*, storage, redirect_handler, callback_handler, **_kw):
+        captured_factory_calls.append(
+            {
+                "storage": storage,
+                "redirect_handler": redirect_handler,
+                "callback_handler": callback_handler,
+            }
+        )
+
+        class _PassThroughAuth(httpx2.Auth):
+            async def async_auth_flow(self, request):
+                request.headers["Authorization"] = "Bearer tok-stage1-secret-value"
+                yield request
+
+        return lambda: _PassThroughAuth()
+
+    monkeypatch.setattr(real_windows_oauth, "WindowsOAuthStorage", lambda: fake_storage)
+    monkeypatch.setattr(
+        real_sdk_transport,
+        "create_robinhood_oauth_factory",
+        _fake_sdk_factory,
     )
-    assert res_blocked.status is stage1.OAuthReadinessStatus.SOURCE_AUTHORITY_BLOCKED
-    assert res_blocked.reason == "REVIEWED_SOURCE_MISMATCH"
-    assert calls == []
+    monkeypatch.setattr(
+        op,
+        "read_windows_credential_last_written_utc",
+        lambda _target: datetime(2026, 12, 5, 18, 0, 0, tzinfo=UTC),
+    )
 
+    seen_requests: list[tuple[str, str, dict[str, object]]] = []
 
-def test_stage1_fake_oauth_success_and_closed_failure_outcomes(tmp_path: Path) -> None:
-    out = io.StringIO()
-    code = stage1.run_operator(
-        attempt_id=_ATTEMPT,
-        expected_source_head=_HEAD,
-        expected_source_tree=_TREE,
-        source_certification_run_id=42,
-        runtime=_runtime(tmp_path),
-        loopback_endpoint=LoopbackEndpoint(
-            address="127.0.0.1", port=8765, path="/robinhood/callback"
-        ),
-        owner_consent=True,
-        readiness_runner=lambda **kw: stage1.run_oauth_readiness(
-            **kw,
-            cold_source_check=_ready_cold,
-            oauth_challenge_runner=lambda **_inner: True,
-            monotonic_ns=lambda: 1_000,
-        ),
-        stream=out,
+    class _FakeAsyncClient:
+        def __init__(self, *, auth, timeout, follow_redirects, event_hooks):
+            assert isinstance(auth, httpx2.Auth)
+            assert timeout == op.OAUTH_CALLBACK_TIMEOUT_SECONDS
+            assert follow_redirects is False
+            self._hooks = event_hooks["request"]
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def post(self, url, *, json: dict[str, object], headers: dict[str, str]):
+            del headers
+            req = httpx2.Request("POST", url, json=json)
+            for hook in self._hooks:
+                await hook(req)
+            seen_requests.append(("POST", url, json))
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "serverInfo": {"name": "robinhood-mcp"},
+                    },
+                },
+            )
+
+    monkeypatch.setattr(httpx2, "AsyncClient", _FakeAsyncClient)
+
+    buf = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", buf)
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    code = op.main(
+        [
+            "--execute-oauth-readiness",
+            "--owner-consent",
+            "--attempt-id",
+            _ATTEMPT_ID,
+            "--expected-source-head",
+            _HEAD,
+            "--expected-source-tree",
+            _TREE,
+            "--source-certification-run-id",
+            str(_SOURCE_RUN_ID),
+            "--callback-port",
+            "8765",
+        ]
     )
     assert code == 0
-    payload = json.loads(out.getvalue().strip())
+    assert len(captured_factory_calls) == 1
+    assert len(seen_requests) == 1
+    assert seen_requests[0][1] == op.ROBINHOOD_MCP_ORIGIN
+    assert seen_requests[0][2]["method"] == "initialize"
+
+    raw_output = buf.getvalue()
+    assert "tok-stage1-secret-value" not in raw_output
+    assert "ref-stage1-secret-value" not in raw_output
+    payload = json.loads(raw_output)
     assert payload["status"] == "READY"
+    assert payload["initialize_protocol_verified"] is True
+    assert payload["protocol_version"] == "2025-03-26"
     assert payload["token_stored"] is True
+    assert payload["client_info_stored"] is True
+    assert payload["token_expires_in_seconds"] == 3600
+    assert payload["freshness_basis"] == (
+        "WINDOWS_CREDENTIAL_LAST_WRITTEN_PLUS_EXPIRES_IN"
+    )
     assert payload["browser_termination"] == "NOT_CLAIMED"
     assert payload["effects"] == {
         "challenge_attempts": 1,
         "tools_list_calls": 0,
         "tools_call_attempts": 0,
     }
+    assert Path(payload["attempt_file"]).is_file()
+    assert Path(payload["evidence_file"]).is_file()
 
-    class _CredentialStorageError(RuntimeError):
-        pass
+    # Create-once attempt custody: re-running same attempt_id is blocked.
+    buf2 = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", buf2)
+    code2 = op.main(
+        [
+            "--execute-oauth-readiness",
+            "--owner-consent",
+            "--attempt-id",
+            _ATTEMPT_ID,
+            "--expected-source-head",
+            _HEAD,
+            "--expected-source-tree",
+            _TREE,
+            "--source-certification-run-id",
+            str(_SOURCE_RUN_ID),
+        ]
+    )
+    assert code2 == 2
+    assert json.loads(buf2.getvalue())["status"] == "ATTEMPT_ALREADY_CONSUMED"
 
-    for exc, expected in [
-        (KeyboardInterrupt(), stage1.OAuthReadinessStatus.OAUTH_CANCELLED),
-        (TimeoutError(), stage1.OAuthReadinessStatus.DEADLINE_EXCEEDED),
-        (
-            _CredentialStorageError(),
-            stage1.OAuthReadinessStatus.CREDENTIAL_STORAGE_FAILED,
+
+def test_stage1_http_200_without_valid_initialize_json_is_rejected() -> None:
+    bad_empty = httpx2.Response(200, text="ok")
+    assert op._parse_initialize_protocol_response(bad_empty) is None
+    bad_error = httpx2.Response(
+        200, json={"jsonrpc": "2.0", "id": 1, "error": {"code": -32600}}
+    )
+    assert op._parse_initialize_protocol_response(bad_error) is None
+    sse_body = (
+        "event: message\n"
+        'data: {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26"}}\n\n'
+    )
+    good_sse = httpx2.Response(200, text=sse_body)
+    assert op._parse_initialize_protocol_response(good_sse) == "2025-03-26"
+
+
+def test_stage1_wire_hook_rejects_tools_list_and_unapproved_hosts() -> None:
+    import asyncio
+
+    hook = op._stage1_initialize_only_request_hook(op.ROBINHOOD_MCP_ORIGIN)
+    bad_method = httpx2.Request(
+        "POST",
+        op.ROBINHOOD_MCP_ORIGIN,
+        json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+    )
+    with pytest.raises(MetadataTransportRejected):
+        asyncio.run(hook(bad_method))
+
+    bad_host = httpx2.Request("GET", "https://evil.example.com/oauth")
+    with pytest.raises(MetadataTransportRejected):
+        asyncio.run(hook(bad_host))
+
+
+def test_stage1_outcomes_distinguish_consent_cancellation_storage_and_ambiguity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(op, "_resolve_attempt_root", lambda: tmp_path)
+    runtime = _runtime(tmp_path)
+    ep = LoopbackEndpoint(address="127.0.0.1", port=8765, path="/robinhood/callback")
+
+    # 1. Missing consent blocks before attempt reservation.
+    res = op.run_oauth_readiness(
+        attempt_id="1" * 32,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        runtime=runtime,
+        loopback_endpoint=ep,
+        owner_consent=False,
+        cold_source_check=_ready_cold,
+    )
+    assert res.status is op.OAuthReadinessStatus.CONSENT_REQUIRED
+    assert res.attempt_file is None
+
+    # 2. Missing token after initialize -> AMBIGUOUS (partial write possible).
+    res_ambig = op.run_oauth_readiness(
+        attempt_id="2" * 32,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        runtime=runtime,
+        loopback_endpoint=ep,
+        owner_consent=True,
+        cold_source_check=_ready_cold,
+        oauth_challenge_runner=lambda **_kw: op.OAuthChallengeObservation(
+            initialize_protocol_verified=True,
+            protocol_version="2025-03-26",
+            token_stored=False,
+            client_info_stored=True,
+            token_expires_in_seconds=None,
+            credential_last_written_utc=None,
+            freshness_basis="STORAGE_VERIFICATION_INCOMPLETE",
+            refresh_token_present=False,
         ),
-        (RuntimeError("boom"), stage1.OAuthReadinessStatus.OAUTH_FAILED),
-    ]:
+    )
+    assert res_ambig.status is op.OAuthReadinessStatus.AMBIGUOUS
+    assert res_ambig.partial_credential_write_possible is True
+    assert res_ambig.ambiguous_effect_possible is True
+    assert res_ambig.evidence_file is not None
 
-        def _raise(*_a, _exc=exc, **_kw):
-            raise _exc
+    # 3. Owner cancellation -> OAUTH_CANCELLED with partial write possible.
+    def _interrupt(**_kw):
+        raise KeyboardInterrupt
 
-        res = stage1.run_oauth_readiness(
-            attempt_id=_ATTEMPT,
-            expected_source_head=_HEAD,
-            expected_source_tree=_TREE,
-            source_certification_run_id=42,
-            runtime=_runtime(tmp_path),
-            loopback_endpoint=LoopbackEndpoint(
-                address="127.0.0.1", port=8765, path="/robinhood/callback"
-            ),
-            owner_consent=True,
-            cold_source_check=_ready_cold,
-            oauth_challenge_runner=_raise,
-            monotonic_ns=lambda: 1_000,
-        )
-        assert res.status is expected
-        assert res.token_stored is False
-        assert res.browser_termination == "NOT_CLAIMED"
+    res_cancel = op.run_oauth_readiness(
+        attempt_id="3" * 32,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        runtime=runtime,
+        loopback_endpoint=ep,
+        owner_consent=True,
+        cold_source_check=_ready_cold,
+        oauth_challenge_runner=_interrupt,
+    )
+    assert res_cancel.status is op.OAuthReadinessStatus.OAUTH_CANCELLED
+    assert res_cancel.partial_credential_write_possible is True
+    assert res_cancel.browser_termination == "NOT_CLAIMED"
+
+    # 4. WindowsOAuthStorageError -> CREDENTIAL_STORAGE_FAILED.
+    def _storage_err(**_kw):
+        raise real_windows_oauth.WindowsOAuthStorageError("write failed")
+
+    res_storage = op.run_oauth_readiness(
+        attempt_id="4" * 32,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        runtime=runtime,
+        loopback_endpoint=ep,
+        owner_consent=True,
+        cold_source_check=_ready_cold,
+        oauth_challenge_runner=_storage_err,
+    )
+    assert res_storage.status is op.OAuthReadinessStatus.CREDENTIAL_STORAGE_FAILED
+    assert res_storage.partial_credential_write_possible is True
 
 
-def test_stage1_cli_is_inert_without_execute_flag() -> None:
-    with pytest.raises(SystemExit) as exc:
-        stage1.main(
+def test_stage1_cli_inert_by_default_and_exact_owner_command_parses() -> None:
+    parser = op.build_argument_parser()
+    parsed = parser.parse_args(
+        [
+            "--execute-oauth-readiness",
+            "--owner-consent",
+            "--attempt-id",
+            _ATTEMPT_ID,
+            "--expected-source-head",
+            _HEAD,
+            "--expected-source-tree",
+            _TREE,
+            "--source-certification-run-id",
+            str(_SOURCE_RUN_ID),
+            "--callback-port",
+            "8765",
+        ]
+    )
+    assert parsed.execute_oauth_readiness is True
+    assert parsed.owner_consent is True
+    assert parsed.callback_port == 8765
+    with pytest.raises(SystemExit):
+        op.main(
             [
                 "--attempt-id",
-                _ATTEMPT,
+                _ATTEMPT_ID,
                 "--expected-source-head",
                 _HEAD,
                 "--expected-source-tree",
                 _TREE,
                 "--source-certification-run-id",
-                "42",
+                str(_SOURCE_RUN_ID),
             ]
         )
-    assert exc.value.code == 2

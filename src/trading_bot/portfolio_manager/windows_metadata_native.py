@@ -583,11 +583,20 @@ class WindowsMetadataNativeApi:
             self._win32.set_handle_inheritable(
                 reply_pipe.worker_handle, inheritable=True
             )
-            endpoint_args = (
-                ("--loopback-redirect-uri", self._endpoint.redirect_uri)
-                if self._endpoint is not None
-                else ("--no-loopback-listener",)
-            )
+            if self._endpoint is not None:
+                endpoint_args: tuple[str, ...] = (
+                    "--loopback-redirect-uri",
+                    self._endpoint.redirect_uri,
+                )
+            elif (
+                self._worker_mode == "metadata" and not self._callback_listener_expected
+            ):
+                endpoint_args = (
+                    "--no-loopback-listener",
+                    "--stage2-metadata-operation",
+                )
+            else:
+                endpoint_args = ("--no-loopback-listener",)
             arguments = (
                 "-I",
                 "-S",

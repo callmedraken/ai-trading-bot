@@ -1,5 +1,25 @@
 # Portfolio Manager brokerage operating boundary
 
+## Accepted C1 executable integration
+
+C1 source/certification accepted and fast-forward integrated at
+`6ca81de6ffb48b446ad0ab6f4a664053db35b986` / tree
+`0225e638fdda1b8c1ead7f2f52fe563ba0146ebb`. Feature FULL 47644263930
+and develop 47646809458 terminal SUCCESS; nine feature FULL lanes and
+active coverage proof passed, develop exact feature certification reuse
+confirmed, no duplicate FULL. Owner reports 57/57 protected files preserved
+and all 31 registered worktrees retained; local bytes not independently
+accessed. No additional local certification required.
+
+The original actual Stage 2 attempt remains consumed. C1 is executable
+source acceptance only; actual metadata qualification is pending. After
+terminal docs-only synchronization, separately review a fresh token-only
+owner attempt under the unchanged native containment, deadline, dispatch
+and no-retry constraints. Stage 1 remains accepted subject to fresh token
+validation; no automatic OAuth or refresh fallback. No account/order
+observation, adoption, operational strategy, order preview or trading
+authority follows.
+
 ## PM-BROKERAGE-METADATA-Q1-C1 source correction
 
 Actual Stage 2 attempt `fd46a5c716054692898e7e20733a2496` is permanently

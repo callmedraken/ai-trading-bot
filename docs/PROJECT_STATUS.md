@@ -1,6 +1,36 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-BROKERAGE-OAUTH-Q1 actual Stage 1 accepted
+## Current milestone — PM-BROKERAGE-METADATA-Q1-C1 integrated
+
+C1 source and certification are accepted and fast-forward integrated at
+`6ca81de6ffb48b446ad0ab6f4a664053db35b986` /
+`0225e638fdda1b8c1ead7f2f52fe563ba0146ebb`. Feature FULL 47644263930 and
+develop 47646809458 terminal SUCCESS; develop exact feature certification
+reuse confirmed, no duplicate FULL. Owner reports 57/57 protected files
+preserved, 31 registered worktrees retained, no removals.
+
+The first actual Stage 2 metadata attempt is permanently consumed:
+AMBIGUOUS / PROVIDER_SESSION_OR_LIST_FAILED, exit 2, zero unresolved native
+resources. C1 reproduces and fixes the SDK empty initialize _meta rejection,
+preserves metadata-only dispatch and adds sanitized failure attribution.
+The original discarded exception is unknown; reproduction is not definitive
+incident attribution. Actual metadata remains unqualified.
+
+Next: terminal docs-only closeout, guarded feature catch-up and develop FF,
+then terminal develop docs acceptance. After independent source/command
+review, one fresh contained token-only Stage 2 owner attempt may be offered.
+Recheck stored token freshness; no refresh, OAuth, browser, account/order
+reads, tools/call or retry. Preserve the 120 s cold preparation and 60 s
+acceptance windows, 10 s request cap, 20-page ceiling and mandatory cleanup.
+Stage 1 accepted; do not repeat merely for confidence. See current handoff.
+
+A149 remains CONFIRMATION_CANDIDATE_ONLY; current market inputs, operational
+strategy admission, account/order scope, adoption, reconciliation, risk
+preview and supervised pilot remain gated. No FINAL_HOLDOUT, live trading,
+scheduler/production or new historical replay. No new local FULL, source
+admission, native synthetic qualification or worktree cleanup.
+
+## Historical milestone — PM-BROKERAGE-OAUTH-Q1 actual Stage 1 accepted
 
 Actual Robinhood initialize-only OAuth readiness returned READY, exit 0,
 with token/client information stored, shared freshness policy passed,
@@ -10,8 +40,8 @@ listeners. Browser termination remains NOT_CLAIMED. Owner wall time
 evidence fingerprints independently reconstructed and matched. No repeat
 of Stage 1 required while the token remains usable.
 
-Next: terminal docs-only closeout integration, then one separately
-authorized Stage 2 contained metadata-only attempt using the existing
+At that historical boundary, the next step was docs-only closeout integration,
+then one separately authorized Stage 2 contained metadata-only attempt using the existing
 token, callback-free worker, no refresh, OAuth, browser, account/order
 reads or tools/call. 120 s cold preparation, 60 s acceptance, bounded
 metadata pagination and mandatory native ownership cleanup. Token

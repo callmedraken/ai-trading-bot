@@ -1,6 +1,79 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-BROKERAGE-OAUTH-Q1 accepted; Stage 2 metadata next
+## Current transition — PM-BROKERAGE-METADATA-Q1-C1 accepted and integrated
+
+Executable HEAD `6ca81de6ffb48b446ad0ab6f4a664053db35b986` / tree
+`0225e638fdda1b8c1ead7f2f52fe563ba0146ebb`; direct parent
+`7b521045862b182fd18af1f8d3bbd7aba73ce8bf`. Both remote branches independently
+verified at the executable HEAD. Exact seven-path range, feature FULL
+47644263930 and develop 47646809458 terminal SUCCESS. Nine feature FULL
+lanes, source-static, active-coverage-from-full and source-gates passed;
+all eleven expected feature artifacts available at review. Develop logs
+confirm DEVELOP_CERTIFICATION_REUSE=True, REASON=exact_feature_certification,
+IDENTITY_STABLE=True and OVERALL=PASS; redundant functional routes skipped.
+No local FULL required. Local focused 268, route 10, optional-dependency
+absence 27 (zero skips), admission 2,007 passes and 516.50 s are
+implementer-reported. No real provider operation during correction.
+
+### Consumed metadata incident and custody
+
+Stage 2 attempt fd46a5c716054692898e7e20733a2496 is permanently consumed,
+AMBIGUOUS / PROVIDER_SESSION_OR_LIST_FAILED, exit 2, wall 63.2220335 s.
+Native worker exited zero before deadline; zero unresolved native resources,
+callback cleanup NOT_REQUIRED. One token-only auth factory and one session
+entry attempt, zero opened sessions/list attempts/pages; LOWER_BOUND
+provider accounting, no schema qualification. Original exception discarded.
+C1 reproduces a compatible defect in actual SDK initialization offline,
+allows only empty optional _meta, corrects counter consistency and adds fixed
+sanitized diagnostic codes. See arch152-pm-operational-brokerage.md validation
+record for the scope and limitations. No claim of retrospective root-cause
+certainty or actual metadata success.
+
+Preserve F:\AI\temp\arch152-pm2a-metadata-attempt-fd46a5c716054692898e7e20733a2496:
+- attempt.json: 7ca252cf33482e45e9180d986394257e0feab73db2b5709f1b3cfafb1b0fc402
+- worker-claim.json: 6ef32c2927a11164b28fa51d7db8e62e0bb86bf38588df4067c38da2a2e54505
+- evidence.json: ebe15e5fd831f44c1665effb01d6df39f155a45f36349583d9478df50fc614da
+- completion-receipt.json: 992dd303ced2fe8caa31275a38cceabd349152f9aa536dfde09bef21ebbe9ed5
+
+Owner integration reports local feature catch-up and develop push PASS,
+canonical 17/17, original native preparation 14/14, native attempts 12/12,
+warmup/confirmation packets 8/8, OAuth packet 2/2, failed metadata packet
+4/4 preserved (57/57 total); 31 registered worktrees, zero removals.
+Local custody is owner-reported, not independently accessed. Retain all
+original manifests, failed evidence, prior worktree exceptions and consumed
+attempts. No rebaseline, cleanup, retirement or new checkout authorized.
+
+### Next owner boundary
+
+Terminal feature docs-only gate, then guarded owner-local feature catch-up
+from the exact executable HEAD and ordinary develop fast-forward to the
+same docs successor, followed by terminal develop docs gate. Use canonical
+F:\AI\ai-trading-bot and F:\AI\worktrees\ai-trading-bot-portfolio-manager-current,
+canonical origin and exact 57-file custody before/after. No recursive
+closeout solely for docs CI. No additional source admission, local FULL,
+synthetic native attempt, historical replay or Stage 1 repeat.
+
+After synchronization ChatGPT reviews a fresh, separately authorized Stage 2
+owner invocation of trading_bot.portfolio_manager.windows_metadata_operator,
+--execute-pm2a-metadata --attempt-id --expected-source-head
+--expected-source-tree --source-certification-run-id 47644263930, with
+exact accepted docs HEAD/tree, canonical Python and scoped import path,
+fresh 32-hex attempt ID and explicit owner consent. No callback port or
+owner-consent CLI flag. Revalidate stored token freshness (historical Stage 1
+cutoff 2026-12-14T19:19:59.138220+00:00 is not guaranteed provider validity).
+No refresh, OAuth, browser, account/order reads, tools/call or reconnect,
+resume or retry. Fixed 120 s cold preparation, 60 s acceptance, 10 s request
+cap, up to 20 tools/list pages, optional one SSE GET and exact native
+containment/cleanup. Preserve foreground ownership hold until resolved.
+Only live same-call verified acceptance with exit 0 and CAPTURED_FOR_REVIEW
+is eligible for independent metadata review. Return sanitized evidence,
+receipt, exact hashes and effect counts; never reuse a consumed attempt.
+Do not treat metadata schema as proof of complete account-wide orders.
+Account/order observation, market input and operating strategy eligibility,
+adoption/reconciliation, risk preview and supervised pilot remain separate.
+No FINAL_HOLDOUT, production, scheduler or trading authorization.
+
+## Historical transition — PM-BROKERAGE-OAUTH-Q1 accepted; original Stage 2 boundary
 
 Accepted executable d374af490a99431f4d99b5316bc72c2e80fa41c3 /
 487e5bd0f105eefec44338f184a86ae5bcbb5e22, feature FULL 47611082157 and
@@ -51,7 +124,7 @@ Stage 2 rechecks actual stored token and timestamp, fails closed on
 401/403, never refreshes. Do not rerun Stage 1 unless a separately
 reviewed new attempt is necessary.
 
-### Next owner boundary
+### Historical owner boundary (superseded by C1 above)
 
 Terminal docs-only feature certification, guarded feature catch-up and
 develop fast-forward, then terminal develop docs review. Preserve the

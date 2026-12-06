@@ -302,6 +302,19 @@ def test_stage2_token_only_auth_httpx2_subclass_and_freshness_fail_closed() -> N
     with pytest.raises(transport.MetadataTransportRejected, match="timestamp"):
         asyncio.run(_drive(auth_no_ts, 200))
 
+    # 7. Future LastWritten timestamp fails closed (shared Stage 1/2 policy).
+    auth_future = transport.Stage2TokenOnlyAuth(
+        _FakeStorage(
+            SimpleNamespace(
+                access_token="tok-future", token_type="Bearer", expires_in=3600
+            )
+        ),
+        last_written_reader=lambda _t: now + timedelta(seconds=300),
+        now_utc=lambda: now,
+    )
+    with pytest.raises(transport.MetadataTransportRejected, match="future"):
+        asyncio.run(_drive(auth_future, 200))
+
 
 def test_stage2_worker_entry_main_end_to_end_callback_free_and_guard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

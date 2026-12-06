@@ -164,7 +164,7 @@ def test_stage1_default_composition_exercises_real_factory_and_storage_checks(
     monkeypatch.setattr(
         op,
         "read_windows_credential_last_written_utc",
-        lambda _target: datetime(2026, 12, 5, 18, 0, 0, tzinfo=UTC),
+        lambda _target: datetime.now(UTC),
     )
 
     seen_requests: list[tuple[str, str, dict[str, object]]] = []
@@ -172,7 +172,7 @@ def test_stage1_default_composition_exercises_real_factory_and_storage_checks(
     class _FakeAsyncClient:
         def __init__(self, *, auth, timeout, follow_redirects, event_hooks):
             assert isinstance(auth, auth_base)
-            assert timeout == op.OAUTH_CALLBACK_TIMEOUT_SECONDS
+            assert 0 < timeout <= op.OAUTH_CALLBACK_TIMEOUT_SECONDS
             assert follow_redirects is False
             self._hooks = event_hooks["request"]
 
@@ -240,6 +240,10 @@ def test_stage1_default_composition_exercises_real_factory_and_storage_checks(
     assert payload["token_expires_in_seconds"] == 3600
     assert payload["freshness_basis"] == (
         "WINDOWS_CREDENTIAL_LAST_WRITTEN_PLUS_EXPIRES_IN"
+    )
+    assert payload["destination_policy_scope"] == (
+        "HTTPX_CLIENT_REQUEST_HOOK_AND_CALLBACK_URI_ONLY_"
+        "EXTERNAL_BROWSER_NAVIGATION_UNCONSTRAINED"
     )
     assert payload["browser_termination"] == "NOT_CLAIMED"
     assert payload["effects"] == {

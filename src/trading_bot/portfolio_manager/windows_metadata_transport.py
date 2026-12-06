@@ -438,16 +438,97 @@ except Exception:  # pragma: no cover - fallback when httpx2 is absent
     _Httpx2AuthBase = object
 
 
+_TOKEN_FUTURE_SKEW_SECONDS: Final = 60
+
+
+def evaluate_stage2_token_freshness(
+    *,
+    tokens: object,
+    last_written_utc: datetime | None,
+    now_utc: datetime,
+    require_freshness_timestamp: bool = True,
+    max_unknown_expiry_age_seconds: int = _DEFAULT_MAX_UNKNOWN_EXPIRY_AGE_SECONDS,
+) -> tuple[int | None, str]:
+    """Shared Stage 1 READY and Stage 2 Stage2TokenOnlyAuth freshness policy.
+
+    Validates token text, Bearer type, expires_in bounds, non-future Windows
+    Credential LastWritten timestamp, and non-expiration. Never invents expiry
+    from an opaque token string. Raises MetadataTransportRejected on any breach.
+    """
+    access_token = getattr(tokens, "access_token", None) if tokens is not None else None
+    token_type = getattr(tokens, "token_type", None) if tokens is not None else None
+    if (
+        type(access_token) is not str
+        or not access_token.strip()
+        or any(ch in access_token for ch in "\r\n\x00")
+        or type(token_type) is not str
+        or token_type.lower() != "bearer"
+    ):
+        raise MetadataTransportRejected(
+            "stage 2 pre-authorized bearer token missing or invalid"
+        )
+    if not isinstance(now_utc, datetime):
+        raise MetadataTransportRejected("stage 2 clock unavailable")
+    now = (
+        now_utc.replace(tzinfo=UTC)
+        if now_utc.tzinfo is None
+        else now_utc.astimezone(UTC)
+    )
+
+    written_utc: datetime | None = None
+    if isinstance(last_written_utc, datetime):
+        written_utc = (
+            last_written_utc.replace(tzinfo=UTC)
+            if last_written_utc.tzinfo is None
+            else last_written_utc.astimezone(UTC)
+        )
+        if written_utc > now + timedelta(seconds=_TOKEN_FUTURE_SKEW_SECONDS):
+            raise MetadataTransportRejected(
+                "stage 2 credential timestamp is in the future; refresh is disabled"
+            )
+    elif require_freshness_timestamp:
+        raise MetadataTransportRejected(
+            "stage 2 token freshness timestamp unavailable; refresh is disabled"
+        )
+
+    expires_in = getattr(tokens, "expires_in", None)
+    if expires_in is not None:
+        if type(expires_in) is not int or expires_in <= 0:
+            raise MetadataTransportRejected(
+                "stage 2 token expires_in is non-positive; refresh is disabled"
+            )
+        if written_utc is not None:
+            skew = min(_TOKEN_EXPIRY_SKEW_SECONDS, max(0, expires_in // 10))
+            expires_at = written_utc + timedelta(seconds=expires_in - skew)
+            if now >= expires_at:
+                raise MetadataTransportRejected(
+                    "stage 2 stored access token expired; run Stage 1 OAuth readiness"
+                )
+            return expires_in, "WINDOWS_CREDENTIAL_LAST_WRITTEN_PLUS_EXPIRES_IN"
+        return expires_in, "RELATIVE_EXPIRES_IN_ONLY_NO_LAST_WRITTEN_TIMESTAMP"
+
+    if written_utc is not None:
+        if (now - written_utc).total_seconds() >= max_unknown_expiry_age_seconds:
+            raise MetadataTransportRejected(
+                "stage 2 token without expires_in exceeded max age; run Stage 1"
+            )
+        return (
+            None,
+            "WINDOWS_CREDENTIAL_LAST_WRITTEN_MAX_AGE_SERVER_401_403_AUTHORITATIVE",
+        )
+    return None, "NO_EXPIRES_IN_REPORTED_SERVER_401_403_AUTHORITATIVE"
+
+
 class Stage2TokenOnlyAuth(_Httpx2AuthBase):
     """Token-only, refresh-disabled httpx2.Auth for Stage 2 metadata workers.
 
     Subclasses httpx2.Auth so httpx2.AsyncClient(auth=...) accepts it directly.
     Reads a pre-authorized Bearer token from an injected TokenStorage, enforces
-    token freshness against actual OAuthToken.expires_in + Windows Credential
-    LastWritten metadata (never inventing expiry from an opaque token), and fails
-    closed on missing/expired/malformed tokens or HTTP 401/403 with zero refresh,
-    zero OAuth discovery, zero client registration, and zero browser/loopback
-    activity.
+    the shared Stage 1/2 freshness policy against OAuthToken.expires_in +
+    Windows Credential LastWritten metadata, and fails closed on missing,
+    expired, future-timestamped, or malformed tokens or HTTP 401/403 with zero
+    refresh, zero OAuth discovery, zero client registration, and zero browser
+    or loopback activity.
     """
 
     def __init__(
@@ -474,67 +555,18 @@ class Stage2TokenOnlyAuth(_Httpx2AuthBase):
         self._max_unknown_expiry_age_seconds = int(max_unknown_expiry_age_seconds)
 
     def _validate_token_freshness(self, tokens: object) -> None:
-        expires_in = getattr(tokens, "expires_in", None)
-        last_written = self._last_written_reader(self._token_target)
-        now = self._now_utc()
-        if not isinstance(now, datetime):
-            raise MetadataTransportRejected("stage 2 clock unavailable")
-        if now.tzinfo is None:
-            now = now.replace(tzinfo=UTC)
-        if expires_in is not None:
-            if type(expires_in) is not int or expires_in <= 0:
-                raise MetadataTransportRejected(
-                    "stage 2 token expires_in is non-positive; refresh is disabled"
-                )
-            if not isinstance(last_written, datetime):
-                if self._require_freshness_timestamp:
-                    raise MetadataTransportRejected(
-                        "stage 2 token freshness timestamp unavailable; "
-                        "refresh is disabled"
-                    )
-                return
-            written_utc = (
-                last_written.replace(tzinfo=UTC)
-                if last_written.tzinfo is None
-                else last_written.astimezone(UTC)
-            )
-            skew = min(_TOKEN_EXPIRY_SKEW_SECONDS, max(0, expires_in // 10))
-            expires_at = written_utc + timedelta(seconds=expires_in - skew)
-            if now >= expires_at:
-                raise MetadataTransportRejected(
-                    "stage 2 stored access token expired; run Stage 1 OAuth readiness"
-                )
-            return
-        if isinstance(last_written, datetime):
-            written_utc = (
-                last_written.replace(tzinfo=UTC)
-                if last_written.tzinfo is None
-                else last_written.astimezone(UTC)
-            )
-            if (now - written_utc).total_seconds() >= (
-                self._max_unknown_expiry_age_seconds
-            ):
-                raise MetadataTransportRejected(
-                    "stage 2 token without expires_in exceeded max age; run Stage 1"
-                )
+        evaluate_stage2_token_freshness(
+            tokens=tokens,
+            last_written_utc=self._last_written_reader(self._token_target),
+            now_utc=self._now_utc(),
+            require_freshness_timestamp=self._require_freshness_timestamp,
+            max_unknown_expiry_age_seconds=self._max_unknown_expiry_age_seconds,
+        )
 
     async def async_auth_flow(self, request):
         tokens = await self._storage.get_tokens()
-        access_token = (
-            getattr(tokens, "access_token", None) if tokens is not None else None
-        )
-        token_type = getattr(tokens, "token_type", None) if tokens is not None else None
-        if (
-            type(access_token) is not str
-            or not access_token.strip()
-            or any(ch in access_token for ch in "\r\n\x00")
-            or type(token_type) is not str
-            or token_type.lower() != "bearer"
-        ):
-            raise MetadataTransportRejected(
-                "stage 2 pre-authorized bearer token missing or invalid"
-            )
         self._validate_token_freshness(tokens)
+        access_token = tokens.access_token
         request.headers["Authorization"] = f"Bearer {access_token}"
         response = yield request
         status = getattr(response, "status_code", None)

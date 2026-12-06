@@ -13,9 +13,13 @@ Frozen research scope:
 - Universe:     ("SPY", "QQQ", "IWM", "EFA", "EEM", "TLT", "GLD", "PDBC")
 - Price basis:  ALPACA_ALL_ADJUSTED_PRICE_V1 (adjustment=all, feed=sip, currency=USD)
 
-Import and --help are inert. Acquisition requires explicit owner flags
-(--execute-alpaca-acquisition, --owner-consent, --agreement-acknowledged) and
-uses GET https://data.alpaca.markets/v2/stocks/bars only (zero trading endpoints).
+Import and --help are inert. Acquisition reserves a create-once output directory
+and writes `acquisition-request.json` before credential access or network dispatch,
+reuses `StdlibAlpacaHistoricalBarsTransport.execute(request, api_key_id=...,
+api_secret_key=...)` with `ScopedAlpacaSecrets` (closing the credential scope on
+success, error, and cancellation), preserves partial failure outcomes without
+admitting partial data, and requires confirmation acquisition to explicitly bind
+a reviewed replacement warmup identity and dataset/manifest SHA-256.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -77,6 +82,8 @@ from trading_bot.market_data.alpaca_http import (
     AlpacaHistoricalBarsRequest,
     AlpacaHistoricalBarsTransport,
     AlpacaHttpResponse,
+    AlpacaHttpStatusError,
+    AlpacaTransportError,
     StdlibAlpacaHistoricalBarsTransport,
 )
 from trading_bot.portfolio_manager.a147_warmup_replacement import (
@@ -85,6 +92,11 @@ from trading_bot.portfolio_manager.a147_warmup_replacement import (
 from trading_bot.portfolio_manager.a147_warmup_replacement import (
     PRACTICAL_PROVENANCE_SCOPE,
     expected_session_dates,
+)
+from trading_bot.review_paper.alpaca_windows_credentials import (
+    AlpacaCredentialReadError,
+    ScopedAlpacaSecrets,
+    read_current_product_alpaca_secrets,
 )
 
 ALPACA_HOST: Final = "data.alpaca.markets"
@@ -97,16 +109,58 @@ ALPACA_CURRENCY: Final = "USD"
 ALPACA_SORT: Final = "asc"
 
 ORIGINAL_A147_DATASET_IDENTITY: Final = "d5aa8ed7-b5cd-53a3-8671-5370f976e8e3"
-PRACTICAL_ACQUISITION_SCHEMA: Final = "arch152-pm-practical-alpaca-acquisition/v1"
+PRACTICAL_ACQUISITION_SCHEMA: Final = "arch152-pm-practical-alpaca-acquisition/v2"
+PRACTICAL_REQUEST_SCHEMA: Final = "arch152-pm-practical-alpaca-request/v1"
+PRACTICAL_OUTCOME_SCHEMA: Final = "arch152-pm-practical-alpaca-outcome/v1"
 PRACTICAL_REPLAY_SCHEMA: Final = "arch152-pm-practical-research-replay/v1"
 PRACTICAL_CONFIRMATION_END_INCLUSIVE: Final = "2025-12-31T23:59:59.999999Z"
 PRACTICAL_CONFIRMATION_START_ISO: Final = "2024-01-01T00:00:00Z"
+RAW_RESPONSE_CUSTODY_POLICY: Final = (
+    "NORMALIZED_DATASET_AND_RAW_RESPONSE_DIGESTS_ONLY_RAW_BYTES_NOT_RETAINED"
+)
+LOCAL_INTEGRITY_LIMITATION: Final = (
+    "LOCAL_HASHES_ESTABLISH_INTEGRITY_AND_REPRODUCIBILITY_ONLY_"
+    "NOT_PROVIDER_SIGNATURE_OR_ADVERSARIAL_TAMPER_RESISTANCE"
+)
 _NAMESPACE: Final = UUID("5e662b10-08e4-5c49-b17e-4c7212c2f1a8")
 _MAX_PAGES_PER_SYMBOL: Final = 16
+_HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 
 
 class PracticalAcquisitionError(RuntimeError):
     """Raised when practical Alpaca acquisition, admission, or replay fails closed."""
+
+
+@dataclass(frozen=True, slots=True)
+class BoundWarmupReference:
+    """Explicit reviewed replacement warmup identity bound before confirmation."""
+
+    dataset_identity: str
+    dataset_sha256: str
+    manifest_sha256: str
+
+    def __post_init__(self) -> None:
+        try:
+            UUID(self.dataset_identity)
+        except (TypeError, ValueError):
+            raise PracticalAcquisitionError(
+                "bound warmup dataset_identity must be a valid UUID"
+            ) from None
+        if _HEX64.fullmatch(self.dataset_sha256) is None:
+            raise PracticalAcquisitionError(
+                "bound warmup dataset_sha256 must be 64 lowercase hex characters"
+            )
+        if _HEX64.fullmatch(self.manifest_sha256) is None:
+            raise PracticalAcquisitionError(
+                "bound warmup manifest_sha256 must be 64 lowercase hex characters"
+            )
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "dataset_identity": self.dataset_identity,
+            "dataset_sha256": self.dataset_sha256,
+            "manifest_sha256": self.manifest_sha256,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +199,8 @@ class PracticalAcquisitionResult:
 
     stage: str
     output_dir: Path
+    request_file: Path
+    outcome_file: Path
     dataset_file: Path
     manifest_file: Path
     dataset_identity: str
@@ -152,6 +208,8 @@ class PracticalAcquisitionResult:
     dataset_byte_length: int
     manifest_sha256: str
     sessions_per_symbol: int
+    requests_attempted: int
+    requests_completed: int
     total_pages: int
     page_receipts: tuple[PracticalPageReceipt, ...]
     acquired_at_utc: str
@@ -170,17 +228,20 @@ class PracticalResearchAdmission:
     dataset_identity: str
     dataset_sha256: str
     dataset_byte_length: int
+    manifest_sha256: str
     sessions_per_symbol: int
     date_start: str
     date_end_exclusive: str
     research_admitted: bool
     production_or_trading_approved: bool
     provider_signature_claimed: bool
+    raw_responses_retained: bool
     provenance_scope: str
     original_a147_dataset_identity: str
     original_a147_dataset_sha256: str
     matches_original_a147_digest: bool
     replacement_rebind_applied: bool
+    bound_warmup: BoundWarmupReference | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -190,12 +251,16 @@ class PracticalResearchAdmission:
             "dataset_identity": self.dataset_identity,
             "dataset_sha256": self.dataset_sha256,
             "dataset_byte_length": self.dataset_byte_length,
+            "manifest_sha256": self.manifest_sha256,
             "sessions_per_symbol": self.sessions_per_symbol,
             "date_start": self.date_start,
             "date_end_exclusive": self.date_end_exclusive,
             "research_admitted": self.research_admitted,
             "production_or_trading_approved": self.production_or_trading_approved,
             "provider_signature_claimed": self.provider_signature_claimed,
+            "raw_responses_retained": self.raw_responses_retained,
+            "raw_response_custody": RAW_RESPONSE_CUSTODY_POLICY,
+            "local_integrity_limitation": LOCAL_INTEGRITY_LIMITATION,
             "provenance_scope": self.provenance_scope,
             "historical_a147_pin_preserved": {
                 "dataset_identity": self.original_a147_dataset_identity,
@@ -203,6 +268,9 @@ class PracticalResearchAdmission:
                 "matches_original_a147_digest": self.matches_original_a147_digest,
             },
             "replacement_rebind_applied": self.replacement_rebind_applied,
+            "bound_replacement_warmup": (
+                self.bound_warmup.to_dict() if self.bound_warmup is not None else None
+            ),
         }
 
 
@@ -319,13 +387,38 @@ def _parse_confirmation_page(
     return tuple(parsed), next_token
 
 
-def _default_alpaca_transport() -> AlpacaHistoricalBarsTransport:
-    from trading_bot.review_paper.alpaca_windows_credentials import (
-        read_current_product_alpaca_secrets,
-    )
+def _execute_authenticated_request(
+    transport: AlpacaHistoricalBarsTransport,
+    http_req: AlpacaHistoricalBarsRequest,
+    secrets: ScopedAlpacaSecrets,
+) -> AlpacaHttpResponse:
+    """Execute one GET request via production transport + ScopedAlpacaSecrets."""
+    captured_error: list[Exception] = []
 
-    secrets = read_current_product_alpaca_secrets()
-    return StdlibAlpacaHistoricalBarsTransport(credentials=secrets)
+    def _consume(api_key_id: str, api_secret_key: str) -> AlpacaHttpResponse | None:
+        try:
+            return transport.execute(
+                http_req,
+                api_key_id=api_key_id,
+                api_secret_key=api_secret_key,
+            )
+        except (AlpacaHttpStatusError, AlpacaTransportError) as exc:
+            captured_error.append(exc)
+            return None
+
+    response = secrets.use(_consume)
+    if captured_error:
+        err = captured_error[0]
+        if isinstance(err, AlpacaHttpStatusError):
+            raise PracticalAcquisitionError(
+                f"Alpaca HTTP error status={err.status}"
+            ) from None
+        raise PracticalAcquisitionError(
+            f"Alpaca HTTPS transport failed: {err}"
+        ) from None
+    if type(response) is not AlpacaHttpResponse:
+        raise PracticalAcquisitionError("transport returned non-AlpacaHttpResponse")
+    return response
 
 
 def _fetch_paginated_symbol_bars(
@@ -333,7 +426,10 @@ def _fetch_paginated_symbol_bars(
     symbol: str,
     stage: str,
     transport: AlpacaHistoricalBarsTransport,
+    secrets: ScopedAlpacaSecrets,
     expected_sessions: tuple[date, ...],
+    counters: dict[str, int],
+    partial_receipts: list[PracticalPageReceipt],
 ) -> tuple[SymbolDataset | ConfirmationSymbolDataset, tuple[PracticalPageReceipt, ...]]:
     all_bars: list[Bar] = []
     receipts: list[PracticalPageReceipt] = []
@@ -354,9 +450,8 @@ def _fetch_paginated_symbol_bars(
                 target=target,
                 public_headers=(("Accept", "application/json"),),
             )
-        response = transport.get_historical_bars(http_req)
-        if type(response) is not AlpacaHttpResponse:
-            raise PracticalAcquisitionError("transport returned non-AlpacaHttpResponse")
+        counters["attempted"] += 1
+        response = _execute_authenticated_request(transport, http_req, secrets)
         if response.body_sha256 != hashlib.sha256(response.body).hexdigest():
             raise PracticalAcquisitionError("response body_sha256 mismatch")
         if response.body_byte_length != len(response.body):
@@ -372,21 +467,22 @@ def _fetch_paginated_symbol_bars(
         else:
             page_bars, next_token = _parse_confirmation_page(symbol, response.body)
 
+        counters["completed"] += 1
         all_bars.extend(page_bars)
-        receipts.append(
-            PracticalPageReceipt(
-                symbol=symbol,
-                page_index=page_index,
-                request_target=target,
-                http_status=200,
-                request_id=response.request_id,
-                media_type=response.media_type,
-                body_byte_length=response.body_byte_length,
-                body_sha256=response.body_sha256,
-                bar_count=len(page_bars),
-                has_next_page=next_token is not None,
-            )
+        receipt = PracticalPageReceipt(
+            symbol=symbol,
+            page_index=page_index,
+            request_target=target,
+            http_status=response.status,
+            request_id=response.request_id,
+            media_type=response.media_type,
+            body_byte_length=response.body_byte_length,
+            body_sha256=response.body_sha256,
+            bar_count=len(page_bars),
+            has_next_page=next_token is not None,
         )
+        receipts.append(receipt)
+        partial_receipts.append(receipt)
         if next_token is None:
             break
         if next_token in seen_tokens:
@@ -495,26 +591,78 @@ def _deserialize_symbol_datasets(
     return tuple(out)
 
 
+def _write_terminal_outcome(
+    output_dir: Path,
+    *,
+    stage: str,
+    status: str,
+    reason: str,
+    requests_attempted: int,
+    requests_completed: int,
+    partial_receipts: list[PracticalPageReceipt],
+    admitted: bool,
+) -> Path:
+    outcome_path = output_dir / "acquisition-outcome.json"
+    if outcome_path.exists():
+        return outcome_path
+    _write_bytes_once(
+        outcome_path,
+        _canonical_json(
+            {
+                "schema": PRACTICAL_OUTCOME_SCHEMA,
+                "stage": stage,
+                "status": status,
+                "reason": reason,
+                "requests_attempted": requests_attempted,
+                "requests_completed": requests_completed,
+                "partial_receipt_count": len(partial_receipts),
+                "partial_receipts": [r.to_dict() for r in partial_receipts],
+                "admitted": admitted,
+                "raw_responses_retained": False,
+                "raw_response_custody": RAW_RESPONSE_CUSTODY_POLICY,
+                "retry_policy": "NO_AUTOMATIC_RETRY",
+                "recorded_at_utc": datetime.now(UTC).isoformat(),
+            }
+        ),
+    )
+    return outcome_path
+
+
 def acquire_practical_alpaca_dataset(
     *,
     stage: str,
     output_dir: Path,
     owner_consent: bool,
     agreement_acknowledged: bool,
-    transport_factory: Callable[[], AlpacaHistoricalBarsTransport] | None = None,
+    bound_warmup: BoundWarmupReference | None = None,
+    transport_factory: Callable[
+        [], AlpacaHistoricalBarsTransport
+    ] = StdlibAlpacaHistoricalBarsTransport,
+    secrets_provider: Callable[
+        [], ScopedAlpacaSecrets
+    ] = read_current_product_alpaca_secrets,
     acquired_at_utc: str | None = None,
 ) -> PracticalAcquisitionResult:
     """Acquire warmup [2016, 2024) or confirmation [2024, 2026) bars create-once.
 
-    All provenance fields (HTTP 200, X-Request-ID, raw response hashes, byte
-    lengths, page counts, session coverage) are derived directly from the actual
-    AlpacaHttpResponse objects returned by the transport.
+    Reserves `output_dir` and writes `acquisition-request.json` before credential
+    access or network dispatch. Always closes `ScopedAlpacaSecrets` on success,
+    exception, or cancellation. Preserves partial outcomes without admitting
+    partial data.
     """
     if stage not in {"warmup", "confirmation"}:
         raise PracticalAcquisitionError(f"unsupported acquisition stage: {stage}")
     if not owner_consent or not agreement_acknowledged:
         raise PracticalAcquisitionError(
             "explicit owner consent and Alpaca data-agreement acknowledgement required"
+        )
+    if stage == "confirmation" and type(bound_warmup) is not BoundWarmupReference:
+        raise PracticalAcquisitionError(
+            "confirmation acquisition requires an explicit BoundWarmupReference"
+        )
+    if stage == "warmup" and bound_warmup is not None:
+        raise PracticalAcquisitionError(
+            "warmup acquisition must not bind a prior warmup reference"
         )
     if not isinstance(output_dir, Path):
         raise PracticalAcquisitionError("output_dir must be a Path")
@@ -523,39 +671,116 @@ def acquire_practical_alpaca_dataset(
             f"output_dir must not already exist (create-once custody): {output_dir}"
         )
 
-    transport = (
-        _default_alpaca_transport()
-        if transport_factory is None
-        else transport_factory()
-    )
     expected_sessions = (
         expected_session_dates() if stage == "warmup" else _confirmation_session_dates()
     )
-    symbol_datasets: list[SymbolDataset] = []
-    all_receipts: list[PracticalPageReceipt] = []
-    for symbol in UNIVERSE:
-        ds, receipts = _fetch_paginated_symbol_bars(
-            symbol=symbol,
+    date_start = (
+        DATA_START.date().isoformat()
+        if stage == "warmup"
+        else CONFIRMATION_START.isoformat()
+    )
+    date_end_exclusive = (
+        DATA_END_EXCLUSIVE.date().isoformat()
+        if stage == "warmup"
+        else CONFIRMATION_END.isoformat()
+    )
+
+    # Reserve create-once directory and request-scope record BEFORE credential
+    # access or network dispatch.
+    output_dir.mkdir(parents=True, exist_ok=False)
+    request_path = output_dir / "acquisition-request.json"
+    _write_bytes_once(
+        request_path,
+        _canonical_json(
+            {
+                "schema": PRACTICAL_REQUEST_SCHEMA,
+                "stage": stage,
+                "provider_origin": f"https://{ALPACA_HOST}",
+                "endpoint_path": "/v2/stocks/bars",
+                "http_method": "GET",
+                "universe": list(UNIVERSE),
+                "price_basis": PRICE_BASIS,
+                "adjustment": ALPACA_ADJUSTMENT,
+                "feed": ALPACA_FEED,
+                "date_start": date_start,
+                "date_end_exclusive": date_end_exclusive,
+                "expected_sessions_per_symbol": len(expected_sessions),
+                "bound_replacement_warmup": (
+                    bound_warmup.to_dict() if bound_warmup is not None else None
+                ),
+                "raw_responses_retained": False,
+                "raw_response_custody": RAW_RESPONSE_CUSTODY_POLICY,
+                "retry_policy": "NO_AUTOMATIC_RETRY",
+                "reserved_at_utc": datetime.now(UTC).isoformat(),
+            }
+        ),
+    )
+
+    counters = {"attempted": 0, "completed": 0}
+    partial_receipts: list[PracticalPageReceipt] = []
+    symbol_datasets: list[SymbolDataset | ConfirmationSymbolDataset] = []
+    try:
+        transport = transport_factory()
+        with secrets_provider() as secrets:
+            for symbol in UNIVERSE:
+                ds, _ = _fetch_paginated_symbol_bars(
+                    symbol=symbol,
+                    stage=stage,
+                    transport=transport,
+                    secrets=secrets,
+                    expected_sessions=expected_sessions,
+                    counters=counters,
+                    partial_receipts=partial_receipts,
+                )
+                symbol_datasets.append(ds)
+    except KeyboardInterrupt:
+        _write_terminal_outcome(
+            output_dir,
             stage=stage,
-            transport=transport,
-            expected_sessions=expected_sessions,
+            status="CANCELLED_AMBIGUOUS",
+            reason="OWNER_CANCELLED_DURING_ACQUISITION",
+            requests_attempted=counters["attempted"],
+            requests_completed=counters["completed"],
+            partial_receipts=partial_receipts,
+            admitted=False,
         )
-        symbol_datasets.append(ds)
-        all_receipts.extend(receipts)
+        raise
+    except AlpacaCredentialReadError:
+        _write_terminal_outcome(
+            output_dir,
+            stage=stage,
+            status="FAILED",
+            reason="CREDENTIAL_ACCESS_FAILED",
+            requests_attempted=counters["attempted"],
+            requests_completed=counters["completed"],
+            partial_receipts=partial_receipts,
+            admitted=False,
+        )
+        raise PracticalAcquisitionError("Alpaca credential access failed") from None
+    except Exception as exc:
+        _write_terminal_outcome(
+            output_dir,
+            stage=stage,
+            status="FAILED",
+            reason=type(exc).__name__,
+            requests_attempted=counters["attempted"],
+            requests_completed=counters["completed"],
+            partial_receipts=partial_receipts,
+            admitted=False,
+        )
+        if isinstance(exc, PracticalAcquisitionError):
+            raise
+        raise PracticalAcquisitionError(str(exc)) from None
 
     datasets_tuple = tuple(symbol_datasets)
     if stage == "warmup":
         normalized = MultiAssetDataset(datasets=datasets_tuple)
         dataset_identity = normalized.identity
-        date_start = DATA_START.date().isoformat()
-        date_end_exclusive = DATA_END_EXCLUSIVE.date().isoformat()
         dataset_filename = "warmup-dataset.json"
         manifest_filename = "practical-alpaca-provenance.json"
     else:
         normalized_conf = _build_confirmation_dataset(datasets_tuple)
         dataset_identity = normalized_conf.identity
-        date_start = CONFIRMATION_START.isoformat()
-        date_end_exclusive = CONFIRMATION_END.isoformat()
         dataset_filename = "confirmation-dataset.json"
         manifest_filename = "practical-alpaca-confirmation-provenance.json"
 
@@ -575,6 +800,9 @@ def acquire_practical_alpaca_dataset(
         "stage": stage,
         "provenance_scope": PRACTICAL_PROVENANCE_SCOPE,
         "provider_signature_claimed": False,
+        "raw_responses_retained": False,
+        "raw_response_custody": RAW_RESPONSE_CUSTODY_POLICY,
+        "local_integrity_limitation": LOCAL_INTEGRITY_LIMITATION,
         "provider_origin": f"https://{ALPACA_HOST}",
         "endpoint_path": "/v2/stocks/bars",
         "http_method": "GET",
@@ -598,8 +826,13 @@ def acquire_practical_alpaca_dataset(
         "dataset_identity": dataset_identity,
         "normalized_content_sha256": dataset_sha256,
         "normalized_byte_length": len(dataset_bytes),
-        "total_pages": len(all_receipts),
-        "page_receipts": [r.to_dict() for r in all_receipts],
+        "requests_attempted": counters["attempted"],
+        "requests_completed": counters["completed"],
+        "total_pages": len(partial_receipts),
+        "page_receipts": [r.to_dict() for r in partial_receipts],
+        "bound_replacement_warmup": (
+            bound_warmup.to_dict() if bound_warmup is not None else None
+        ),
         "historical_a147_pin_preserved": {
             "dataset_identity": ORIGINAL_A147_DATASET_IDENTITY,
             "sha256": ORIGINAL_A147_WARMUP_SHA256,
@@ -615,14 +848,25 @@ def acquire_practical_alpaca_dataset(
     manifest_material["manifest_identity"] = manifest_identity
     manifest_bytes = _canonical_json(manifest_material)
 
-    output_dir.mkdir(parents=True, exist_ok=False)
     dataset_path = output_dir / dataset_filename
     manifest_path = output_dir / manifest_filename
     _write_bytes_once(dataset_path, dataset_bytes)
     manifest_sha256 = _write_bytes_once(manifest_path, manifest_bytes)
+    outcome_path = _write_terminal_outcome(
+        output_dir,
+        stage=stage,
+        status="COMPLETED",
+        reason="ACQUISITION_COMPLETE_PENDING_RESEARCH_ADMISSION",
+        requests_attempted=counters["attempted"],
+        requests_completed=counters["completed"],
+        partial_receipts=partial_receipts,
+        admitted=False,
+    )
     return PracticalAcquisitionResult(
         stage=stage,
         output_dir=output_dir,
+        request_file=request_path,
+        outcome_file=outcome_path,
         dataset_file=dataset_path,
         manifest_file=manifest_path,
         dataset_identity=dataset_identity,
@@ -630,8 +874,10 @@ def acquire_practical_alpaca_dataset(
         dataset_byte_length=len(dataset_bytes),
         manifest_sha256=manifest_sha256,
         sessions_per_symbol=len(expected_sessions),
-        total_pages=len(all_receipts),
-        page_receipts=tuple(all_receipts),
+        requests_attempted=counters["attempted"],
+        requests_completed=counters["completed"],
+        total_pages=len(partial_receipts),
+        page_receipts=tuple(partial_receipts),
         acquired_at_utc=timestamp,
     )
 
@@ -639,7 +885,12 @@ def acquire_practical_alpaca_dataset(
 def admit_practical_alpaca_packet(
     packet_dir: Path, *, expected_stage: str
 ) -> tuple[PracticalResearchAdmission, MultiAssetDataset | ConfirmationDataset]:
-    """Validate an on-disk create-once Alpaca packet for research-only admission."""
+    """Validate an on-disk create-once Alpaca packet for research-only admission.
+
+    Verifies manifest identity, exact acquisition scope, complete pagination,
+    and normalized dataset identity/digest binding. Preserves explicit local
+    integrity limitations (not a provider signature).
+    """
     if expected_stage not in {"warmup", "confirmation"}:
         raise PracticalAcquisitionError(f"unsupported stage: {expected_stage}")
     dataset_filename = (
@@ -652,20 +903,35 @@ def admit_practical_alpaca_packet(
         if expected_stage == "warmup"
         else "practical-alpaca-confirmation-provenance.json"
     )
+    expected_start = (
+        DATA_START.date().isoformat()
+        if expected_stage == "warmup"
+        else CONFIRMATION_START.isoformat()
+    )
+    expected_end = (
+        DATA_END_EXCLUSIVE.date().isoformat()
+        if expected_stage == "warmup"
+        else CONFIRMATION_END.isoformat()
+    )
     dataset_file = packet_dir / dataset_filename
     manifest_file = packet_dir / manifest_filename
     if not dataset_file.is_file() or not manifest_file.is_file():
         raise PracticalAcquisitionError(
             f"missing required packet files in {packet_dir}"
         )
-    manifest = json.loads(manifest_file.read_bytes().decode("utf-8"))
+    manifest_raw_bytes = manifest_file.read_bytes()
+    manifest_sha256 = hashlib.sha256(manifest_raw_bytes).hexdigest()
+    manifest = json.loads(manifest_raw_bytes.decode("utf-8"))
     if (
         not isinstance(manifest, dict)
         or manifest.get("schema") != PRACTICAL_ACQUISITION_SCHEMA
         or manifest.get("stage") != expected_stage
         or manifest.get("provenance_scope") != PRACTICAL_PROVENANCE_SCOPE
         or manifest.get("provider_signature_claimed") is not False
+        or manifest.get("raw_responses_retained") is not False
+        or manifest.get("raw_response_custody") != RAW_RESPONSE_CUSTODY_POLICY
         or manifest.get("provider_origin") != f"https://{ALPACA_HOST}"
+        or manifest.get("endpoint_path") != "/v2/stocks/bars"
         or manifest.get("http_method") != "GET"
         or manifest.get("transport_security") != "HTTPS_STANDARD_CERT_VERIFICATION"
         or manifest.get("authenticated_request") is not True
@@ -673,8 +939,38 @@ def admit_practical_alpaca_packet(
         or manifest.get("production_or_trading_approved") is not False
         or tuple(manifest.get("universe", [])) != UNIVERSE
         or manifest.get("price_basis") != PRICE_BASIS
+        or manifest.get("adjustment") != ALPACA_ADJUSTMENT
+        or manifest.get("feed") != ALPACA_FEED
+        or manifest.get("date_start") != expected_start
+        or manifest.get("date_end_exclusive") != expected_end
     ):
         raise PracticalAcquisitionError("practical provenance manifest rejected")
+
+    # Recompute and verify manifest_identity.
+    declared_manifest_id = manifest.get("manifest_identity")
+    without_id = {k: v for k, v in manifest.items() if k != "manifest_identity"}
+    expected_manifest_id = str(
+        uuid5(_NAMESPACE, _canonical_json(without_id).decode("utf-8"))
+    )
+    if declared_manifest_id != expected_manifest_id:
+        raise PracticalAcquisitionError("manifest_identity mismatch")
+
+    bound_warmup_ref: BoundWarmupReference | None = None
+    raw_bound = manifest.get("bound_replacement_warmup")
+    if expected_stage == "confirmation":
+        if not isinstance(raw_bound, dict):
+            raise PracticalAcquisitionError(
+                "confirmation manifest missing bound_replacement_warmup"
+            )
+        bound_warmup_ref = BoundWarmupReference(
+            dataset_identity=str(raw_bound.get("dataset_identity", "")),
+            dataset_sha256=str(raw_bound.get("dataset_sha256", "")),
+            manifest_sha256=str(raw_bound.get("manifest_sha256", "")),
+        )
+    elif raw_bound is not None:
+        raise PracticalAcquisitionError(
+            "warmup manifest must not contain bound_replacement_warmup"
+        )
 
     receipts = manifest.get("page_receipts")
     if not isinstance(receipts, list) or len(receipts) < len(UNIVERSE):
@@ -691,7 +987,7 @@ def admit_practical_alpaca_packet(
             or not isinstance(r.get("request_id"), str)
             or not str(r["request_id"]).strip()
             or not isinstance(r.get("body_sha256"), str)
-            or len(str(r["body_sha256"])) != 64
+            or _HEX64.fullmatch(str(r["body_sha256"])) is None
             or type(r.get("body_byte_length")) is not int
             or int(r["body_byte_length"]) <= 0
         ):
@@ -715,14 +1011,10 @@ def admit_practical_alpaca_packet(
         )
         recomputed_identity = loaded.identity
         expected_sessions = len(expected_session_dates())
-        date_start = DATA_START.date().isoformat()
-        date_end_exclusive = DATA_END_EXCLUSIVE.date().isoformat()
     else:
         loaded = _build_confirmation_dataset(datasets_tuple)
         recomputed_identity = loaded.identity
         expected_sessions = len(_confirmation_session_dates())
-        date_start = CONFIRMATION_START.isoformat()
-        date_end_exclusive = CONFIRMATION_END.isoformat()
 
     if recomputed_identity != manifest.get("dataset_identity"):
         raise PracticalAcquisitionError("recomputed dataset identity mismatch")
@@ -736,17 +1028,20 @@ def admit_practical_alpaca_packet(
         dataset_identity=recomputed_identity,
         dataset_sha256=actual_sha256,
         dataset_byte_length=len(dataset_bytes),
+        manifest_sha256=manifest_sha256,
         sessions_per_symbol=expected_sessions,
-        date_start=date_start,
-        date_end_exclusive=date_end_exclusive,
+        date_start=expected_start,
+        date_end_exclusive=expected_end,
         research_admitted=True,
         production_or_trading_approved=False,
         provider_signature_claimed=False,
+        raw_responses_retained=False,
         provenance_scope=PRACTICAL_PROVENANCE_SCOPE,
         original_a147_dataset_identity=ORIGINAL_A147_DATASET_IDENTITY,
         original_a147_dataset_sha256=ORIGINAL_A147_WARMUP_SHA256,
         matches_original_a147_digest=(actual_sha256 == ORIGINAL_A147_WARMUP_SHA256),
         replacement_rebind_applied=True,
+        bound_warmup=bound_warmup_ref,
     )
     return admission, loaded
 
@@ -759,9 +1054,8 @@ def run_practical_research_replay(
     """Run deterministic A149 warmup replay and optional rebound confirmation replay.
 
     Preserves exact strategy rules, ranking, allocation, signal/execution basis,
-    BASE/STRESS costs, and screening thresholds. Missing official SPTR does not
-    block replay; descriptive SPY/QQQ comparisons are labeled accurately and
-    official S&P 500 outperformance is never claimed.
+    BASE/STRESS costs, annual diagnostics, and screening thresholds. Missing
+    official SPTR does not block descriptive SPY/QQQ research comparisons.
     """
     warmup_admission, warmup_obj = admit_practical_alpaca_packet(
         warmup_dir, expected_stage="warmup"
@@ -807,6 +1101,16 @@ def run_practical_research_replay(
         confirmation_dir, expected_stage="confirmation"
     )
     assert isinstance(conf_obj, ConfirmationDataset)
+    expected_bound = BoundWarmupReference(
+        dataset_identity=warmup_admission.dataset_identity,
+        dataset_sha256=warmup_admission.dataset_sha256,
+        manifest_sha256=warmup_admission.manifest_sha256,
+    )
+    if conf_admission.bound_warmup != expected_bound:
+        raise PracticalAcquisitionError(
+            "confirmation packet bound_replacement_warmup does not match warmup packet"
+        )
+
     with localcontext(DECIMAL_CONTEXT):
         warmup_series = tuple(item.bars for item in warmup_obj.datasets)
         warmup_dates = tuple(_session_date(bar) for bar in warmup_series[0])
@@ -856,6 +1160,14 @@ def run_practical_research_replay(
         "base_full_net_return": str(base_case.partitions[0].net_return),
         "stress_full_net_return": str(stress_case.partitions[0].net_return),
         "stress_full_max_drawdown": str(stress_case.partitions[0].maximum_drawdown),
+        "stress_partitions": [
+            {
+                "label": p.label,
+                "net_return": str(p.net_return),
+                "maximum_drawdown": str(p.maximum_drawdown),
+            }
+            for p in stress_case.partitions
+        ],
         "descriptive_passive_comparisons": [
             {
                 "symbol": item.symbol,
@@ -883,6 +1195,9 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--warmup-dir", type=Path)
     parser.add_argument("--confirmation-dir", type=Path)
+    parser.add_argument("--warmup-dataset-identity")
+    parser.add_argument("--warmup-dataset-sha256")
+    parser.add_argument("--warmup-manifest-sha256")
     return parser
 
 
@@ -890,7 +1205,12 @@ def main(
     argv: list[str] | None = None,
     *,
     stream: TextIO | None = None,
-    transport_factory: Callable[[], AlpacaHistoricalBarsTransport] | None = None,
+    transport_factory: Callable[
+        [], AlpacaHistoricalBarsTransport
+    ] = StdlibAlpacaHistoricalBarsTransport,
+    secrets_provider: Callable[
+        [], ScopedAlpacaSecrets
+    ] = read_current_product_alpaca_secrets,
 ) -> int:
     parser = build_argument_parser()
     args = parser.parse_args(argv)
@@ -906,25 +1226,48 @@ def main(
                 "acquisition requires --execute-alpaca-acquisition, "
                 "--owner-consent, --agreement-acknowledged, and --output-dir"
             )
+        bound_warmup: BoundWarmupReference | None = None
+        if args.stage == "confirmation":
+            if not (
+                args.warmup_dataset_identity
+                and args.warmup_dataset_sha256
+                and args.warmup_manifest_sha256
+            ):
+                parser.error(
+                    "confirmation acquisition requires --warmup-dataset-identity, "
+                    "--warmup-dataset-sha256, and --warmup-manifest-sha256"
+                )
+            bound_warmup = BoundWarmupReference(
+                dataset_identity=args.warmup_dataset_identity,
+                dataset_sha256=args.warmup_dataset_sha256,
+                manifest_sha256=args.warmup_manifest_sha256,
+            )
         acquired = acquire_practical_alpaca_dataset(
             stage=args.stage,
             output_dir=args.output_dir,
             owner_consent=True,
             agreement_acknowledged=True,
+            bound_warmup=bound_warmup,
             transport_factory=transport_factory,
+            secrets_provider=secrets_provider,
         )
         print(
             json.dumps(
                 {
                     "stage": acquired.stage,
                     "output_dir": str(acquired.output_dir),
+                    "request_file": str(acquired.request_file),
+                    "outcome_file": str(acquired.outcome_file),
                     "dataset_file": str(acquired.dataset_file),
                     "manifest_file": str(acquired.manifest_file),
                     "dataset_identity": acquired.dataset_identity,
                     "dataset_sha256": acquired.dataset_sha256,
                     "manifest_sha256": acquired.manifest_sha256,
                     "sessions_per_symbol": acquired.sessions_per_symbol,
+                    "requests_attempted": acquired.requests_attempted,
+                    "requests_completed": acquired.requests_completed,
                     "total_pages": acquired.total_pages,
+                    "raw_responses_retained": False,
                     "research_only": True,
                     "production_or_trading_approved": False,
                 },

@@ -41,6 +41,7 @@ from trading_bot.portfolio_manager.windows_metadata_supervisor import (
 from trading_bot.portfolio_manager.windows_metadata_transport import (
     LoopbackEndpoint,
     MetadataTransportRejected,
+    evaluate_stage2_token_freshness,
     read_windows_credential_last_written_utc,
 )
 
@@ -157,6 +158,10 @@ class OAuthReadinessResult:
             "freshness_basis": self.freshness_basis,
             "ambiguous_effect_possible": self.ambiguous_effect_possible,
             "partial_credential_write_possible": self.partial_credential_write_possible,
+            "destination_policy_scope": (
+                "HTTPX_CLIENT_REQUEST_HOOK_AND_CALLBACK_URI_ONLY_"
+                "EXTERNAL_BROWSER_NAVIGATION_UNCONSTRAINED"
+            ),
             "retry_policy": "NO_AUTOMATIC_RETRY",
             "browser_termination": self.browser_termination,
             "observed_at_utc": self.observed_at_utc,
@@ -363,47 +368,32 @@ def _default_initialize_only_oauth_challenge(
         )
         tokens = await storage.get_tokens()
         client_info = await storage.get_client_info()
-        access_token = (
-            getattr(tokens, "access_token", None) if tokens is not None else None
-        )
-        token_type = getattr(tokens, "token_type", None) if tokens is not None else None
-        token_valid = (
-            type(access_token) is str
-            and bool(access_token.strip())
-            and not any(ch in access_token for ch in "\r\n\x00")
-            and type(token_type) is str
-            and token_type.lower() == "bearer"
-        )
-        expires_in_raw = (
-            getattr(tokens, "expires_in", None) if tokens is not None else None
-        )
-        if expires_in_raw is not None and (
-            type(expires_in_raw) is not int or expires_in_raw <= 0
-        ):
-            token_valid = False
-            expires_in_seconds: int | None = None
-        else:
-            expires_in_seconds = expires_in_raw
         client_info_stored = client_info is not None
         reader = (
             read_windows_credential_last_written_utc
             if last_written_reader is None
             else last_written_reader
         )
-        last_written = reader(REVIEWED_TOKEN_TARGET) if token_valid else None
+        last_written = reader(REVIEWED_TOKEN_TARGET)
         last_written_iso = (
             last_written.astimezone(UTC).isoformat()
             if isinstance(last_written, datetime)
             else None
         )
-        if not token_valid or not client_info_stored:
+        try:
+            expires_in_seconds, freshness_basis = evaluate_stage2_token_freshness(
+                tokens=tokens,
+                last_written_utc=last_written,
+                now_utc=datetime.now(UTC),
+                require_freshness_timestamp=True,
+            )
+            token_valid = True
+        except MetadataTransportRejected:
+            token_valid = False
+            expires_in_seconds = None
+            freshness_basis = "STAGE2_FRESHNESS_POLICY_REJECTED"
+        if not client_info_stored:
             freshness_basis = "STORAGE_VERIFICATION_INCOMPLETE"
-        elif expires_in_seconds is not None and last_written_iso is not None:
-            freshness_basis = "WINDOWS_CREDENTIAL_LAST_WRITTEN_PLUS_EXPIRES_IN"
-        elif expires_in_seconds is not None:
-            freshness_basis = "RELATIVE_EXPIRES_IN_ONLY_NO_LAST_WRITTEN_TIMESTAMP"
-        else:
-            freshness_basis = "NO_EXPIRES_IN_REPORTED_SERVER_401_403_AUTHORITATIVE"
         return OAuthChallengeObservation(
             initialize_protocol_verified=True,
             protocol_version=protocol_version,
@@ -596,12 +586,24 @@ def run_oauth_readiness(
         if oauth_challenge_runner is None
         else oauth_challenge_runner
     )
-    deadline_ns = monotonic_ns() + int(OAUTH_READINESS_DEADLINE_SECONDS * 1_000_000_000)
+    start_ns = monotonic_ns()
+    deadline_ns = start_ns + int(OAUTH_READINESS_DEADLINE_SECONDS * 1_000_000_000)
+    remaining_seconds = min(
+        OAUTH_CALLBACK_TIMEOUT_SECONDS,
+        max(0.0, (deadline_ns - monotonic_ns()) / 1_000_000_000),
+    )
+    if remaining_seconds <= 0.0:
+        return _result(
+            OAuthReadinessStatus.DEADLINE_EXCEEDED,
+            "OAUTH_READINESS_DEADLINE_EXCEEDED",
+            challenge_attempts=0,
+            persist_evidence=True,
+        )
     try:
         outcome = runner(
             mcp_endpoint=ROBINHOOD_MCP_ORIGIN,
             loopback_endpoint=loopback_endpoint,
-            timeout_seconds=OAUTH_CALLBACK_TIMEOUT_SECONDS,
+            timeout_seconds=remaining_seconds,
         )
     except (KeyboardInterrupt, asyncio.CancelledError):
         return _result(

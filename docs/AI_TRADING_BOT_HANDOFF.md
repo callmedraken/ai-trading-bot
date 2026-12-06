@@ -1,6 +1,81 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-BROKERAGE-METADATA-Q1-C1 accepted and integrated
+## Current transition — PM-BROKERAGE-METADATA-Q1-C1 actual Stage 2 accepted
+
+Accepted actual owner invocation 41396c3bfff9422ab9a31de38172396e on
+`dd3a21f25219c1ca2f279059ece77a16e255c0f1` / tree
+`b7735a0d749e9e14ca91f5679a5e373053fe0f82`. Feature docs 47647203112
+and develop docs 47702815265 terminal DOCS_ONLY SUCCESS; both refs
+independently verified at that identity. Retained executable C1 FULL
+47644263930, all eleven artifact IDs/digests/sizes and nine lane jobs
+matched independently; no duplicate FULL. Source proof v2 binds the exact
+three-path docs descendant; FEATURE and PROSPECTIVE_DEVELOP PASS.
+Reservation UTC 2026-12-06T21:33:24.985957+00:00. Owner consent YES;
+same live operator exit 0, CAPTURED_FOR_REVIEW /
+SCHEMAS_CAPTURED_FOR_REVIEW_ONLY, 90.9087325 s wall including separate cold
+preparation. Worker creation SUSPENDED, Job ASSIGNED, request DELIVERED,
+one resume, EXITED_ZERO before deadline, loopback NOT_REQUIRED, parent
+COMPLETE, zero unresolved native resources. Browser termination
+NOT_CLAIMED. One token-only factory, one session attempt/open, one
+tools/list attempt/page; EXACT accounting. Factory field name is historical
+and does not establish OAuth discovery/refresh. All seven prohibited
+dispatch counters zero. Source stable. COMPLETE schema result, terminal
+pagination, five allowlisted tools and 94 quarantined tools.
+Actual metadata accepted; no additional OAuth or metadata replay.
+
+### Custody extension
+
+Preserve F:\AI\temp\arch152-pm2a-metadata-attempt-41396c3bfff9422ab9a31de38172396e:
+- attempt.json: 8245 bytes, SHA-256 8e2a1ce6ddee738c968035288ced61d0f8f42338377d78daa497a6607f539804
+- worker-claim.json: 404 bytes, SHA-256 e7fbe9f324496a06f70bedf3a98f4f47cf28dd3ebfee6733d99fef8e0e480d7b
+- evidence.json: 11764 bytes, SHA-256 f9736e5e1170c2388062a38c2a5d8c2919bc690e138f2015011578a317e74dc7
+- completion-receipt.json: 605 bytes, SHA-256 cc50d78be91ee820c305db7b40c793fcd2436d18e7f2333f41def8e2bfd21494
+
+All four reconstructed from exact transcript JSON plus final LF and matched
+byte lengths, digests and cross-links, including live emitted hashes.
+Local actual bytes not independently accessed. Owner live output retained at
+F:\AI\temp\pm-metadata-c1-owner-output-41396c3bfff9422ab9a31de38172396e.txt;
+no independent log fingerprint reported. Preserve without rebaseline.
+Original 57 protected files and 31 registered worktrees unchanged per owner;
+new baseline 61 files (17 canonical, 14 preparation, 12 native attempts,
+8 historical, 2 OAuth, 4 failed metadata, 4 accepted metadata). Both
+metadata attempts permanently consumed, no retry. No cleanup or removal.
+
+### Next milestone — PM-BROKERAGE-ACCOUNT-SCOPE-Q1
+
+After this closeout's terminal feature docs gate, owner fast-forwards local
+feature and develop using exact 61-file custody and ordinary develop push.
+ChatGPT verifies terminal develop docs gate; no recursive closeout. Then
+Astra read-only bounded diagnosis/design review in the existing canonical
+PM feature worktree. No code edits, new worktree, tests requiring provider,
+credentials, account/order data, tool calls, or repository mutation.
+Review PAR4 brokerage qualification, PM2A architecture/validation,
+observation.py, qualification_attempt.py, current_read_schema_qualification.py,
+current_read_transport.py, current live/metadata wire guard and existing
+richer order parser. Use the accepted Stage 2 metadata facts in the current
+operational validation ledger; do not reconstruct raw schemas from hashes.
+
+Prove exact existing gate failure (missing account echo paths) separately
+from provider capability. The old observer's agentic seven-day filter,
+parser restrictions, and incomplete lifecycle projection cannot prove
+account-wide scope. Assess documented supported request/response binding
+for explicitly selected account, whether independent proof is available,
+account/portfolio/position semantics and freshness, all-source open/partial
+orders including manual/app/other and old orders, cursor/retention semantics,
+stable IDs and fill economics, and the separate advanced-order boundary.
+An exact request/response correlation is not independent account identity
+proof. No weakening of current PM2A echo requirements, inferred account
+echo, speculative endpoint or fabricated raw schema. Do not expand the
+five-tool allowlist in this review. Return evidence-backed viable bounded
+reader design, precise unresolved questions, proposed exact file/test scope
+and explicit STOP if no supported route; ChatGPT must separately approve
+any implementation and real read. Keep CURRENT_PROVIDER_ORDER_SCOPE_UNQUALIFIED
+unless exact evidence proves insufficiency; schema presence alone is not
+coverage. No real account access, adoption, order reconciliation or preview.
+A149 confirmation remains research-only; no new historical replay,
+FINAL_HOLDOUT, order effects, production or scheduler activation.
+
+## Historical transition — PM-BROKERAGE-METADATA-Q1-C1 source accepted and integrated
 
 Executable HEAD `6ca81de6ffb48b446ad0ab6f4a664053db35b986` / tree
 `0225e638fdda1b8c1ead7f2f52fe563ba0146ebb`; direct parent
@@ -43,7 +118,7 @@ Local custody is owner-reported, not independently accessed. Retain all
 original manifests, failed evidence, prior worktree exceptions and consumed
 attempts. No rebaseline, cleanup, retirement or new checkout authorized.
 
-### Next owner boundary
+### Historical owner boundary (completed by actual Stage 2 above)
 
 Terminal feature docs-only gate, then guarded owner-local feature catch-up
 from the exact executable HEAD and ordinary develop fast-forward to the

@@ -1,6 +1,52 @@
 # Portfolio Manager brokerage operating boundary
 
-## Accepted C1 executable integration
+## Actual PM-BROKERAGE-METADATA-Q1-C1 Stage 2 acceptance
+
+Actual attempt 41396c3bfff9422ab9a31de38172396e on
+dd3a21f25219c1ca2f279059ece77a16e255c0f1 /
+b7735a0d749e9e14ca91f5679a5e373053fe0f82 accepted for metadata only.
+Retained feature FULL 47644263930; feature/develop docs gates
+47647203112 / 47702815265 SUCCESS. Four packet fingerprints and byte
+lengths independently reconstructed and matched, all eleven hosted
+artifact digests and nine lane jobs matched, source stable. Live
+CAPTURED_FOR_REVIEW, SCHEMAS_CAPTURED_FOR_REVIEW_ONLY, exit 0,
+90.9087325 s including cold source preparation; worker exit before 60 s
+acceptance deadline, completed cleanup, zero unresolved native resources.
+One session entry/open and one tools/list attempt/page, EXACT counts,
+all seven prohibited dispatch counters zero. Callback NOT_REQUIRED;
+browser termination NOT_CLAIMED. Prior 57 files preserved per owner;
+four new immutable packet files extend custody to 61. No replay.
+
+Observed schema classification COMPLETE, pagination complete, 94 other
+tools quarantined. All input and output schema shapes CLOSED. The observed
+five-tool facts are:
+
+| Tool | Account argument | Account echo | Cursor argument/response |
+| --- | --- | --- | --- |
+| get_accounts | ABSENT | PRESENT | NOT_REQUIRED |
+| get_portfolio | PRESENT_REQUIRED | ABSENT | NOT_REQUIRED |
+| get_equity_positions | PRESENT_REQUIRED | ABSENT | PRESENT |
+| get_equity_quotes | ABSENT | NOT_REQUIRED | NOT_REQUIRED |
+| get_equity_orders | PRESENT_REQUIRED | ABSENT | PRESENT |
+
+Exact input/output schema SHA-256 pairs, in that order:
+- get_accounts: cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e / 34fe12ebeaef18d6be9a31a99a255d8c5d571fe9bbf722d0e5e1b7dfeedc29a3
+- get_portfolio: 22ef1e9a1124f2e4902e8bd81017f2ed0ce42b0b2ae2f3e2949f8f8589a8c986 / 58f1626c646854cf8b354c251e39fe999327103724d163108698d7910b16996b
+- get_equity_positions: 989491d0711a0844cdb991423abb77828ef9db9477c773f9790a19990a624ce6 / 010ffc0de429a2916fc78792b5cfa2f62d80cab73d6d04d46776c53335ef7bf0
+- get_equity_quotes: 359dc06d9dcaec8c64bc66a55fcee797698a3ab547df6bf63d1eab659146fe2a / 2c9902585f5fd79da4958692eb15cd5b00260992bdb0a0a06c4150b77d3b10f7
+- get_equity_orders: a97620b8c7ec6114313473414ea1f3b028d583265619e0fab518a52416157393 / 676ae79486001b30e08b70e657762d8d7d3409fd27b0c25db3180e970029d712
+
+These are sanitized metadata facts, not raw schemas or actual account/order
+observations. The existing PM2A schema gate requires the absent portfolio
+and position/order account echoes; its bounded agentic-only query remains
+insufficient for account-wide synchronization. A required account argument
+and cursor support do not establish all-source coverage or independent
+account binding. SCHEMA_ONLY_UNPROVEN and
+CURRENT_PROVIDER_ORDER_SCOPE_UNQUALIFIED remain. Next is bounded
+source/design review of account binding and order coverage; no actual read,
+account adoption, reconciliation, preview, or execution authorized.
+
+## Historical C1 executable integration
 
 C1 source/certification accepted and fast-forward integrated at
 `6ca81de6ffb48b446ad0ab6f4a664053db35b986` / tree
@@ -12,7 +58,7 @@ and all 31 registered worktrees retained; local bytes not independently
 accessed. No additional local certification required.
 
 The original actual Stage 2 attempt remains consumed. C1 is executable
-source acceptance only; actual metadata qualification is pending. After
+source acceptance only at that time; actual metadata qualification was pending. After
 terminal docs-only synchronization, separately review a fresh token-only
 owner attempt under the unchanged native containment, deadline, dispatch
 and no-retry constraints. Stage 1 remains accepted subject to fresh token
@@ -79,7 +125,7 @@ observation, not proof of future validity. Stage 2 must separately
 validate token and actual metadata within native containment, with
 zero OAuth/refresh/browser or tools/call. No account, order or
 execution authority follows. Prior source-only descriptions below
-are historical for Stage 1; Stage 2 remains unqualified.
+are historical; Stage 2 is now accepted only as described above.
 
 ## Current source disposition — PM-REAL-READINESS-C3
 
@@ -105,7 +151,7 @@ No-listener evidence is not external browser cleanup proof. Missing/expired
 token and 401/403 fail closed. Unknown expires_in uses max-age ceiling rather
 than claiming server expiration is known. Import-origin checking is not
 cryptographic dependency content attestation. Actual metadata deadline and
-provider schema remain unqualified. Preserve mandatory native cleanup and
+provider schema were unqualified at that source-only boundary. Preserve mandatory native cleanup and
 foreground ownership hold. Both operators need exact independently reviewed
 owner commands; this source closeout does not authorize execution.
 

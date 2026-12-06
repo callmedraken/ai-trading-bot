@@ -1,6 +1,42 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-BROKERAGE-METADATA-Q1-C1 integrated
+## Current milestone — PM-BROKERAGE-METADATA-Q1-C1 actual Stage 2 accepted
+
+Actual Stage 2 attempt 41396c3bfff9422ab9a31de38172396e returned
+CAPTURED_FOR_REVIEW / SCHEMAS_CAPTURED_FOR_REVIEW_ONLY, exit 0, live
+verified acceptance, 90.9087325 s total operator wall time. One opened
+session, one list attempt/page, COMPLETE schema qualification, all five
+read-tool schemas, 94 quarantined tools, exact counters and all seven
+prohibited dispatch counters zero. Worker exited zero before acceptance
+deadline, callback cleanup NOT_REQUIRED, parent cleanup COMPLETE, zero
+unresolved native resources. Browser termination NOT_CLAIMED.
+Four packet byte lengths and SHA-256 hashes independently reconstructed
+from the owner transcript and matched; linked source and receipt verified.
+Owner reports prior 57/57 files and 31 worktrees preserved. Add four
+accepted metadata files to custody: 61/61 for subsequent operations.
+
+Actual portfolio, position and order schemas require an account argument
+but lack account echoes. Position/order cursor shapes are present; coverage,
+account binding and actual response semantics remain unqualified.
+The existing PM2A read gate requires those echoes and its agentic seven-day
+order route is insufficient; do not invoke or relax that route.
+Provider status CURRENT_PROVIDER_ORDER_SCOPE_UNQUALIFIED remains.
+
+Next: docs-only closeout integration, then PM-BROKERAGE-ACCOUNT-SCOPE-Q1
+read-only source/design review (Astra, no provider or credential access).
+Determine whether a separately scoped reader can establish selected-account
+binding and all-source open-equity-order visibility with documented
+semantics, bounded pagination, advanced-order disposition and truthful
+unknowns. No speculative endpoint, no fabricated echo, no promotion of
+request correlation to independent account proof. STOP if no supported
+route; no actual account/order observation before separate source review
+and authorization. Existing metadata attempt consumed; do not repeat.
+
+A149 remains CONFIRMATION_CANDIDATE_ONLY. Current market input and operating
+strategy admission, adoption, reconciliation, risk preview, supervised pilot,
+FINAL_HOLDOUT, live trading and production/scheduler remain gated.
+
+## Historical milestone — PM-BROKERAGE-METADATA-Q1-C1 integrated
 
 C1 source and certification are accepted and fast-forward integrated at
 `6ca81de6ffb48b446ad0ab6f4a664053db35b986` /
@@ -14,9 +50,9 @@ AMBIGUOUS / PROVIDER_SESSION_OR_LIST_FAILED, exit 2, zero unresolved native
 resources. C1 reproduces and fixes the SDK empty initialize _meta rejection,
 preserves metadata-only dispatch and adds sanitized failure attribution.
 The original discarded exception is unknown; reproduction is not definitive
-incident attribution. Actual metadata remains unqualified.
+incident attribution. Actual metadata was unqualified at this predecessor boundary.
 
-Next: terminal docs-only closeout, guarded feature catch-up and develop FF,
+Historical next step: terminal docs-only closeout, guarded feature catch-up and develop FF,
 then terminal develop docs acceptance. After independent source/command
 review, one fresh contained token-only Stage 2 owner attempt may be offered.
 Recheck stored token freshness; no refresh, OAuth, browser, account/order

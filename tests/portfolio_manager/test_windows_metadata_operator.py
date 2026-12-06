@@ -104,7 +104,7 @@ def _source() -> custody._SourceIdentity:
         separators=(",", ":"),
     )
     return custody._SourceIdentity(
-        repository=r"F:\AI\worktrees\ai-trading-bot-portfolio-manager-current",
+        repository=str(Path(__file__).resolve().parents[2]),
         branch="feature/robinhood-portfolio-manager-current",
         head=_HEAD,
         tree=_TREE,
@@ -343,6 +343,8 @@ def test_stage2_worker_entry_main_end_to_end_callback_free_and_guard(
         site_packages_dir=site_packages,
         dlls_dir=dlls,
     )
+    if str(real_sp) not in roots:
+        roots = (*roots, str(real_sp))
     runtime = native.WindowsPythonRuntimeIdentity.from_current_process(
         source_root=str(source_root), trusted_import_roots=roots
     )

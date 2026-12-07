@@ -1,31 +1,46 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-BROKERAGE-ACCOUNT-SCOPE-Q3-C2 integrated
+## Current milestone — PM-BROKERAGE-ACCOUNT-SCOPE-Q3-C3 reservation authority consistency
 
-Executable HEAD ac6d32d85a56b1e22a1f786d1d21b2ec3505c9b4 / tree
-31e07e9cb2ce3c98b78ea88ff1edac6929cc8920 accepted and fast-forward
-integrated. Feature FULL 47790160261 and develop 47792446249 terminal
-SUCCESS; exact feature certification reuse independently confirmed.
-Nine FULL lanes, authenticated active coverage and eleven retained
-artifacts verified. C1 FULL 47779604952 preserved. Owner integration
-PASS; 64/64 protected files, Q3 transcript and 31 worktrees preserved.
+Q3-C1/C2 transport corrections remain accepted. Q3-C2 executable HEAD
+ac6d32d85a56b1e22a1f786d1d21b2ec3505c9b4 / tree
+31e07e9cb2ce3c98b78ea88ff1edac6929cc8920 (feature FULL 47790160261, develop
+47792446249 terminal SUCCESS with exact certification reuse) and its docs
+closeout c8ae6002e93f0e14ada35438d8ccf79e255c829f / tree
+74310ffffe36498763223bccdbf48a55f6234694 (feature docs 47792987881, develop
+docs 47793452200 terminal SUCCESS) are completely integrated. Prior C1 FULL
+47779604952, 64/64 protected files, pinned Q3 transcript and 31 worktrees
+remain preserved.
 
-Q3 actual attempt 8883deb0da1f4b7d8c01a1611fdc5a50 permanently consumed:
-AMBIGUOUS / ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED, exit 2, no receipt,
-no tools/list or reads, cleanup complete. Exact incident cause unknown.
-C1 corrects documented JSON-only compatibility deficiency with bounded
-POST SSE and v2 diagnostics. C2 enforces Last-Event-ID prohibition,
-per-request diagnostic reset and truthful observed counts. Both source
-corrections accepted; no actual compatibility claim.
+Final Q4 preflight discovered a reservation-authority mismatch:
+`_account_scope_authority_material()` still emitted the obsolete v1 JSON-only
+wire policy (`arch152-pm-account-scope-json-wire/v1`, `CORRELATED_JSON_ONLY`,
+`sse=REJECTED`) while the accepted transport and v2 evidence use
+`account-scope-streamable-http/v2` and `JSON_AND_BOUNDED_POST_SSE_NO_GET`.
+C3 bumps the embedded reservation authority to
+`arch152-pm-account-scope-authority/v2`, aligns nested `wire_policy` with
+`_ACCOUNT_SCOPE_WIRE_POLICY_VERSION` and enforced response/SSE bounds, and adds
+persisted reservation-authority regression coverage without modifying the
+accepted transport parser, worker, supervisor, containment or reader.
 
-Next: terminal docs-only feature/develop synchronization, then Q4, one
-fresh separately reviewed owner account-scope observation using existing
-fresh token, explicit local account fingerprint and interactive consent.
-No replay, refresh, reconnect, retry or metadata-only operation.
-No adoption, reconciliation, risk preview, trading or scheduler.
-Provider order scope and independent account identity remain unqualified.
-A149 remains CONFIRMATION_CANDIDATE_ONLY; current market inputs and
-operating strategy admission gated. No FINAL_HOLDOUT or duplicate FULL.
+Existing Q3 actual attempt 8883deb0da1f4b7d8c01a1611fdc5a50 remains
+permanently consumed and unchanged (AMBIGUOUS /
+ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED, exit 2, no receipt, no tools/list or
+reads, cleanup complete; exact incident cause unknown). No Q4 attempt has been
+reserved or executed.
+
+Next: Q4 actual account-scope qualification is BLOCKED pending C3 source
+acceptance, its own terminal hosted FULL certification (do not reuse
+47790160261), and exact-SHA fast-forward develop integration with verified
+certification reuse. No recursive docs closeout is needed after C3. Only after
+C3 acceptance and integration may one fresh separately reviewed owner Q4
+account-scope observation proceed using existing fresh token, explicit local
+account fingerprint and interactive consent. No replay, refresh, reconnect,
+retry or metadata-only operation. No adoption, reconciliation, risk preview,
+trading or scheduler. Provider order scope and independent account identity
+remain unqualified. A149 remains CONFIRMATION_CANDIDATE_ONLY; current market
+inputs and operating strategy admission gated. No FINAL_HOLDOUT or duplicate
+local FULL.
 
 ## Historical milestone — PM-BROKERAGE-ACCOUNT-SCOPE-Q2-C1 integrated
 

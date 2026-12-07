@@ -1,15 +1,15 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-BROKERAGE-ACCOUNT-SCOPE-Q3-C2 integrated
+## Current transition — PM-BROKERAGE-ACCOUNT-SCOPE-Q3-C3 reservation authority consistency
 
 Q3 owner attempt 8883deb0da1f4b7d8c01a1611fdc5a50 on d16dde7301ba0d68a26084e1220e2260db16b1ab /
-a40bb8536020533dc2b0ff7a2d756f207dec6d6d returned AMBIGUOUS /
-ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED, exit 2, 86.8523292 s total wall.
-No tools/list or read dispatch, no account binding, all prohibited counters
-zero, no receipt. Worker EXITED_ZERO before deadline, parent cleanup
-COMPLETE, loopback NOT_REQUIRED, zero unresolved native resources.
-Three packet lengths/hashes/cross-links independently reconstructed from
-owner transcript. Original HTTP status/media/rejection predicate unknown;
+a40bb8536020533dc2b0ff7a2d756f207dec6d6d remains permanently consumed and
+unchanged: AMBIGUOUS / ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED, exit 2,
+86.8523292 s total wall. No tools/list or read dispatch, no account binding,
+all prohibited counters zero, no receipt. Worker EXITED_ZERO before deadline,
+parent cleanup COMPLETE, loopback NOT_REQUIRED, zero unresolved native
+resources. Three packet lengths/hashes/cross-links independently reconstructed
+from owner transcript. Original HTTP status/media/rejection predicate unknown;
 do not attribute actual incident to SSE as established fact.
 
 ### Custody extension — 64 files plus separately pinned Q3 transcript
@@ -21,44 +21,63 @@ F:\AI\temp\arch152-pm-account-scope-attempt-8883deb0da1f4b7d8c01a1611fdc5a50
 - evidence.json: 10823 bytes, SHA-256 cf2ae2ccf41267685e9aeeb4affc509f408a615b8075575c0f345b7455a81fa8
 
 Separately preserve F:\AI\temp\pm-account-scope-q3-owner-output-8883deb0da1f4b7d8c01a1611fdc5a50.txt
-(1368 bytes per implementer, SHA-256
+(1368 bytes, SHA-256
 fdc0f7671389f38ae2aa7e21fbd02602e1d1172212c0376894be4265cf99bbf1).
-No completion receipt exists; no reconstruction or replay. Owner and
-implementer custody 64/64 and 31 registered worktrees, zero removals.
-No local filesystem access by ChatGPT; transcript hash owner-reported.
+No completion receipt exists; no reconstruction or replay. Custody remains
+64/64 protected files plus separately pinned Q3 transcript and 31 registered
+worktrees with zero removals.
 
-### Accepted executable correction
+### Accepted Q3-C1/C2 integration and C3 reservation-authority correction
 
-C1 499ef0ff0645106ab19050d71bf2a22beb382da9 /
-61cfc7e196d8e244fb1c5acf21f353feb0a95ad8, FULL 47779604952 SUCCESS:
-offline reproduction of valid POST SSE rejection, original JSON-RPC ID
-checked before SDK normalization, bounded JSON/POST SSE support, v2
-worker/evidence and fixed diagnostics. C2 ac6d32d85a56b1e22a1f786d1d21b2ec3505c9b4 /
-31e07e9cb2ce3c98b78ea88ff1edac6929cc8920: seven-path correction of
-Last-Event-ID guard, stale phase diagnostics and declared/observed count
-integrity. Both offline defects reproduced before correction per implementer.
-Combined exact two-commit eleven-path range. Final feature FULL 47790160261
-and develop 47792446249 terminal SUCCESS; develop static job 146537784328
-confirms exact identity, DEVELOP_CERTIFICATION_REUSE=True,
-REASON=exact_feature_certification, IDENTITY_STABLE=True, OVERALL=PASS.
-Nine lanes, source-static, authenticated active coverage and source-gates
-passed; all eleven retained artifacts verified. Implementer reports C1
-254 focused and 50 SDK-absent passes, C2 147 focused and 58 SDK-absent
-passes, zero skips, admission PASS. Owner ordinary FF/push PASS.
-No duplicate local FULL, no separate infrastructure checkpoint.
+Q3-C1 (`499ef0ff0645106ab19050d71bf2a22beb382da9` /
+`61cfc7e196d8e244fb1c5acf21f353feb0a95ad8`, FULL 47779604952 SUCCESS) and
+Q3-C2 (`ac6d32d85a56b1e22a1f786d1d21b2ec3505c9b4` /
+`31e07e9cb2ce3c98b78ea88ff1edac6929cc8920`, feature FULL 47790160261 and
+develop 47792446249 SUCCESS with exact certification reuse) transport
+corrections remain accepted. Q3-C2 docs closeout
+`c8ae6002e93f0e14ada35438d8ccf79e255c829f` /
+`74310ffffe36498763223bccdbf48a55f6234694` (feature docs 47792987881 and
+develop docs 47793452200 SUCCESS) completed Q3-C2 executable and documentation
+integration.
 
-### Next owner boundary — Q4 actual account-scope observation
+Final Q4 preflight discovered an attempt-authority/evidence inconsistency in
+`src/trading_bot/portfolio_manager/qualification_attempt.py`:
+`_account_scope_authority_material()` still persisted the legacy JSON-only
+wire policy (`arch152-pm-account-scope-authority/v1`,
+`arch152-pm-account-scope-json-wire/v1`, `CORRELATED_JSON_ONLY`,
+`sse=REJECTED`), whereas accepted transport and v2 evidence use
+`account-scope-streamable-http/v2` and `JSON_AND_BOUNDED_POST_SSE_NO_GET`.
+C3 updates `_account_scope_authority_material()` to
+`arch152-pm-account-scope-authority/v2` with nested `wire_policy_version`
+bound to `_ACCOUNT_SCOPE_WIRE_POLICY_VERSION`, `response_format` bound to
+`_ACCOUNT_SCOPE_RESPONSE_FORMAT`, `sse=BOUNDED_POST_RESPONSE_ONLY`, explicit
+`standalone_get_stream=REJECTED`, `last_event_id=REJECTED`,
+`resumption=REJECTED`, `automatic_retry=False`, and the four enforced response/
+SSE numeric bounds from existing source constants, keeping the reservation
+envelope, five-tool allowlist, schema baseline, deadlines, limits and
+non-adoptable disposition unchanged. Historical v1 attempts/packets remain
+immutable. Accepted transport parser, worker, supervisor, containment and
+account reader are unmodified.
 
-Terminal docs-only feature gate, guarded local feature catch-up/develop FF
-with 64-file custody and pinned Q3 transcript, terminal develop docs gate;
-no recursive closeout. After exact command review, fresh 32-hex attempt
-on synchronized docs descendant; use executable certification 47790160261,
-canonical interpreter and exact worktree src. Operator
-trading_bot.portfolio_manager.windows_metadata_operator
+### Next owner boundary — Q4 blocked pending C3 FULL certification and integration
+
+No Q4 attempt has been reserved or executed. Q4 actual account-scope
+qualification is BLOCKED pending C3 exact-source acceptance, C3's own terminal
+hosted FULL certification (do not reuse `47790160261` for the changed
+executable), and ordinary fast-forward `develop` integration with verified
+develop certification reuse. Because C3 includes these current documentation
+updates, no recursive docs-only closeout commit is needed after C3 integration.
+Do not run a duplicate local FULL suite.
+
+Only after C3 source acceptance, new terminal FULL certification and `develop`
+fast-forward integration may one fresh separately reviewed owner Q4 attempt
+proceed on the synchronized C3 HEAD/tree using C3's new FULL run ID, canonical
+interpreter and exact worktree `src`. Operator
+`trading_bot.portfolio_manager.windows_metadata_operator
 --execute-pm-account-scope --selected-account-fingerprint --attempt-id
---expected-source-head --expected-source-tree --source-certification-run-id.
+--expected-source-head --expected-source-tree --source-certification-run-id`.
 Derive exact intended account SHA-256 locally, never share raw number.
-Interactive consent AUTHORIZE ONE READ-ONLY PM ACCOUNT-SCOPE QUALIFICATION.
+Interactive consent `AUTHORIZE ONE READ-ONLY PM ACCOUNT-SCOPE QUALIFICATION`.
 Existing token only, freshness checked; no refresh, OAuth, retry, reconnect,
 metadata-only replay, GET stream, resume or Last-Event-ID. No old attempt ID.
 120 s cold preparation, 60 s acceptance, 10 s/request, one session,

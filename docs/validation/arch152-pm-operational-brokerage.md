@@ -1,6 +1,62 @@
 # Portfolio Manager brokerage operating boundary
 
-## Accepted Q3-C1/C2 executable integration — next Q4 owner observation
+## PM-BROKERAGE-ACCOUNT-SCOPE-Q3-C3 reservation authority and wire-policy consistency
+
+Q3-C1/C2 transport corrections remain accepted, and Q3-C2 executable
+(`ac6d32d85a56b1e22a1f786d1d21b2ec3505c9b4` / tree
+`31e07e9cb2ce3c98b78ea88ff1edac6929cc8920`, feature FULL `47790160261`, develop
+`47792446249` terminal SUCCESS with exact feature certification reuse) plus its
+documentation closeout (`c8ae6002e93f0e14ada35438d8ccf79e255c829f` / tree
+`74310ffffe36498763223bccdbf48a55f6234694`, feature docs `47792987881`, develop
+docs `47793452200` terminal SUCCESS) are completely integrated.
+
+During final Q4 preflight, a source-authority mismatch was discovered in
+`src/trading_bot/portfolio_manager/qualification_attempt.py`:
+`_account_scope_authority_material()` still emitted the obsolete JSON-only wire
+policy (`arch152-pm-account-scope-authority/v1`,
+`arch152-pm-account-scope-json-wire/v1`, `CORRELATED_JSON_ONLY`,
+`sse=REJECTED`), contradicting `_ACCOUNT_SCOPE_WIRE_POLICY_VERSION`
+(`account-scope-streamable-http/v2`) and v2 evidence
+(`JSON_AND_BOUNDED_POST_SSE_NO_GET`). Because `_reserve_profile_attempt()`
+persists `account_scope_authority` in each newly consumed `attempt.json` and
+`_valid_account_scope_reservation()` / `claim_pm_account_scope_worker_attempt()`
+enforce exact equality against `_account_scope_authority_material()`, C3
+updates the reservation authority to `arch152-pm-account-scope-authority/v2`:
+
+- Nested `wire_policy.wire_policy_version` binds directly to
+  `_ACCOUNT_SCOPE_WIRE_POLICY_VERSION` (`account-scope-streamable-http/v2`),
+  removing the obsolete `arch152-pm-account-scope-json-wire/v1` schema string.
+- `wire_policy.response_format` binds to `_ACCOUNT_SCOPE_RESPONSE_FORMAT`
+  (`JSON_AND_BOUNDED_POST_SSE_NO_GET`), shared with `wire_observation`.
+- `wire_policy` records `sse="BOUNDED_POST_RESPONSE_ONLY"`,
+  `standalone_get_stream="REJECTED"`, `last_event_id="REJECTED"`,
+  `resumption="REJECTED"`, `automatic_retry=False`, and the four enforced
+  response/SSE ceilings from existing source constants
+  (`maximum_response_bytes=2_097_152`, `maximum_sse_events=64`,
+  `maximum_sse_lines=4_096`, `maximum_sse_messages_per_response=1`).
+- The attempt reservation envelope (`arch152-pm-account-scope-attempt-reservation/v1`),
+  five-tool allowlist, schema baseline, 120/60/10-second deadlines, read/page/
+  row/quote budgets, and non-adoptable disposition remain unchanged.
+- The accepted Q3-C1/C2 transport parser, worker, supervisor, native
+  containment and account reader remain unmodified.
+- Historical v1 attempts and packets (including permanently consumed Q3 attempt
+  `8883deb0da1f4b7d8c01a1611fdc5a50`, all 64 protected custody files, the
+  separately pinned Q3 live transcript, and all 31 registered worktrees) remain
+  immutable and untouched.
+
+No Q4 attempt has been reserved or executed. Q4 actual account-scope
+qualification is BLOCKED pending C3 source acceptance, C3's own terminal hosted
+FULL certification (do not reuse `47790160261`), and exact-SHA fast-forward
+`develop` integration with verified develop certification reuse. Because C3
+carries these current documentation updates, no recursive docs-only closeout is
+required. Only after C3 acceptance and integration may one fresh separately
+reviewed owner Q4 operation proceed with existing fresh token, explicit local
+account fingerprint and exact interactive consent. Original Q3 cause remains
+unconfirmed; actual provider compatibility and order semantics remain
+unqualified, and no adoptable account state or trade authority follows from a
+successful observation.
+
+## Historical — Accepted Q3-C1/C2 executable integration
 
 Executable ac6d32d85a56b1e22a1f786d1d21b2ec3505c9b4 /
 31e07e9cb2ce3c98b78ea88ff1edac6929cc8920 accepted for source only.
@@ -10,16 +66,6 @@ Combined eleven-path two-commit range; seven C2 paths. All nine FULL
 lanes, active coverage and eleven retained artifacts verified. Owner
 ordinary integration PASS, 64/64 protected files, pinned Q3 transcript
 and 31 worktrees preserved. No duplicate FULL.
-
-Next is terminal docs synchronization then one fresh Q4 owner operation
-with existing fresh token, explicit local account fingerprint and exact
-interactive consent. Bounded JSON/POST SSE original-ID correlation,
-no GET or Last-Event-ID, no reconnect, refresh or retry. Versioned
-sanitized diagnostics retain exact phase and truthful count basis.
-Original Q3 cause remains unconfirmed; actual provider compatibility
-and order semantics unqualified. Preserve failed packets and live result;
-disk receipt alone insufficient. No adoptable account state or trade
-authority follows from a successful observation.
 
 ## PM-BROKERAGE-ACCOUNT-SCOPE-Q3-C2 wire prohibition and diagnostic integrity correction
 

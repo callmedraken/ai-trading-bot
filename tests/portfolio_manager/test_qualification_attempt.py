@@ -1198,3 +1198,284 @@ def test_account_scope_v2_evidence_persists_diagnostics_and_stays_non_adoptable(
             bad_outcome,
             worker_claim_sha256="5" * 64,
         )
+
+
+def test_account_scope_authority_material_matches_v2_streamable_http_policy() -> None:
+    authority = attempt._account_scope_authority_material()
+    assert authority["schema"] == "arch152-pm-account-scope-authority/v2"
+    assert authority["profile"] == "PM_BROKERAGE_ACCOUNT_SCOPE"
+    assert (
+        authority["schema_baseline_attempt_id"]
+        == attempt._ACCOUNT_SCOPE_SCHEMA_BASELINE_ATTEMPT_ID
+    )
+    assert (
+        authority["schema_baseline_packet_evidence_sha256"]
+        == attempt._ACCOUNT_SCOPE_SCHEMA_BASELINE_PACKET_EVIDENCE_SHA256
+    )
+    assert authority["schema_fingerprints"] == {
+        name: {"input": input_digest, "output": output_digest}
+        for name, input_digest, output_digest in (
+            attempt.account_scope_schema_fingerprint_baseline()
+        )
+    }
+
+    wire_policy = authority["wire_policy"]
+    assert isinstance(wire_policy, dict)
+    assert "schema" not in wire_policy
+    assert (
+        wire_policy["wire_policy_version"] == attempt._ACCOUNT_SCOPE_WIRE_POLICY_VERSION
+    )
+    assert wire_policy["wire_policy_version"] == "account-scope-streamable-http/v2"
+    assert wire_policy["read_tools"] == [
+        "get_accounts",
+        "get_portfolio",
+        "get_equity_positions",
+        "get_equity_orders",
+        "get_equity_quotes",
+    ]
+    assert wire_policy["response_format"] == "JSON_AND_BOUNDED_POST_SSE_NO_GET"
+    assert wire_policy["sse"] == "BOUNDED_POST_RESPONSE_ONLY"
+    assert wire_policy["standalone_get_stream"] == "REJECTED"
+    assert wire_policy["last_event_id"] == "REJECTED"
+    assert wire_policy["resumption"] == "REJECTED"
+    assert wire_policy["automatic_retry"] is False
+    assert (
+        wire_policy["maximum_response_bytes"]
+        == attempt._ACCOUNT_SCOPE_MAX_RESPONSE_BYTES
+        == 2_097_152
+    )
+    assert (
+        wire_policy["maximum_sse_events"] == attempt._ACCOUNT_SCOPE_MAX_SSE_EVENTS == 64
+    )
+    assert (
+        wire_policy["maximum_sse_lines"]
+        == attempt._ACCOUNT_SCOPE_MAX_SSE_LINES
+        == 4_096
+    )
+    assert (
+        wire_policy["maximum_sse_messages_per_response"]
+        == attempt._ACCOUNT_SCOPE_MAX_SSE_MESSAGES
+        == 1
+    )
+
+    assert authority["deadlines_seconds"] == {
+        "cold_source_preparation": 120,
+        "acceptance": 60,
+        "per_request": 10,
+    }
+    assert authority["limits"] == {
+        "metadata_pages": 20,
+        "account_rows": 100,
+        "position_pages": 3,
+        "position_rows": 1000,
+        "order_pages": 3,
+        "order_rows": 300,
+        "quote_symbols_per_request": 20,
+        "quote_calls": 50,
+        "read_tool_calls": 58,
+        "sessions": 1,
+    }
+    assert authority["scope_disposition"] == {
+        "provider_order_scope": "CURRENT_PROVIDER_ORDER_SCOPE_UNQUALIFIED",
+        "independent_account_corroboration": "NOT_PERFORMED",
+        "advanced_orders": "UNKNOWN_OUT_OF_SCOPE",
+        "operational_account_exposure": "UNQUALIFIED",
+        "adoptable": False,
+    }
+
+
+def test_account_scope_reservation_persists_v2_authority_and_matches_evidence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    resolved_root = tmp_path.resolve(strict=True)
+    source = replace(
+        _source(),
+        source_certification_run_id=47790160261,
+        retained_source_proof_json="{}",
+    )
+    monkeypatch.setattr(attempt, "_resolve_attempt_root", lambda: resolved_root)
+    monkeypatch.setattr(attempt, "_capture_source_identity", lambda *_a, **_k: source)
+
+    preparation = attempt.prepare_pm_account_scope_attempt(
+        attempt_id=_ATTEMPT_ID,
+        expected_source_head=source.head,
+        expected_source_tree=source.tree,
+        source_certification_run_id=47790160261,
+        selected_account_fingerprint=_ACCOUNT_FINGERPRINT,
+    )
+    assert preparation.status is attempt.PMAccountScopePreparationStatus.READY
+    assert preparation.reservation is not None
+    reservation = preparation.reservation
+
+    persisted = json.loads(
+        (reservation.attempt_directory / "attempt.json").read_text(encoding="ascii")
+    )
+    expected_authority = attempt._account_scope_authority_material()
+    assert persisted["schema"] == "arch152-pm-account-scope-attempt-reservation/v1"
+    assert persisted["account_scope_authority"] == expected_authority
+    assert attempt._valid_account_scope_reservation(
+        reservation, verify_source_proof=False
+    )
+
+    monkeypatch.setattr(attempt, "_valid_retained_source_proof", lambda *_a, **_k: True)
+    outcome = attempt.PMAccountScopeAttemptOutcome(
+        status="AMBIGUOUS",
+        reason="ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+        source_stable=True,
+        schema_status="NOT_ATTEMPTED",
+        schema_pages=0,
+        schema_tool_count=0,
+        tools_list_call_attempts=0,
+        schema_counts_exact=True,
+        account_selection_bound=False,
+        raw_response_correlation_status="NOT_ESTABLISHED",
+        account_call_attempts=0,
+        account_responses=0,
+        portfolio_call_attempts=0,
+        portfolio_responses=0,
+        position_call_attempts=0,
+        position_responses=0,
+        order_call_attempts=0,
+        order_responses=0,
+        quote_call_attempts=0,
+        quote_responses=0,
+        read_tool_call_count=0,
+        read_tool_response_count=0,
+        request_counts_exact=True,
+        account_bound_call_count=0,
+        account_count=0,
+        eligible_account_count=0,
+        position_pages=0,
+        position_count=0,
+        order_pages=0,
+        order_count=0,
+        quote_call_count=0,
+        portfolio_values_available=None,
+        quotes_fresh=None,
+        portfolio_echo_observed=None,
+        position_echo_observed=None,
+        order_echo_observed=None,
+        position_feed_complete=False,
+        order_feed_complete=False,
+    )
+    evidence_path, _digest = attempt.write_pm_account_scope_evidence(
+        reservation,
+        outcome,
+        worker_claim_sha256="5" * 64,
+    )
+    evidence = json.loads(evidence_path.read_text(encoding="ascii"))
+    wire_obs = evidence["wire_observation"]
+    wire_auth = persisted["account_scope_authority"]["wire_policy"]
+    assert wire_obs["wire_policy_version"] == wire_auth["wire_policy_version"]
+    assert wire_obs["response_format"] == wire_auth["response_format"]
+    assert wire_obs["maximum_response_bytes"] == wire_auth["maximum_response_bytes"]
+    assert wire_obs["maximum_sse_events"] == wire_auth["maximum_sse_events"]
+    assert wire_obs["maximum_sse_lines"] == wire_auth["maximum_sse_lines"]
+    assert (
+        wire_obs["maximum_sse_messages_per_response"]
+        == wire_auth["maximum_sse_messages_per_response"]
+    )
+
+
+def test_account_scope_reservation_validation_rejects_legacy_v1_or_tampered_authority(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    resolved_root = tmp_path.resolve(strict=True)
+    source = replace(
+        _source(),
+        source_certification_run_id=47790160261,
+        retained_source_proof_json="{}",
+    )
+    monkeypatch.setattr(attempt, "_resolve_attempt_root", lambda: resolved_root)
+    monkeypatch.setattr(attempt, "_capture_source_identity", lambda *_a, **_k: source)
+
+    def _write_tampered_reservation(
+        attempt_id: str, authority_override: dict[str, object]
+    ) -> attempt.PMAccountScopeAttemptReservation:
+        directory = resolved_root / f"arch152-pm-account-scope-attempt-{attempt_id}"
+        directory.mkdir()
+        material = {
+            "schema": "arch152-pm-account-scope-attempt-reservation/v1",
+            "attempt_id": attempt_id,
+            "expected_source_head": source.head,
+            "expected_source_tree": source.tree,
+            "consumption": "CONSUMED_ON_RESERVATION",
+            "source": attempt._source_record(source, include_metadata_proof=True),
+            "reserved_at_utc": "2026-12-07T00:00:00+00:00",
+            "selected_account_fingerprint": _ACCOUNT_FINGERPRINT,
+            "account_scope_authority": authority_override,
+        }
+        raw = (
+            json.dumps(
+                material,
+                ensure_ascii=True,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+            + "\n"
+        ).encode("ascii")
+        (directory / "attempt.json").write_bytes(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        return attempt.PMAccountScopeAttemptReservation(
+            attempt_id=attempt_id,
+            expected_source_head=source.head,
+            expected_source_tree=source.tree,
+            selected_account_fingerprint=_ACCOUNT_FINGERPRINT,
+            source=source,
+            attempt_directory=directory,
+            attempt_record_sha256=digest,
+        )
+
+    legacy_authority = dict(attempt._account_scope_authority_material())
+    legacy_authority["schema"] = "arch152-pm-account-scope-authority/v1"
+    legacy_authority["wire_policy"] = {
+        "schema": "arch152-pm-account-scope-json-wire/v1",
+        "read_tools": [
+            "get_accounts",
+            "get_portfolio",
+            "get_equity_positions",
+            "get_equity_orders",
+            "get_equity_quotes",
+        ],
+        "response_format": "CORRELATED_JSON_ONLY",
+        "sse": "REJECTED",
+        "automatic_retry": False,
+    }
+    legacy_id = "1" * 32
+    legacy_reservation = _write_tampered_reservation(legacy_id, legacy_authority)
+    assert not attempt._valid_account_scope_reservation(
+        legacy_reservation, verify_source_proof=False
+    )
+    assert (
+        attempt._claim_pm_account_scope_worker_attempt_from_parent_witness(
+            attempt_id=legacy_id,
+            expected_source_head=source.head,
+            expected_source_tree=source.tree,
+            source_certification_run_id=47790160261,
+            selected_account_fingerprint=_ACCOUNT_FINGERPRINT,
+            attempt_record_sha256=legacy_reservation.attempt_record_sha256,
+        )
+        is None
+    )
+
+    tampered_authority = attempt._account_scope_authority_material()
+    tampered_wire = dict(tampered_authority["wire_policy"])
+    tampered_wire["last_event_id"] = "ALLOWED"
+    tampered_authority["wire_policy"] = tampered_wire
+    tampered_id = "2" * 32
+    tampered_reservation = _write_tampered_reservation(tampered_id, tampered_authority)
+    assert not attempt._valid_account_scope_reservation(
+        tampered_reservation, verify_source_proof=False
+    )
+    assert (
+        attempt._claim_pm_account_scope_worker_attempt_from_parent_witness(
+            attempt_id=tampered_id,
+            expected_source_head=source.head,
+            expected_source_tree=source.tree,
+            source_certification_run_id=47790160261,
+            selected_account_fingerprint=_ACCOUNT_FINGERPRINT,
+            attempt_record_sha256=tampered_reservation.attempt_record_sha256,
+        )
+        is None
+    )

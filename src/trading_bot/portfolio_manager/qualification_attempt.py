@@ -191,8 +191,10 @@ _ACCOUNT_SCOPE_OUTCOME_REASONS: Final = {
     "SOURCE_CHANGED_DURING_ATTEMPT": frozenset({"SOURCE_CHANGED_DURING_ATTEMPT"}),
     "EVIDENCE_WRITE_FAILURE": frozenset({"ACCOUNT_SCOPE_EVIDENCE_WRITE_FAILED"}),
 }
+_ACCOUNT_SCOPE_AUTHORITY_SCHEMA: Final = "arch152-pm-account-scope-authority/v2"
 _ACCOUNT_SCOPE_EVIDENCE_SCHEMA: Final = "arch152-pm-account-scope-observation/v2"
 _ACCOUNT_SCOPE_WIRE_POLICY_VERSION: Final = "account-scope-streamable-http/v2"
+_ACCOUNT_SCOPE_RESPONSE_FORMAT: Final = "JSON_AND_BOUNDED_POST_SSE_NO_GET"
 _ACCOUNT_SCOPE_RECEIPT_SCHEMA: Final = "arch152-pm-account-scope-completion-receipt/v1"
 _ACCOUNT_SCOPE_RECEIPT_ISSUER = object()
 _ACCOUNT_SCOPE_MAX_RESPONSE_BYTES: Final = 2_097_152
@@ -1680,7 +1682,7 @@ def _reserve_profile_attempt(
 
 def _account_scope_authority_material() -> dict[str, object]:
     return {
-        "schema": "arch152-pm-account-scope-authority/v1",
+        "schema": _ACCOUNT_SCOPE_AUTHORITY_SCHEMA,
         "profile": "PM_BROKERAGE_ACCOUNT_SCOPE",
         "schema_baseline_attempt_id": _ACCOUNT_SCOPE_SCHEMA_BASELINE_ATTEMPT_ID,
         "schema_baseline_packet_evidence_sha256": (
@@ -1691,7 +1693,7 @@ def _account_scope_authority_material() -> dict[str, object]:
             for name, pair in _ACCOUNT_SCOPE_SCHEMA_FINGERPRINTS
         },
         "wire_policy": {
-            "schema": "arch152-pm-account-scope-json-wire/v1",
+            "wire_policy_version": _ACCOUNT_SCOPE_WIRE_POLICY_VERSION,
             "read_tools": [
                 "get_accounts",
                 "get_portfolio",
@@ -1699,9 +1701,16 @@ def _account_scope_authority_material() -> dict[str, object]:
                 "get_equity_orders",
                 "get_equity_quotes",
             ],
-            "response_format": "CORRELATED_JSON_ONLY",
-            "sse": "REJECTED",
+            "response_format": _ACCOUNT_SCOPE_RESPONSE_FORMAT,
+            "sse": "BOUNDED_POST_RESPONSE_ONLY",
+            "standalone_get_stream": "REJECTED",
+            "last_event_id": "REJECTED",
+            "resumption": "REJECTED",
             "automatic_retry": False,
+            "maximum_response_bytes": _ACCOUNT_SCOPE_MAX_RESPONSE_BYTES,
+            "maximum_sse_events": _ACCOUNT_SCOPE_MAX_SSE_EVENTS,
+            "maximum_sse_lines": _ACCOUNT_SCOPE_MAX_SSE_LINES,
+            "maximum_sse_messages_per_response": _ACCOUNT_SCOPE_MAX_SSE_MESSAGES,
         },
         "deadlines_seconds": {
             "cold_source_preparation": 120,
@@ -4495,7 +4504,7 @@ def write_pm_account_scope_evidence(
                 else "NOT_ESTABLISHED"
             ),
             "response_correlation": outcome.raw_response_correlation_status,
-            "response_format": "JSON_AND_BOUNDED_POST_SSE_NO_GET",
+            "response_format": _ACCOUNT_SCOPE_RESPONSE_FORMAT,
             "automatic_retry": "FORBIDDEN",
             "maximum_response_bytes": _ACCOUNT_SCOPE_MAX_RESPONSE_BYTES,
             "maximum_sse_events": _ACCOUNT_SCOPE_MAX_SSE_EVENTS,

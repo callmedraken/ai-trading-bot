@@ -1,5 +1,49 @@
 # Portfolio Manager brokerage operating boundary
 
+## PM-BROKERAGE-ACCOUNT-SCOPE-Q3-C2 wire prohibition and diagnostic integrity correction
+
+Independent exact-source review of Q3-C1 (`499ef0ff0645106ab19050d71bf2a22beb382da9`
+/ tree `61cfc7e196d8e244fb1c5acf21f353feb0a95ad8`, terminal FULL `47779604952`
+attempt 1 SUCCESS) accepted the bounded JSON/POST-SSE transport design in
+principle and identified two localized contract defects, both reproduced offline
+before correction:
+
+1. **Defect A — Explicit `Last-Event-ID` prohibition:** `AccountScopeWireGuard._validate_request`
+   enforced POST-only dispatch but did not explicitly reject a supplied
+   `Last-Event-ID` request header. C2 adds an explicit case-insensitive
+   `Last-Event-ID` rejection before HTTP dispatch (covering ordinary casing,
+   mixed casing, empty values, and multi-item headers) without adding resumption
+   or modifying `MetadataWireGuard`.
+2. **Defect B — Diagnostic phase and count integrity:**
+   - **B1 (Stale per-response diagnostics):** Authorizing a new request previously
+     updated `phase` without clearing prior per-response status, media type,
+     encoding, observed byte, or SSE counters until `validate_http_response`
+     ran. C2 resets per-response diagnostic fields immediately on every newly
+     authorized request dispatch while preserving cumulative
+     `session_response_validated`, `json_responses_validated`, and
+     `sse_responses_validated` counters and keeping the first terminal failure
+     diagnostics frozen against teardown exceptions.
+   - **B2 (Truthful observed byte counts and saturation accounting):** Header-only
+     `Content-Length` rejections (oversized, malformed, duplicate, or nonzero on
+     `notifications/initialized`) no longer manufacture observed body bytes
+     (`observed_response_bytes=0`, `count_basis=EXACT_LOCAL_OBSERVED`), using
+     explicit fixed rejection details `DECLARED_CONTENT_LENGTH_EXCEEDED`,
+     `CONTENT_LENGTH_INVALID`, and `NOTIFICATION_NONEMPTY_BODY` (with streamed
+     nonempty notification bodies also classified as `NOTIFICATION_NONEMPTY_BODY`).
+     When actual observed response bytes, SSE events, or SSE messages exceed
+     their bounded ceilings and saturate, diagnostics switch to explicit
+     lower-bound accounting (`LOWER_BOUND_SATURATED_LOCAL_OBSERVED`), preserving
+     `EXACT_LOCAL_OBSERVED` for exact observations and
+     `LOWER_BOUND_UNAVAILABLE_WORKER_REPLY` when no worker reply is available.
+
+The existing v2 worker reply and v2 evidence schemas (`arch152-pm-account-scope-worker-reply/v2`,
+`arch152-pm-account-scope-observation/v2`, `account-scope-streamable-http/v2`)
+remain unchanged in structure (C1 was never used in a live attempt); historical
+v1 packets (including consumed Q3 attempt `8883deb0da1f4b7d8c01a1611fdc5a50`)
+and all 64 protected custody files plus the Q3 live transcript and 31 worktrees
+remain untouched. No live provider operation was performed, and the actual Q3
+incident cause remains unconfirmed.
+
 ## PM-BROKERAGE-ACCOUNT-SCOPE-Q3-C1 Streamable HTTP response compatibility and diagnostic correction
 
 Actual Q3 account-scope attempt `8883deb0da1f4b7d8c01a1611fdc5a50` on

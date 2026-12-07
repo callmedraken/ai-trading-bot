@@ -462,6 +462,48 @@ def test_account_scope_worker_reply_v2_round_trips_and_rejects_bad_diagnostics()
     assert decoded == reply
     assert b'"schema":"arch152-pm-account-scope-worker-reply/v2"' in raw
 
+    saturated_diag = custody.PMAccountScopeTransportDiagnostics(
+        phase="INITIALIZE",
+        session_response_validated=False,
+        http_status_class="HTTP_200",
+        media_type_class="SSE",
+        content_encoding_class="IDENTITY",
+        validation_stage="RESPONSE_BODY_READ",
+        rejection_detail="RESPONSE_BYTES_EXCEEDED",
+        count_basis="LOWER_BOUND_SATURATED_LOCAL_OBSERVED",
+        observed_response_bytes=2_097_153,
+        observed_sse_events=0,
+        observed_sse_messages=0,
+        json_responses_validated=0,
+        sse_responses_validated=0,
+    )
+    saturated_reply = worker_contract.AccountScopeWorkerReply(
+        attempt_id="a" * 32,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        selected_account_fingerprint="b" * 64,
+        attempt_record_sha256="c" * 64,
+        worker_claim_sha256="d" * 64,
+        outcome=custody.PMAccountScopeAttemptOutcome(
+            **{
+                **{
+                    k: getattr(outcome, k)
+                    for k in outcome.__dataclass_fields__
+                    if k != "transport_diagnostics"
+                },
+                "reason": "ACCOUNT_SCOPE_RESPONSE_TOO_LARGE",
+                "transport_diagnostics": saturated_diag,
+            }
+        ),
+    )
+    assert (
+        worker_contract.decode_account_scope_worker_reply(
+            worker_contract.encode_account_scope_worker_reply(saturated_reply)
+        )
+        == saturated_reply
+    )
+
     bad_diag = custody.PMAccountScopeTransportDiagnostics(
         phase="INITIALIZE",
         rejection_detail="ARBITRARY_SERVER_TEXT",

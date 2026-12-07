@@ -140,6 +140,7 @@ class AccountScopeWireGuard:
         "_diag_observed_sse_messages",
         "_diag_json_responses_validated",
         "_diag_sse_responses_validated",
+        "_diag_counts_saturated",
         "_diag_frozen",
     )
 
@@ -215,6 +216,7 @@ class AccountScopeWireGuard:
         self._diag_observed_sse_messages = 0
         self._diag_json_responses_validated = 0
         self._diag_sse_responses_validated = 0
+        self._diag_counts_saturated = False
         self._diag_frozen = False
 
     @property
@@ -302,7 +304,11 @@ class AccountScopeWireGuard:
             content_encoding_class=self._diag_content_encoding_class,
             validation_stage=self._diag_validation_stage,
             rejection_detail=self._diag_rejection_detail,
-            count_basis="EXACT_LOCAL_OBSERVED",
+            count_basis=(
+                "LOWER_BOUND_SATURATED_LOCAL_OBSERVED"
+                if self._diag_counts_saturated
+                else "EXACT_LOCAL_OBSERVED"
+            ),
             observed_response_bytes=min(
                 self._diag_observed_response_bytes,
                 ACCOUNT_SCOPE_MAX_RESPONSE_BYTES + 1,
@@ -585,7 +591,14 @@ class AccountScopeWireGuard:
                     stage="SESSION_HEADER",
                     detail="SESSION_ID_MISMATCH",
                 )
-            raw = await self._read_bounded_bytes(response, 0)
+            if not self._check_content_length_header(headers, maximum_bytes=0):
+                await _close_response(response)
+                self._fail_with(
+                    "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                    stage="RESPONSE_HEADERS",
+                    detail=self._diag_rejection_detail,
+                )
+            raw = await self._read_bounded_bytes(response, 0, notification_ack=True)
             if raw:
                 self._fail_with(
                     "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
@@ -622,6 +635,20 @@ class AccountScopeWireGuard:
                 stage="RESPONSE_HEADERS",
                 detail="UNSUPPORTED_CONTENT_ENCODING",
             )
+        if not self._check_content_length_header(
+            headers, maximum_bytes=ACCOUNT_SCOPE_MAX_RESPONSE_BYTES
+        ):
+            await _close_response(response)
+            reason = (
+                "ACCOUNT_SCOPE_RESPONSE_TOO_LARGE"
+                if self._diag_rejection_detail == "DECLARED_CONTENT_LENGTH_EXCEEDED"
+                else "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED"
+            )
+            self._fail_with(
+                reason,
+                stage="RESPONSE_HEADERS",
+                detail=self._diag_rejection_detail,
+            )
         if media_class == "JSON":
             raw = await self._read_bounded_bytes(
                 response, ACCOUNT_SCOPE_MAX_RESPONSE_BYTES
@@ -637,6 +664,20 @@ class AccountScopeWireGuard:
         self._diag_validation_stage = "COMPLETE"
         return _normalize_sse_response(response, payload_bytes)
 
+    def _begin_request_diagnostics(self, phase: str) -> None:
+        if self._diag_frozen:
+            return
+        self._diag_phase = phase
+        self._diag_http_status_class = "NONE"
+        self._diag_media_type_class = "NONE"
+        self._diag_content_encoding_class = "NONE"
+        self._diag_validation_stage = "HTTP_TRANSPORT"
+        self._diag_rejection_detail = "NONE"
+        self._diag_observed_response_bytes = 0
+        self._diag_observed_sse_events = 0
+        self._diag_observed_sse_messages = 0
+        self._diag_counts_saturated = False
+
     def _begin_response_diagnostics(self, pending: _AccountScopePendingRequest) -> None:
         if self._diag_frozen:
             return
@@ -649,8 +690,37 @@ class AccountScopeWireGuard:
         self._diag_observed_response_bytes = 0
         self._diag_observed_sse_events = 0
         self._diag_observed_sse_messages = 0
+        self._diag_counts_saturated = False
 
-    async def _read_bounded_bytes(self, response: object, maximum_bytes: int) -> bytes:
+    def _check_content_length_header(
+        self, headers: object, *, maximum_bytes: int
+    ) -> bool:
+        values = _header_values(headers, "content-length")
+        if not values:
+            return True
+        if len(values) != 1:
+            self._diag_rejection_detail = "CONTENT_LENGTH_INVALID"
+            return False
+        raw_length = values[0]
+        if not raw_length or not raw_length.isascii() or not raw_length.isdecimal():
+            self._diag_rejection_detail = "CONTENT_LENGTH_INVALID"
+            return False
+        if int(raw_length) > maximum_bytes:
+            self._diag_rejection_detail = (
+                "NOTIFICATION_NONEMPTY_BODY"
+                if maximum_bytes == 0
+                else "DECLARED_CONTENT_LENGTH_EXCEEDED"
+            )
+            return False
+        return True
+
+    async def _read_bounded_bytes(
+        self,
+        response: object,
+        maximum_bytes: int,
+        *,
+        notification_ack: bool = False,
+    ) -> bytes:
         self._diag_validation_stage = "RESPONSE_BODY_READ"
         timeout_seconds = self.request_timeout_seconds()
         try:
@@ -660,6 +730,7 @@ class AccountScopeWireGuard:
                     maximum_bytes,
                     remaining_check=self._remaining_seconds,
                     on_bytes=self._record_observed_bytes,
+                    check_content_length=False,
                 )
         except TimeoutError:
             await _close_response(response)
@@ -669,6 +740,12 @@ class AccountScopeWireGuard:
                 detail="RESPONSE_TIMEOUT",
             )
         except AccountScopeTransportRejected as exc:
+            if notification_ack and exc.reason == "ACCOUNT_SCOPE_RESPONSE_TOO_LARGE":
+                self._fail_with(
+                    "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                    stage="RESPONSE_BODY_READ",
+                    detail="NOTIFICATION_NONEMPTY_BODY",
+                )
             detail = (
                 "RESPONSE_BYTES_EXCEEDED"
                 if exc.reason == "ACCOUNT_SCOPE_RESPONSE_TOO_LARGE"
@@ -683,9 +760,13 @@ class AccountScopeWireGuard:
 
     def _record_observed_bytes(self, total: int) -> None:
         if not self._diag_frozen:
-            self._diag_observed_response_bytes = min(
-                total, ACCOUNT_SCOPE_MAX_RESPONSE_BYTES + 1
-            )
+            if total > ACCOUNT_SCOPE_MAX_RESPONSE_BYTES:
+                self._diag_counts_saturated = True
+                self._diag_observed_response_bytes = (
+                    ACCOUNT_SCOPE_MAX_RESPONSE_BYTES + 1
+                )
+            else:
+                self._diag_observed_response_bytes = total
 
     async def _read_bounded_sse_response(
         self,
@@ -702,20 +783,6 @@ class AccountScopeWireGuard:
         truncation, and any byte/line/event/deadline overrun.
         """
         self._diag_validation_stage = "RESPONSE_BODY_READ"
-        content_length = _header(headers, "content-length")
-        if content_length is not None:
-            if (
-                not content_length.isascii()
-                or not content_length.isdecimal()
-                or int(content_length) > ACCOUNT_SCOPE_MAX_RESPONSE_BYTES
-            ):
-                self._record_observed_bytes(ACCOUNT_SCOPE_MAX_RESPONSE_BYTES + 1)
-                await _close_response(response)
-                self._fail_with(
-                    "ACCOUNT_SCOPE_RESPONSE_TOO_LARGE",
-                    stage="RESPONSE_BODY_READ",
-                    detail="RESPONSE_BYTES_EXCEEDED",
-                )
         iterator_factory = getattr(response, "aiter_bytes", None)
         if not callable(iterator_factory):
             await _close_response(response)
@@ -751,9 +818,11 @@ class AccountScopeWireGuard:
             data_lines = []
             events_seen += 1
             if not self._diag_frozen:
-                self._diag_observed_sse_events = min(
-                    events_seen, ACCOUNT_SCOPE_MAX_SSE_EVENTS + 1
-                )
+                if events_seen > ACCOUNT_SCOPE_MAX_SSE_EVENTS:
+                    self._diag_counts_saturated = True
+                    self._diag_observed_sse_events = ACCOUNT_SCOPE_MAX_SSE_EVENTS + 1
+                else:
+                    self._diag_observed_sse_events = events_seen
             if events_seen > ACCOUNT_SCOPE_MAX_SSE_EVENTS:
                 self._fail_with(
                     "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
@@ -776,9 +845,13 @@ class AccountScopeWireGuard:
                 return
             messages_seen += 1
             if not self._diag_frozen:
-                self._diag_observed_sse_messages = min(
-                    messages_seen, ACCOUNT_SCOPE_MAX_SSE_MESSAGES + 1
-                )
+                if messages_seen > ACCOUNT_SCOPE_MAX_SSE_MESSAGES:
+                    self._diag_counts_saturated = True
+                    self._diag_observed_sse_messages = (
+                        ACCOUNT_SCOPE_MAX_SSE_MESSAGES + 1
+                    )
+                else:
+                    self._diag_observed_sse_messages = messages_seen
             if messages_seen > ACCOUNT_SCOPE_MAX_SSE_MESSAGES:
                 self._fail_with(
                     "ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED",
@@ -1100,6 +1173,12 @@ class AccountScopeWireGuard:
             self._fail_with("ACCOUNT_SCOPE_WIRE_POLICY_REJECTED")
         if _header(headers, "accept-encoding") != "identity":
             self._fail_with("ACCOUNT_SCOPE_WIRE_POLICY_REJECTED")
+        if _has_header(headers, "last-event-id"):
+            self._fail_with(
+                "ACCOUNT_SCOPE_WIRE_POLICY_REJECTED",
+                stage="REQUEST_POLICY",
+                detail="WIRE_POLICY_REJECTED",
+            )
         try:
             message = json.loads(
                 body.decode("utf-8"),
@@ -1140,7 +1219,7 @@ class AccountScopeWireGuard:
             self._remember_id(request_id)
             self._initialized = True
             self._pending = _AccountScopePendingRequest(request_id, "initialize")
-            self._diag_phase = "INITIALIZE"
+            self._begin_request_diagnostics("INITIALIZE")
             self._remaining_seconds()
             return
         if name == "notifications/initialized":
@@ -1152,7 +1231,7 @@ class AccountScopeWireGuard:
                 self._fail_with("ACCOUNT_SCOPE_WIRE_POLICY_REJECTED")
             self._ready = True
             self._pending = _AccountScopePendingRequest(None, name)
-            self._diag_phase = "INITIALIZED_NOTIFICATION"
+            self._begin_request_diagnostics("INITIALIZED_NOTIFICATION")
             self._remaining_seconds()
             return
         if name == "tools/list":
@@ -1186,7 +1265,7 @@ class AccountScopeWireGuard:
             self._wire_list_cursors.add(cursor)
             self._list_count += 1
             self._pending = _AccountScopePendingRequest(request_id, "tools/list")
-            self._diag_phase = "TOOLS_LIST"
+            self._begin_request_diagnostics("TOOLS_LIST")
             self._remaining_seconds()
             return
         if (
@@ -1237,7 +1316,7 @@ class AccountScopeWireGuard:
         self._pending = _AccountScopePendingRequest(
             request_id, "tools/call", tool_name, encoded
         )
-        self._diag_phase = _diagnostic_phase("tools/call", tool_name)
+        self._begin_request_diagnostics(_diagnostic_phase("tools/call", tool_name))
         self._remaining_seconds()
 
     def _validate_tool_call(self, name: str, arguments: dict[str, object]) -> None:
@@ -2182,20 +2261,22 @@ async def _read_bounded_response(
     *,
     remaining_check: Callable[[], float] | None = None,
     on_bytes: Callable[[int], None] | None = None,
+    check_content_length: bool = True,
 ) -> bytes:
     """Consume decoded HTTP bytes under a strict cap before the SDK sees them."""
     try:
-        headers = response.headers
-        length = _header(headers, "content-length")
-        if length is not None:
-            if (
-                not length.isascii()
-                or not length.isdecimal()
-                or int(length) > maximum_bytes
-            ):
-                if on_bytes is not None:
-                    on_bytes(maximum_bytes + 1)
-                raise AccountScopeTransportRejected("ACCOUNT_SCOPE_RESPONSE_TOO_LARGE")
+        if check_content_length:
+            headers = response.headers
+            length = _header(headers, "content-length")
+            if length is not None:
+                if (
+                    not length.isascii()
+                    or not length.isdecimal()
+                    or int(length) > maximum_bytes
+                ):
+                    raise AccountScopeTransportRejected(
+                        "ACCOUNT_SCOPE_RESPONSE_TOO_LARGE"
+                    )
         iterator_factory = getattr(response, "aiter_bytes", None)
         if not callable(iterator_factory):
             raise AccountScopeTransportRejected("ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED")
@@ -2362,16 +2443,39 @@ def _canonical_json(value: object) -> str:
 
 
 def _header(headers: object, name: str) -> str | None:
-    if not hasattr(headers, "items"):
-        return None
-    matches = [
-        value
-        for key, value in headers.items()
-        if type(key) is str and key.casefold() == name
-    ]
-    if len(matches) != 1 or type(matches[0]) is not str:
+    matches = _header_values(headers, name)
+    if len(matches) != 1:
         return None
     return matches[0]
+
+
+def _header_values(headers: object, name: str) -> list[str]:
+    if hasattr(headers, "multi_items"):
+        pairs = headers.multi_items()
+    elif hasattr(headers, "items"):
+        pairs = headers.items()
+    else:
+        return []
+    return [
+        value
+        for key, value in pairs
+        if type(key) is str and key.casefold() == name and type(value) is str
+    ]
+
+
+def _has_header(headers: object, name: str) -> bool:
+    if hasattr(headers, "multi_items"):
+        return any(
+            type(key) is str and key.casefold() == name
+            for key, _ in headers.multi_items()
+        )
+    if hasattr(headers, "items"):
+        return any(
+            type(key) is str and key.casefold() == name for key, _ in headers.items()
+        )
+    if isinstance(headers, Mapping):
+        return any(type(key) is str and key.casefold() == name for key in headers)
+    return False
 
 
 def _reject_json_constant(value: str) -> object:

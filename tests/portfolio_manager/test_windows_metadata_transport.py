@@ -1107,3 +1107,267 @@ def test_account_scope_notification_ack_and_unsupported_media_diagnostics() -> N
     assert diag.media_type_class == "UNSUPPORTED"
     assert diag.validation_stage == "RESPONSE_HEADERS"
     assert diag.rejection_detail == "UNSUPPORTED_MEDIA_TYPE"
+
+
+@pytest.mark.parametrize(
+    ("header_name", "header_value"),
+    [
+        ("Last-Event-ID", "evt-1"),
+        ("last-event-id", "evt-2"),
+        ("LaSt-EvEnT-iD", "evt-3"),
+        ("Last-Event-ID", ""),
+    ],
+)
+def test_account_scope_rejects_last_event_id_header_before_dispatch(
+    header_name: str, header_value: str
+) -> None:
+    guard = AccountScopeWireGuard(
+        deadline_monotonic_ns=20_000_000_000,
+        monotonic_ns=_Clock(),
+    )
+    guard.begin_session()
+    body = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "method": "initialize",
+            "id": 1,
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "1"},
+            },
+        },
+        separators=(",", ":"),
+    ).encode()
+    with pytest.raises(
+        AccountScopeTransportRejected, match="ACCOUNT_SCOPE_WIRE_POLICY_REJECTED"
+    ):
+        guard.validate_wire_request(
+            "POST",
+            ROBINHOOD_TRADING_MCP_URL,
+            body,
+            headers={
+                "Content-Type": "application/json",
+                "Accept-Encoding": "identity",
+                header_name: header_value,
+            },
+        )
+    assert guard.failed is True
+    diag = guard.transport_diagnostics
+    assert diag.validation_stage == "REQUEST_POLICY"
+    assert diag.rejection_detail == "WIRE_POLICY_REJECTED"
+    assert header_value == "" or header_value not in repr(diag)
+
+
+def test_account_scope_resets_response_diagnostics_and_freezes_first_failure() -> None:
+    guard, _clock = _start_initialize_guard()
+    asyncio.run(
+        guard.validate_http_response(
+            _JsonResponse(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {"protocolVersion": "2025-03-26"},
+                },
+                session_id="sess-fresh",
+            )
+        )
+    )
+    assert guard.transport_diagnostics.http_status_class == "HTTP_200"
+    assert guard.transport_diagnostics.observed_response_bytes > 0
+
+    # Authorize next request; per-response diagnostics must reset immediately
+    # while cumulative session/response counters are preserved.
+    guard.validate_wire_request(
+        "POST",
+        ROBINHOOD_TRADING_MCP_URL,
+        json.dumps(
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            separators=(",", ":"),
+        ).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "Accept-Encoding": "identity",
+            "Mcp-Session-Id": "sess-fresh",
+        },
+    )
+    guard.fail(
+        "ACCOUNT_SCOPE_SESSION_FAILED",
+        stage="HTTP_TRANSPORT",
+        detail="HTTP_TRANSPORT_ERROR",
+    )
+    # Later teardown fail() must not overwrite the frozen first failure.
+    guard.fail(
+        "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+        stage="PRE_REQUEST",
+        detail="SESSION_FAILED",
+    )
+    diag = guard.transport_diagnostics
+    assert diag.phase == "INITIALIZED_NOTIFICATION"
+    assert diag.session_response_validated is True
+    assert diag.json_responses_validated == 1
+    assert diag.sse_responses_validated == 0
+    assert diag.http_status_class == "NONE"
+    assert diag.media_type_class == "NONE"
+    assert diag.content_encoding_class == "NONE"
+    assert diag.observed_response_bytes == 0
+    assert diag.observed_sse_events == 0
+    assert diag.observed_sse_messages == 0
+    assert diag.validation_stage == "HTTP_TRANSPORT"
+    assert diag.rejection_detail == "HTTP_TRANSPORT_ERROR"
+    assert diag.count_basis == "EXACT_LOCAL_OBSERVED"
+
+
+@pytest.mark.parametrize("media", ["application/json", "text/event-stream"])
+def test_account_scope_content_length_and_body_overflow_truthful_accounting(
+    media: str,
+) -> None:
+    # 1. Header-only oversized Content-Length: 0 observed bytes, exact count basis.
+    guard, _clock = _start_initialize_guard()
+    oversized_hdr = _SseResponse(
+        [b"unused"],
+        content_type=media,
+        extra_headers={"Content-Length": str(ACCOUNT_SCOPE_MAX_RESPONSE_BYTES + 500)},
+    )
+    with pytest.raises(
+        AccountScopeTransportRejected, match="ACCOUNT_SCOPE_RESPONSE_TOO_LARGE"
+    ):
+        asyncio.run(guard.validate_http_response(oversized_hdr))
+    assert oversized_hdr.closed is True
+    assert oversized_hdr.chunks_yielded == 0
+    diag = guard.transport_diagnostics
+    assert diag.validation_stage == "RESPONSE_HEADERS"
+    assert diag.rejection_detail == "DECLARED_CONTENT_LENGTH_EXCEEDED"
+    assert diag.observed_response_bytes == 0
+    assert diag.count_basis == "EXACT_LOCAL_OBSERVED"
+
+    # 2. Header-only malformed Content-Length: 0 observed bytes, exact count basis.
+    for bad_len in ("not-a-number", "-5", ""):
+        guard_bad, _clock = _start_initialize_guard()
+        malformed = _SseResponse(
+            [b"unused"],
+            content_type=media,
+            extra_headers={"Content-Length": bad_len},
+        )
+        with pytest.raises(
+            AccountScopeTransportRejected, match="ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED"
+        ):
+            asyncio.run(guard_bad.validate_http_response(malformed))
+        assert malformed.closed is True
+        assert malformed.chunks_yielded == 0
+        d_bad = guard_bad.transport_diagnostics
+        assert d_bad.validation_stage == "RESPONSE_HEADERS"
+        assert d_bad.rejection_detail == "CONTENT_LENGTH_INVALID"
+        assert d_bad.observed_response_bytes == 0
+        assert d_bad.count_basis == "EXACT_LOCAL_OBSERVED"
+
+    # 3. Actual observed body overflow: saturated lower-bound count basis.
+    guard_over, _clock = _start_initialize_guard()
+    big_body = _SseResponse(
+        [b"x" * (ACCOUNT_SCOPE_MAX_RESPONSE_BYTES + 10)],
+        content_type=media,
+    )
+    with pytest.raises(
+        AccountScopeTransportRejected, match="ACCOUNT_SCOPE_RESPONSE_TOO_LARGE"
+    ):
+        asyncio.run(guard_over.validate_http_response(big_body))
+    assert big_body.closed is True
+    d_over = guard_over.transport_diagnostics
+    assert d_over.validation_stage == "RESPONSE_BODY_READ"
+    assert d_over.rejection_detail == "RESPONSE_BYTES_EXCEEDED"
+    assert d_over.observed_response_bytes == ACCOUNT_SCOPE_MAX_RESPONSE_BYTES + 1
+    assert d_over.count_basis == "LOWER_BOUND_SATURATED_LOCAL_OBSERVED"
+
+
+def test_account_scope_notification_nonempty_body_header_and_stream() -> None:
+    # Header-only declared nonempty body on 202 ack
+    guard, _clock = _start_initialize_guard()
+    asyncio.run(
+        guard.validate_http_response(
+            _JsonResponse(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {"protocolVersion": "2025-03-26"},
+                },
+                session_id="sess-n1",
+            )
+        )
+    )
+    guard.validate_wire_request(
+        "POST",
+        ROBINHOOD_TRADING_MCP_URL,
+        json.dumps(
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            separators=(",", ":"),
+        ).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "Accept-Encoding": "identity",
+            "Mcp-Session-Id": "sess-n1",
+        },
+    )
+    hdr_nonempty = _SseResponse(
+        [b"abcde"],
+        status_code=202,
+        session_id="sess-n1",
+        content_type=None,
+        extra_headers={"Content-Length": "5"},
+    )
+    with pytest.raises(
+        AccountScopeTransportRejected, match="ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED"
+    ):
+        asyncio.run(guard.validate_http_response(hdr_nonempty))
+    assert hdr_nonempty.closed is True
+    assert hdr_nonempty.chunks_yielded == 0
+    d1 = guard.transport_diagnostics
+    assert d1.phase == "INITIALIZED_NOTIFICATION"
+    assert d1.validation_stage == "RESPONSE_HEADERS"
+    assert d1.rejection_detail == "NOTIFICATION_NONEMPTY_BODY"
+    assert d1.observed_response_bytes == 0
+    assert d1.count_basis == "EXACT_LOCAL_OBSERVED"
+
+    # Streamed nonempty body (no Content-Length) on 202 ack
+    guard2, _clock = _start_initialize_guard()
+    asyncio.run(
+        guard2.validate_http_response(
+            _JsonResponse(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {"protocolVersion": "2025-03-26"},
+                },
+                session_id="sess-n2",
+            )
+        )
+    )
+    guard2.validate_wire_request(
+        "POST",
+        ROBINHOOD_TRADING_MCP_URL,
+        json.dumps(
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            separators=(",", ":"),
+        ).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "Accept-Encoding": "identity",
+            "Mcp-Session-Id": "sess-n2",
+        },
+    )
+    body_nonempty = _SseResponse(
+        [b"hello"],
+        status_code=202,
+        session_id="sess-n2",
+        content_type=None,
+    )
+    with pytest.raises(
+        AccountScopeTransportRejected, match="ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED"
+    ):
+        asyncio.run(guard2.validate_http_response(body_nonempty))
+    assert body_nonempty.closed is True
+    d2 = guard2.transport_diagnostics
+    assert d2.phase == "INITIALIZED_NOTIFICATION"
+    assert d2.validation_stage == "RESPONSE_BODY_READ"
+    assert d2.rejection_detail == "NOTIFICATION_NONEMPTY_BODY"
+    assert d2.observed_response_bytes == 5
+    assert d2.count_basis == "EXACT_LOCAL_OBSERVED"

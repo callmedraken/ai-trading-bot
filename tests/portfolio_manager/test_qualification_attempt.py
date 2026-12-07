@@ -1135,6 +1135,51 @@ def test_account_scope_v2_evidence_persists_diagnostics_and_stays_non_adoptable(
         == "ALL_SOURCE_AND_AGE_COMPLETENESS_UNQUALIFIED"
     )
 
+    header_attempt_dir = tmp_path / "arch152-pm-account-scope-attempt-v2-cl"
+    header_attempt_dir.mkdir()
+    header_reservation = attempt.PMAccountScopeAttemptReservation(
+        **{
+            **{
+                k: getattr(reservation, k)
+                for k in reservation.__dataclass_fields__
+                if k != "attempt_directory"
+            },
+            "attempt_directory": header_attempt_dir,
+        }
+    )
+    header_diag = attempt.PMAccountScopeTransportDiagnostics(
+        phase="INITIALIZE",
+        session_response_validated=False,
+        http_status_class="HTTP_200",
+        media_type_class="JSON",
+        content_encoding_class="IDENTITY",
+        validation_stage="RESPONSE_HEADERS",
+        rejection_detail="DECLARED_CONTENT_LENGTH_EXCEEDED",
+        count_basis="EXACT_LOCAL_OBSERVED",
+        observed_response_bytes=0,
+    )
+    header_outcome = attempt.PMAccountScopeAttemptOutcome(
+        **{
+            **{
+                k: getattr(outcome, k)
+                for k in outcome.__dataclass_fields__
+                if k not in {"reason", "transport_diagnostics"}
+            },
+            "reason": "ACCOUNT_SCOPE_RESPONSE_TOO_LARGE",
+            "transport_diagnostics": header_diag,
+        }
+    )
+    header_path, _header_digest = attempt.write_pm_account_scope_evidence(
+        header_reservation,
+        header_outcome,
+        worker_claim_sha256="5" * 64,
+    )
+    header_written = json.loads(header_path.read_text(encoding="ascii"))
+    assert (
+        header_written["wire_observation"]["transport_diagnostics"]
+        == header_diag.to_dict()
+    )
+
     bad_outcome = attempt.PMAccountScopeAttemptOutcome(
         **{
             **{

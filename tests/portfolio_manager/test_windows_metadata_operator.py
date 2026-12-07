@@ -1671,6 +1671,118 @@ def _test_account_scope_offline_real_sdk_sse_wrong_id_and_schema_drift_diagnosti
     assert drift_outcome.transport_diagnostics.rejection_detail == "NONE"
 
 
+def _test_account_scope_offline_real_sdk_transport_failure_resets_prior_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Transport error on a new request does not retain prior response diagnostics."""
+    import httpx2
+
+    from trading_bot.robinhood_mcp.current_read_schema_qualification import (
+        SchemaQualificationStatus,
+        qualify_current_read_schemas,
+    )
+
+    now = datetime(2026, 12, 6, 18, 0, 0, tzinfo=UTC)
+    session_id = "synthetic-reset-session"
+
+    async def dispatch(self, request):
+        body = json.loads((await request.aread()).decode("utf-8"))
+        method = body["method"]
+        if method == "initialize":
+            return httpx2.Response(
+                200,
+                headers={
+                    "Content-Type": "text/event-stream; charset=utf-8",
+                    "Mcp-Session-Id": session_id,
+                },
+                content=_sse_envelope(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "synthetic", "version": "1.0"},
+                        },
+                    }
+                ),
+            )
+        if method == "notifications/initialized":
+            return httpx2.Response(202, headers={"Mcp-Session-Id": session_id})
+        assert method == "tools/list"
+        raise httpx2.ConnectError("secret-provider-reset-text")
+
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", dispatch)
+
+    class _Storage:
+        async def get_tokens(self):
+            return SimpleNamespace(
+                access_token="synthetic-account-token",
+                token_type="Bearer",
+                expires_in=3600,
+            )
+
+    oauth = transport.Stage2TokenOnlyAuth(
+        _Storage(),
+        last_written_reader=lambda _target: now - timedelta(seconds=30),
+        now_utc=lambda: now,
+    )
+    guard = transport.AccountScopeWireGuard(
+        deadline_monotonic_ns=time.monotonic_ns() + 30_000_000_000,
+        monotonic_ns=time.monotonic_ns,
+    )
+    outcome = asyncio.run(
+        worker_entry._observe_account_scope_session(
+            oauth,
+            transport.open_account_scope_robinhood_client,
+            guard,
+            "b" * 64,
+            guard._deadline_ns,
+            time.monotonic_ns,
+            lambda: now,
+            SchemaQualificationStatus,
+            qualify_current_read_schemas,
+            lambda _res: True,
+            custody.account_scope_schema_facts_compatible,
+            importlib.import_module(
+                "trading_bot.portfolio_manager.account_scope_observation"
+            ).observe_account_scope,
+            importlib.import_module(
+                "trading_bot.portfolio_manager.account_scope_observation"
+            ).AccountScopeObservationError,
+            transport.AccountScopeTransportRejected,
+            importlib.import_module(
+                "trading_bot.portfolio_manager.account_scope_observation"
+            ).select_account,
+            importlib.import_module(
+                "trading_bot.portfolio_manager.account_scope_observation"
+            ).account_scope_next_cursor,
+            importlib.import_module(
+                "trading_bot.portfolio_manager.account_scope_observation"
+            ).position_page_symbols,
+            custody.PMAccountScopeAttemptOutcome,
+            [0, 0],
+        )
+    )
+    assert outcome.status == "AMBIGUOUS"
+    assert outcome.reason == "ACCOUNT_SCOPE_SESSION_FAILED"
+    diag = outcome.transport_diagnostics
+    assert diag.phase == "TOOLS_LIST"
+    assert diag.session_response_validated is True
+    assert diag.sse_responses_validated == 1
+    assert diag.json_responses_validated == 0
+    assert diag.http_status_class == "NONE"
+    assert diag.media_type_class == "NONE"
+    assert diag.content_encoding_class == "NONE"
+    assert diag.observed_response_bytes == 0
+    assert diag.observed_sse_events == 0
+    assert diag.observed_sse_messages == 0
+    assert diag.validation_stage == "HTTP_TRANSPORT"
+    assert diag.rejection_detail == "HTTP_TRANSPORT_ERROR"
+    assert diag.count_basis == "EXACT_LOCAL_OBSERVED"
+    assert "secret-provider-reset-text" not in repr(outcome)
+
+
 if all(importlib.util.find_spec(name) for name in ("httpx2", "mcp")):
     test_account_scope_offline_real_sdk_json_session_uses_all_five_shapes = (
         _test_account_scope_offline_real_sdk_json_session_uses_all_five_shapes
@@ -1680,6 +1792,9 @@ if all(importlib.util.find_spec(name) for name in ("httpx2", "mcp")):
     )
     test_account_scope_offline_real_sdk_sse_wrong_id_and_schema_drift_diagnostics = (
         _test_account_scope_offline_real_sdk_sse_wrong_id_and_schema_drift_diagnostics
+    )
+    test_account_scope_offline_real_sdk_transport_failure_resets_prior_response = (
+        _test_account_scope_offline_real_sdk_transport_failure_resets_prior_response
     )
 
 

@@ -1005,15 +1005,10 @@ def test_account_scope_worker_requires_issued_on_time_source_witness_before_stor
     assert storage_constructions == []
 
 
-def test_account_scope_offline_real_sdk_json_session_uses_all_five_shapes(
+def _test_account_scope_offline_real_sdk_json_session_uses_all_five_shapes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Exercise the installed SDK against intercepted JSON-only HTTP responses."""
-    if (
-        importlib.util.find_spec("httpx2") is None
-        or importlib.util.find_spec("mcp") is None
-    ):
-        pytest.fail("offline real-SDK account-scope test requires httpx2 and mcp")
     httpx2 = importlib.import_module("httpx2")
     selected = "SYNTHETIC-ACCOUNT-0001"
     other = "SYNTHETIC-ACCOUNT-0002"
@@ -1244,6 +1239,39 @@ def test_account_scope_offline_real_sdk_json_session_uses_all_five_shapes(
     assert guard._server_session_id == session_id
     assert guard._session_closed is True
     assert selected not in repr(outcome)
+
+
+if all(importlib.util.find_spec(name) for name in ("httpx2", "mcp")):
+    test_account_scope_offline_real_sdk_json_session_uses_all_five_shapes = (
+        _test_account_scope_offline_real_sdk_json_session_uses_all_five_shapes
+    )
+
+
+@pytest.mark.parametrize("dependency", ["httpx2", "mcp"])
+def test_account_scope_missing_sdk_dependency_fails_closed_without_session(
+    dependency: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep dependency absence a closed, classified path in base test installs."""
+    monkeypatch.setitem(sys.modules, dependency, None)
+    guard = transport.AccountScopeWireGuard(
+        deadline_monotonic_ns=time.monotonic_ns() + 30_000_000_000,
+        monotonic_ns=time.monotonic_ns,
+    )
+
+    async def exercise() -> None:
+        with pytest.raises(
+            transport.AccountScopeTransportRejected,
+            match="ACCOUNT_SCOPE_SESSION_FAILED",
+        ):
+            async with transport.open_account_scope_robinhood_client(object(), guard):
+                pytest.fail("a session opened without its SDK")
+
+    asyncio.run(exercise())
+    assert guard.failure_reason == "ACCOUNT_SCOPE_SESSION_FAILED"
+    assert guard.failed is True
+    assert guard._session_closed is True
+    assert guard.read_tool_call_count == 0
+    assert guard.tools_list_attempts == 0
 
 
 def test_stage2_operator_cli_supervisor_and_exact_owner_command(

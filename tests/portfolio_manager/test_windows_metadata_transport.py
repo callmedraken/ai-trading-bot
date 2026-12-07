@@ -1866,6 +1866,38 @@ def _test_account_scope_isolated_worker_closure_validates_all_five_sse_tools(
         "detail": "NONE",
     }
 
+    # Also verify non-nullable optional `next` ("type": "string", not in required)
+    # omitted on terminal get_equity_positions and get_equity_orders responses.
+    omitted_tools = json.loads(json.dumps(tools_payload))
+    for item in omitted_tools:
+        if item["name"] in {"get_equity_positions", "get_equity_orders"}:
+            item["outputSchema"]["properties"]["data"]["properties"]["next"] = {
+                "type": "string"
+            }
+    omitted_results = json.loads(json.dumps(tool_results_payload))
+    omitted_results["get_equity_positions"]["data"].pop("next")
+    omitted_results["get_equity_orders"]["data"].pop("next")
+    omitted_config = tmp_path / "isolated_closure_omitted_cursor_config.json"
+    omitted_config.write_text(
+        json.dumps(
+            {
+                "roots": roots,
+                "fingerprint": fingerprint,
+                "tools": omitted_tools,
+                "tool_results": omitted_results,
+            }
+        ),
+        encoding="utf-8",
+    )
+    completed_omitted = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", str(script), str(omitted_config)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    assert json.loads(completed_omitted.stdout.strip()) == result
+
 
 if all(
     importlib.util.find_spec(name) is not None

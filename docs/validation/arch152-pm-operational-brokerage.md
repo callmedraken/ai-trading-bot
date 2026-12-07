@@ -1,6 +1,77 @@
 # Portfolio Manager brokerage operating boundary
 
-## PM-BROKERAGE-ACCOUNT-SCOPE-Q4-C1 worker import-closure correction
+## PM-BROKERAGE-ACCOUNT-SCOPE-Q5-C1 schema-authorized omitted cursor handling
+
+Q4-C1 (`dd24aab77b9518de3d3cb78ffb75b8856cd60ab5` / tree
+`04c8c0466964b0f43d1f064f4e9d8349142d210c`) was accepted and fast-forward
+integrated after terminal feature FULL `47926039760` (attempt 1, 9/9 lanes +
+`active-coverage-from-full` + 11 unexpired artifacts) and develop `47927438100`
+(`DEVELOP_CERTIFICATION_REUSE=True`, `REASON=exact_feature_certification`).
+
+Actual Q5 account-scope attempt `eeb337bdaff743bb83096261693c9c48` on accepted
+Q4-C1 source is permanently consumed. It returned `AMBIGUOUS / CURSOR_INVALID`,
+operator exit 2, in 77.9252389 s wall time, with `COMPLETION_RECEIPT=ABSENT`,
+`SOURCE_STABLE=YES`, and clean native containment (`SUSPENDED`, `ASSIGNED`,
+`DELIVERED`, 1 resume, `EXITED_ZERO` before the 60 s acceptance deadline,
+`loopback_cleanup=NOT_REQUIRED`, `parent_cleanup=COMPLETE`,
+`unresolved_native_resources=0`).
+
+Q5 established live:
+- `schema_qualification.status=MATCHED`, 1 `tools/list` page, 5 recognized read
+  tools, 10/10 pinned Stage 2 schema SHA-256 digests matched live.
+- `get_accounts` (`requests=1, responses=1`): `account_count=2`,
+  `eligible_account_count=1`, `request_binding=SELECTED_FROM_EXACT_DISCOVERY_RESPONSE`.
+- `get_portfolio` (`requests=1, responses=1`): read and validated cleanly.
+- `get_equity_positions` (`requests=1, responses=1`): HTTP 200 SSE (1,243 bytes,
+  1 SSE event, 1 JSON-RPC message, `sse_responses_validated=5`,
+  `validation_stage=COMPLETE`, `rejection_detail=NONE`,
+  `response_correlation=VERIFIED_FOR_RECEIVED_RESPONSES`, all prohibited
+  dispatch counters zero) passed `mcp` 2.2.0 `jsonschema` validation against
+  Robinhood's pinned `outputSchema`, then failed with `CURSOR_INVALID`.
+
+Custody extends from 67 to 70 immutable protected files plus the separately
+pinned Q5 transcript, preserving
+`F:\AI\temp\arch152-pm-account-scope-attempt-eeb337bdaff743bb83096261693c9c48`:
+- `attempt.json` (9,923 bytes, SHA-256 `a7c19013533825b54163ecdffbf725f2cee944bb3b451c3e91f3ebdf6afdcad6`)
+- `worker-claim.json` (505 bytes, SHA-256 `72bc23e488bf4ed8200683888f5db3ed34052a757e5aceacf7b62c43d0e8b817`)
+- `evidence.json` (11,545 bytes, SHA-256 `3da81a8aa40bb87dfb9d92ba3d8cac5a79cec0c1bfa3481f49e2d9f143943c7a`)
+
+Q5 owner transcript preserved at
+`F:\AI\temp\pm-account-scope-q5-owner-output-eeb337bdaff743bb83096261693c9c48.txt`
+(730 bytes, SHA-256
+`688fbfe8d344f13baa93d6f9b95b4edf315262bf511bf90bbda0b6377c394c97`). All 31
+registered worktrees remain intact with zero removals.
+
+Because `get_equity_positions` passed `mcp` 2.2.0 `jsonschema` validation
+against Robinhood's closed `outputSchema` before raising `CURSOR_INVALID`, the
+unique satisfying condition is that `data.next` has non-nullable
+`"type": "string"`, is optional (omitted from `data.required`), and Robinhood
+omits `data.next` on a terminal page. `windows_metadata_worker_entry.py`
+previously called `data.get("next")`, collapsing key omission into `None` and
+rejecting it in `_account_scope_cursor_value_allowed` because `null` is not in
+the schema type, while `account_scope_next_cursor` unconditionally raised
+`CURSOR_FIELD_MISSING` when `"next"` was absent.
+
+Q5-C1 fixes both sites without weakening fail-closed invariants:
+- `_account_scope_cursor_omission_allowed(tool)` permits omission ONLY when the
+  pinned `outputSchema` and `data` object both enforce
+  `additionalProperties: false`, declare `data.properties.next`, and omit
+  `"next"` from `data.required`.
+- `windows_metadata_worker_entry.py` distinguishes omitted `"next"`
+  (`_MISSING_ACCOUNT_SCOPE_VALUE`) from explicit JSON `null` (`None`), still
+  rejecting explicit `null` when `"null"` is disallowed and raising
+  `CURSOR_FIELD_MISSING` if a required `"next"` field is omitted.
+- `account_scope_observation.py` retains `allow_missing=False` by default
+  (failing closed on omitted `"next"`), accepts omission only when explicitly
+  schema-authorized by `_observe_account_scope_session`, and always rejects
+  alternate cursor keys (`nextCursor`, `next_cursor`, `cursor`,
+  `nextPageToken`, `next_page_token`).
+
+Q6 actual account-scope qualification is BLOCKED pending Q5-C1 acceptance, its
+own terminal hosted FULL certification (do not reuse `47926039760`), and
+exact-SHA fast-forward `develop` integration with verified reuse.
+
+## Historical — PM-BROKERAGE-ACCOUNT-SCOPE-Q4-C1 worker import-closure correction
 
 Q3-C3 (`c16244bebfd76a0c650987152dbdac88942e13f1` / tree
 `1cf00c8ad8e8e6c993a8dc0ea0e899975a3e25db`) was accepted and fast-forward

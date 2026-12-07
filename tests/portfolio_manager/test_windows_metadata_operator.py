@@ -949,6 +949,28 @@ def test_account_scope_cursor_terminal_value_must_match_exact_schema_type() -> N
         {item["name"]: item for item in _account_scope_tools()} | {tool["name"]: tool}
     )
 
+    # Optional non-nullable string `next` in a closed schema allows key omission
+    # (_MISSING_ACCOUNT_SCOPE_VALUE) while still rejecting explicit JSON null.
+    omittable_tool = _account_scope_tools()[2]
+    data_schema = omittable_tool["outputSchema"]["properties"]["data"]
+    data_schema["properties"]["next"] = {"type": "string"}
+    data_schema.pop("required", None)
+    assert worker_entry._account_scope_cursor_omission_allowed(omittable_tool)
+    assert worker_entry._account_scope_cursor_value_allowed(
+        omittable_tool, worker_entry._MISSING_ACCOUNT_SCOPE_VALUE
+    )
+    assert not worker_entry._account_scope_cursor_value_allowed(omittable_tool, None)
+
+    # Required `next` or open `additionalProperties` rejects key omission.
+    data_schema["required"] = ["positions", "next"]
+    assert not worker_entry._account_scope_cursor_omission_allowed(omittable_tool)
+    assert not worker_entry._account_scope_cursor_value_allowed(
+        omittable_tool, worker_entry._MISSING_ACCOUNT_SCOPE_VALUE
+    )
+    data_schema.pop("required", None)
+    data_schema["additionalProperties"] = True
+    assert not worker_entry._account_scope_cursor_omission_allowed(omittable_tool)
+
 
 def test_account_scope_worker_requires_issued_on_time_source_witness_before_storage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

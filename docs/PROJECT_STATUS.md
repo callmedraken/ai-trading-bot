@@ -1,52 +1,60 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-BROKERAGE-ACCOUNT-SCOPE-Q4-C1 worker import-closure correction
+## Current milestone — PM-BROKERAGE-ACCOUNT-SCOPE-Q5-C1 schema-authorized omitted cursor handling
 
-Q3-C3 executable HEAD `c16244bebfd76a0c650987152dbdac88942e13f1` / tree
-`1cf00c8ad8e8e6c993a8dc0ea0e899975a3e25db` accepted and fast-forward
-integrated: feature FULL `47807606465` and develop `47809107689` terminal
+Q4-C1 executable HEAD `dd24aab77b9518de3d3cb78ffb75b8856cd60ab5` / tree
+`04c8c0466964b0f43d1f064f4e9d8349142d210c` accepted and fast-forward
+integrated: feature FULL `47926039760` and develop `47927438100` terminal
 SUCCESS with exact feature certification reuse (`DEVELOP_CERTIFICATION_REUSE=True`,
 `REASON=exact_feature_certification`, 9/9 lanes, authenticated active coverage,
 11 retained artifacts).
 
-Actual Q4 owner attempt `ca8e95b84e11427e9e96187988413b3c` on accepted C3
-source is permanently consumed: `AMBIGUOUS / TOOL_READ_FAILED`, exit 2,
-no completion receipt, `unresolved_native_resources=0`, worker exited zero
-before deadline, parent cleanup `COMPLETE`, source stable. Q4 verified live
-v2 reservation authority (`arch152-pm-account-scope-authority/v2`), live
-Robinhood MCP POST SSE across `initialize`, `tools/list`, and `get_accounts`
-(`sse_responses_validated=3`), `schema_qualification.status=MATCHED` (all 10
-pinned Stage 2 schema SHA-256 digests matched), and `get_accounts` HTTP 200 SSE
-(11,042 bytes) wire-validated `COMPLETE` / `rejection_detail=NONE` /
-`response_correlation=VERIFIED_FOR_RECEIVED_RESPONSES`. Custody extends from 64
-to 67 immutable protected files plus separately pinned Q4 live transcript; all
-31 worktrees preserved.
+Actual Q5 owner attempt `eeb337bdaff743bb83096261693c9c48` on accepted Q4-C1
+source is permanently consumed: `AMBIGUOUS / CURSOR_INVALID`, exit 2, 77.925 s
+wall time, no completion receipt, `unresolved_native_resources=0`, worker
+exited zero before deadline, parent cleanup `COMPLETE`, source stable. Q5
+verified live: `initialize`, `tools/list` (`MATCHED`, 10/10 schema pins),
+`get_accounts` (`account_count=2`, `eligible_account_count=1`, selected account
+bound), `get_portfolio` (read and validated), and `get_equity_positions`
+(HTTP 200 SSE, 1,243 bytes, `sse_responses_validated=5`, wire-validated
+`COMPLETE` / `rejection_detail=NONE`, passed `mcp` 2.2.0 `jsonschema`
+`outputSchema` validation). Custody extends from 67 to 70 immutable protected
+files plus separately pinned Q5 live transcript; all 31 worktrees preserved.
 
-Offline reproduction under the worker's isolated `python -I -S -B` and
-`install_stage2_import_closure_guard` reproduced the exact Q4 signature:
-`mcp` 2.2.0 `ClientSession.validate_tool_result` lazily imports `jsonschema`
-on the first `tools/call` with an `outputSchema`, and `_STAGE2_ALLOWED_THIRD_PARTY`
-omitted `jsonschema`/`referencing`'s required dependency `attrs`/`attr`,
-raising `ModuleNotFoundError` and mapping to `TOOL_READ_FAILED`. Original Q4
-worker exception text was discarded by `account_scope_observation.py`, so while
-this `-I -S -B` closure omission unconditionally blocks any `outputSchema`-
-validated `tools/call`, it is recorded with exact evidence limits. Q4-C1 adds
-`"attr"` and `"attrs"` to `_STAGE2_ALLOWED_THIRD_PARTY` and adds both
-always-run closure coverage and an isolated `-I -S -B` 5-tool SSE +
-`outputSchema` regression test.
+Root cause proven from Q5 evidence: `get_equity_positions` passed `jsonschema`
+validation against Robinhood's own pinned closed `outputSchema` before failing
+with `CURSOR_INVALID` in `windows_metadata_worker_entry.py`, which occurs only
+when `data.next` has non-nullable `"type": "string"`, is optional (absent from
+`data.required`), and Robinhood omits `"next"` on a terminal page—where
+`data.get("next")` collapsed key omission into `None` and rejected it against
+the non-nullable string schema (and `account_scope_next_cursor` unconditionally
+required `"next"`). Q5-C1 distinguishes omitted `data.next` from explicit JSON
+`null`, permits omission as terminal ONLY when the tool's pinned closed
+(`additionalProperties: false`) `outputSchema` makes `data.next` optional and
+no alternate cursor key is present, preserves strict fail-closed rejection for
+explicit `null`, required `next`, open schemas, and standalone defaults, and
+adds unit plus isolated `python -I -S -B` five-tool SSE regression coverage.
 
-Next: Q5 actual account-scope qualification is BLOCKED pending Q4-C1 source
+Next: Q6 actual account-scope qualification is BLOCKED pending Q5-C1 source
 acceptance, its own terminal hosted FULL certification (do not reuse
-`47807606465`), and exact-SHA fast-forward `develop` integration with verified
-certification reuse. No recursive docs closeout is needed after Q4-C1. Only
-after Q4-C1 acceptance and integration may one fresh separately reviewed owner
-Q5 attempt proceed (using direct console I/O without piping `input()` through
-`Tee-Object`), existing fresh token, explicit local account fingerprint, and
-interactive consent. No replay, refresh, reconnect, retry or metadata-only
-operation. No adoption, reconciliation, risk preview, trading or scheduler.
-Provider order scope and independent account identity remain unqualified. A149
-remains `CONFIRMATION_CANDIDATE_ONLY`; current market inputs and operating
-strategy admission gated. No `FINAL_HOLDOUT` or duplicate local FULL.
+`47926039760`), and exact-SHA fast-forward `develop` integration with verified
+certification reuse. No recursive docs closeout is needed after Q5-C1. Only
+after Q5-C1 acceptance and integration may one fresh separately reviewed owner
+Q6 attempt proceed using existing fresh token, explicit local account
+fingerprint, direct interactive console I/O, and interactive consent. No
+replay, refresh, reconnect, retry or metadata-only operation. No adoption,
+reconciliation, risk preview, trading or scheduler. Provider order scope and
+independent account identity remain unqualified. A149 remains
+`CONFIRMATION_CANDIDATE_ONLY`; current market inputs and operating strategy
+admission gated. No `FINAL_HOLDOUT` or duplicate local FULL.
+
+## Historical milestone — PM-BROKERAGE-ACCOUNT-SCOPE-Q4-C1 integrated
+
+Q4-C1 executable HEAD `dd24aab77b9518de3d3cb78ffb75b8856cd60ab5` / tree
+`04c8c0466964b0f43d1f064f4e9d8349142d210c` (feature FULL `47926039760`, develop
+`47927438100` SUCCESS with exact reuse) added `"attr"` and `"attrs"` to
+`_STAGE2_ALLOWED_THIRD_PARTY` after consumed Q4 attempt
+`ca8e95b84e11427e9e96187988413b3c` (`AMBIGUOUS / TOOL_READ_FAILED`).
 
 ## Historical milestone — PM-BROKERAGE-ACCOUNT-SCOPE-Q3-C3 integrated
 

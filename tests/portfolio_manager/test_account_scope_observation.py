@@ -879,3 +879,61 @@ async def _reason_async(awaitable):
     assert caught.value.reason in ACCOUNT_SCOPE_OBSERVATION_REASONS
     assert str(caught.value) == caught.value.reason
     return caught.value.reason
+
+
+def test_cursor_omission_requires_explicit_authorization_and_rejects_alternate_keys():
+    omitted = {"data": {"positions": [_position("SPY")]}}
+    assert _reason(lambda: account_scope_next_cursor(omitted)) == "CURSOR_FIELD_MISSING"
+    assert account_scope_next_cursor(omitted, allow_missing=True) is None
+    for alt_key in (
+        "nextCursor",
+        "next_cursor",
+        "cursor",
+        "nextPageToken",
+        "next_page_token",
+    ):
+        assert (
+            _reason(
+                lambda k=alt_key: account_scope_next_cursor(
+                    {"data": {k: None}}, allow_missing=True
+                )
+            )
+            == "CURSOR_FIELD_MISSING"
+        )
+
+    fake = FakeTool(
+        position_pages=[{"data": {"positions": [_position("SPY")]}}],
+        order_pages=[{"data": {"orders": []}}],
+    )
+    assert (
+        asyncio.run(
+            _reason_async(
+                observe_account_scope(
+                    fake,
+                    selected_account_fingerprint=FINGERPRINT,
+                    quote_batch_size=20,
+                    now_utc=lambda: NOW,
+                )
+            )
+        )
+        == "CURSOR_FIELD_MISSING"
+    )
+    fake_allowed = FakeTool(
+        position_pages=[{"data": {"positions": [_position("SPY")]}}],
+        order_pages=[{"data": {"orders": []}}],
+    )
+    result = asyncio.run(
+        observe_account_scope(
+            fake_allowed,
+            selected_account_fingerprint=FINGERPRINT,
+            quote_batch_size=20,
+            now_utc=lambda: NOW,
+            allow_missing_position_cursor=True,
+            allow_missing_order_cursor=True,
+        )
+    )
+    assert result.position_pages == 1
+    assert result.position_count == 1
+    assert result.order_pages == 1
+    assert result.order_count == 0
+    assert result.quote_call_count == 1

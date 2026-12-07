@@ -1,108 +1,109 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-BROKERAGE-ACCOUNT-SCOPE-Q4-C1 worker import-closure correction
+## Current transition — PM-BROKERAGE-ACCOUNT-SCOPE-Q5-C1 schema-authorized omitted cursor handling
 
-Q3-C3 executable `c16244bebfd76a0c650987152dbdac88942e13f1` / tree
-`1cf00c8ad8e8e6c993a8dc0ea0e899975a3e25db` passed feature FULL `47807606465`
+Q4-C1 executable `dd24aab77b9518de3d3cb78ffb75b8856cd60ab5` / tree
+`04c8c0466964b0f43d1f064f4e9d8349142d210c` passed feature FULL `47926039760`
 (attempt 1, 9/9 lanes + `active-coverage-from-full` + 11 unexpired artifacts)
-and develop `47809107689` (`DEVELOP_CERTIFICATION_REUSE=True`,
+and develop `47927438100` (`DEVELOP_CERTIFICATION_REUSE=True`,
 `REASON=exact_feature_certification`, `IDENTITY_STABLE=True`, `OVERALL=PASS`,
-develop static artifact `16054372943`). Local/remote `develop` and
-`feature/robinhood-portfolio-manager-current` synchronized at `c16244be`.
+develop static artifact `16107173820`). Local/remote `develop` and
+`feature/robinhood-portfolio-manager-current` synchronized at `dd24aab7`.
 
-Actual Q4 owner attempt `ca8e95b84e11427e9e96187988413b3c` on `c16244be` /
-`1cf00c8a` (FULL `47807606465`) is permanently consumed: `AMBIGUOUS /
-TOOL_READ_FAILED`, operator exit 2, no completion receipt, `SOURCE_STABLE=YES`,
-`unresolved_native_resources=0`. Native containment clean: `SUSPENDED`,
-`ASSIGNED`, `DELIVERED`, 1 resume, `EXITED_ZERO` before 60 s acceptance
-deadline, `loopback_cleanup=NOT_REQUIRED`, `parent_cleanup=COMPLETE`. Reported
-wrapper wall time 3,561.3040101 s reflected a pre-consent PowerShell wrapper
-piping defect (`| Tee-Object` buffered Python's no-newline interactive `input()`
-prompt before consent); future operator commands must never pipe interactive
-Python `input()` through `Tee-Object`.
+Actual Q5 owner attempt `eeb337bdaff743bb83096261693c9c48` on `dd24aab7` /
+`04c8c046` (FULL `47926039760`) is permanently consumed: `AMBIGUOUS /
+CURSOR_INVALID`, operator exit 2, 77.9252389 s wall time, no completion
+receipt, `SOURCE_STABLE=YES`, `unresolved_native_resources=0`. Native
+containment clean: `SUSPENDED`, `ASSIGNED`, `DELIVERED`, 1 resume,
+`EXITED_ZERO` before 60 s acceptance deadline, `loopback_cleanup=NOT_REQUIRED`,
+`parent_cleanup=COMPLETE`.
 
-Q4 verified live:
-- v2 reservation authority persisted in `attempt.json`
-  (`arch152-pm-account-scope-authority/v2`, `account-scope-streamable-http/v2`).
-- `schema_qualification.status=MATCHED`, 1 `tools/list` call/page, 5 recognized
-  read tools, all 10 pinned Stage 2 schema SHA-256 digests matched live.
-- Live Robinhood MCP POST SSE validated across 3 responses (`initialize`,
-  `tools/list`, `get_accounts`; `sse_responses_validated=3`,
-  `json_responses_validated=0`, `session_response_validated=true`).
-- `get_accounts` HTTP 200 SSE (11,042 bytes, 1 SSE event, 1 JSON-RPC message)
-  completed wire validation (`validation_stage=COMPLETE`,
-  `rejection_detail=NONE`, `read_tool_calls=1`, `read_tool_responses=1`,
+Q5 verified live:
+- `schema_qualification.status=MATCHED`, 1 `tools/list` page, 5 tools, 10/10
+  pinned Stage 2 schema digests matched.
+- `get_accounts` (`requests=1, responses=1`): `account_count=2`,
+  `eligible_account_count=1`, `request_binding=SELECTED_FROM_EXACT_DISCOVERY_RESPONSE`.
+- `get_portfolio` (`requests=1, responses=1`): read and validated cleanly.
+- `get_equity_positions` (`requests=1, responses=1`): HTTP 200 SSE (1,243 B,
+  1 SSE event, 1 JSON-RPC message, `sse_responses_validated=5`,
+  `validation_stage=COMPLETE`, `rejection_detail=NONE`,
   `response_correlation=VERIFIED_FOR_RECEIVED_RESPONSES`, all prohibited
-  counters zero).
+  counters zero), passed `mcp` 2.2.0 `jsonschema` `outputSchema` validation,
+  then failed with `CURSOR_INVALID`.
 
-Offline reproduction on Windows Python 3.14.3 under the worker's exact
-`-I -S -B` and `install_stage2_import_closure_guard` proved that `mcp` 2.2.0
-`ClientSession.validate_tool_result` lazily imports `jsonschema` on the first
-`tools/call` with an `outputSchema`, and `_STAGE2_ALLOWED_THIRD_PARTY` in
-`src/trading_bot/portfolio_manager/windows_metadata_worker_entry.py` included
-`jsonschema`/`jsonschema_specifications`/`referencing`/`rpds` while omitting
-their required runtime dependency `attrs`/`attr`, throwing
-`ModuleNotFoundError: blocked non-allowlisted third-party module: attrs` and
-mapping to `TOOL_READ_FAILED` with the exact Q4 diagnostic signature. Original
-Q4 worker exception text was not persisted; offline reproduction proves this
-closure gap unconditionally blocks any `outputSchema`-validated `tools/call`.
-Q4-C1 adds `"attr"` and `"attrs"` to `_STAGE2_ALLOWED_THIRD_PARTY` and adds
-always-run closure coverage plus an optional-SDK isolated `python -I -S -B`
-5-tool SSE + `outputSchema` end-to-end test proving
-`CAPTURED_FOR_REVIEW / ACCOUNT_SCOPE_OBSERVATION_COMPLETE` (`calls=5`,
-`responses=5`, `sse_validated=7`, `bound=True`).
+Root cause and Q5-C1 correction: `data.get("next")` in
+`windows_metadata_worker_entry.py` collapsed an omitted optional `data.next`
+key into `None`, failing `_account_scope_cursor_value_allowed` because the
+pinned schema declares `data.next` as non-nullable `"type": "string"` (and
+`account_scope_next_cursor` unconditionally required `"next"`). Q5-C1 adds
+`_account_scope_cursor_omission_allowed(tool)` (true only for a closed
+`additionalProperties: false` schema whose `data.required` omits `"next"`),
+distinguishes `_MISSING_ACCOUNT_SCOPE_VALUE` from explicit JSON `null`, and
+passes explicit `allow_missing_position_cursor` / `allow_missing_order_cursor`
+into `account_scope_observation.py` (which still rejects omitted `"next"` by
+default and always rejects alternate cursor keys `nextCursor`, `next_cursor`,
+`cursor`, `nextPageToken`, `next_page_token`).
 
-### Custody extension — 67 files plus separately pinned Q3 and Q4 transcripts
+### Custody extension — 70 files plus separately pinned Q3, Q4, and Q5 transcripts
 
-Preserve prior 64-file manifest baseline (including consumed Q3 attempt
-`8883deb0da1f4b7d8c01a1611fdc5a50` and pinned Q3 transcript
-`F:\AI\temp\pm-account-scope-q3-owner-output-8883deb0da1f4b7d8c01a1611fdc5a50.txt`,
-1,368 bytes, SHA-256
-`fdc0f7671389f38ae2aa7e21fbd02602e1d1172212c0376894be4265cf99bbf1`). Add 3
-immutable Q4 packet files under
-`F:\AI\temp\arch152-pm-account-scope-attempt-ca8e95b84e11427e9e96187988413b3c`:
-- `attempt.json`: 9,897 bytes, SHA-256 `95d18f331f960417332464452cafdf88be79ad013fedf6ee1a80d4130510687a`
-- `worker-claim.json`: 505 bytes, SHA-256 `e8a9de97fd85d9e65397eaa7547b71bc2039dbba9485d517592d3dac9904895a`
-- `evidence.json`: 11,491 bytes, SHA-256 `3b56f11a457070c67e5b8ad63b8ee8315dca81077f312fcfc2f4f2ed32c2a71d`
+Preserve prior 67-file manifest baseline plus Q3 and Q4 transcripts. Add 3
+immutable Q5 packet files under
+`F:\AI\temp\arch152-pm-account-scope-attempt-eeb337bdaff743bb83096261693c9c48`:
+- `attempt.json`: 9,923 bytes, SHA-256 `a7c19013533825b54163ecdffbf725f2cee944bb3b451c3e91f3ebdf6afdcad6`
+- `worker-claim.json`: 505 bytes, SHA-256 `72bc23e488bf4ed8200683888f5db3ed34052a757e5aceacf7b62c43d0e8b817`
+- `evidence.json`: 11,545 bytes, SHA-256 `3da81a8aa40bb87dfb9d92ba3d8cac5a79cec0c1bfa3481f49e2d9f143943c7a`
 
-Separately preserve Q4 transcript
-`F:\AI\temp\pm-account-scope-q4-owner-output-ca8e95b84e11427e9e96187988413b3c.txt`
-(1,984 bytes, SHA-256
-`5a681cc81f0b7287d6742db114368bd44e9dbbc0e5e11d67c89ee20068f73370`).
-No Q4 completion receipt exists; no replay or modification. All 67 protected
-files, both transcripts, and all 31 registered worktrees remain preserved with
+Separately preserve Q5 transcript
+`F:\AI\temp\pm-account-scope-q5-owner-output-eeb337bdaff743bb83096261693c9c48.txt`
+(730 bytes, SHA-256
+`688fbfe8d344f13baa93d6f9b95b4edf315262bf511bf90bbda0b6377c394c97`).
+No Q5 completion receipt exists; no replay or modification. All 70 protected
+files, all 3 transcripts, and all 31 registered worktrees remain preserved with
 zero removals.
 
-### Next owner boundary — Q5 blocked pending Q4-C1 FULL certification and integration
+### Next owner boundary — Q6 blocked pending Q5-C1 FULL certification and integration
 
-No Q5 attempt has been reserved or executed. Q5 actual account-scope
-qualification is BLOCKED pending Q4-C1 exact-source acceptance, Q4-C1's own
-terminal hosted FULL certification (do not reuse `47807606465`), and ordinary
+No Q6 attempt has been reserved or executed. Q6 actual account-scope
+qualification is BLOCKED pending Q5-C1 exact-source acceptance, Q5-C1's own
+terminal hosted FULL certification (do not reuse `47926039760`), and ordinary
 fast-forward `develop` integration with verified develop certification reuse.
-Because Q4-C1 includes these current documentation updates, no recursive
-docs-only closeout commit is needed after Q4-C1 integration. Do not run a
+Because Q5-C1 includes these current documentation updates, no recursive
+docs-only closeout commit is needed after Q5-C1 integration. Do not run a
 duplicate local FULL suite.
 
-Only after Q4-C1 source acceptance, new terminal FULL certification and
-`develop` fast-forward integration may one fresh separately reviewed owner Q5
-attempt proceed on the synchronized Q4-C1 HEAD/tree using Q4-C1's new FULL run
-ID, canonical interpreter, exact worktree `src`, and direct interactive console
-I/O (no `| Tee-Object` pipe; `Start-Transcript` only after local SHA-256
-derivation). Operator
+Only after Q5-C1 acceptance, new terminal FULL certification, and `develop`
+fast-forward integration may one fresh separately reviewed owner Q6 attempt
+proceed on the synchronized Q5-C1 HEAD/tree using Q5-C1's new FULL run ID,
+canonical interpreter, exact worktree `src`, and direct interactive console I/O
+(`Start-Transcript` after local SHA-256 derivation; never pipe `input()`
+through `Tee-Object`). Operator
 `trading_bot.portfolio_manager.windows_metadata_operator
 --execute-pm-account-scope --selected-account-fingerprint --attempt-id
 --expected-source-head --expected-source-tree --source-certification-run-id`.
-Derive exact intended account SHA-256 locally, never share raw number.
 Interactive consent `AUTHORIZE ONE READ-ONLY PM ACCOUNT-SCOPE QUALIFICATION`.
 Existing token only, freshness checked; no refresh, OAuth, retry, reconnect,
-metadata-only replay, GET stream, resume or Last-Event-ID. No old attempt ID.
-Preserve all 120/60/10 s deadlines, read/page/row/quote budgets, v2 diagnostics,
-and foreground native ownership hold. Accept for independent review only with
+metadata-only replay, GET stream, resume or Last-Event-ID. Accept only with
 `CAPTURED_FOR_REVIEW`, live accepted receipt, exit zero, zero unresolved native
 resources. Request-bound observation remains non-adoptable
 (`CURRENT_PROVIDER_ORDER_SCOPE_UNQUALIFIED`); no adoption, reconciliation, risk
 preview, shadow authority, order effects, production, scheduler, or
 `FINAL_HOLDOUT`.
+
+## Historical transition — PM-BROKERAGE-ACCOUNT-SCOPE-Q4-C1 accepted and integrated
+
+Q4 owner attempt `ca8e95b84e11427e9e96187988413b3c` on `c16244bebfd76a0c650987152dbdac88942e13f1` /
+`1cf00c8ad8e8e6c993a8dc0ea0e899975a3e25db` (FULL `47807606465`) remains
+permanently consumed (`AMBIGUOUS / TOOL_READ_FAILED`, exit 2,
+`unresolved_native_resources=0`). Preserve
+`F:\AI\temp\arch152-pm-account-scope-attempt-ca8e95b84e11427e9e96187988413b3c`:
+- `attempt.json`: 9,897 bytes, SHA-256 `95d18f331f960417332464452cafdf88be79ad013fedf6ee1a80d4130510687a`
+- `worker-claim.json`: 505 bytes, SHA-256 `e8a9de97fd85d9e65397eaa7547b71bc2039dbba9485d517592d3dac9904895a`
+- `evidence.json`: 11,491 bytes, SHA-256 `3b56f11a457070c67e5b8ad63b8ee8315dca81077f312fcfc2f4f2ed32c2a71d`
+And Q4 transcript `F:\AI\temp\pm-account-scope-q4-owner-output-ca8e95b84e11427e9e96187988413b3c.txt`
+(1,984 bytes, SHA-256 `5a681cc81f0b7287d6742db114368bd44e9dbbc0e5e11d67c89ee20068f73370`).
+Q4-C1 (`dd24aab77b9518de3d3cb78ffb75b8856cd60ab5` / `04c8c0466964b0f43d1f064f4e9d8349142d210c`,
+FULL `47926039760` / develop `47927438100`) admitted `"attr"` and `"attrs"` in
+`_STAGE2_ALLOWED_THIRD_PARTY` and was fast-forward integrated.
 
 ## Historical transition — PM-BROKERAGE-ACCOUNT-SCOPE-Q3-C3 accepted and integrated
 

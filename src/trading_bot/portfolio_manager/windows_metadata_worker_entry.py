@@ -423,17 +423,30 @@ async def _observe_account_scope_session(
                     if name in {"get_equity_positions", "get_equity_orders"}:
                         data = payload.get("data")
                         raw_next = (
-                            data.get("next")
-                            if isinstance(data, Mapping)
+                            data["next"]
+                            if isinstance(data, Mapping) and "next" in data
                             else _MISSING_ACCOUNT_SCOPE_VALUE
                         )
-                        if not _account_scope_cursor_value_allowed(
+                        allow_missing = _account_scope_cursor_omission_allowed(
+                            raw_tools[name]
+                        )
+                        if raw_next is _MISSING_ACCOUNT_SCOPE_VALUE:
+                            if not allow_missing:
+                                raise observation_error_type("CURSOR_FIELD_MISSING")
+                        elif not _account_scope_cursor_value_allowed(
                             raw_tools[name], raw_next
                         ):
                             raise observation_error_type("CURSOR_INVALID")
-                        next_cursor = next_cursor_fn(payload)
+                        next_cursor = next_cursor_fn(
+                            payload, allow_missing=allow_missing
+                        )
                     if name == "get_equity_positions":
-                        symbols = position_symbols_fn(payload)
+                        symbols = position_symbols_fn(
+                            payload,
+                            allow_missing_cursor=_account_scope_cursor_omission_allowed(
+                                raw_tools[name]
+                            ),
+                        )
                         record_count = len(symbols)
                     elif name == "get_equity_orders":
                         root = payload.get("data")
@@ -464,6 +477,16 @@ async def _observe_account_scope_session(
                         selected_account_fingerprint=selected_account_fingerprint,
                         quote_batch_size=quote_batch_size,
                         now_utc=lambda: now_fn(UTC) if now_utc is None else now_fn(),
+                        allow_missing_position_cursor=(
+                            _account_scope_cursor_omission_allowed(
+                                raw_tools["get_equity_positions"]
+                            )
+                        ),
+                        allow_missing_order_cursor=(
+                            _account_scope_cursor_omission_allowed(
+                                raw_tools["get_equity_orders"]
+                            )
+                        ),
                     )
                     failure_status = "CAPTURED_FOR_REVIEW"
                     failure_reason = "ACCOUNT_SCOPE_OBSERVATION_COMPLETE"
@@ -581,7 +604,33 @@ def _account_scope_cursor_terminal_sentinels_from_schema(
     return null_allowed, empty_allowed
 
 
+def _account_scope_cursor_omission_allowed(tool) -> bool:
+    """Return True only when a closed outputSchema makes data.next optional."""
+    output = _account_scope_field(tool, "output_schema")
+    if not isinstance(output, dict) or output.get("additionalProperties") is not False:
+        return False
+    output_properties = output.get("properties")
+    data = (
+        output_properties.get("data") if isinstance(output_properties, dict) else None
+    )
+    if not isinstance(data, dict) or data.get("additionalProperties") is not False:
+        return False
+    data_properties = data.get("properties")
+    if not isinstance(data_properties, dict) or "next" not in data_properties:
+        return False
+    required = data.get("required")
+    if required is None:
+        return True
+    if not isinstance(required, list) or not all(
+        type(item) is str for item in required
+    ):
+        return False
+    return "next" not in required
+
+
 def _account_scope_cursor_value_allowed(tool, value: object) -> bool:
+    if value is _MISSING_ACCOUNT_SCOPE_VALUE:
+        return _account_scope_cursor_omission_allowed(tool)
     output = _account_scope_field(tool, "output_schema")
     output_properties = output.get("properties") if isinstance(output, dict) else None
     data = (

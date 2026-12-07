@@ -37,6 +37,15 @@ _MAX_READ_TOOL_CALLS = 58
 _MAX_CURSOR_BYTES = 4096
 _MAX_ORDER_TEXT = 256
 _MAX_QUOTE_AGE = timedelta(minutes=5)
+_ALTERNATE_CURSOR_KEYS = frozenset(
+    {
+        "nextCursor",
+        "next_cursor",
+        "cursor",
+        "nextPageToken",
+        "next_page_token",
+    }
+)
 _ACCOUNT_FINGERPRINT = re.compile(r"[0-9a-f]{64}\Z")
 _UUID_IDENTIFIER = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z"
@@ -277,11 +286,20 @@ def _cursor_data(payload: Mapping[str, object]) -> Mapping[str, object]:
     return _data(payload, "RESPONSE_ENVELOPE_INVALID")
 
 
-def account_scope_next_cursor(payload: Mapping[str, object]) -> str | None:
-    """Read the exact `data.next` cursor; empty and null are terminal only."""
+def account_scope_next_cursor(
+    payload: Mapping[str, object], *, allow_missing: bool = False
+) -> str | None:
+    """Read the exact `data.next` cursor; empty and null are terminal only.
+
+    Omission of `data.next` is accepted as terminal only when explicitly
+    authorized by the tool's pinned closed outputSchema (`allow_missing=True`)
+    and no alternate cursor-like field is present.
+    """
     root = _cursor_data(payload)
     if "next" not in root:
-        _fail("CURSOR_FIELD_MISSING")
+        if not allow_missing or any(key in root for key in _ALTERNATE_CURSOR_KEYS):
+            _fail("CURSOR_FIELD_MISSING")
+        return None
     cursor = root["next"]
     if cursor is None or cursor == "":
         return None
@@ -325,16 +343,24 @@ def _position_collection(
 
 def _parsed_position_page(
     payload: Mapping[str, object],
+    *,
+    allow_missing_cursor: bool = False,
 ) -> tuple[Mapping[str, object], list[object], tuple[_PositionFact, ...], str | None]:
     root, rows = _position_collection(payload)
-    cursor = account_scope_next_cursor(payload)
+    cursor = account_scope_next_cursor(payload, allow_missing=allow_missing_cursor)
     facts = tuple(_position_facts(row) for row in rows)
     return root, rows, facts, cursor
 
 
-def position_page_symbols(payload: Mapping[str, object]) -> tuple[str, ...]:
+def position_page_symbols(
+    payload: Mapping[str, object],
+    *,
+    allow_missing_cursor: bool = False,
+) -> tuple[str, ...]:
     """Parse one exact positions page and return its validated symbols."""
-    _root, _rows, facts, _cursor = _parsed_position_page(payload)
+    _root, _rows, facts, _cursor = _parsed_position_page(
+        payload, allow_missing_cursor=allow_missing_cursor
+    )
     return tuple(str(fact[0]) for fact in facts)
 
 
@@ -379,13 +405,16 @@ class _AccountScopeOrderFact:
 
 
 def _order_page(
-    payload: Mapping[str, object], expected_account_number: str
+    payload: Mapping[str, object],
+    expected_account_number: str,
+    *,
+    allow_missing_cursor: bool = False,
 ) -> tuple[list[_AccountScopeOrderFact], str | None, bool]:
     root = _data(payload, "ORDER_COLLECTION_INVALID")
     raw_orders = root.get("orders")
     if not isinstance(raw_orders, list):
         _fail("ORDER_COLLECTION_INVALID")
-    cursor = account_scope_next_cursor(payload)
+    cursor = account_scope_next_cursor(payload, allow_missing=allow_missing_cursor)
     echo_observed = _account_echo(root, expected_account_number)
     echo_observed = _rows_echo(raw_orders, expected_account_number) or echo_observed
     if any(not isinstance(row, Mapping) for row in raw_orders):
@@ -572,6 +601,8 @@ async def observe_account_scope(
     selected_account_fingerprint: str,
     quote_batch_size: int,
     now_utc: Callable[[], datetime],
+    allow_missing_position_cursor: bool = False,
+    allow_missing_order_cursor: bool = False,
 ) -> AccountScopeObservationResult:
     """Observe one explicitly selected account through five read-only tools.
 
@@ -632,7 +663,9 @@ async def observe_account_scope(
             arguments["cursor"] = position_cursor
         payload = await call("get_equity_positions", arguments)
         position_page_count += 1
-        root, rows, page_facts, page_cursor = _parsed_position_page(payload)
+        root, rows, page_facts, page_cursor = _parsed_position_page(
+            payload, allow_missing_cursor=allow_missing_position_cursor
+        )
         page_symbols = tuple(str(fact[0]) for fact in page_facts)
         page_echo_observed = _account_echo(root, raw_account_number)
         page_echo_observed = _rows_echo(rows, raw_account_number) or page_echo_observed
@@ -676,7 +709,9 @@ async def observe_account_scope(
         if order_count + len(raw_orders) > _MAX_ORDER_ROWS:
             _fail("ORDER_ROW_LIMIT_EXCEEDED")
         orders, page_cursor, page_echo_observed = _order_page(
-            payload, raw_account_number
+            payload,
+            raw_account_number,
+            allow_missing_cursor=allow_missing_order_cursor,
         )
         if len(orders) != len(raw_orders):
             _fail("ORDER_PARSE_INVALID")

@@ -6,13 +6,16 @@ interpreter and script paths with a two-handle inheritance allowlist.
 
 from __future__ import annotations
 
+import asyncio
 import ctypes
 import hashlib
 import json
+import logging
 import os
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
 
@@ -29,7 +32,11 @@ _ARGUMENTS: Final = {
     "--loopback-redirect-uri",
     "--trusted-import-root",
 }
-_FLAG_ARGUMENTS: Final = {"--no-loopback-listener", "--stage2-metadata-operation"}
+_FLAG_ARGUMENTS: Final = {
+    "--no-loopback-listener",
+    "--stage2-metadata-operation",
+    "--account-scope-operation",
+}
 _REQUIRED_ARGUMENTS = _ARGUMENTS - {"--trusted-import-root", "--loopback-redirect-uri"}
 _CHILD_IO_QUARANTINE: list[tuple[object, ...]] = []
 _STAGE2_ALLOWED_THIRD_PARTY: Final = frozenset(
@@ -148,18 +155,915 @@ def build_stage2_metadata_worker_operation(
     return _operation
 
 
+def build_account_scope_worker_operation(
+    *,
+    storage_factory=None,
+    session_opener=None,
+    last_written_reader=None,
+    now_utc=None,
+    monotonic_ns=time.monotonic_ns,
+):
+    """Build the isolated selected-account read-only worker operation."""
+
+    def _operation(reservation, deadline_monotonic_ns, source_witness):
+        from trading_bot.portfolio_manager.account_scope_observation import (
+            AccountScopeObservationError,
+            account_scope_next_cursor,
+            observe_account_scope,
+            position_page_symbols,
+            select_account,
+        )
+        from trading_bot.portfolio_manager.qualification_attempt import (
+            PMAccountScopeAttemptOutcome,
+            PMAccountScopeAttemptReservation,
+            account_scope_schema_facts_compatible,
+            account_scope_schema_fingerprints_match,
+        )
+        from trading_bot.portfolio_manager.windows_metadata_transport import (
+            AccountScopeTransportRejected,
+            AccountScopeWireGuard,
+            Stage2TokenOnlyAuth,
+            open_account_scope_robinhood_client,
+        )
+        from trading_bot.portfolio_manager.windows_metadata_worker import (
+            _valid_account_scope_worker_source_witness,
+        )
+        from trading_bot.robinhood_mcp.current_read_schema_qualification import (
+            SchemaQualificationStatus,
+            qualify_current_read_schemas,
+        )
+        from trading_bot.robinhood_mcp.windows_oauth import (
+            WindowsOAuthStorage,
+            WindowsOAuthStorageError,
+        )
+
+        try:
+            operation_now = monotonic_ns()
+        except Exception:
+            operation_now = None
+        if (
+            type(reservation) is not PMAccountScopeAttemptReservation
+            or not _valid_account_scope_worker_source_witness(
+                reservation, source_witness
+            )
+            or source_witness.deadline_monotonic_ns != deadline_monotonic_ns
+            or type(operation_now) is not int
+            or operation_now < 0
+            or operation_now >= deadline_monotonic_ns
+        ):
+            return _empty_account_scope_outcome(
+                PMAccountScopeAttemptOutcome,
+                status="AMBIGUOUS",
+                reason=(
+                    "ACCOUNT_SCOPE_DEADLINE_EXCEEDED"
+                    if type(operation_now) is int
+                    and operation_now >= deadline_monotonic_ns
+                    else "WORKER_RESULT_INVALID"
+                ),
+                source_stable=False,
+            )
+
+        guard = AccountScopeWireGuard(
+            deadline_monotonic_ns=deadline_monotonic_ns,
+            monotonic_ns=monotonic_ns,
+        )
+        account_summary = [0, 0]
+        opener = (
+            open_account_scope_robinhood_client
+            if session_opener is None
+            else session_opener
+        )
+        previous_disable = logging.root.manager.disable
+        logging.disable(logging.CRITICAL)
+        try:
+            storage = (
+                WindowsOAuthStorage() if storage_factory is None else storage_factory()
+            )
+            oauth = Stage2TokenOnlyAuth(
+                storage,
+                last_written_reader=last_written_reader,
+                now_utc=now_utc,
+            )
+            outcome = asyncio.run(
+                _observe_account_scope_session(
+                    oauth,
+                    opener,
+                    guard,
+                    reservation.selected_account_fingerprint,
+                    deadline_monotonic_ns,
+                    monotonic_ns,
+                    now_utc,
+                    SchemaQualificationStatus,
+                    qualify_current_read_schemas,
+                    account_scope_schema_fingerprints_match,
+                    account_scope_schema_facts_compatible,
+                    observe_account_scope,
+                    AccountScopeObservationError,
+                    AccountScopeTransportRejected,
+                    select_account,
+                    account_scope_next_cursor,
+                    position_page_symbols,
+                    PMAccountScopeAttemptOutcome,
+                    account_summary,
+                )
+            )
+            return outcome
+        except (WindowsOAuthStorageError, OSError):
+            guard.fail("ACCOUNT_SCOPE_CREDENTIAL_REJECTED")
+            outcome = _empty_account_scope_outcome(
+                PMAccountScopeAttemptOutcome,
+                status="AMBIGUOUS",
+                reason="ACCOUNT_SCOPE_CREDENTIAL_REJECTED",
+                source_stable=True,
+            )
+            return _with_account_scope_guard_counts(outcome, guard)
+        except Exception:
+            reason = guard.failure_reason or "ACCOUNT_SCOPE_SESSION_FAILED"
+            outcome = _empty_account_scope_outcome(
+                PMAccountScopeAttemptOutcome,
+                status="AMBIGUOUS",
+                reason=reason,
+                source_stable=True,
+            )
+            return _with_account_scope_guard_counts(outcome, guard)
+        finally:
+            logging.disable(previous_disable)
+
+    return _operation
+
+
+async def _observe_account_scope_session(
+    oauth,
+    session_opener,
+    guard,
+    selected_account_fingerprint,
+    deadline_monotonic_ns,
+    monotonic_ns,
+    now_utc,
+    schema_status_type,
+    qualify_schemas,
+    fingerprints_match,
+    facts_compatible,
+    observe,
+    observation_error_type,
+    transport_error_type,
+    select_account_fn,
+    next_cursor_fn,
+    position_symbols_fn,
+    outcome_type,
+    account_summary,
+):
+    from collections.abc import Mapping
+
+    schema_result = None
+    raw_tools: dict[str, object] = {}
+    account_result = None
+    schema_matched = False
+    schema_fingerprint_matched = False
+    failure_status = "AMBIGUOUS"
+    failure_reason = "ACCOUNT_SCOPE_SESSION_FAILED"
+    quote_batch_size = 20
+    try:
+        async with session_opener(oauth, guard) as client:
+            list_tools = getattr(client, "list_tools", None)
+            call_tool = getattr(client, "call_tool", None)
+            if not callable(list_tools) or not callable(call_tool):
+                raise transport_error_type("ACCOUNT_SCOPE_SESSION_FAILED")
+
+            async def _list_tools(*, cursor=None):
+                timeout_seconds = guard.bounded_list_call(cursor)
+                try:
+                    async with asyncio.timeout(timeout_seconds):
+                        page = (
+                            list_tools(cursor=cursor)
+                            if cursor is not None
+                            else list_tools()
+                        )
+                        if hasattr(page, "__await__"):
+                            page = await page
+                except TimeoutError:
+                    raise transport_error_type("ACCOUNT_SCOPE_SESSION_FAILED") from None
+                entries = _account_scope_field(page, "tools")
+                if isinstance(entries, (list, tuple)):
+                    for entry in entries:
+                        name = _account_scope_field(entry, "name")
+                        if type(name) is str and name in {
+                            "get_accounts",
+                            "get_portfolio",
+                            "get_equity_positions",
+                            "get_equity_orders",
+                            "get_equity_quotes",
+                        }:
+                            if name in raw_tools:
+                                raw_tools[name] = None
+                            else:
+                                raw_tools[name] = entry
+                return page
+
+            schema_result = await qualify_schemas(_list_tools)
+            schema_fingerprint_matched = (
+                schema_result.status is schema_status_type.COMPLETE
+                and fingerprints_match(schema_result)
+            )
+            schema_shape_compatible = (
+                schema_result.status is schema_status_type.COMPLETE
+                and facts_compatible(schema_result)
+                and _account_scope_raw_schema_facts(raw_tools)
+            )
+            schema_matched = schema_fingerprint_matched and schema_shape_compatible
+            if schema_result.status is schema_status_type.MALFORMED:
+                failure_status = "SCHEMA_MALFORMED"
+                failure_reason = "PROVIDER_SCHEMA_MALFORMED"
+            elif schema_result.status is schema_status_type.INCOMPLETE:
+                failure_status = "SCHEMA_INCOMPLETE"
+                failure_reason = "PROVIDER_SCHEMA_INCOMPLETE"
+            elif not schema_fingerprint_matched:
+                failure_status = "SCHEMA_MISMATCH"
+                failure_reason = "APPROVED_SCHEMA_FINGERPRINT_MISMATCH"
+            elif not schema_shape_compatible:
+                failure_status = "SCHEMA_MISMATCH"
+                failure_reason = "ACCOUNT_SCOPE_SCHEMA_INCOMPATIBLE"
+            else:
+                quote_batch_size = _account_scope_quote_batch_size(raw_tools)
+                guard.enable_read_tools(quote_batch_size=quote_batch_size)
+
+                async def _call_tool(name, arguments):
+                    timeout_seconds = guard.reserve_tool_call(name, arguments)
+                    try:
+                        async with asyncio.timeout(timeout_seconds):
+                            result = call_tool(name, arguments=dict(arguments))
+                            if hasattr(result, "__await__"):
+                                result = await result
+                    except TimeoutError:
+                        raise transport_error_type(
+                            "ACCOUNT_SCOPE_SESSION_FAILED"
+                        ) from None
+                    payload = _account_scope_field(result, "structured_content")
+                    if payload is None:
+                        payload = _account_scope_field(result, "structuredContent")
+                    if not isinstance(payload, Mapping):
+                        raise transport_error_type(
+                            "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED"
+                        )
+                    next_cursor = None
+                    symbols = ()
+                    record_count = 0
+                    if name in {"get_equity_positions", "get_equity_orders"}:
+                        data = payload.get("data")
+                        raw_next = (
+                            data.get("next")
+                            if isinstance(data, Mapping)
+                            else _MISSING_ACCOUNT_SCOPE_VALUE
+                        )
+                        if not _account_scope_cursor_value_allowed(
+                            raw_tools[name], raw_next
+                        ):
+                            raise observation_error_type("CURSOR_INVALID")
+                        next_cursor = next_cursor_fn(payload)
+                    if name == "get_equity_positions":
+                        symbols = position_symbols_fn(payload)
+                        record_count = len(symbols)
+                    elif name == "get_equity_orders":
+                        root = payload.get("data")
+                        rows = root.get("orders") if isinstance(root, Mapping) else None
+                        if not isinstance(rows, list):
+                            raise observation_error_type("ORDER_COLLECTION_INVALID")
+                        record_count = len(rows)
+                    guard.complete_tool_call(
+                        name,
+                        arguments,
+                        payload,
+                        next_cursor=next_cursor,
+                        position_symbols=symbols,
+                        record_count=record_count,
+                    )
+                    if name == "get_accounts":
+                        raw_account_number, _count, _eligible = select_account_fn(
+                            payload, selected_account_fingerprint
+                        )
+                        account_summary[:] = [_count, _eligible]
+                        guard.bind_selected_account(raw_account_number)
+                    return payload
+
+                try:
+                    now_fn = datetime.now if now_utc is None else now_utc
+                    account_result = await observe(
+                        _call_tool,
+                        selected_account_fingerprint=selected_account_fingerprint,
+                        quote_batch_size=quote_batch_size,
+                        now_utc=lambda: now_fn(UTC) if now_utc is None else now_fn(),
+                    )
+                    failure_status = "CAPTURED_FOR_REVIEW"
+                    failure_reason = "ACCOUNT_SCOPE_OBSERVATION_COMPLETE"
+                except observation_error_type as error:
+                    failure_status = "AMBIGUOUS"
+                    failure_reason = error.reason
+                except transport_error_type as error:
+                    failure_status = "AMBIGUOUS"
+                    failure_reason = error.reason
+    except transport_error_type as error:
+        failure_status = "AMBIGUOUS"
+        failure_reason = error.reason
+    except Exception:
+        failure_status = "AMBIGUOUS"
+        failure_reason = guard.failure_reason or "ACCOUNT_SCOPE_SESSION_FAILED"
+
+    try:
+        final_now = monotonic_ns()
+    except Exception:
+        final_now = None
+    if (
+        type(final_now) is not int
+        or final_now < 0
+        or final_now >= deadline_monotonic_ns
+    ):
+        failure_status = "AMBIGUOUS"
+        failure_reason = "ACCOUNT_SCOPE_DEADLINE_EXCEEDED"
+    if guard.failure_reason is not None:
+        failure_status = "AMBIGUOUS"
+        failure_reason = guard.failure_reason
+    outcome = _empty_account_scope_outcome(
+        outcome_type,
+        status=failure_status,
+        reason=failure_reason,
+        source_stable=True,
+        schema_result=schema_result,
+        schema_matched=schema_matched,
+        observation=account_result,
+        account_summary=account_summary,
+    )
+    return _with_account_scope_guard_counts(outcome, guard)
+
+
+def _account_scope_field(value, name):
+    if isinstance(value, dict):
+        aliases = {
+            "structured_content": "structuredContent",
+            "input_schema": "inputSchema",
+            "output_schema": "outputSchema",
+            "next_cursor": "nextCursor",
+        }
+        for key in (name, aliases.get(name)):
+            if key is not None and key in value:
+                return value[key]
+        return None
+    return getattr(value, name, None)
+
+
+_MISSING_ACCOUNT_SCOPE_VALUE = object()
+
+
+def _account_scope_cursor_terminal_sentinels_from_schema(
+    schema: object,
+) -> tuple[bool, bool] | None:
+    if not isinstance(schema, dict):
+        return None
+    if "pattern" in schema or "format" in schema:
+        return None
+    raw_types = schema.get("type")
+    if type(raw_types) is str:
+        types = {raw_types}
+    elif (
+        type(raw_types) is list
+        and raw_types
+        and all(type(item) is str for item in raw_types)
+        and len(set(raw_types)) == len(raw_types)
+    ):
+        types = set(raw_types)
+    else:
+        return None
+    if not types.issubset({"string", "null"}) or "string" not in types:
+        return None
+    minimum = schema.get("minLength", 0)
+    maximum = schema.get("maxLength")
+    if (
+        type(minimum) is not int
+        or minimum < 0
+        or (maximum is not None and (type(maximum) is not int or maximum < minimum))
+    ):
+        return None
+    enum = schema.get("enum")
+    if enum is not None and type(enum) is not list:
+        return None
+    has_const = "const" in schema
+    const = schema.get("const")
+    null_allowed = "null" in types and (
+        enum is None or any(item is None for item in enum)
+    )
+    empty_allowed = (
+        minimum == 0
+        and "string" in types
+        and (enum is None or any(item == "" and type(item) is str for item in enum))
+        and (not has_const or (type(const) is str and const == ""))
+    )
+    if has_const and const is None:
+        empty_allowed = False
+        null_allowed = "null" in types and (enum is None or const in enum)
+    elif has_const and type(const) is str:
+        null_allowed = False
+        empty_allowed = minimum == 0 and const == "" and (enum is None or const in enum)
+    elif has_const:
+        return None
+    if not null_allowed and not empty_allowed:
+        return None
+    return null_allowed, empty_allowed
+
+
+def _account_scope_cursor_value_allowed(tool, value: object) -> bool:
+    output = _account_scope_field(tool, "output_schema")
+    output_properties = output.get("properties") if isinstance(output, dict) else None
+    data = (
+        output_properties.get("data") if isinstance(output_properties, dict) else None
+    )
+    data_properties = data.get("properties") if isinstance(data, dict) else None
+    cursor_schema = (
+        data_properties.get("next") if isinstance(data_properties, dict) else None
+    )
+    sentinels = _account_scope_cursor_terminal_sentinels_from_schema(cursor_schema)
+    if sentinels is None:
+        return False
+    if value is None:
+        return sentinels[0]
+    if type(value) is not str:
+        return False
+    minimum = cursor_schema.get("minLength", 0)
+    maximum = cursor_schema.get("maxLength")
+    if (
+        len(value) < minimum
+        or (maximum is not None and len(value) > maximum)
+        or len(value.encode("utf-8")) > 4096
+    ):
+        return False
+    enum = cursor_schema.get("enum")
+    if enum is not None and value not in enum:
+        return False
+    if "const" in cursor_schema and cursor_schema["const"] != value:
+        return False
+    return True
+
+
+def _account_scope_cursor_continuation_possible(schema: object) -> bool:
+    if not isinstance(schema, dict):
+        return False
+    enum = schema.get("enum")
+    minimum = schema.get("minLength", 0)
+    maximum = schema.get("maxLength")
+    if enum is not None:
+        return type(enum) is list and any(
+            type(value) is str
+            and value != ""
+            and len(value) >= minimum
+            and (maximum is None or len(value) <= maximum)
+            for value in enum
+        )
+    if "const" in schema:
+        return type(schema["const"]) is str and schema["const"] != ""
+    return maximum is None or maximum >= 1
+
+
+def _account_scope_raw_schema_facts(tools):
+    from collections.abc import Mapping
+
+    if set(tools) != {
+        "get_accounts",
+        "get_portfolio",
+        "get_equity_positions",
+        "get_equity_orders",
+        "get_equity_quotes",
+    } or any(tool is None for tool in tools.values()):
+        return False
+
+    def input_schema(name):
+        value = _account_scope_field(tools[name], "input_schema")
+        return value if isinstance(value, Mapping) else None
+
+    def output_schema(name):
+        value = _account_scope_field(tools[name], "output_schema")
+        return value if isinstance(value, Mapping) else None
+
+    def type_set(node):
+        raw = node.get("type") if isinstance(node, Mapping) else None
+        if isinstance(raw, str):
+            return {raw}
+        if (
+            isinstance(raw, list)
+            and raw
+            and all(type(item) is str for item in raw)
+            and len(set(raw)) == len(raw)
+        ):
+            return set(raw)
+        return set()
+
+    def object_properties(node, *, allow_null=False):
+        allowed = {"object", "null"} if allow_null else {"object"}
+        props = node.get("properties") if isinstance(node, Mapping) else None
+        return (
+            isinstance(props, Mapping)
+            and "object" in type_set(node)
+            and type_set(node).issubset(allowed)
+            and node.get("additionalProperties") is False
+        )
+
+    def field(node, name, accepted, *, optional=False, allow_null=False):
+        props = node.get("properties") if isinstance(node, Mapping) else None
+        value = props.get(name) if isinstance(props, Mapping) else None
+        if value is None:
+            return optional
+        types = type_set(value)
+        allowed = set(accepted)
+        if allow_null:
+            allowed.add("null")
+        return bool(types & set(accepted)) and types.issubset(allowed)
+
+    def array_items(node, name):
+        props = node.get("properties") if isinstance(node, Mapping) else None
+        schema = props.get(name) if isinstance(props, Mapping) else None
+        types = type_set(schema)
+        if "array" not in types or not types.issubset({"array", "null"}):
+            return None
+        items = schema.get("items") if isinstance(schema, Mapping) else None
+        if not object_properties(items, allow_null=True):
+            return None
+        return items
+
+    def page_cursor(data):
+        props = data.get("properties")
+        if not isinstance(props, Mapping):
+            return False
+        cursor = props.get("next")
+        types = type_set(cursor)
+        if (
+            not cursor
+            or "string" not in types
+            or not types.issubset({"string", "null"})
+        ):
+            return False
+        if _account_scope_cursor_terminal_sentinels_from_schema(
+            cursor
+        ) is None or not _account_scope_cursor_continuation_possible(cursor):
+            return False
+        return True
+
+    def data_object(name):
+        output = output_schema(name)
+        if not object_properties(output):
+            return None
+        data = output["properties"].get("data")
+        return data if object_properties(data) else None
+
+    accounts_data = data_object("get_accounts")
+    accounts = None if accounts_data is None else array_items(accounts_data, "accounts")
+    if (
+        accounts_data is None
+        or accounts is None
+        or not field(accounts, "account_number", {"string"})
+        or not field(accounts, "agentic_allowed", {"boolean"})
+    ):
+        return False
+
+    portfolio_data = data_object("get_portfolio")
+    if portfolio_data is None or not field(
+        portfolio_data, "account_number", {"string"}, optional=True, allow_null=True
+    ):
+        return False
+    for name in ("currency", "total_value", "cash", "equity_value"):
+        accepted = {"string"} if name != "currency" else {"string"}
+        if not field(
+            portfolio_data,
+            name,
+            accepted,
+            optional=True,
+            allow_null=True,
+        ):
+            return False
+    portfolio_props = portfolio_data.get("properties")
+    power = (
+        portfolio_props.get("buying_power")
+        if isinstance(portfolio_props, Mapping)
+        else None
+    )
+    if power is not None:
+        if not object_properties(power, allow_null=True):
+            return False
+        for name in ("display_currency", "buying_power", "unleveraged_buying_power"):
+            if not field(power, name, {"string"}, optional=True, allow_null=True):
+                return False
+
+    positions_data = data_object("get_equity_positions")
+    orders_data = data_object("get_equity_orders")
+    for data, row_name in (
+        (positions_data, "positions"),
+        (orders_data, "orders"),
+    ):
+        if (
+            data is None
+            or not page_cursor(data)
+            or not field(
+                data, "account_number", {"string"}, optional=True, allow_null=True
+            )
+        ):
+            return False
+        items = array_items(data, row_name)
+        if items is None:
+            return False
+        if not field(
+            items, "account_number", {"string"}, optional=True, allow_null=True
+        ):
+            return False
+        if row_name == "positions":
+            required = {
+                "symbol": {"string"},
+                "quantity": {"string"},
+                "shares_available_for_sells": {"string"},
+                "type": {"string"},
+            }
+            optional = {
+                "average_buy_price": {"string"},
+                "asset_type": {"string"},
+                "asset_class": {"string"},
+                "instrument_type": {"string"},
+            }
+            if any(
+                not field(items, key, kinds, allow_null=key == "average_buy_price")
+                for key, kinds in required.items()
+            ):
+                return False
+            if any(
+                not field(items, key, kinds, optional=True, allow_null=True)
+                for key, kinds in optional.items()
+            ):
+                return False
+        else:
+            order_required = {
+                "id": {"string"},
+                "symbol": {"string"},
+                "side": {"string"},
+                "state": {"string"},
+                "placed_agent": {"string"},
+                "created_at": {"string"},
+                "market_hours": {"string"},
+                "time_in_force": {"string"},
+                "type": {"string"},
+                "trigger": {"string"},
+                "cumulative_quantity": {"string"},
+                "fees": {"string"},
+                "instrument_id": {"string"},
+            }
+            if any(
+                not field(items, key, kinds) for key, kinds in order_required.items()
+            ):
+                return False
+            optional_order_types = {
+                "agent_initiated": {"boolean"},
+                "last_transaction_at": {"string"},
+                "quantity": {"string"},
+                "average_price": {"string"},
+                "price": {"string"},
+                "stop_price": {"string"},
+                "ref_id": {"string"},
+                "reject_reason": {"string"},
+            }
+            if any(
+                not field(items, key, kinds, optional=True, allow_null=True)
+                for key, kinds in optional_order_types.items()
+            ):
+                return False
+            dollar_amount = items.get("properties", {}).get("dollar_based_amount")
+            if "executions" not in items.get("properties", {}) or not (
+                "quantity" in items.get("properties", {}) or dollar_amount is not None
+            ):
+                return False
+            execution_schema = items.get("properties", {}).get("executions")
+            if execution_schema is None:
+                return False
+            if dollar_amount is not None and (
+                "object" not in type_set(dollar_amount)
+                or not type_set(dollar_amount).issubset({"object", "null"})
+                or not object_properties(dollar_amount, allow_null=True)
+                or not field(dollar_amount, "amount", {"string"})
+                or not field(dollar_amount, "currency_code", {"string"})
+            ):
+                return False
+            types = type_set(execution_schema)
+            execution_items = (
+                execution_schema.get("items")
+                if isinstance(execution_schema, Mapping)
+                else None
+            )
+            if (
+                "array" not in types
+                or not types.issubset({"array", "null"})
+                or not object_properties(execution_items, allow_null=True)
+                or any(
+                    not field(execution_items, key, {"string"})
+                    for key in ("id", "fees", "price", "quantity", "timestamp")
+                )
+            ):
+                return False
+
+    quote_input = input_schema("get_equity_quotes")
+    input_props = quote_input.get("properties") if quote_input is not None else None
+    symbols = input_props.get("symbols") if isinstance(input_props, Mapping) else None
+    symbols_types = type_set(symbols)
+    if (
+        not isinstance(symbols, Mapping)
+        or "array" not in symbols_types
+        or not symbols_types.issubset({"array", "null"})
+        or not isinstance(symbols.get("items"), Mapping)
+        or type_set(symbols["items"]) != {"string"}
+        or "symbols" not in quote_input.get("required", [])
+    ):
+        return False
+    maximum = symbols.get("maxItems", 20)
+    minimum = symbols.get("minItems", 1)
+    if not (
+        type(maximum) is int
+        and 1 <= maximum
+        and type(minimum) is int
+        and 0 <= minimum <= 1
+        and minimum <= min(maximum, 20)
+    ):
+        return False
+
+    quotes_data = data_object("get_equity_quotes")
+    quote_rows = None if quotes_data is None else array_items(quotes_data, "results")
+    if quote_rows is None:
+        return False
+    quote_schema = quote_rows.get("properties", {}).get("quote")
+    if (
+        quote_schema is None
+        or "object" not in type_set(quote_schema)
+        or not type_set(quote_schema).issubset({"object", "null"})
+        or not object_properties(quote_schema, allow_null=True)
+    ):
+        return False
+    quote_required = {
+        "symbol": {"string"},
+        "has_traded": {"boolean"},
+        "adjusted_previous_close": {"string"},
+        "ask_price": {"string"},
+        "bid_price": {"string"},
+        "last_trade_price": {"string"},
+        "previous_close": {"string"},
+        "state": {"string"},
+        "venue_ask_time": {"string"},
+        "venue_bid_time": {"string"},
+        "venue_last_trade_time": {"string"},
+    }
+    if any(
+        not field(quote_schema, key, kinds) for key, kinds in quote_required.items()
+    ):
+        return False
+    quote_optional = {
+        "last_non_reg_trade_price": {"string"},
+        "previous_close_date": {"string"},
+        "venue_last_non_reg_trade_time": {"string"},
+    }
+    if any(
+        not field(quote_schema, key, kinds, optional=True, allow_null=True)
+        for key, kinds in quote_optional.items()
+    ):
+        return False
+    return True
+
+
+def _account_scope_quote_batch_size(tools):
+    quote_input = _account_scope_field(tools["get_equity_quotes"], "input_schema")
+    symbols = quote_input["properties"]["symbols"]
+    maximum = symbols.get("maxItems", 20)
+    if type(maximum) is not int or maximum <= 0:
+        return 0
+    return min(20, maximum)
+
+
+def _empty_account_scope_outcome(
+    outcome_type,
+    *,
+    status,
+    reason,
+    source_stable,
+    schema_result=None,
+    schema_matched=False,
+    observation=None,
+    account_summary=(0, 0),
+):
+    schema_pages = getattr(schema_result, "tools_list_pages", 0)
+    schema_tool_count = sum(
+        1 for item in getattr(schema_result, "read_tools", ()) if item.advertised
+    )
+    return outcome_type(
+        status=status,
+        reason=reason,
+        source_stable=source_stable,
+        schema_status=(
+            "NOT_ATTEMPTED"
+            if schema_result is None
+            else "MATCHED"
+            if schema_matched or status == "CAPTURED_FOR_REVIEW"
+            else "INCOMPLETE"
+            if schema_result.status.value == "INCOMPLETE"
+            else "MALFORMED"
+            if schema_result.status.value == "MALFORMED"
+            else "MISMATCH"
+        ),
+        schema_pages=schema_pages,
+        schema_tool_count=schema_tool_count,
+        tools_list_call_attempts=0,
+        schema_counts_exact=False,
+        account_selection_bound=False,
+        raw_response_correlation_status="NOT_ESTABLISHED",
+        account_call_attempts=0,
+        account_responses=0,
+        portfolio_call_attempts=0,
+        portfolio_responses=0,
+        position_call_attempts=0,
+        position_responses=0,
+        order_call_attempts=0,
+        order_responses=0,
+        quote_call_attempts=0,
+        quote_responses=0,
+        read_tool_call_count=0,
+        read_tool_response_count=0,
+        request_counts_exact=False,
+        account_bound_call_count=0,
+        account_count=getattr(observation, "account_count", account_summary[0]),
+        eligible_account_count=getattr(
+            observation, "eligible_account_count", account_summary[1]
+        ),
+        position_pages=getattr(observation, "position_pages", 0),
+        position_count=getattr(observation, "position_count", 0),
+        order_pages=getattr(observation, "order_pages", 0),
+        order_count=getattr(observation, "order_count", 0),
+        quote_call_count=getattr(observation, "quote_call_count", 0),
+        portfolio_values_available=getattr(
+            observation, "portfolio_values_available", None
+        ),
+        quotes_fresh=getattr(observation, "quotes_fresh", None),
+        portfolio_echo_observed=getattr(observation, "portfolio_echo_observed", None),
+        position_echo_observed=getattr(observation, "position_echo_observed", None),
+        order_echo_observed=getattr(observation, "order_echo_observed", None),
+        position_feed_complete=status == "CAPTURED_FOR_REVIEW",
+        order_feed_complete=status == "CAPTURED_FOR_REVIEW",
+        containment=None,
+    )
+
+
+def _with_account_scope_guard_counts(outcome, guard):
+    return replace(
+        outcome,
+        tools_list_call_attempts=guard.tools_list_attempts,
+        schema_counts_exact=True,
+        account_selection_bound=guard.account_selection_bound,
+        raw_response_correlation_status=guard.raw_response_correlation_status,
+        account_call_attempts=guard.tool_call_attempts("get_accounts"),
+        account_responses=guard.tool_responses("get_accounts"),
+        portfolio_call_attempts=guard.tool_call_attempts("get_portfolio"),
+        portfolio_responses=guard.tool_responses("get_portfolio"),
+        position_call_attempts=guard.tool_call_attempts("get_equity_positions"),
+        position_responses=guard.tool_responses("get_equity_positions"),
+        order_call_attempts=guard.tool_call_attempts("get_equity_orders"),
+        order_responses=guard.tool_responses("get_equity_orders"),
+        quote_call_attempts=guard.tool_call_attempts("get_equity_quotes"),
+        quote_responses=guard.tool_responses("get_equity_quotes"),
+        read_tool_call_count=guard.read_tool_call_count,
+        read_tool_response_count=guard.read_tool_response_count,
+        request_counts_exact=True,
+        account_bound_call_count=guard.account_bound_call_count,
+        position_pages=guard.position_pages,
+        position_count=guard.position_count,
+        order_pages=guard.order_pages,
+        order_count=guard.order_count,
+        quote_call_count=guard.quote_call_count,
+        position_feed_complete=guard.position_feed_complete,
+        order_feed_complete=guard.order_feed_complete,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         args = _parse_arguments(sys.argv[1:] if argv is None else argv)
         identity = _validate_runtime(args)
         sys.path[:] = list(identity.trusted_import_roots)
         operation = None
+        account_scope = args.get("--account-scope-operation") is True
+        if args.get("--stage2-metadata-operation") is True and account_scope:
+            return 2
         if args.get("--stage2-metadata-operation") is True:
             if args.get("--loopback-redirect-uri") is not None:
                 return 2
             install_stage2_import_closure_guard(identity.trusted_import_roots)
             operation = build_stage2_metadata_worker_operation()
-        return _run_worker(args, runtime_identity=identity, operation=operation)
+        elif account_scope:
+            if args.get("--loopback-redirect-uri") is not None:
+                return 2
+            install_stage2_import_closure_guard(identity.trusted_import_roots)
+            operation = build_account_scope_worker_operation()
+        return _run_worker(
+            args,
+            runtime_identity=identity,
+            operation=operation,
+            account_scope=account_scope,
+        )
     except Exception:
         return 2
 
@@ -171,6 +1075,7 @@ def _parse_arguments(argv: list[str]) -> dict[str, object]:
     roots: list[str] = []
     no_listener = False
     stage2_operation = False
+    account_scope_operation = False
     index = 0
     while index < len(argv):
         key = argv[index]
@@ -183,6 +1088,10 @@ def _parse_arguments(argv: list[str]) -> dict[str, object]:
                 if stage2_operation:
                     raise _WorkerEntryError("duplicate worker argument")
                 stage2_operation = True
+            elif key == "--account-scope-operation":
+                if account_scope_operation:
+                    raise _WorkerEntryError("duplicate worker argument")
+                account_scope_operation = True
             index += 1
             continue
         if key not in _ARGUMENTS or index + 1 >= len(argv):
@@ -204,6 +1113,10 @@ def _parse_arguments(argv: list[str]) -> dict[str, object]:
         raise _WorkerEntryError(
             "stage 2 metadata operation requires callback-free mode"
         )
+    if account_scope_operation and (not no_listener or stage2_operation):
+        raise _WorkerEntryError(
+            "account-scope operation requires its isolated callback-free mode"
+        )
     expected_keys = (
         _REQUIRED_ARGUMENTS | {"--loopback-redirect-uri"}
         if has_redirect
@@ -214,6 +1127,7 @@ def _parse_arguments(argv: list[str]) -> dict[str, object]:
     if no_listener:
         parsed["--loopback-redirect-uri"] = None
     parsed["--stage2-metadata-operation"] = stage2_operation
+    parsed["--account-scope-operation"] = account_scope_operation
     try:
         request_handle = int(parsed["--request-handle"])
         reply_handle = int(parsed["--reply-handle"])
@@ -415,6 +1329,7 @@ def _run_worker(
     read_frame=None,
     write_frame=None,
     monotonic_ns=time.monotonic_ns,
+    account_scope: bool = False,
 ) -> int:
     # The private bootstrap intentionally has no production OAuth/provider
     # composition. Without an explicitly supplied operation it exits before
@@ -433,34 +1348,60 @@ def _run_worker(
         write_frame = _write_one_frame
     if not callable(read_frame) or not callable(write_frame):
         return 2
-    from trading_bot.portfolio_manager.windows_metadata_worker import (
-        _execute_metadata_worker_request_from_parent_witness,
-        decode_metadata_worker_request,
-        encode_metadata_worker_reply,
-    )
-
     deadline = args["--deadline-monotonic-ns"]
     request_handle = args["--request-handle"]
     reply_handle = args["--reply-handle"]
     raw_request = read_frame(request_handle, 4096, deadline)
-    request = decode_metadata_worker_request(raw_request)
-    if (
-        request.deadline_monotonic_ns != deadline
-        or request.loopback_redirect_uri != args["--loopback-redirect-uri"]
-    ):
-        raise _WorkerEntryError("parent request identity rejected")
-    reply = _execute_metadata_worker_request_from_parent_witness(
-        request,
-        operation=operation,
-        monotonic_ns=monotonic_ns,
-        source_root=runtime_identity.source_root,
-        runtime_fingerprint=runtime_identity.runtime_fingerprint,
-        entry_sha256=runtime_identity.entry_sha256,
-        executable_sha256=runtime_identity.executable_sha256,
-    )
+    if account_scope:
+        if args.get("--account-scope-operation") is not True:
+            return 2
+        from trading_bot.portfolio_manager.windows_metadata_worker import (
+            decode_account_scope_worker_request,
+            encode_account_scope_worker_reply,
+            execute_account_scope_worker_request_from_parent_witness,
+        )
+
+        request = decode_account_scope_worker_request(raw_request)
+        if request.deadline_monotonic_ns != deadline:
+            raise _WorkerEntryError("parent account-scope request identity rejected")
+        reply = execute_account_scope_worker_request_from_parent_witness(
+            request,
+            operation=operation,
+            monotonic_ns=monotonic_ns,
+            source_root=runtime_identity.source_root,
+            runtime_fingerprint=runtime_identity.runtime_fingerprint,
+            entry_sha256=runtime_identity.entry_sha256,
+            executable_sha256=runtime_identity.executable_sha256,
+        )
+        encode_reply = encode_account_scope_worker_reply
+    else:
+        if args.get("--stage2-metadata-operation") is not True:
+            return 2
+        from trading_bot.portfolio_manager.windows_metadata_worker import (
+            _execute_metadata_worker_request_from_parent_witness,
+            decode_metadata_worker_request,
+            encode_metadata_worker_reply,
+        )
+
+        request = decode_metadata_worker_request(raw_request)
+        if (
+            request.deadline_monotonic_ns != deadline
+            or request.loopback_redirect_uri != args["--loopback-redirect-uri"]
+        ):
+            raise _WorkerEntryError("parent request identity rejected")
+        reply = _execute_metadata_worker_request_from_parent_witness(
+            request,
+            operation=operation,
+            monotonic_ns=monotonic_ns,
+            source_root=runtime_identity.source_root,
+            runtime_fingerprint=runtime_identity.runtime_fingerprint,
+            entry_sha256=runtime_identity.entry_sha256,
+            executable_sha256=runtime_identity.executable_sha256,
+        )
+        encode_reply = encode_metadata_worker_reply
     if reply is None:
         return 2
-    payload = encode_metadata_worker_reply(reply)
+    payload = encode_reply(reply)
     write_frame(reply_handle, payload, 16_384, deadline)
     return 0
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -9,14 +10,23 @@ import pytest
 from trading_bot.portfolio_manager import metadata_observation as metadata
 from trading_bot.portfolio_manager import qualification_attempt as custody
 from trading_bot.portfolio_manager import windows_metadata_supervisor as supervisor
+from trading_bot.portfolio_manager import windows_metadata_worker_entry as worker_entry
 from trading_bot.portfolio_manager.qualification_attempt import (
     PM2AMetadataAttemptOutcome,
     PM2AMetadataLoopbackCleanupStatus,
+    PMAccountScopeAttemptOutcome,
+    PMAccountScopeAttemptPreparation,
+    PMAccountScopeAttemptReservation,
+    PMAccountScopeCompletionReceipt,
+    PMAccountScopePreparationStatus,
+    PMAccountScopeResultStatus,
 )
 from trading_bot.portfolio_manager.windows_metadata_transport import LoopbackEndpoint
 from trading_bot.portfolio_manager.windows_metadata_worker import (
+    AccountScopeWorkerReply,
     MetadataWorkerReply,
     MetadataWorkerRequest,
+    decode_account_scope_worker_request,
     decode_metadata_worker_request,
     execute_metadata_worker_request,
 )
@@ -771,6 +781,287 @@ def test_pm2a_cold_source_session_reuses_warm_authority_inside_60s_window(
     assert cold_before_worker_reply == [1]
     # Warm revalidation ran at reservation, pre-job, pre-release, and persistence.
     assert len(warm_revalidate_calls) >= 4
+
+
+def test_account_scope_late_worker_reply_is_consumed_ambiguous_and_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _source()
+    reservation = PMAccountScopeAttemptReservation(
+        attempt_id=_ATTEMPT_ID,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        selected_account_fingerprint="e" * 64,
+        source=source,
+        attempt_directory=tmp_path,
+        attempt_record_sha256="f" * 64,
+    )
+    captured = worker_entry._empty_account_scope_outcome(
+        PMAccountScopeAttemptOutcome,
+        status="CAPTURED_FOR_REVIEW",
+        reason="ACCOUNT_SCOPE_OBSERVATION_COMPLETE",
+        source_stable=True,
+    )
+    captured = replace(
+        captured,
+        schema_status="MATCHED",
+        schema_pages=1,
+        schema_tool_count=len(custody.READ_TOOLS),
+        schema_counts_exact=True,
+        account_selection_bound=True,
+        raw_response_correlation_status="VERIFIED_FOR_RECEIVED_RESPONSES",
+        position_feed_complete=True,
+        order_feed_complete=True,
+    )
+    reply = AccountScopeWorkerReply(
+        attempt_id=_ATTEMPT_ID,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        selected_account_fingerprint=reservation.selected_account_fingerprint,
+        attempt_record_sha256=reservation.attempt_record_sha256,
+        worker_claim_sha256="1" * 64,
+        outcome=captured,
+    )
+    lifecycle = supervisor._LifecycleState()
+    lifecycle.resume_attempts = 1
+    lifecycle.creation = custody.PM2AMetadataWorkerCreationStatus.SUSPENDED
+    lifecycle.job_assignment = custody.PM2AMetadataJobAssignmentStatus.ASSIGNED
+    lifecycle.request_delivery = custody.PM2AMetadataRequestDeliveryStatus.DELIVERED
+    lifecycle.process_exit = custody.PM2AMetadataProcessExitStatus.EXITED_ZERO
+    lifecycle.parent_cleanup = custody.PM2AMetadataParentCleanupStatus.COMPLETE
+    persisted: list[PMAccountScopeAttemptOutcome] = []
+
+    monkeypatch.setattr(
+        supervisor,
+        "_check_source_current_bounded",
+        lambda *_args, **_kwargs: True,
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "_pm_account_scope_worker_claim_sha256_from_parent_witness",
+        lambda _reservation: "1" * 64,
+    )
+
+    def persist(_reservation, outcome, **_kwargs):
+        persisted.append(outcome)
+        path = tmp_path / "evidence.json"
+        return path, "2" * 64
+
+    monkeypatch.setattr(supervisor, "write_pm_account_scope_evidence", persist)
+    result = supervisor._persist_account_scope_parent_result(
+        reservation=reservation,
+        reply=reply,
+        lifecycle_state=lifecycle,
+        status="CAPTURED_FOR_REVIEW",
+        reason="ACCOUNT_SCOPE_OBSERVATION_COMPLETE",
+        source_stable_before_release=True,
+        process_exit_code=0,
+        process_exit_before_deadline=False,
+        loopback=PM2AMetadataLoopbackCleanupStatus.NOT_REQUIRED,
+        parent_cleanup=custody.PM2AMetadataParentCleanupStatus.COMPLETE,
+        deadline_ns=2_000,
+        monotonic_ns=lambda: 1_000,
+    )
+
+    assert result.status is PMAccountScopeResultStatus.AMBIGUOUS
+    assert result.reason == "WORKER_EXIT_LATE"
+    assert result.verified_receipt is None
+    assert len(persisted) == 1
+    assert persisted[0].position_feed_complete is False
+    assert persisted[0].order_feed_complete is False
+
+
+def test_account_scope_public_supervisor_uses_shared_native_lifecycle_and_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _source()
+    selected_fingerprint = "e" * 64
+    reservation = PMAccountScopeAttemptReservation(
+        attempt_id=_ATTEMPT_ID,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        selected_account_fingerprint=selected_fingerprint,
+        source=source,
+        attempt_directory=tmp_path,
+        attempt_record_sha256="f" * 64,
+    )
+    outcome = worker_entry._empty_account_scope_outcome(
+        PMAccountScopeAttemptOutcome,
+        status="CAPTURED_FOR_REVIEW",
+        reason="ACCOUNT_SCOPE_OBSERVATION_COMPLETE",
+        source_stable=True,
+    )
+    outcome = replace(
+        outcome,
+        schema_status="MATCHED",
+        schema_pages=1,
+        schema_tool_count=len(custody.READ_TOOLS),
+        tools_list_call_attempts=1,
+        schema_counts_exact=True,
+        account_selection_bound=True,
+        raw_response_correlation_status="VERIFIED_FOR_RECEIVED_RESPONSES",
+        account_call_attempts=1,
+        account_responses=1,
+        portfolio_call_attempts=1,
+        portfolio_responses=1,
+        position_call_attempts=1,
+        position_responses=1,
+        order_call_attempts=1,
+        order_responses=1,
+        quote_call_attempts=1,
+        quote_responses=1,
+        read_tool_call_count=5,
+        read_tool_response_count=5,
+        request_counts_exact=True,
+        account_bound_call_count=3,
+        account_count=1,
+        eligible_account_count=1,
+        position_pages=1,
+        position_count=1,
+        order_pages=1,
+        order_count=0,
+        quote_call_count=1,
+        portfolio_values_available=True,
+        quotes_fresh=True,
+        portfolio_echo_observed=False,
+        position_echo_observed=False,
+        order_echo_observed=False,
+        position_feed_complete=True,
+        order_feed_complete=True,
+    )
+    claim_digest = "1" * 64
+    reply = AccountScopeWorkerReply(
+        attempt_id=_ATTEMPT_ID,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        selected_account_fingerprint=selected_fingerprint,
+        attempt_record_sha256=reservation.attempt_record_sha256,
+        worker_claim_sha256=claim_digest,
+        outcome=outcome,
+    )
+    clock = _Clock()
+    preparation = PMAccountScopeAttemptPreparation(
+        PMAccountScopePreparationStatus.READY,
+        "READY",
+        reservation,
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "prepare_pm_account_scope_attempt",
+        lambda **_kwargs: preparation,
+    )
+    monkeypatch.setattr(
+        supervisor, "pm_account_scope_source_is_current", lambda *_a, **_k: True
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "_check_source_current_bounded",
+        lambda *_args, **_kwargs: True,
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "pm_account_scope_worker_claim_sha256",
+        lambda *_args, **_kwargs: claim_digest,
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "write_pm_account_scope_evidence",
+        lambda *_args, **_kwargs: (tmp_path / "evidence.json", "2" * 64),
+    )
+    receipt = PMAccountScopeCompletionReceipt(
+        attempt_id=_ATTEMPT_ID,
+        evidence_sha256="2" * 64,
+        receipt_sha256="3" * 64,
+        accepted_monotonic_ns=clock.now,
+        source_verified_monotonic_ns=clock.now,
+        _issuer=custody._ACCOUNT_SCOPE_RECEIPT_ISSUER,
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "write_pm_account_scope_completion_receipt",
+        lambda *_args, **_kwargs: (
+            tmp_path / "completion-receipt.json",
+            "3" * 64,
+            receipt,
+        ),
+    )
+
+    class _AccountNativeApi:
+        loopback_endpoint = None
+        pending_io_resolved = True
+
+        def __init__(self):
+            self.request = None
+
+        def create_job(self, *, deadline_monotonic_ns):
+            assert clock.now < deadline_monotonic_ns
+            return "job"
+
+        def set_job_limits(
+            self, job, *, active_process_limit, kill_on_job_close, deadline_monotonic_ns
+        ):
+            assert job == "job" and active_process_limit == 1 and kill_on_job_close
+            return clock.now < deadline_monotonic_ns
+
+        def create_suspended_worker(self, *, deadline_monotonic_ns):
+            return "worker" if clock.now < deadline_monotonic_ns else None
+
+        def assign_process_to_job(self, job, worker, *, deadline_monotonic_ns):
+            return (
+                job == "job"
+                and worker == "worker"
+                and clock.now < deadline_monotonic_ns
+            )
+
+        def deliver_request(self, worker, payload, *, deadline_monotonic_ns):
+            assert worker == "worker" and clock.now < deadline_monotonic_ns
+            self.request = decode_account_scope_worker_request(payload)
+            return True
+
+        def resume_thread(self, worker, *, deadline_monotonic_ns):
+            assert worker == "worker" and clock.now < deadline_monotonic_ns
+            return 1
+
+        def read_worker_reply(self, worker, *, deadline_monotonic_ns):
+            assert worker == "worker" and clock.now < deadline_monotonic_ns
+            assert self.request is not None
+            assert self.request.selected_account_fingerprint == selected_fingerprint
+            return reply
+
+        def verify_loopback_cleanup(self, worker, *, deadline_monotonic_ns):
+            assert worker == "worker" and clock.now < deadline_monotonic_ns
+            return PM2AMetadataLoopbackCleanupStatus.NOT_REQUIRED
+
+        def terminate_process(self, worker, *, deadline_monotonic_ns):
+            raise AssertionError("on-time completed worker needs no termination")
+
+        def terminate_job(self, job, *, deadline_monotonic_ns):
+            raise AssertionError("on-time completed worker needs no termination")
+
+        def wait_for_process_exit(self, worker, *, deadline_monotonic_ns):
+            return 0
+
+        def close_worker(self, worker):
+            return worker == "worker"
+
+        def close_job(self, job):
+            return job == "job"
+
+    result = supervisor.supervise_pm_account_scope_observation(
+        attempt_id=_ATTEMPT_ID,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        selected_account_fingerprint=selected_fingerprint,
+        native_api=_AccountNativeApi(),
+        monotonic_ns=clock,
+    )
+
+    assert result.status is PMAccountScopeResultStatus.CAPTURED_FOR_REVIEW
+    assert result.reason == "ACCOUNT_SCOPE_OBSERVATION_COMPLETE"
+    assert result.verified_receipt is receipt
 
 
 def test_pm2a_cold_session_rejects_mismatched_attempt_id(

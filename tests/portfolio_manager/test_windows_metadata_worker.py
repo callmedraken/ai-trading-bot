@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from trading_bot.portfolio_manager import qualification_attempt as custody
 from trading_bot.portfolio_manager import windows_metadata_worker as worker_contract
+from trading_bot.portfolio_manager import windows_metadata_worker_entry as worker_entry
 from trading_bot.portfolio_manager.qualification_attempt import (
     PM2AMetadataAttemptOutcome,
     PM2AMetadataPreparationStatus,
+    PMAccountScopeAttemptOutcome,
     claim_pm2a_metadata_worker_attempt,
     pm2a_metadata_worker_claim_sha256,
     prepare_pm2a_metadata_attempt,
@@ -18,11 +21,14 @@ from trading_bot.portfolio_manager.qualification_attempt import (
 from trading_bot.portfolio_manager.windows_metadata_worker import (
     MAX_REPLY_FRAME_BYTES,
     MAX_REQUEST_FRAME_BYTES,
+    AccountScopeWorkerReply,
     MetadataWorkerProtocolError,
     MetadataWorkerReply,
     MetadataWorkerRequest,
+    decode_account_scope_worker_reply,
     decode_metadata_worker_reply,
     decode_metadata_worker_request,
+    encode_account_scope_worker_reply,
     encode_metadata_worker_reply,
     encode_metadata_worker_request,
     execute_metadata_worker_request,
@@ -190,6 +196,54 @@ def test_worker_reply_is_one_bounded_sanitized_frame(
     ):
         with pytest.raises(MetadataWorkerProtocolError):
             decode_metadata_worker_reply(invalid)
+
+
+def test_account_scope_reply_identity_is_closed_redacted_and_profile_bound() -> None:
+    outcome = worker_entry._empty_account_scope_outcome(
+        PMAccountScopeAttemptOutcome,
+        status="AMBIGUOUS",
+        reason="WORKER_RESULT_INVALID",
+        source_stable=False,
+    )
+    reply = AccountScopeWorkerReply(
+        attempt_id=_ATTEMPT_ID,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        selected_account_fingerprint="e" * 64,
+        attempt_record_sha256="f" * 64,
+        worker_claim_sha256="1" * 64,
+        outcome=outcome,
+    )
+
+    encoded = encode_account_scope_worker_reply(reply)
+    assert decode_account_scope_worker_reply(encoded) == reply
+    with pytest.raises(MetadataWorkerProtocolError) as account_decode_legacy:
+        decode_metadata_worker_reply(encoded)
+    assert "private-account-id" not in str(account_decode_legacy.value)
+
+    stage2 = MetadataWorkerReply(
+        attempt_id=_ATTEMPT_ID,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        attempt_record_sha256="2" * 64,
+        worker_claim_sha256="3" * 64,
+        outcome=_outcome(),
+    )
+    with pytest.raises(MetadataWorkerProtocolError):
+        decode_account_scope_worker_reply(encode_metadata_worker_reply(stage2))
+
+    for field, private_value in (
+        ("attempt_id", "private-attempt-id"),
+        ("selected_account_fingerprint", "private-account-id"),
+        ("attempt_record_sha256", "private-attempt-hash"),
+        ("worker_claim_sha256", "private-claim"),
+    ):
+        malformed = replace(reply, **{field: private_value})
+        with pytest.raises(MetadataWorkerProtocolError) as rejected:
+            encode_account_scope_worker_reply(malformed)
+        assert private_value not in str(rejected.value)
 
 
 def test_worker_claim_is_durable_before_injected_operation_and_create_once(

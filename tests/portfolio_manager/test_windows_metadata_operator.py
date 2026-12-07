@@ -36,6 +36,10 @@ from trading_bot.portfolio_manager import (
 from trading_bot.portfolio_manager import (
     windows_metadata_worker_entry as worker_entry,
 )
+from trading_bot.robinhood_mcp.current_read_schema_qualification import (
+    SchemaQualificationStatus,
+    qualify_current_read_schemas,
+)
 from trading_bot.robinhood_mcp.current_read_transport import READ_TOOLS
 from trading_bot.robinhood_mcp.windows_oauth import (
     CLIENT_INFO_TARGET,
@@ -205,6 +209,231 @@ def _complete_read_tools() -> list[object]:
             )
         )
     return tools
+
+
+def _scope_object(
+    properties: dict[str, object], required: tuple[str, ...] = ()
+) -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(required),
+        "additionalProperties": False,
+    }
+
+
+def _scope_array(item: dict[str, object]) -> dict[str, object]:
+    return {"type": "array", "items": item}
+
+
+def _account_scope_tools() -> list[dict[str, object]]:
+    string = {"type": "string"}
+    nullable_string = {"type": ["string", "null"]}
+    boolean = {"type": "boolean"}
+    position = _scope_object(
+        {
+            "symbol": string,
+            "quantity": string,
+            "shares_available_for_sells": string,
+            "average_buy_price": nullable_string,
+            "type": string,
+            "asset_type": string,
+            "account_number": nullable_string,
+        },
+        (
+            "symbol",
+            "quantity",
+            "shares_available_for_sells",
+            "type",
+        ),
+    )
+    execution = _scope_object(
+        {
+            "id": string,
+            "fees": string,
+            "price": string,
+            "quantity": string,
+            "timestamp": string,
+        },
+        ("id", "fees", "price", "quantity", "timestamp"),
+    )
+    dollar_amount = _scope_object(
+        {"amount": string, "currency_code": string},
+        ("amount", "currency_code"),
+    )
+    order = _scope_object(
+        {
+            "id": string,
+            "symbol": string,
+            "side": string,
+            "state": string,
+            "placed_agent": string,
+            "created_at": string,
+            "market_hours": string,
+            "time_in_force": string,
+            "type": string,
+            "trigger": string,
+            "cumulative_quantity": string,
+            "fees": string,
+            "instrument_id": string,
+            "agent_initiated": {"type": ["boolean", "null"]},
+            "last_transaction_at": nullable_string,
+            "quantity": nullable_string,
+            "average_price": nullable_string,
+            "price": nullable_string,
+            "stop_price": nullable_string,
+            "ref_id": nullable_string,
+            "reject_reason": nullable_string,
+            "dollar_based_amount": {
+                "type": ["object", "null"],
+                "properties": dollar_amount["properties"],
+                "required": dollar_amount["required"],
+                "additionalProperties": False,
+            },
+            "executions": {
+                "type": ["array", "null"],
+                "items": execution,
+            },
+            "account_number": nullable_string,
+        },
+        (
+            "id",
+            "symbol",
+            "side",
+            "state",
+            "placed_agent",
+            "created_at",
+            "market_hours",
+            "time_in_force",
+            "type",
+            "trigger",
+            "cumulative_quantity",
+            "fees",
+            "instrument_id",
+            "quantity",
+            "dollar_based_amount",
+            "executions",
+        ),
+    )
+    quote = _scope_object(
+        {
+            "symbol": string,
+            "has_traded": boolean,
+            "adjusted_previous_close": string,
+            "ask_price": string,
+            "bid_price": string,
+            "last_trade_price": string,
+            "previous_close": string,
+            "state": string,
+            "venue_ask_time": string,
+            "venue_bid_time": string,
+            "venue_last_trade_time": string,
+            "last_non_reg_trade_price": nullable_string,
+            "previous_close_date": nullable_string,
+            "venue_last_non_reg_trade_time": nullable_string,
+        },
+        (
+            "symbol",
+            "has_traded",
+            "adjusted_previous_close",
+            "ask_price",
+            "bid_price",
+            "last_trade_price",
+            "previous_close",
+            "state",
+            "venue_ask_time",
+            "venue_bid_time",
+            "venue_last_trade_time",
+        ),
+    )
+    output_data: dict[str, dict[str, object]] = {
+        "get_accounts": _scope_object(
+            {
+                "accounts": _scope_array(
+                    _scope_object(
+                        {
+                            "account_number": string,
+                            "agentic_allowed": boolean,
+                        },
+                        ("account_number", "agentic_allowed"),
+                    )
+                )
+            },
+            ("accounts",),
+        ),
+        "get_portfolio": _scope_object(
+            {
+                "account_number": nullable_string,
+                "currency": string,
+                "total_value": nullable_string,
+                "cash": nullable_string,
+                "equity_value": nullable_string,
+                "buying_power": _scope_object(
+                    {
+                        "display_currency": nullable_string,
+                        "buying_power": nullable_string,
+                        "unleveraged_buying_power": nullable_string,
+                    }
+                ),
+            }
+        ),
+        "get_equity_positions": _scope_object(
+            {
+                "positions": _scope_array(position),
+                "next": {"type": ["string", "null"]},
+                "account_number": nullable_string,
+            },
+            ("positions",),
+        ),
+        "get_equity_orders": _scope_object(
+            {
+                "orders": _scope_array(order),
+                "next": {"type": ["string", "null"]},
+                "account_number": nullable_string,
+            },
+            ("orders",),
+        ),
+        "get_equity_quotes": _scope_object(
+            {"results": _scope_array(_scope_object({"quote": quote}, ("quote",)))},
+            ("results",),
+        ),
+    }
+    input_properties: dict[str, dict[str, object]] = {
+        "get_accounts": {},
+        "get_portfolio": {"account_number": string},
+        "get_equity_positions": {
+            "account_number": string,
+            "cursor": string,
+        },
+        "get_equity_orders": {
+            "account_number": string,
+            "cursor": string,
+        },
+        "get_equity_quotes": {
+            "symbols": {
+                "type": "array",
+                "items": string,
+                "minItems": 1,
+                "maxItems": 20,
+            }
+        },
+    }
+    required = {
+        "get_accounts": (),
+        "get_portfolio": ("account_number",),
+        "get_equity_positions": ("account_number",),
+        "get_equity_orders": ("account_number",),
+        "get_equity_quotes": ("symbols",),
+    }
+    return [
+        {
+            "name": name,
+            "description": "synthetic scope schema",
+            "inputSchema": _scope_object(input_properties[name], required[name]),
+            "outputSchema": _scope_object({"data": output_data[name]}, ("data",)),
+        }
+        for name in READ_TOOLS
+    ]
 
 
 def test_stage2_token_only_auth_httpx2_subclass_and_freshness_fail_closed() -> None:
@@ -674,6 +903,349 @@ def test_stage2_worker_entry_main_end_to_end_callback_free_and_guard(
             )
 
 
+def test_account_scope_raw_schema_aliases_and_terminal_constraints() -> None:
+    tools = {item["name"]: item for item in _account_scope_tools()}
+    assert worker_entry._account_scope_raw_schema_facts(tools)
+
+    positions_next = tools["get_equity_positions"]["outputSchema"]["properties"][
+        "data"
+    ]["properties"]["next"]
+    positions_next["type"] = "string"
+    positions_next["minLength"] = 1
+    assert not worker_entry._account_scope_raw_schema_facts(tools)
+
+    tools = {item["name"]: item for item in _account_scope_tools()}
+    tools["get_equity_quotes"]["inputSchema"]["properties"]["symbols"]["minItems"] = 0
+    assert worker_entry._account_scope_raw_schema_facts(tools)
+
+    tools = {item["name"]: item for item in _account_scope_tools()}
+    tools["get_equity_quotes"]["inputSchema"]["properties"]["symbols"]["minItems"] = 2
+    assert not worker_entry._account_scope_raw_schema_facts(tools)
+
+    tools = {item["name"]: item for item in _account_scope_tools()}
+    order_properties = tools["get_equity_orders"]["outputSchema"]["properties"]["data"][
+        "properties"
+    ]["orders"]["items"]["properties"]
+    del order_properties["executions"]
+    assert not worker_entry._account_scope_raw_schema_facts(tools)
+
+
+def test_account_scope_cursor_terminal_value_must_match_exact_schema_type() -> None:
+    tool = _account_scope_tools()[2]
+    assert worker_entry._account_scope_cursor_value_allowed(tool, "opaque-cursor")
+    assert worker_entry._account_scope_cursor_value_allowed(tool, None)
+    schema = tool["outputSchema"]["properties"]["data"]["properties"]["next"]
+    schema["type"] = "string"
+    schema["minLength"] = 0
+    assert worker_entry._account_scope_cursor_value_allowed(tool, "")
+    assert not worker_entry._account_scope_cursor_value_allowed(tool, None)
+    schema["minLength"] = 1
+    assert not worker_entry._account_scope_cursor_value_allowed(tool, "")
+
+    schema["minLength"] = 0
+    schema["pattern"] = "^.+$"
+    assert not worker_entry._account_scope_cursor_value_allowed(tool, "")
+    assert not worker_entry._account_scope_raw_schema_facts(
+        {item["name"]: item for item in _account_scope_tools()} | {tool["name"]: tool}
+    )
+
+
+def test_account_scope_worker_requires_issued_on_time_source_witness_before_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _source()
+    reservation = custody.PMAccountScopeAttemptReservation(
+        attempt_id=_ATTEMPT_ID,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        selected_account_fingerprint="e" * 64,
+        source=source,
+        attempt_directory=tmp_path,
+        attempt_record_sha256="f" * 64,
+    )
+    storage_constructions: list[int] = []
+    operation = worker_entry.build_account_scope_worker_operation(
+        storage_factory=lambda: storage_constructions.append(1),
+        monotonic_ns=lambda: 500,
+    )
+
+    bypass_witness = SimpleNamespace(deadline_monotonic_ns=600)
+    bypassed = operation(reservation, 600, bypass_witness)
+    assert bypassed.reason == "WORKER_RESULT_INVALID"
+    assert storage_constructions == []
+
+    monkeypatch.setattr(
+        worker_contract,
+        "_valid_account_scope_reservation",
+        lambda *_a, **_k: True,
+    )
+    monkeypatch.setattr(
+        worker_contract,
+        "_pm_account_scope_worker_claim_sha256_from_parent_witness",
+        lambda _reservation: "1" * 64,
+    )
+    late_witness = worker_contract._AccountScopeWorkerSourceWitness(
+        attempt_id=reservation.attempt_id,
+        expected_source_head=reservation.expected_source_head,
+        expected_source_tree=reservation.expected_source_tree,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        selected_account_fingerprint=reservation.selected_account_fingerprint,
+        attempt_record_sha256=reservation.attempt_record_sha256,
+        worker_claim_sha256="1" * 64,
+        deadline_monotonic_ns=500,
+        source_root=source.repository,
+        runtime_fingerprint="2" * 64,
+        entry_sha256="3" * 64,
+        executable_sha256="4" * 64,
+        parent_source_verified=True,
+        _issuer=worker_contract._WORKER_WITNESS_ISSUER,
+    )
+    late = operation(reservation, 500, late_witness)
+    assert late.reason == "ACCOUNT_SCOPE_DEADLINE_EXCEEDED"
+    assert storage_constructions == []
+
+
+def test_account_scope_offline_real_sdk_json_session_uses_all_five_shapes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise the installed SDK against intercepted JSON-only HTTP responses."""
+    if (
+        importlib.util.find_spec("httpx2") is None
+        or importlib.util.find_spec("mcp") is None
+    ):
+        pytest.fail("offline real-SDK account-scope test requires httpx2 and mcp")
+    httpx2 = importlib.import_module("httpx2")
+    selected = "SYNTHETIC-ACCOUNT-0001"
+    other = "SYNTHETIC-ACCOUNT-0002"
+    fingerprint = hashlib.sha256(selected.encode()).hexdigest()
+    now = datetime(2026, 12, 6, 23, 0, 0, tzinfo=UTC)
+    session_id = "synthetic-account-scope-session"
+    dispatches: list[tuple[str, object]] = []
+    calls: list[tuple[str, dict[str, object]]] = []
+    tool_specs = _account_scope_tools()
+    quote_stamp = now.isoformat()
+    payloads = {
+        "get_accounts": {
+            "data": {
+                "accounts": [
+                    {"account_number": selected, "agentic_allowed": True},
+                    {"account_number": other, "agentic_allowed": True},
+                ]
+            }
+        },
+        "get_portfolio": {
+            "data": {
+                "currency": "USD",
+                "total_value": "5000.00",
+                "cash": "3000.00",
+                "equity_value": "2000.00",
+                "buying_power": {
+                    "display_currency": "USD",
+                    "buying_power": "3000.00",
+                    "unleveraged_buying_power": "3000.00",
+                },
+            }
+        },
+        "get_equity_positions": {
+            "data": {
+                "positions": [
+                    {
+                        "symbol": "SPY",
+                        "quantity": "2",
+                        "shares_available_for_sells": "1",
+                        "average_buy_price": "100.25",
+                        "type": "long",
+                        "asset_type": "equity",
+                    }
+                ],
+                "next": None,
+            }
+        },
+        "get_equity_orders": {"data": {"orders": [], "next": None}},
+        "get_equity_quotes": {
+            "data": {
+                "results": [
+                    {
+                        "quote": {
+                            "symbol": "SPY",
+                            "state": "active",
+                            "has_traded": True,
+                            "adjusted_previous_close": "100.00",
+                            "previous_close": "100.00",
+                            "ask_price": "101.00",
+                            "bid_price": "99.00",
+                            "last_trade_price": "100.00",
+                            "last_non_reg_trade_price": None,
+                            "venue_ask_time": quote_stamp,
+                            "venue_bid_time": quote_stamp,
+                            "venue_last_trade_time": quote_stamp,
+                            "venue_last_non_reg_trade_time": None,
+                        }
+                    }
+                ]
+            }
+        },
+    }
+
+    async def dispatch(_transport, request):
+        assert str(request.url) == "https://agent.robinhood.com/mcp/trading"
+        assert request.headers["Authorization"] == "Bearer synthetic-account-token"
+        assert request.headers["Accept-Encoding"] == "identity"
+        assert request.method == "POST"
+        message = json.loads(request.content)
+        method = message["method"]
+        if method == "initialize":
+            headers = {"Mcp-Session-Id": session_id}
+            result = {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "synthetic", "version": "1"},
+            }
+        elif method == "notifications/initialized":
+            dispatches.append((method, None))
+            return httpx2.Response(202, headers={"Mcp-Session-Id": session_id})
+        elif method == "tools/list":
+            dispatches.append((method, message.get("params", {}).get("cursor")))
+            result = {"tools": tool_specs}
+            headers = {"Mcp-Session-Id": session_id}
+        else:
+            assert method == "tools/call"
+            name = message["params"]["name"]
+            assert message["params"].get("_meta") == {}
+            arguments = message["params"]["arguments"]
+            dispatches.append((name, dict(arguments)))
+            calls.append((name, dict(arguments)))
+            result = {
+                "content": [{"type": "text", "text": "synthetic"}],
+                "structuredContent": payloads[name],
+            }
+            headers = {"Mcp-Session-Id": session_id}
+        return httpx2.Response(
+            200,
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": message["id"], "result": result},
+        )
+
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", dispatch)
+
+    fixture_baseline = tuple(
+        (
+            tool["name"],
+            hashlib.sha256(
+                json.dumps(
+                    tool["inputSchema"],
+                    ensure_ascii=True,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                ).encode()
+            ).hexdigest(),
+            hashlib.sha256(
+                json.dumps(
+                    tool["outputSchema"],
+                    ensure_ascii=True,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                ).encode()
+            ).hexdigest(),
+        )
+        for tool in tool_specs
+    )
+
+    def fixture_fingerprint_match(result) -> bool:
+        return custody.account_scope_schema_fingerprints_match(
+            result,
+            approved_baseline=fixture_baseline,
+        )
+
+    class _Storage:
+        async def get_tokens(self):
+            return SimpleNamespace(
+                access_token="synthetic-account-token",
+                token_type="Bearer",
+                expires_in=3600,
+            )
+
+    oauth = transport.Stage2TokenOnlyAuth(
+        _Storage(),
+        last_written_reader=lambda _target: now - timedelta(seconds=30),
+        now_utc=lambda: now,
+    )
+    guard = transport.AccountScopeWireGuard(
+        deadline_monotonic_ns=time.monotonic_ns() + 30_000_000_000,
+        monotonic_ns=time.monotonic_ns,
+    )
+    account_summary = [0, 0]
+    outcome = asyncio.run(
+        worker_entry._observe_account_scope_session(
+            oauth,
+            transport.open_account_scope_robinhood_client,
+            guard,
+            fingerprint,
+            guard._deadline_ns,
+            time.monotonic_ns,
+            lambda: now,
+            SchemaQualificationStatus,
+            qualify_current_read_schemas,
+            fixture_fingerprint_match,
+            custody.account_scope_schema_facts_compatible,
+            importlib.import_module(
+                "trading_bot.portfolio_manager.account_scope_observation"
+            ).observe_account_scope,
+            importlib.import_module(
+                "trading_bot.portfolio_manager.account_scope_observation"
+            ).AccountScopeObservationError,
+            transport.AccountScopeTransportRejected,
+            importlib.import_module(
+                "trading_bot.portfolio_manager.account_scope_observation"
+            ).select_account,
+            importlib.import_module(
+                "trading_bot.portfolio_manager.account_scope_observation"
+            ).account_scope_next_cursor,
+            importlib.import_module(
+                "trading_bot.portfolio_manager.account_scope_observation"
+            ).position_page_symbols,
+            custody.PMAccountScopeAttemptOutcome,
+            account_summary,
+        )
+    )
+
+    assert outcome.status == "CAPTURED_FOR_REVIEW", (
+        outcome.reason,
+        guard.failure_reason,
+        calls,
+        dispatches,
+    )
+    assert outcome.schema_status == "MATCHED"
+    assert outcome.schema_counts_exact is True
+    assert outcome.account_selection_bound is True
+    assert outcome.raw_response_correlation_status == "VERIFIED_FOR_RECEIVED_RESPONSES"
+    assert outcome.account_call_attempts == outcome.account_responses == 1
+    assert outcome.portfolio_call_attempts == outcome.portfolio_responses == 1
+    assert outcome.position_call_attempts == outcome.position_responses == 1
+    assert outcome.order_call_attempts == outcome.order_responses == 1
+    assert outcome.quote_call_attempts == outcome.quote_responses == 1
+    assert [name for name, _ in calls] == [
+        "get_accounts",
+        "get_portfolio",
+        "get_equity_positions",
+        "get_equity_orders",
+        "get_equity_quotes",
+    ]
+    assert calls[0] == ("get_accounts", {})
+    assert all(
+        arguments.get("account_number") == selected
+        for name, arguments in calls
+        if name in {"get_portfolio", "get_equity_positions", "get_equity_orders"}
+    )
+    assert calls[-1] == ("get_equity_quotes", {"symbols": ["SPY"]})
+    assert all(method != "GET" for method, _ in dispatches)
+    assert guard._server_session_id == session_id
+    assert guard._session_closed is True
+    assert selected not in repr(outcome)
+
+
 def test_stage2_operator_cli_supervisor_and_exact_owner_command(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -745,3 +1317,59 @@ def test_stage2_operator_cli_supervisor_and_exact_owner_command(
     payload = json.loads(out.getvalue())
     assert payload["status"] == "SCHEMA_INCOMPLETE"
     assert payload["reason"] == "REQUIRED_READ_TOOL_MISSING"
+
+
+def test_account_scope_cli_requires_interactive_consent_before_operator_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(op.sys, "platform", "win32")
+    runtime = _runtime(tmp_path)
+    monkeypatch.setattr(
+        op.WindowsPythonRuntimeIdentity,
+        "from_current_process",
+        lambda **_kwargs: runtime,
+    )
+    monkeypatch.setattr(op, "stage2_metadata_trusted_import_roots", lambda **_kw: ())
+    operator_calls: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        op,
+        "run_account_scope_operator",
+        lambda **kwargs: operator_calls.append(kwargs) or 0,
+    )
+    args = [
+        "--execute-pm-account-scope",
+        "--selected-account-fingerprint",
+        "a" * 64,
+        "--attempt-id",
+        _ATTEMPT_ID,
+        "--expected-source-head",
+        _HEAD,
+        "--expected-source-tree",
+        _TREE,
+        "--source-certification-run-id",
+        str(_SOURCE_RUN_ID),
+    ]
+
+    noninteractive_out = io.StringIO()
+    monkeypatch.setattr(op.sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    monkeypatch.setattr(op.sys, "stdout", noninteractive_out)
+    assert op.main(args) == 2
+    assert json.loads(noninteractive_out.getvalue())["status"] == "CONSENT_REQUIRED"
+    assert operator_calls == []
+
+    declined_out = io.StringIO()
+    monkeypatch.setattr(op.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(op.sys, "stdout", declined_out)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "decline")
+    assert op.main(args) == 2
+    assert json.loads(declined_out.getvalue())["status"] == "CONSENT_REQUIRED"
+    assert operator_calls == []
+
+    accepted_out = io.StringIO()
+    monkeypatch.setattr(op.sys, "stdout", accepted_out)
+    monkeypatch.setattr(
+        "builtins.input", lambda _prompt: op._ACCOUNT_SCOPE_CONSENT_PHRASE
+    )
+    assert op.main(args) == 0
+    assert operator_calls[0]["selected_account_fingerprint"] == "a" * 64
+    assert operator_calls[0]["owner_consent"] is True

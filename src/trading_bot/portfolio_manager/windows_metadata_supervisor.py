@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Final, Protocol
 
 from trading_bot.portfolio_manager import metadata_observation as metadata
 from trading_bot.portfolio_manager.qualification_attempt import (
+    _ACCOUNT_SCOPE_OUTCOME_REASONS,
+    _ACCOUNT_SCOPE_RECEIPT_ISSUER,
     _METADATA_OUTCOME_REASONS,
     PM2AMetadataAttemptOutcome,
     PM2AMetadataAttemptPreparation,
@@ -27,15 +30,31 @@ from trading_bot.portfolio_manager.qualification_attempt import (
     PM2AMetadataRequestDeliveryStatus,
     PM2AMetadataToolClassification,
     PM2AMetadataWorkerCreationStatus,
+    PMAccountScopeAttemptOutcome,
+    PMAccountScopeAttemptReservation,
+    PMAccountScopeAttemptResult,
+    PMAccountScopeCompletionReceipt,
+    PMAccountScopePreparationStatus,
+    PMAccountScopeResultStatus,
     _bounded_native_git_io,
+    _pm_account_scope_worker_claim_sha256_from_parent_witness,
     pm2a_metadata_source_is_current,
     pm2a_metadata_worker_claim_sha256,
+    pm_account_scope_source_is_current,
+    pm_account_scope_worker_claim_sha256,
     prepare_pm2a_metadata_attempt,
+    prepare_pm_account_scope_attempt,
+    write_pm_account_scope_completion_receipt,
+    write_pm_account_scope_evidence,
 )
 from trading_bot.portfolio_manager.windows_metadata_transport import LoopbackEndpoint
 from trading_bot.portfolio_manager.windows_metadata_worker import (
+    AccountScopeWorkerReply,
+    AccountScopeWorkerRequest,
     MetadataWorkerReply,
     MetadataWorkerRequest,
+    encode_account_scope_worker_reply,
+    encode_account_scope_worker_request,
     encode_metadata_worker_request,
 )
 from trading_bot.robinhood_mcp.current_read_schema_qualification import (
@@ -124,6 +143,60 @@ def supervise_pm2a_metadata_observation(
     monotonic_ns: Callable[[], int],
     authority_session: object | None = None,
 ) -> metadata.MetadataObservationResult:
+    """Run the metadata-only profile through shared native cleanup."""
+    return _supervise_native_observation(
+        attempt_id=attempt_id,
+        expected_source_head=expected_source_head,
+        expected_source_tree=expected_source_tree,
+        source_certification_run_id=source_certification_run_id,
+        native_api=native_api,
+        native_api_factory=native_api_factory,
+        monotonic_ns=monotonic_ns,
+        authority_session=authority_session,
+    )
+
+
+def supervise_pm_account_scope_observation(
+    *,
+    attempt_id: str,
+    expected_source_head: str,
+    expected_source_tree: str,
+    source_certification_run_id: int,
+    selected_account_fingerprint: str,
+    native_api: MetadataWorkerNativeApi | None = None,
+    native_api_factory: Callable[
+        [PMAccountScopeAttemptReservation], MetadataWorkerNativeApi
+    ]
+    | None = None,
+    monotonic_ns: Callable[[], int],
+    authority_session: object | None = None,
+) -> PMAccountScopeAttemptResult:
+    """Run account-scope through the same reservation and cleanup lifecycle."""
+    return _supervise_native_observation(
+        attempt_id=attempt_id,
+        expected_source_head=expected_source_head,
+        expected_source_tree=expected_source_tree,
+        source_certification_run_id=source_certification_run_id,
+        native_api=native_api,
+        native_api_factory=native_api_factory,
+        monotonic_ns=monotonic_ns,
+        authority_session=authority_session,
+        _account_scope_fingerprint=selected_account_fingerprint,
+    )
+
+
+def _supervise_native_observation(
+    *,
+    attempt_id: str,
+    expected_source_head: str,
+    expected_source_tree: str,
+    source_certification_run_id: int,
+    native_api: MetadataWorkerNativeApi | None = None,
+    native_api_factory: Callable[[object], MetadataWorkerNativeApi] | None = None,
+    monotonic_ns: Callable[[], int],
+    authority_session: object | None = None,
+    _account_scope_fingerprint: str | None = None,
+) -> metadata.MetadataObservationResult | PMAccountScopeAttemptResult:
     """Reserve once, release at most one assigned worker, and persist in parent.
 
     ``native_api`` / ``native_api_factory`` and the worker operation are
@@ -131,11 +204,24 @@ def supervise_pm2a_metadata_observation(
     and fake tests disarmed until a separately reviewed native/provider
     composition exists.
     """
+    account_scope = _account_scope_fingerprint is not None
     if (
         not callable(monotonic_ns)
         or (native_api is None) == (native_api_factory is None)
         or (native_api is not None and not _has_native_api(native_api))
+        or (
+            account_scope
+            and native_api is not None
+            and native_api.loopback_endpoint is not None
+        )
         or (native_api_factory is not None and not callable(native_api_factory))
+        or (
+            account_scope
+            and (
+                type(_account_scope_fingerprint) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", _account_scope_fingerprint) is None
+            )
+        )
     ):
         raise TypeError("metadata worker dependencies rejected")
     started_ns = _clock_value(monotonic_ns)
@@ -153,7 +239,26 @@ def supervise_pm2a_metadata_observation(
     }
     if authority_session is not None:
         prepare_kwargs["authority_session"] = authority_session
-    prepared = prepare_pm2a_metadata_attempt(**prepare_kwargs)
+    if account_scope:
+        prepare_kwargs["selected_account_fingerprint"] = _account_scope_fingerprint
+        prepared = prepare_pm_account_scope_attempt(**prepare_kwargs)
+        if prepared.reservation is None:
+            scope_status = {
+                PMAccountScopePreparationStatus.SOURCE_AUTHORITY_BLOCKED: (
+                    PMAccountScopeResultStatus.SOURCE_CHANGED_BEFORE_PROVIDER
+                ),
+                PMAccountScopePreparationStatus.ATTEMPT_ALREADY_CONSUMED: (
+                    PMAccountScopeResultStatus.AMBIGUOUS
+                ),
+                PMAccountScopePreparationStatus.RESERVATION_FAILED: (
+                    PMAccountScopeResultStatus.EVIDENCE_WRITE_FAILURE
+                ),
+            }[prepared.status]
+            return PMAccountScopeAttemptResult(
+                scope_status, prepared.reason, None, None, None, None, None
+            )
+    else:
+        prepared = prepare_pm2a_metadata_attempt(**prepare_kwargs)
     if prepared.reservation is None:
         return _preparation_result(prepared)
     reservation = prepared.reservation
@@ -162,7 +267,7 @@ def supervise_pm2a_metadata_observation(
     state = _LifecycleState()
     job: object | None = None
     worker: object | None = None
-    reply: MetadataWorkerReply | None = None
+    reply: MetadataWorkerReply | AccountScopeWorkerReply | None = None
     status = "CONTAINMENT_BLOCKED"
     reason = "SUPERVISOR_DEADLINE_BEFORE_RELEASE"
     loopback = PM2AMetadataLoopbackCleanupStatus.NOT_STARTED
@@ -177,7 +282,11 @@ def supervise_pm2a_metadata_observation(
 
     try:
         with _bounded_native_git_io(deadline_ns, monotonic_ns):
-            source_stable = pm2a_metadata_source_is_current(reservation)
+            source_stable = (
+                pm_account_scope_source_is_current(reservation)
+                if account_scope
+                else pm2a_metadata_source_is_current(reservation)
+            )
         if _remaining(monotonic_ns, deadline_ns) <= 0:
             status = "AMBIGUOUS"
             reason = "SUPERVISOR_DEADLINE_EXCEEDED"
@@ -192,6 +301,8 @@ def supervise_pm2a_metadata_observation(
                 candidate_api = native_api_factory(reservation)
                 if not _has_native_api(candidate_api):
                     raise TypeError("reservation-bound native metadata API rejected")
+                if account_scope and candidate_api.loopback_endpoint is not None:
+                    raise TypeError("account-scope profile forbids loopback listeners")
                 active_api = candidate_api
             if _remaining(monotonic_ns, deadline_ns) <= 0:
                 reason = "SUPERVISOR_DEADLINE_BEFORE_RELEASE"
@@ -241,29 +352,56 @@ def supervise_pm2a_metadata_observation(
                                 reason = "SUPERVISOR_DEADLINE_BEFORE_RELEASE"
                             else:
                                 endpoint = active_api.loopback_endpoint
-                                request = MetadataWorkerRequest(
-                                    attempt_id=reservation.attempt_id,
-                                    expected_source_head=reservation.expected_source_head,
-                                    expected_source_tree=reservation.expected_source_tree,
-                                    source_certification_run_id=(
-                                        reservation.source.source_certification_run_id
-                                    ),
-                                    attempt_record_sha256=(
-                                        reservation.attempt_record_sha256
-                                    ),
-                                    deadline_monotonic_ns=deadline_ns,
-                                    loopback_redirect_uri=(
-                                        endpoint.redirect_uri
-                                        if endpoint is not None
-                                        else None
-                                    ),
-                                )
+                                if account_scope:
+                                    if endpoint is not None:
+                                        raise TypeError(
+                                            "account-scope loopback listener rejected"
+                                        )
+                                    request = AccountScopeWorkerRequest(
+                                        attempt_id=reservation.attempt_id,
+                                        expected_source_head=reservation.expected_source_head,
+                                        expected_source_tree=reservation.expected_source_tree,
+                                        source_certification_run_id=(
+                                            reservation.source.source_certification_run_id
+                                        ),
+                                        selected_account_fingerprint=(
+                                            reservation.selected_account_fingerprint
+                                        ),
+                                        attempt_record_sha256=(
+                                            reservation.attempt_record_sha256
+                                        ),
+                                        deadline_monotonic_ns=deadline_ns,
+                                    )
+                                    encoded_request = (
+                                        encode_account_scope_worker_request(request)
+                                    )
+                                else:
+                                    request = MetadataWorkerRequest(
+                                        attempt_id=reservation.attempt_id,
+                                        expected_source_head=reservation.expected_source_head,
+                                        expected_source_tree=reservation.expected_source_tree,
+                                        source_certification_run_id=(
+                                            reservation.source.source_certification_run_id
+                                        ),
+                                        attempt_record_sha256=(
+                                            reservation.attempt_record_sha256
+                                        ),
+                                        deadline_monotonic_ns=deadline_ns,
+                                        loopback_redirect_uri=(
+                                            endpoint.redirect_uri
+                                            if endpoint is not None
+                                            else None
+                                        ),
+                                    )
+                                    encoded_request = encode_metadata_worker_request(
+                                        request
+                                    )
                                 state.request_delivery = (
                                     PM2AMetadataRequestDeliveryStatus.UNKNOWN
                                 )
                                 delivered = active_api.deliver_request(
                                     worker,
-                                    encode_metadata_worker_request(request),
+                                    encoded_request,
                                     deadline_monotonic_ns=deadline_ns,
                                 )
                                 state.request_delivery = (
@@ -274,7 +412,10 @@ def supervise_pm2a_metadata_observation(
                                 if not delivered:
                                     reason = "REQUEST_NOT_DELIVERED"
                                 elif not _check_source_current_bounded(
-                                    reservation, deadline_ns, monotonic_ns
+                                    reservation,
+                                    deadline_ns,
+                                    monotonic_ns,
+                                    account_scope=account_scope,
                                 ):
                                     status = "CONTAINMENT_BLOCKED"
                                     reason = "SOURCE_CHANGED_BEFORE_RELEASE"
@@ -305,11 +446,20 @@ def supervise_pm2a_metadata_observation(
                                                 <= 0
                                                 else "WORKER_RESULT_INVALID"
                                             )
-                                        elif not _valid_reply(
-                                            reply,
-                                            reservation,
-                                            deadline_monotonic_ns=deadline_ns,
-                                            monotonic_ns=monotonic_ns,
+                                        elif not (
+                                            _valid_account_scope_reply(
+                                                reply,
+                                                reservation,
+                                                deadline_monotonic_ns=deadline_ns,
+                                                monotonic_ns=monotonic_ns,
+                                            )
+                                            if account_scope
+                                            else _valid_reply(
+                                                reply,
+                                                reservation,
+                                                deadline_monotonic_ns=deadline_ns,
+                                                monotonic_ns=monotonic_ns,
+                                            )
                                         ):
                                             reply = None
                                             status = "AMBIGUOUS"
@@ -545,6 +695,23 @@ def supervise_pm2a_metadata_observation(
             if not was_ambiguous:
                 reason = "SUPERVISOR_DEADLINE_EXCEEDED"
 
+    if account_scope:
+        assert type(reservation) is PMAccountScopeAttemptReservation
+        return _persist_account_scope_parent_result(
+            reservation=reservation,
+            reply=reply if type(reply) is AccountScopeWorkerReply else None,
+            lifecycle_state=state,
+            status=status,
+            reason=reason,
+            source_stable_before_release=source_stable,
+            process_exit_code=process_exit_code,
+            process_exit_before_deadline=process_exit_before_deadline,
+            loopback=loopback,
+            parent_cleanup=state.parent_cleanup,
+            deadline_ns=deadline_ns,
+            monotonic_ns=monotonic_ns,
+        )
+
     if reply is None:
         provider_complete = state.resume_attempts == 0
         counters = (0, 0, 0, 0, 0)
@@ -628,6 +795,294 @@ class _LifecycleState:
         self.resume_attempts = 0
         self.parent_cleanup = PM2AMetadataParentCleanupStatus.NOT_STARTED
         self.process_exit = PM2AMetadataProcessExitStatus.NOT_CREATED
+
+
+def _persist_account_scope_parent_result(
+    *,
+    reservation: PMAccountScopeAttemptReservation,
+    reply: AccountScopeWorkerReply | None,
+    lifecycle_state: _LifecycleState,
+    status: str,
+    reason: str,
+    source_stable_before_release: bool,
+    process_exit_code: int | None,
+    process_exit_before_deadline: bool | None,
+    loopback: PM2AMetadataLoopbackCleanupStatus,
+    parent_cleanup: PM2AMetadataParentCleanupStatus,
+    deadline_ns: int,
+    monotonic_ns: Callable[[], int],
+) -> PMAccountScopeAttemptResult:
+    """Persist worker facts only after the shared lifecycle has been cleaned up."""
+    claim_digest = (
+        reply.worker_claim_sha256
+        if reply is not None
+        else _pm_account_scope_worker_claim_sha256_from_parent_witness(reservation)
+    )
+    remaining = _remaining(monotonic_ns, deadline_ns)
+    source_stable_after_cleanup = False
+    if remaining > 0:
+        try:
+            source_stable_after_cleanup = _check_source_current_bounded(
+                reservation,
+                deadline_ns,
+                monotonic_ns,
+                account_scope=True,
+            )
+        except (Exception, KeyboardInterrupt):
+            source_stable_after_cleanup = False
+    source_stable = source_stable_before_release and source_stable_after_cleanup
+    now = _clock_value(monotonic_ns)
+    if now is None or now >= deadline_ns:
+        if lifecycle_state.resume_attempts > 0:
+            status = "AMBIGUOUS"
+            reason = (
+                "WORKER_EXIT_LATE"
+                if process_exit_before_deadline is False
+                else "SUPERVISOR_DEADLINE_EXCEEDED"
+            )
+    elif not source_stable:
+        status = (
+            "SOURCE_CHANGED_DURING_ATTEMPT"
+            if lifecycle_state.resume_attempts > 0
+            else "SOURCE_CHANGED_BEFORE_PROVIDER"
+        )
+        reason = status
+
+    if reply is None:
+        base = PMAccountScopeAttemptOutcome(
+            status=status,
+            reason=reason,
+            source_stable=source_stable,
+            schema_status="INCOMPLETE"
+            if lifecycle_state.resume_attempts > 0
+            else "NOT_ATTEMPTED",
+            schema_pages=0,
+            schema_tool_count=0,
+            tools_list_call_attempts=0,
+            schema_counts_exact=False,
+            account_selection_bound=False,
+            raw_response_correlation_status="NOT_ESTABLISHED",
+            account_call_attempts=0,
+            account_responses=0,
+            portfolio_call_attempts=0,
+            portfolio_responses=0,
+            position_call_attempts=0,
+            position_responses=0,
+            order_call_attempts=0,
+            order_responses=0,
+            quote_call_attempts=0,
+            quote_responses=0,
+            read_tool_call_count=0,
+            read_tool_response_count=0,
+            request_counts_exact=False,
+            account_bound_call_count=0,
+            account_count=0,
+            eligible_account_count=0,
+            position_pages=0,
+            position_count=0,
+            order_pages=0,
+            order_count=0,
+            quote_call_count=0,
+            portfolio_values_available=None,
+            quotes_fresh=None,
+            portfolio_echo_observed=None,
+            position_echo_observed=None,
+            order_echo_observed=None,
+            position_feed_complete=False,
+            order_feed_complete=False,
+        )
+    else:
+        base = reply.outcome
+
+    if base.status == "CAPTURED_FOR_REVIEW" and (
+        status != "CAPTURED_FOR_REVIEW"
+        or process_exit_code != 0
+        or process_exit_before_deadline is not True
+        or lifecycle_state.parent_cleanup
+        is not PM2AMetadataParentCleanupStatus.COMPLETE
+        or loopback is not PM2AMetadataLoopbackCleanupStatus.NOT_REQUIRED
+        or lifecycle_state.resume_attempts != 1
+        or not source_stable
+        or now is None
+        or now >= deadline_ns
+    ):
+        status = "AMBIGUOUS"
+        if process_exit_before_deadline is False:
+            reason = "WORKER_EXIT_LATE"
+        elif (
+            lifecycle_state.parent_cleanup
+            is not PM2AMetadataParentCleanupStatus.COMPLETE
+        ):
+            reason = "PARENT_HANDLE_CLEANUP_UNRESOLVED"
+        elif loopback is not PM2AMetadataLoopbackCleanupStatus.NOT_REQUIRED:
+            reason = "LOOPBACK_CLEANUP_UNVERIFIED"
+        elif not source_stable:
+            reason = "SOURCE_CHANGED_DURING_ATTEMPT"
+        else:
+            reason = "SUPERVISOR_DEADLINE_EXCEEDED"
+
+    if (
+        status not in _ACCOUNT_SCOPE_OUTCOME_REASONS
+        or reason not in _ACCOUNT_SCOPE_OUTCOME_REASONS.get(status, frozenset())
+    ):
+        status = "AMBIGUOUS"
+        reason = "WORKER_RESULT_INVALID"
+
+    containment = PM2AMetadataContainmentFacts(
+        worker_creation=lifecycle_state.creation,
+        job_assignment=lifecycle_state.job_assignment,
+        request_delivery=lifecycle_state.request_delivery,
+        resume_attempts=lifecycle_state.resume_attempts,
+        process_exit=lifecycle_state.process_exit,
+        process_exit_before_deadline=process_exit_before_deadline,
+        loopback_cleanup=loopback,
+        parent_cleanup=parent_cleanup,
+        worker_claim_sha256=claim_digest,
+    )
+    outcome = replace(
+        base,
+        status=status,
+        reason=reason,
+        source_stable=source_stable,
+        containment=containment,
+    )
+    if status != "CAPTURED_FOR_REVIEW" and reply is not None:
+        outcome = replace(
+            outcome,
+            position_feed_complete=False,
+            order_feed_complete=False,
+            quotes_fresh=None,
+        )
+
+    try:
+        if status == "CAPTURED_FOR_REVIEW" or _remaining(monotonic_ns, deadline_ns) > 0:
+            evidence_path, evidence_digest = write_pm_account_scope_evidence(
+                reservation,
+                outcome,
+                worker_claim_sha256=claim_digest,
+                deadline_monotonic_ns=deadline_ns,
+                monotonic_ns=monotonic_ns,
+            )
+        else:
+            evidence_path, evidence_digest = write_pm_account_scope_evidence(
+                reservation,
+                outcome,
+                worker_claim_sha256=claim_digest,
+                allow_late_failure_evidence=True,
+            )
+    except (Exception, KeyboardInterrupt):
+        return PMAccountScopeAttemptResult(
+            PMAccountScopeResultStatus.EVIDENCE_WRITE_FAILURE,
+            "ACCOUNT_SCOPE_EVIDENCE_WRITE_FAILED",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+    if status != "CAPTURED_FOR_REVIEW":
+        return PMAccountScopeAttemptResult(
+            PMAccountScopeResultStatus(status),
+            reason,
+            evidence_path,
+            evidence_digest,
+            None,
+            None,
+            None,
+        )
+
+    accepted_ns = _clock_value(monotonic_ns)
+    if (
+        accepted_ns is None
+        or accepted_ns >= deadline_ns
+        or not _check_source_current_bounded(
+            reservation,
+            deadline_ns,
+            monotonic_ns,
+            account_scope=True,
+        )
+    ):
+        return PMAccountScopeAttemptResult(
+            PMAccountScopeResultStatus.AMBIGUOUS,
+            "SUPERVISOR_DEADLINE_EXCEEDED",
+            evidence_path,
+            evidence_digest,
+            None,
+            None,
+            None,
+        )
+    try:
+        receipt_path, receipt_digest, receipt = (
+            write_pm_account_scope_completion_receipt(
+                reservation,
+                evidence_sha256=evidence_digest,
+                worker_claim_sha256=claim_digest,
+                outcome=outcome,
+                source_verified_after_worker=True,
+                accepted_monotonic_ns=accepted_ns,
+                deadline_monotonic_ns=deadline_ns,
+                monotonic_ns=monotonic_ns,
+            )
+        )
+    except (Exception, KeyboardInterrupt):
+        return PMAccountScopeAttemptResult(
+            PMAccountScopeResultStatus.AMBIGUOUS,
+            "SUPERVISOR_DEADLINE_EXCEEDED",
+            evidence_path,
+            evidence_digest,
+            None,
+            None,
+            None,
+        )
+
+    final_now = _clock_value(monotonic_ns)
+    try:
+        final_source_stable = (
+            final_now is not None
+            and final_now < deadline_ns
+            and pm_account_scope_source_is_current(
+                reservation,
+                deadline_monotonic_ns=deadline_ns,
+                monotonic_ns=monotonic_ns,
+            )
+        )
+    except (Exception, KeyboardInterrupt):
+        final_source_stable = False
+    final_source_verified_ns = (
+        _clock_value(monotonic_ns) if final_source_stable else None
+    )
+    if (
+        type(receipt) is not PMAccountScopeCompletionReceipt
+        or receipt._issuer is not _ACCOUNT_SCOPE_RECEIPT_ISSUER
+        or receipt.attempt_id != reservation.attempt_id
+        or receipt.evidence_sha256 != evidence_digest
+        or receipt.receipt_sha256 != receipt_digest
+        or receipt.accepted_monotonic_ns != accepted_ns
+        or receipt.source_verified_monotonic_ns >= deadline_ns
+        or final_source_verified_ns is None
+        or final_source_verified_ns >= deadline_ns
+        or final_source_verified_ns < receipt.source_verified_monotonic_ns
+        or not final_source_stable
+    ):
+        return PMAccountScopeAttemptResult(
+            PMAccountScopeResultStatus.AMBIGUOUS,
+            "SUPERVISOR_DEADLINE_EXCEEDED",
+            evidence_path,
+            evidence_digest,
+            receipt_path,
+            receipt_digest,
+            None,
+        )
+    return PMAccountScopeAttemptResult(
+        PMAccountScopeResultStatus.CAPTURED_FOR_REVIEW,
+        "ACCOUNT_SCOPE_OBSERVATION_COMPLETE",
+        evidence_path,
+        evidence_digest,
+        receipt_path,
+        receipt_digest,
+        receipt,
+    )
 
 
 def _remaining(monotonic_ns: Callable[[], int], deadline_ns: int) -> int:
@@ -720,12 +1175,59 @@ def _wait_for_exit(
 
 
 def _check_source_current_bounded(
-    reservation: PM2AMetadataAttemptReservation,
+    reservation: PM2AMetadataAttemptReservation | PMAccountScopeAttemptReservation,
     deadline_ns: int,
     monotonic_ns: Callable[[], int],
+    *,
+    account_scope: bool = False,
 ) -> bool:
     with _bounded_native_git_io(deadline_ns, monotonic_ns):
-        return pm2a_metadata_source_is_current(reservation)
+        return (
+            pm_account_scope_source_is_current(reservation)
+            if account_scope
+            else pm2a_metadata_source_is_current(reservation)
+        )
+
+
+def _valid_account_scope_reply(
+    reply: object,
+    reservation: PMAccountScopeAttemptReservation,
+    *,
+    deadline_monotonic_ns: int,
+    monotonic_ns: Callable[[], int],
+) -> bool:
+    if (
+        type(reply) is not AccountScopeWorkerReply
+        or reply.attempt_id != reservation.attempt_id
+        or reply.expected_source_head != reservation.expected_source_head
+        or reply.expected_source_tree != reservation.expected_source_tree
+        or reply.source_certification_run_id
+        != reservation.source.source_certification_run_id
+        or reply.selected_account_fingerprint
+        != reservation.selected_account_fingerprint
+        or reply.attempt_record_sha256 != reservation.attempt_record_sha256
+        or type(reply.worker_claim_sha256) is not str
+        or re.fullmatch(r"[0-9a-f]{64}", reply.worker_claim_sha256) is None
+        or type(reply.outcome) is not PMAccountScopeAttemptOutcome
+        or reply.outcome.containment is not None
+        or reply.outcome.status not in _ACCOUNT_SCOPE_OUTCOME_REASONS
+        or reply.outcome.reason
+        not in _ACCOUNT_SCOPE_OUTCOME_REASONS.get(reply.outcome.status, frozenset())
+    ):
+        return False
+    try:
+        encode_account_scope_worker_reply(reply)
+    except (TypeError, ValueError):
+        return False
+    with _bounded_native_git_io(deadline_monotonic_ns, monotonic_ns):
+        return (
+            pm_account_scope_worker_claim_sha256(
+                reservation,
+                deadline_monotonic_ns=deadline_monotonic_ns,
+                monotonic_ns=monotonic_ns,
+            )
+            == reply.worker_claim_sha256
+        )
 
 
 def _valid_reply(

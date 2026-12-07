@@ -260,6 +260,52 @@ def test_create_process_arguments_use_direct_interpreter_and_controlled_env(
     assert sorted(win32.close_attempts) == [201, 203]
 
 
+def test_account_scope_native_worker_is_callback_free_and_profile_specific(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _source()
+    reservation = custody.PMAccountScopeAttemptReservation(
+        attempt_id=_ATTEMPT_ID,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        selected_account_fingerprint="e" * 64,
+        source=source,
+        attempt_directory=tmp_path,
+        attempt_record_sha256="f" * 64,
+    )
+    entry = tmp_path / "windows-metadata-worker-entry.py"
+    entry.write_text("pass\n", encoding="ascii")
+    monkeypatch.setattr(native, "_private_entry_path", lambda _root: entry)
+    monkeypatch.setattr(native, "pm_account_scope_source_is_current", lambda _r: True)
+    win32 = _FakeWin32()
+    api = native.WindowsMetadataNativeApi(
+        reservation=reservation,
+        runtime_identity=_runtime(reservation),
+        loopback_endpoint=None,
+        monotonic_ns=_Clock(),
+        win32=win32,
+        worker_mode="account-scope",
+        callback_listener_expected=False,
+    )
+
+    job = api.create_job(deadline_monotonic_ns=1_000)
+    assert api.set_job_limits(
+        job,
+        active_process_limit=1,
+        kill_on_job_close=True,
+        deadline_monotonic_ns=1_000,
+    )
+    worker = api.create_suspended_worker(deadline_monotonic_ns=1_000)
+
+    assert worker is not None
+    assert api.loopback_endpoint is None
+    args = win32.created["arguments"]
+    assert "--no-loopback-listener" in args
+    assert "--account-scope-operation" in args
+    assert "--stage2-metadata-operation" not in args
+    assert "--loopback-redirect-uri" not in args
+
+
 def test_partial_createprocess_cleanup_retains_failed_handle_close() -> None:
     calls = native._CtypesWin32Calls.__new__(native._CtypesWin32Calls)
     import ctypes.wintypes

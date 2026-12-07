@@ -749,6 +749,63 @@ def test_optional_string_only_cursors_support_static_page_calls() -> None:
     )
 
 
+def test_account_scope_schema_pins_match_only_the_accepted_attempt_baseline() -> None:
+    expected = (
+        (
+            "get_accounts",
+            "cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+            "34fe12ebeaef18d6be9a31a99a255d8c5d571fe9bbf722d0e5e1b7dfeedc29a3",
+        ),
+        (
+            "get_portfolio",
+            "22ef1e9a1124f2e4902e8bd81017f2ed0ce42b0b2ae2f3e2949f8f8589a8c986",
+            "58f1626c646854cf8b354c251e39fe999327103724d163108698d7910b16996b",
+        ),
+        (
+            "get_equity_positions",
+            "989491d0711a0844cdb991423abb77828ef9db9477c773f9790a19990a624ce6",
+            "010ffc0de429a2916fc78792b5cfa2f62d80cab73d6d04d46776c53335ef7bf0",
+        ),
+        (
+            "get_equity_quotes",
+            "359dc06d9dcaec8c64bc66a55fcee797698a3ab547df6bf63d1eab659146fe2a",
+            "2c9902585f5fd79da4958692eb15cd5b00260992bdb0a0a06c4150b77d3b10f7",
+        ),
+        (
+            "get_equity_orders",
+            "a97620b8c7ec6114313473414ea1f3b028d583265619e0fab518a52416157393",
+            "676ae79486001b30e08b70e657762d8d7d3409fd27b0c25db3180e970029d712",
+        ),
+    )
+    baseline = attempt.account_scope_schema_fingerprint_baseline()
+    assert type(baseline) is tuple
+    assert baseline == expected
+
+    schema = _schema_result()
+    by_name = {
+        name: (input_digest, output_digest)
+        for name, input_digest, output_digest in expected
+    }
+    matching = replace(
+        schema,
+        read_tools=tuple(
+            replace(
+                item,
+                input_schema_sha256=by_name[item.name][0],
+                output_schema_sha256=by_name[item.name][1],
+            )
+            for item in schema.read_tools
+        ),
+    )
+    assert attempt.account_scope_schema_fingerprints_match(matching)
+    drifted_tool = replace(matching.read_tools[0], output_schema_sha256="0" * 64)
+    drifted = replace(
+        matching,
+        read_tools=(drifted_tool, *matching.read_tools[1:]),
+    )
+    assert not attempt.account_scope_schema_fingerprints_match(drifted)
+
+
 def test_reviewed_source_head_and_tree_are_required_before_reservation(
     monkeypatch, tmp_path
 ) -> None:
@@ -848,7 +905,6 @@ def test_attempt_id_collision_and_crash_reserved_slot_are_never_reused(
     assert first.status is attempt.QualificationAttemptStatus.SCHEMA_INCOMPLETE
     assert second.status is attempt.QualificationAttemptStatus.ATTEMPT_ALREADY_CONSUMED
     assert len(events) == calls_after_first
-
     crash_id = "f" * 32
     crash_directory = tmp_path / f"arch152-pm2a-attempt-{crash_id}"
     crash_directory.mkdir()
@@ -863,6 +919,81 @@ def test_attempt_id_collision_and_crash_reserved_slot_are_never_reused(
     )
     assert crashed.status is attempt.QualificationAttemptStatus.ATTEMPT_ALREADY_CONSUMED
     assert not (crash_directory / "evidence.json").exists()
+
+
+def test_account_scope_receipt_accepts_progressing_clock_and_binds_bytes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from trading_bot.portfolio_manager import windows_metadata_worker_entry
+
+    source = replace(_source(), source_certification_run_id=46582202505)
+    attempt_dir = tmp_path / "arch152-pm-account-scope-attempt-" / _ATTEMPT_ID
+    attempt_dir.mkdir(parents=True)
+    evidence = b'{"schema":"synthetic-sanitized"}\n'
+    (attempt_dir / "evidence.json").write_bytes(evidence)
+    evidence_digest = hashlib.sha256(evidence).hexdigest()
+    claim_digest = "e" * 64
+    reservation = attempt.PMAccountScopeAttemptReservation(
+        attempt_id=_ATTEMPT_ID,
+        expected_source_head=source.head,
+        expected_source_tree=source.tree,
+        selected_account_fingerprint=_ACCOUNT_FINGERPRINT,
+        source=source,
+        attempt_directory=attempt_dir,
+        attempt_record_sha256="d" * 64,
+    )
+    empty = windows_metadata_worker_entry._empty_account_scope_outcome(
+        attempt.PMAccountScopeAttemptOutcome,
+        status="CAPTURED_FOR_REVIEW",
+        reason="ACCOUNT_SCOPE_OBSERVATION_COMPLETE",
+        source_stable=True,
+    )
+    outcome = replace(
+        empty,
+        schema_status="MATCHED",
+        schema_pages=1,
+        schema_tool_count=len(READ_TOOLS),
+        schema_counts_exact=True,
+        account_selection_bound=True,
+        raw_response_correlation_status="VERIFIED_FOR_RECEIVED_RESPONSES",
+        position_feed_complete=True,
+        order_feed_complete=True,
+    )
+    ticks = iter((100, 101))
+    source_checks: list[int] = []
+    monkeypatch.setattr(
+        attempt, "_valid_account_scope_reservation", lambda *_a, **_k: True
+    )
+    monkeypatch.setattr(
+        attempt,
+        "_pm_account_scope_worker_claim_sha256_from_parent_witness",
+        lambda _reservation: claim_digest,
+    )
+
+    def source_is_current(_reservation, **_kwargs):
+        source_checks.append(1)
+        return True
+
+    monkeypatch.setattr(
+        attempt, "pm_account_scope_source_is_current", source_is_current
+    )
+    path, receipt_digest, receipt = attempt.write_pm_account_scope_completion_receipt(
+        reservation,
+        evidence_sha256=evidence_digest,
+        worker_claim_sha256=claim_digest,
+        outcome=outcome,
+        source_verified_after_worker=True,
+        accepted_monotonic_ns=99,
+        deadline_monotonic_ns=1_000,
+        monotonic_ns=lambda: next(ticks),
+    )
+
+    assert receipt.accepted_monotonic_ns == 99
+    assert receipt.source_verified_monotonic_ns == 101
+    assert source_checks == [1]
+    assert receipt.evidence_sha256 == evidence_digest
+    assert receipt.receipt_sha256 == receipt_digest
+    assert json.loads(path.read_text(encoding="ascii"))["adoptable"] is False
 
 
 def test_concurrent_attempt_id_has_one_provider_winner(monkeypatch, tmp_path) -> None:

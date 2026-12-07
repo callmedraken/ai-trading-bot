@@ -188,3 +188,90 @@ fresh observation, deterministic risk, exact approval, durable reservation,
 one fake submit, no resend, and restart recovery status. When selling before a
 buy, it requires a new observation and approval and does not credit assumed
 sale proceeds.
+
+## PM-BROKERAGE-ACCOUNT-SCOPE-Q2 source implementation boundary
+
+Q2 adds a separate selected-account and ordinary-equity observation profile.
+It is source-only and does not create an adoptable `PortfolioObservation` or
+authorize reconciliation, risk preview, execution, scheduling, or trading.
+Actual provider operations and account/order reads remain unperformed.
+
+The in-memory selected account is the unique eligible `get_accounts` row whose
+SHA-256 fingerprint matches the explicit lowercase owner-selected value. The
+raw account number is used only for the exact `get_portfolio`, positions and
+orders request arguments. Discovery match, request binding, response
+correlation, provider scoping assumptions, account echoes, and independent
+corroboration remain distinct evidence. Missing echoes do not establish
+independent identity; contradictory echoes fail closed. No returned order is
+admitted as bot-owned.
+
+The profile uses the five Q1 input/output schema pairs above, pinned in source
+to schema-baseline attempt `41396c3bfff9422ab9a31de38172396e` and accepted
+packet evidence SHA-256
+`f9736e5e1170c2388062a38c2a5d8c2919bc690e138f2015011578a317e74dc7`.
+In-session schema qualification must be complete and paginated, match all ten
+digests, and pass closed-path checks for the actual reader. Drift, missing
+parser fields, unsupported cursor terminal semantics, or incompatible quote
+constraints block every account/order read.
+
+The worker permits only these sequential shapes: `get_accounts {}`;
+`get_portfolio {account_number}`; positions and unfiltered ordinary-equity
+orders with the selected account plus only a response-derived one-use cursor;
+and quote batches containing only unique validated symbols from the selected
+account's parsed positions. It rejects all other tools, filters, cursors,
+account values, request envelopes, replays, retries, reconnects and session
+recovery before dispatch. Quotes use at most 20 symbols per request, 50 quote
+calls and 58 total read calls. Positions and orders are each limited to three
+pages, with 1,000 positions and 300 orders. The 60-second acceptance window
+includes final source verification and cleanup; it does not guarantee every
+account fits.
+
+The account-scope profile preserves the existing Stage 2 HTTP transport but
+accepts bounded correlated JSON responses only. It disables the SDK's
+background GET stream, rejects SSE and compressed responses, and validates
+the raw JSON-RPC ID before SDK parsing. The actual provider response format for
+these account/order calls remains unobserved; the earlier accepted Stage 2
+operation called only `tools/list`. A non-JSON response therefore fails closed
+and consumes the attempt.
+
+Evidence stores only sanitized counts, fixed classifications and hashes. It
+does not store account numbers, symbols, financial values, IDs, cursors,
+schemas, or provider text. `CURRENT_PROVIDER_ORDER_SCOPE_UNQUALIFIED`,
+advanced-order coverage `UNKNOWN_OUT_OF_SCOPE`, independent corroboration
+`NOT_PERFORMED`, and account adoption `NO_GO` remain. Even a successful future
+read would establish request-bound observation only, not atomic snapshot,
+all-source/all-age history, terminal retention, or operationally complete
+exposure.
+
+Any future owner execution requires independent source review and a fresh
+explicitly reviewed attempt. Its distinct CLI route requires a lowercase
+selected-account SHA-256 and the exact interactive consent text
+`AUTHORIZE ONE READ-ONLY PM ACCOUNT-SCOPE QUALIFICATION`. Proposed syntax only:
+
+```powershell
+$repo = 'F:\AI\worktrees\ai-trading-bot-portfolio-manager-current'
+$python = 'F:\AI\ai-trading-bot\.venv\Scripts\python.exe'
+$oldPythonPath = $env:PYTHONPATH
+try {
+    Set-Location $repo
+    $env:PYTHONPATH = Join-Path $repo 'src'
+    & $python -B -m trading_bot.portfolio_manager.windows_metadata_operator `
+        --execute-pm-account-scope `
+        --selected-account-fingerprint 'REPLACE_AFTER_ACCEPTANCE_64_LOWERCASE_HEX' `
+        --attempt-id 'REPLACE_WITH_FRESH_32_LOWERCASE_HEX' `
+        --expected-source-head 'REPLACE_WITH_REVIEWED_40_LOWERCASE_HEX' `
+        --expected-source-tree 'REPLACE_WITH_REVIEWED_40_LOWERCASE_HEX' `
+        --source-certification-run-id 'REPLACE_WITH_RETAINED_RUN_ID'
+}
+finally {
+    if ($null -eq $oldPythonPath) {
+        Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+    } else {
+        $env:PYTHONPATH = $oldPythonPath
+    }
+}
+```
+
+The interactive prompt is an additional explicit consent gate. This source
+implementation, schema preflight, commit, or CI result alone authorizes no
+provider operation.

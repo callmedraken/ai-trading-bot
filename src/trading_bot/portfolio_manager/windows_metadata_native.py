@@ -25,8 +25,10 @@ from typing import Protocol
 from trading_bot.portfolio_manager.qualification_attempt import (
     PM2AMetadataAttemptReservation,
     PM2AMetadataLoopbackCleanupStatus,
+    PMAccountScopeAttemptReservation,
     PMOperationalNativeSyntheticReservation,
     pm2a_metadata_source_is_current,
+    pm_account_scope_source_is_current,
     pm_operational_native_synthetic_source_is_current,
     validate_pm_operational_native_synthetic_worker_claim,
 )
@@ -41,6 +43,8 @@ from trading_bot.portfolio_manager.windows_metadata_worker import (
     MAX_REPLY_FRAME_BYTES,
     MAX_REQUEST_FRAME_BYTES,
     MetadataWorkerReply,
+    decode_account_scope_worker_reply,
+    decode_account_scope_worker_request,
     decode_metadata_worker_reply,
     decode_metadata_worker_request,
 )
@@ -308,7 +312,9 @@ class _Worker:
     request_writer: int | None
     reply_reader: int | None
     reservation: (
-        PM2AMetadataAttemptReservation | PMOperationalNativeSyntheticReservation
+        PM2AMetadataAttemptReservation
+        | PMAccountScopeAttemptReservation
+        | PMOperationalNativeSyntheticReservation
     )
     request: object | None = None
     request_delivered: bool = False
@@ -411,6 +417,12 @@ class WindowsMetadataNativeApi:
                 or (callback_listener_expected is False and loopback_endpoint is None)
             )
         )
+        valid_account_scope = (
+            worker_mode == "account-scope"
+            and type(reservation) is PMAccountScopeAttemptReservation
+            and callback_listener_expected is False
+            and loopback_endpoint is None
+        )
         valid_synthetic = (
             worker_mode == "operational-synthetic"
             and callback_listener_expected is True
@@ -418,7 +430,7 @@ class WindowsMetadataNativeApi:
             and type(loopback_endpoint) is SyntheticLoopbackEndpoint
         )
         if (
-            not (valid_metadata or valid_synthetic)
+            not (valid_metadata or valid_account_scope or valid_synthetic)
             or type(runtime_identity) is not WindowsPythonRuntimeIdentity
             or not callable(monotonic_ns)
         ):
@@ -521,6 +533,13 @@ class WindowsMetadataNativeApi:
             source_current = pm_operational_native_synthetic_source_is_current(
                 reservation
             )
+        elif self._worker_mode == "account-scope":
+            from trading_bot.portfolio_manager.qualification_attempt import (
+                _bounded_native_git_io,
+            )
+
+            with _bounded_native_git_io(deadline_monotonic_ns, self._monotonic_ns):
+                source_current = pm_account_scope_source_is_current(reservation)
         else:
             from trading_bot.portfolio_manager.qualification_attempt import (
                 _bounded_native_git_io,
@@ -594,6 +613,11 @@ class WindowsMetadataNativeApi:
                 endpoint_args = (
                     "--no-loopback-listener",
                     "--stage2-metadata-operation",
+                )
+            elif self._worker_mode == "account-scope":
+                endpoint_args = (
+                    "--no-loopback-listener",
+                    "--account-scope-operation",
                 )
             else:
                 endpoint_args = ("--no-loopback-listener",)
@@ -828,6 +852,21 @@ class WindowsMetadataNativeApi:
                 )
             ):
                 return False
+        elif self._worker_mode == "account-scope":
+            request = decode_account_scope_worker_request(payload)
+            if (
+                type(reservation) is not PMAccountScopeAttemptReservation
+                or request.attempt_id != reservation.attempt_id
+                or request.expected_source_head != reservation.expected_source_head
+                or request.expected_source_tree != reservation.expected_source_tree
+                or request.source_certification_run_id
+                != reservation.source.source_certification_run_id
+                or request.selected_account_fingerprint
+                != reservation.selected_account_fingerprint
+                or request.attempt_record_sha256 != reservation.attempt_record_sha256
+                or request.deadline_monotonic_ns != deadline_monotonic_ns
+            ):
+                return False
         else:
             request = decode_metadata_worker_request(payload)
             expected_uri = (
@@ -914,6 +953,8 @@ class WindowsMetadataNativeApi:
         reply = (
             decode_synthetic_native_reply(frame)
             if self._worker_mode == "operational-synthetic"
+            else decode_account_scope_worker_reply(frame)
+            if self._worker_mode == "account-scope"
             else decode_metadata_worker_reply(frame)
         )
         if (
@@ -922,6 +963,11 @@ class WindowsMetadataNativeApi:
             or reply.expected_source_tree != request.expected_source_tree
             or reply.source_certification_run_id != request.source_certification_run_id
             or reply.attempt_record_sha256 != request.attempt_record_sha256
+            or (
+                self._worker_mode == "account-scope"
+                and reply.selected_account_fingerprint
+                != request.selected_account_fingerprint
+            )
             or (
                 self._worker_mode == "operational-synthetic"
                 and (

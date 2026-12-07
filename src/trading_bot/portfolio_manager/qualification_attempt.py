@@ -28,6 +28,9 @@ from pathlib import Path
 from typing import Final
 
 from trading_bot.desktop_paper.robinhood_read import data
+from trading_bot.portfolio_manager.account_scope_observation import (
+    ACCOUNT_SCOPE_OBSERVATION_REASONS,
+)
 from trading_bot.portfolio_manager.models import (
     PortfolioObservation,
 )
@@ -96,6 +99,101 @@ _QUOTE_MAX_AGE = timedelta(minutes=5)
 _MAX_METADATA_RESERVATION_BYTES: Final = 16_384
 _MAX_METADATA_TOTAL_DEADLINE_SECONDS: Final = 60.0
 _MAX_METADATA_REQUEST_DEADLINE_SECONDS: Final = 10.0
+_ACCOUNT_SCOPE_SCHEMA_BASELINE_ATTEMPT_ID: Final = "41396c3bfff9422ab9a31de38172396e"
+_ACCOUNT_SCOPE_SCHEMA_BASELINE_PACKET_EVIDENCE_SHA256: Final = (
+    "f9736e5e1170c2388062a38c2a5d8c2919bc690e138f2015011578a317e74dc7"
+)
+_ACCOUNT_SCOPE_SCHEMA_FINGERPRINTS: Final = (
+    (
+        "get_accounts",
+        (
+            "cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+            "34fe12ebeaef18d6be9a31a99a255d8c5d571fe9bbf722d0e5e1b7dfeedc29a3",
+        ),
+    ),
+    (
+        "get_portfolio",
+        (
+            "22ef1e9a1124f2e4902e8bd81017f2ed0ce42b0b2ae2f3e2949f8f8589a8c986",
+            "58f1626c646854cf8b354c251e39fe999327103724d163108698d7910b16996b",
+        ),
+    ),
+    (
+        "get_equity_positions",
+        (
+            "989491d0711a0844cdb991423abb77828ef9db9477c773f9790a19990a624ce6",
+            "010ffc0de429a2916fc78792b5cfa2f62d80cab73d6d04d46776c53335ef7bf0",
+        ),
+    ),
+    (
+        "get_equity_quotes",
+        (
+            "359dc06d9dcaec8c64bc66a55fcee797698a3ab547df6bf63d1eab659146fe2a",
+            "2c9902585f5fd79da4958692eb15cd5b00260992bdb0a0a06c4150b77d3b10f7",
+        ),
+    ),
+    (
+        "get_equity_orders",
+        (
+            "a97620b8c7ec6114313473414ea1f3b028d583265619e0fab518a52416157393",
+            "676ae79486001b30e08b70e657762d8d7d3409fd27b0c25db3180e970029d712",
+        ),
+    ),
+)
+_ACCOUNT_SCOPE_OUTCOME_REASONS: Final = {
+    "CAPTURED_FOR_REVIEW": frozenset({"ACCOUNT_SCOPE_OBSERVATION_COMPLETE"}),
+    "SCHEMA_INCOMPLETE": frozenset({"PROVIDER_SCHEMA_INCOMPLETE"}),
+    "SCHEMA_MALFORMED": frozenset({"PROVIDER_SCHEMA_MALFORMED"}),
+    "SCHEMA_MISMATCH": frozenset(
+        {
+            "APPROVED_SCHEMA_FINGERPRINT_MISMATCH",
+            "ACCOUNT_SCOPE_SCHEMA_INCOMPATIBLE",
+        }
+    ),
+    "AMBIGUOUS": frozenset(
+        set(ACCOUNT_SCOPE_OBSERVATION_REASONS)
+        | {
+            "OBSERVATION_CANCELLED",
+            "ACCOUNT_SCOPE_WIRE_POLICY_REJECTED",
+            "ACCOUNT_SCOPE_CREDENTIAL_REJECTED",
+            "ACCOUNT_SCOPE_HTTP_AUTHORIZATION_REJECTED",
+            "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+            "ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED",
+            "ACCOUNT_SCOPE_RESPONSE_TOO_LARGE",
+            "ACCOUNT_SCOPE_SESSION_FAILED",
+            "ACCOUNT_SCOPE_CANCELLED",
+            "ACCOUNT_SCOPE_DEADLINE_EXCEEDED",
+            "SUPERVISOR_DEADLINE_EXCEEDED",
+            "JOB_CONFIGURATION_OUTCOME_UNKNOWN",
+            "JOB_ASSIGNMENT_OUTCOME_UNKNOWN",
+            "REQUEST_DELIVERY_OUTCOME_UNKNOWN",
+            "WORKER_CREATION_OUTCOME_UNKNOWN",
+            "WORKER_RESUME_OUTCOME_UNKNOWN",
+            "WORKER_EXIT_NONZERO",
+            "WORKER_EXIT_UNCONFIRMED",
+            "WORKER_EXIT_LATE",
+            "LOOPBACK_CLEANUP_UNVERIFIED",
+            "PARENT_HANDLE_CLEANUP_UNRESOLVED",
+            "WORKER_RESULT_INVALID",
+        }
+    ),
+    "CONTAINMENT_BLOCKED": frozenset(
+        {
+            "SUPERVISOR_DEADLINE_BEFORE_RELEASE",
+            "JOB_CONFIGURATION_FAILED",
+            "WORKER_NOT_CREATED",
+            "JOB_ASSIGNMENT_FAILED",
+            "REQUEST_NOT_DELIVERED",
+            "SOURCE_CHANGED_BEFORE_RELEASE",
+        }
+    ),
+    "SOURCE_CHANGED_BEFORE_PROVIDER": frozenset({"SOURCE_CHANGED_BEFORE_PROVIDER"}),
+    "SOURCE_CHANGED_DURING_ATTEMPT": frozenset({"SOURCE_CHANGED_DURING_ATTEMPT"}),
+    "EVIDENCE_WRITE_FAILURE": frozenset({"ACCOUNT_SCOPE_EVIDENCE_WRITE_FAILED"}),
+}
+_ACCOUNT_SCOPE_EVIDENCE_SCHEMA: Final = "arch152-pm-account-scope-observation/v1"
+_ACCOUNT_SCOPE_RECEIPT_SCHEMA: Final = "arch152-pm-account-scope-completion-receipt/v1"
+_ACCOUNT_SCOPE_RECEIPT_ISSUER = object()
 _METADATA_OUTCOME_REASONS: Final = {
     "CAPTURED_FOR_REVIEW": frozenset({"SCHEMAS_CAPTURED_FOR_REVIEW_ONLY"}),
     "SCHEMA_INCOMPLETE": frozenset(
@@ -205,6 +303,7 @@ def _source_record(
 class _AttemptProfileName(StrEnum):
     PM2A_READ = "PM2A_READ"
     PM2A_METADATA = "PM2A_METADATA"
+    PM_BROKERAGE_ACCOUNT_SCOPE = "PM_BROKERAGE_ACCOUNT_SCOPE"
     OPERATIONAL_NATIVE_SYNTHETIC = "OPERATIONAL_NATIVE_SYNTHETIC"
 
 
@@ -236,6 +335,15 @@ _PM2A_METADATA_PROFILE: Final = _AttemptProfile(
     "arch152-pm2a-metadata-attempt-",
     "arch152-pm2a-metadata-attempt-reservation/v1",
     False,
+)
+_PM_BROKERAGE_ACCOUNT_SCOPE_PROFILE: Final = _AttemptProfile(
+    _AttemptProfileName.PM_BROKERAGE_ACCOUNT_SCOPE,
+    _EXPECTED_WORKTREE,
+    _EXPECTED_BRANCH,
+    _FEATURE_REF,
+    "arch152-pm-account-scope-attempt-",
+    "arch152-pm-account-scope-attempt-reservation/v1",
+    True,
 )
 _OPERATIONAL_NATIVE_SYNTHETIC_PROFILE: Final = _AttemptProfile(
     _AttemptProfileName.OPERATIONAL_NATIVE_SYNTHETIC,
@@ -295,6 +403,143 @@ class PM2AMetadataAttemptReservation:
     _authority_session: _PM2AMetadataAuthoritySession | None = field(
         default=None, repr=False, compare=False
     )
+
+
+@dataclass(slots=True)
+class _AccountScopeAuthoritySession:
+    """One account-scope attempt's private current-source authority session."""
+
+    attempt_id: str
+    expected_source_head: str
+    expected_source_tree: str
+    source_certification_run_id: int
+    selected_account_fingerprint: str
+    source: _SourceIdentity
+    authority_session: object
+    runtime_authority_identity: tuple[object, ...]
+    acceptance_deadline_monotonic_ns: int | None = None
+    monotonic_ns: Callable[[], int] | None = None
+    invalidated_reason: str | None = None
+
+    def invalidate(self, reason: str) -> None:
+        self.invalidated_reason = reason
+        invalidate_fn = getattr(self.authority_session, "invalidate", None)
+        if callable(invalidate_fn):
+            invalidate_fn(reason)
+
+
+@dataclass(frozen=True, slots=True)
+class PMAccountScopeColdPreparation:
+    status: PMAccountScopePreparationStatus
+    reason: str
+    session: _AccountScopeAuthoritySession | None
+
+
+@dataclass(frozen=True, slots=True)
+class PMAccountScopeAttemptReservation:
+    attempt_id: str
+    expected_source_head: str
+    expected_source_tree: str
+    selected_account_fingerprint: str
+    source: _SourceIdentity
+    attempt_directory: Path
+    attempt_record_sha256: str
+    _authority_session: _AccountScopeAuthoritySession | None = field(
+        default=None, repr=False, compare=False
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PMAccountScopeAttemptOutcome:
+    """Sanitized account-scope worker facts; never an adoptable observation."""
+
+    status: str
+    reason: str
+    source_stable: bool
+    schema_status: str
+    schema_pages: int
+    schema_tool_count: int
+    tools_list_call_attempts: int
+    schema_counts_exact: bool
+    account_selection_bound: bool
+    raw_response_correlation_status: str
+    account_call_attempts: int
+    account_responses: int
+    portfolio_call_attempts: int
+    portfolio_responses: int
+    position_call_attempts: int
+    position_responses: int
+    order_call_attempts: int
+    order_responses: int
+    quote_call_attempts: int
+    quote_responses: int
+    read_tool_call_count: int
+    read_tool_response_count: int
+    request_counts_exact: bool
+    account_bound_call_count: int
+    account_count: int
+    eligible_account_count: int
+    position_pages: int
+    position_count: int
+    order_pages: int
+    order_count: int
+    quote_call_count: int
+    portfolio_values_available: bool | None
+    quotes_fresh: bool | None
+    portfolio_echo_observed: bool | None
+    position_echo_observed: bool | None
+    order_echo_observed: bool | None
+    position_feed_complete: bool
+    order_feed_complete: bool
+    containment: PM2AMetadataContainmentFacts | None = None
+
+
+class PMAccountScopePreparationStatus(StrEnum):
+    READY = "READY"
+    SOURCE_AUTHORITY_BLOCKED = "SOURCE_AUTHORITY_BLOCKED"
+    ATTEMPT_ALREADY_CONSUMED = "ATTEMPT_ALREADY_CONSUMED"
+    RESERVATION_FAILED = "RESERVATION_FAILED"
+
+
+@dataclass(frozen=True, slots=True)
+class PMAccountScopeAttemptPreparation:
+    status: PMAccountScopePreparationStatus
+    reason: str
+    reservation: PMAccountScopeAttemptReservation | None
+
+
+class PMAccountScopeResultStatus(StrEnum):
+    CAPTURED_FOR_REVIEW = "CAPTURED_FOR_REVIEW"
+    SCHEMA_INCOMPLETE = "SCHEMA_INCOMPLETE"
+    SCHEMA_MALFORMED = "SCHEMA_MALFORMED"
+    SCHEMA_MISMATCH = "SCHEMA_MISMATCH"
+    AMBIGUOUS = "AMBIGUOUS"
+    CONTAINMENT_BLOCKED = "CONTAINMENT_BLOCKED"
+    SOURCE_CHANGED_BEFORE_PROVIDER = "SOURCE_CHANGED_BEFORE_PROVIDER"
+    SOURCE_CHANGED_DURING_ATTEMPT = "SOURCE_CHANGED_DURING_ATTEMPT"
+    EVIDENCE_WRITE_FAILURE = "EVIDENCE_WRITE_FAILURE"
+
+
+@dataclass(frozen=True, slots=True)
+class PMAccountScopeCompletionReceipt:
+    attempt_id: str
+    evidence_sha256: str
+    receipt_sha256: str
+    accepted_monotonic_ns: int
+    source_verified_monotonic_ns: int
+    _issuer: object
+
+
+@dataclass(frozen=True, slots=True)
+class PMAccountScopeAttemptResult:
+    status: PMAccountScopeResultStatus
+    reason: str
+    evidence_file: Path | None
+    evidence_sha256: str | None
+    receipt_file: Path | None
+    receipt_sha256: str | None
+    verified_receipt: PMAccountScopeCompletionReceipt | None
+    persistence_ms: float | None = None
 
 
 @dataclass(slots=True)
@@ -864,6 +1109,7 @@ def _capture_source_identity(
     retained_source_proof_json = None
     if profile.name in {
         _AttemptProfileName.PM2A_METADATA,
+        _AttemptProfileName.PM_BROKERAGE_ACCOUNT_SCOPE,
         _AttemptProfileName.OPERATIONAL_NATIVE_SYNTHETIC,
     }:
         retained_proof_kwargs = {}
@@ -926,6 +1172,7 @@ def _capture_source_identity(
         raise _SourceChanged
     if profile.name in {
         _AttemptProfileName.PM2A_METADATA,
+        _AttemptProfileName.PM_BROKERAGE_ACCOUNT_SCOPE,
         _AttemptProfileName.OPERATIONAL_NATIVE_SYNTHETIC,
     }:
         refs_after = _git_text(
@@ -1187,6 +1434,7 @@ def _reserve_profile_attempt(
             include_metadata_proof=profile.name
             in {
                 _AttemptProfileName.PM2A_METADATA,
+                _AttemptProfileName.PM_BROKERAGE_ACCOUNT_SCOPE,
                 _AttemptProfileName.OPERATIONAL_NATIVE_SYNTHETIC,
             },
         ),
@@ -1194,8 +1442,62 @@ def _reserve_profile_attempt(
     }
     if selected_account_fingerprint is not None:
         material["selected_account_fingerprint"] = selected_account_fingerprint
+    if profile.name is _AttemptProfileName.PM_BROKERAGE_ACCOUNT_SCOPE:
+        material["account_scope_authority"] = _account_scope_authority_material()
     _, digest = _write_once(directory / "attempt.json", material)
     return directory, digest
+
+
+def _account_scope_authority_material() -> dict[str, object]:
+    return {
+        "schema": "arch152-pm-account-scope-authority/v1",
+        "profile": "PM_BROKERAGE_ACCOUNT_SCOPE",
+        "schema_baseline_attempt_id": _ACCOUNT_SCOPE_SCHEMA_BASELINE_ATTEMPT_ID,
+        "schema_baseline_packet_evidence_sha256": (
+            _ACCOUNT_SCOPE_SCHEMA_BASELINE_PACKET_EVIDENCE_SHA256
+        ),
+        "schema_fingerprints": {
+            name: {"input": pair[0], "output": pair[1]}
+            for name, pair in _ACCOUNT_SCOPE_SCHEMA_FINGERPRINTS
+        },
+        "wire_policy": {
+            "schema": "arch152-pm-account-scope-json-wire/v1",
+            "read_tools": [
+                "get_accounts",
+                "get_portfolio",
+                "get_equity_positions",
+                "get_equity_orders",
+                "get_equity_quotes",
+            ],
+            "response_format": "CORRELATED_JSON_ONLY",
+            "sse": "REJECTED",
+            "automatic_retry": False,
+        },
+        "deadlines_seconds": {
+            "cold_source_preparation": 120,
+            "acceptance": 60,
+            "per_request": 10,
+        },
+        "limits": {
+            "metadata_pages": 20,
+            "account_rows": 100,
+            "position_pages": 3,
+            "position_rows": 1000,
+            "order_pages": 3,
+            "order_rows": 300,
+            "quote_symbols_per_request": 20,
+            "quote_calls": 50,
+            "read_tool_calls": 58,
+            "sessions": 1,
+        },
+        "scope_disposition": {
+            "provider_order_scope": "CURRENT_PROVIDER_ORDER_SCOPE_UNQUALIFIED",
+            "independent_account_corroboration": "NOT_PERFORMED",
+            "advanced_orders": "UNKNOWN_OUT_OF_SCOPE",
+            "operational_account_exposure": "UNQUALIFIED",
+            "adoptable": False,
+        },
+    }
 
 
 def prepare_pm2a_metadata_cold_source(
@@ -1300,6 +1602,265 @@ def _revalidate_pm2a_metadata_authority_session(
         profile=_PM2A_METADATA_PROFILE,
         deadline_monotonic_ns=deadline_monotonic_ns,
         monotonic_ns=monotonic_ns,
+    )
+
+
+def prepare_pm_account_scope_cold_source(
+    *,
+    attempt_id: str,
+    expected_source_head: str,
+    expected_source_tree: str,
+    source_certification_run_id: int,
+    selected_account_fingerprint: str,
+    preparation_deadline_monotonic_ns: int,
+    monotonic_ns: Callable[[], int],
+) -> PMAccountScopeColdPreparation:
+    """Read-only source proof for one separately named account-scope attempt."""
+    if type(attempt_id) is not str or _ATTEMPT_ID.fullmatch(attempt_id) is None:
+        raise ValueError("account-scope attempt ID rejected")
+    if (
+        type(expected_source_head) is not str
+        or _OBJECT_ID.fullmatch(expected_source_head) is None
+        or type(expected_source_tree) is not str
+        or _OBJECT_ID.fullmatch(expected_source_tree) is None
+        or type(source_certification_run_id) is not int
+        or source_certification_run_id <= 0
+        or type(selected_account_fingerprint) is not str
+        or _FINGERPRINT.fullmatch(selected_account_fingerprint) is None
+        or type(preparation_deadline_monotonic_ns) is not int
+        or preparation_deadline_monotonic_ns <= 0
+        or not callable(monotonic_ns)
+    ):
+        raise ValueError("account-scope cold source inputs rejected")
+
+    def within_prep() -> bool:
+        now = _native_monotonic_value(monotonic_ns)
+        return now is not None and now < preparation_deadline_monotonic_ns
+
+    if not within_prep():
+        return PMAccountScopeColdPreparation(
+            PMAccountScopePreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+            "PREPARATION_DEADLINE_EXCEEDED",
+            None,
+        )
+    from scripts import checkpoint_runner as runner
+    from scripts import current_source_authority
+
+    authority_session = current_source_authority.SourceAuthorityEvaluationSession()
+    try:
+        with _bounded_native_git_io(preparation_deadline_monotonic_ns, monotonic_ns):
+            with runner.bounded_git_io(preparation_deadline_monotonic_ns, monotonic_ns):
+                source = _capture_source_identity(
+                    _PM_BROKERAGE_ACCOUNT_SCOPE_PROFILE,
+                    source_certification_run_id=source_certification_run_id,
+                    authority_session=authority_session,
+                    deadline_monotonic_ns=preparation_deadline_monotonic_ns,
+                    monotonic_ns=monotonic_ns,
+                )
+                runtime_identity = current_source_authority._runtime_authority_identity(
+                    Path(source.repository)
+                )
+    except Exception:
+        authority_session.invalidate("account-scope cold authority proof failed")
+        return PMAccountScopeColdPreparation(
+            PMAccountScopePreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+            "SOURCE_AUTHORITY_BLOCKED",
+            None,
+        )
+    if source.head != expected_source_head or source.tree != expected_source_tree:
+        authority_session.invalidate("account-scope cold source mismatch")
+        return PMAccountScopeColdPreparation(
+            PMAccountScopePreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+            "REVIEWED_SOURCE_MISMATCH",
+            None,
+        )
+    if not within_prep():
+        authority_session.invalidate("account-scope cold preparation deadline")
+        return PMAccountScopeColdPreparation(
+            PMAccountScopePreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+            "PREPARATION_DEADLINE_EXCEEDED",
+            None,
+        )
+    session = _AccountScopeAuthoritySession(
+        attempt_id=attempt_id,
+        expected_source_head=expected_source_head,
+        expected_source_tree=expected_source_tree,
+        source_certification_run_id=source_certification_run_id,
+        selected_account_fingerprint=selected_account_fingerprint,
+        source=source,
+        authority_session=authority_session,
+        runtime_authority_identity=runtime_identity,
+    )
+    return PMAccountScopeColdPreparation(
+        PMAccountScopePreparationStatus.READY,
+        "READY",
+        session,
+    )
+
+
+def _revalidate_account_scope_authority_session(
+    session: _AccountScopeAuthoritySession,
+    *,
+    deadline_monotonic_ns: int | None = None,
+    monotonic_ns: Callable[[], int] | None = None,
+) -> _SourceIdentity:
+    return _revalidate_attempt_authority_session(
+        session,
+        expected_session_type=_AccountScopeAuthoritySession,
+        profile=_PM_BROKERAGE_ACCOUNT_SCOPE_PROFILE,
+        deadline_monotonic_ns=deadline_monotonic_ns,
+        monotonic_ns=monotonic_ns,
+    )
+
+
+def prepare_pm_account_scope_attempt(
+    *,
+    attempt_id: str,
+    expected_source_head: str,
+    expected_source_tree: str,
+    source_certification_run_id: int,
+    selected_account_fingerprint: str,
+    deadline_monotonic_ns: int | None = None,
+    monotonic_ns: Callable[[], int] | None = None,
+    authority_session: _AccountScopeAuthoritySession | None = None,
+) -> PMAccountScopeAttemptPreparation:
+    """Consume one exact-source reservation in the account-scope namespace."""
+    if type(attempt_id) is not str or _ATTEMPT_ID.fullmatch(attempt_id) is None:
+        raise ValueError("account-scope attempt ID rejected")
+    if (
+        type(expected_source_head) is not str
+        or _OBJECT_ID.fullmatch(expected_source_head) is None
+        or type(expected_source_tree) is not str
+        or _OBJECT_ID.fullmatch(expected_source_tree) is None
+        or type(source_certification_run_id) is not int
+        or source_certification_run_id <= 0
+        or type(selected_account_fingerprint) is not str
+        or _FINGERPRINT.fullmatch(selected_account_fingerprint) is None
+        or (deadline_monotonic_ns is None) != (monotonic_ns is None)
+        or (
+            deadline_monotonic_ns is not None
+            and (type(deadline_monotonic_ns) is not int or deadline_monotonic_ns <= 0)
+        )
+        or (monotonic_ns is not None and not callable(monotonic_ns))
+    ):
+        raise ValueError("account-scope attempt inputs rejected")
+
+    def before_create() -> bool:
+        if deadline_monotonic_ns is None or monotonic_ns is None:
+            return True
+        now = _native_monotonic_value(monotonic_ns)
+        return now is not None and now < deadline_monotonic_ns
+
+    if authority_session is not None:
+        if (
+            type(authority_session) is not _AccountScopeAuthoritySession
+            or authority_session.attempt_id != attempt_id
+            or authority_session.expected_source_head != expected_source_head
+            or authority_session.expected_source_tree != expected_source_tree
+            or authority_session.source_certification_run_id
+            != source_certification_run_id
+            or authority_session.selected_account_fingerprint
+            != selected_account_fingerprint
+            or authority_session.invalidated_reason is not None
+        ):
+            return PMAccountScopeAttemptPreparation(
+                PMAccountScopePreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+                "SOURCE_AUTHORITY_BLOCKED",
+                None,
+            )
+        authority_session.acceptance_deadline_monotonic_ns = deadline_monotonic_ns
+        authority_session.monotonic_ns = monotonic_ns
+        try:
+            source = _revalidate_account_scope_authority_session(
+                authority_session,
+                deadline_monotonic_ns=deadline_monotonic_ns,
+                monotonic_ns=monotonic_ns,
+            )
+        except Exception:
+            return PMAccountScopeAttemptPreparation(
+                PMAccountScopePreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+                "SOURCE_AUTHORITY_BLOCKED",
+                None,
+            )
+    else:
+        try:
+            if deadline_monotonic_ns is not None and monotonic_ns is not None:
+                with _bounded_native_git_io(deadline_monotonic_ns, monotonic_ns):
+                    source = _capture_source_identity(
+                        _PM_BROKERAGE_ACCOUNT_SCOPE_PROFILE,
+                        source_certification_run_id=source_certification_run_id,
+                        deadline_monotonic_ns=deadline_monotonic_ns,
+                        monotonic_ns=monotonic_ns,
+                    )
+            else:
+                source = _capture_source_identity(
+                    _PM_BROKERAGE_ACCOUNT_SCOPE_PROFILE,
+                    source_certification_run_id=source_certification_run_id,
+                )
+        except Exception:
+            return PMAccountScopeAttemptPreparation(
+                PMAccountScopePreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+                "SOURCE_AUTHORITY_BLOCKED",
+                None,
+            )
+    if source.head != expected_source_head or source.tree != expected_source_tree:
+        return PMAccountScopeAttemptPreparation(
+            PMAccountScopePreparationStatus.SOURCE_AUTHORITY_BLOCKED,
+            "REVIEWED_SOURCE_MISMATCH",
+            None,
+        )
+    try:
+        directory, record_digest = _reserve_profile_attempt(
+            profile=_PM_BROKERAGE_ACCOUNT_SCOPE_PROFILE,
+            attempt_id=attempt_id,
+            source=source,
+            expected_source_head=expected_source_head,
+            expected_source_tree=expected_source_tree,
+            selected_account_fingerprint=selected_account_fingerprint,
+            pre_create_check=before_create,
+        )
+    except _AttemptReservationDeadlineExpired:
+        return PMAccountScopeAttemptPreparation(
+            PMAccountScopePreparationStatus.RESERVATION_FAILED,
+            "SUPERVISOR_DEADLINE_BEFORE_RESERVATION",
+            None,
+        )
+    except FileExistsError:
+        return PMAccountScopeAttemptPreparation(
+            PMAccountScopePreparationStatus.ATTEMPT_ALREADY_CONSUMED,
+            "ATTEMPT_ALREADY_CONSUMED",
+            None,
+        )
+    except Exception:
+        try:
+            (
+                _resolve_attempt_root()
+                / f"{_PM_BROKERAGE_ACCOUNT_SCOPE_PROFILE.attempt_prefix}{attempt_id}"
+            ).lstat()
+        except FileNotFoundError:
+            status = PMAccountScopePreparationStatus.RESERVATION_FAILED
+            reason = "ATTEMPT_RESERVATION_FAILED"
+        except (OSError, ValueError):
+            status = PMAccountScopePreparationStatus.ATTEMPT_ALREADY_CONSUMED
+            reason = "ATTEMPT_RESERVATION_OUTCOME_UNKNOWN"
+        else:
+            status = PMAccountScopePreparationStatus.ATTEMPT_ALREADY_CONSUMED
+            reason = "ATTEMPT_RESERVATION_OUTCOME_UNKNOWN"
+        return PMAccountScopeAttemptPreparation(status, reason, None)
+    reservation = PMAccountScopeAttemptReservation(
+        attempt_id=attempt_id,
+        expected_source_head=expected_source_head,
+        expected_source_tree=expected_source_tree,
+        selected_account_fingerprint=selected_account_fingerprint,
+        source=source,
+        attempt_directory=directory,
+        attempt_record_sha256=record_digest,
+        _authority_session=authority_session,
+    )
+    return PMAccountScopeAttemptPreparation(
+        PMAccountScopePreparationStatus.READY,
+        "READY",
+        reservation,
     )
 
 
@@ -1540,6 +2101,94 @@ def pm2a_metadata_source_is_current(
         else:
             current = _capture_source_identity(
                 _PM2A_METADATA_PROFILE,
+                source_certification_run_id=reservation.source.source_certification_run_id,
+            )
+    except Exception:
+        return False
+    return (
+        current == reservation.source
+        and current.head == reservation.expected_source_head
+        and current.tree == reservation.expected_source_tree
+    )
+
+
+def pm_account_scope_source_is_current(
+    reservation: PMAccountScopeAttemptReservation,
+    *,
+    deadline_monotonic_ns: int | None = None,
+    monotonic_ns: Callable[[], int] | None = None,
+) -> bool:
+    """Recheck account-scope attempt identity under its own profile contract."""
+    session = (
+        reservation._authority_session
+        if type(reservation) is PMAccountScopeAttemptReservation
+        else None
+    )
+    ambient = _NATIVE_GIT_IO_DEADLINE.get()
+    eff_deadline = (
+        deadline_monotonic_ns
+        if deadline_monotonic_ns is not None
+        else (
+            session.acceptance_deadline_monotonic_ns
+            if type(session) is _AccountScopeAuthoritySession
+            and session.acceptance_deadline_monotonic_ns is not None
+            else (ambient[0] if ambient is not None else None)
+        )
+    )
+    eff_clock = (
+        monotonic_ns
+        if monotonic_ns is not None
+        else (
+            session.monotonic_ns
+            if type(session) is _AccountScopeAuthoritySession
+            and session.monotonic_ns is not None
+            else (ambient[1] if ambient is not None else None)
+        )
+    )
+    if not _valid_account_scope_reservation(
+        reservation,
+        deadline_monotonic_ns=eff_deadline,
+        monotonic_ns=eff_clock,
+    ):
+        return False
+    if session is not None:
+        if (
+            type(session) is not _AccountScopeAuthoritySession
+            or session.attempt_id != reservation.attempt_id
+            or session.expected_source_head != reservation.expected_source_head
+            or session.expected_source_tree != reservation.expected_source_tree
+            or session.source_certification_run_id
+            != reservation.source.source_certification_run_id
+            or session.selected_account_fingerprint
+            != reservation.selected_account_fingerprint
+        ):
+            session.invalidate("account-scope reservation session mismatch")
+            return False
+        try:
+            current = _revalidate_account_scope_authority_session(
+                session,
+                deadline_monotonic_ns=eff_deadline,
+                monotonic_ns=eff_clock,
+            )
+        except Exception:
+            return False
+        return (
+            current == reservation.source
+            and current.head == reservation.expected_source_head
+            and current.tree == reservation.expected_source_tree
+        )
+    try:
+        if eff_deadline is not None and eff_clock is not None:
+            with _bounded_native_git_io(eff_deadline, eff_clock):
+                current = _capture_source_identity(
+                    _PM_BROKERAGE_ACCOUNT_SCOPE_PROFILE,
+                    source_certification_run_id=reservation.source.source_certification_run_id,
+                    deadline_monotonic_ns=eff_deadline,
+                    monotonic_ns=eff_clock,
+                )
+        else:
+            current = _capture_source_identity(
+                _PM_BROKERAGE_ACCOUNT_SCOPE_PROFILE,
                 source_certification_run_id=reservation.source.source_certification_run_id,
             )
     except Exception:
@@ -2776,6 +3425,248 @@ def _claim_pm2a_metadata_worker_attempt(
         return None
 
 
+def claim_pm_account_scope_worker_attempt(
+    *,
+    attempt_id: str,
+    expected_source_head: str,
+    expected_source_tree: str,
+    source_certification_run_id: int,
+    selected_account_fingerprint: str,
+    attempt_record_sha256: str,
+) -> tuple[PMAccountScopeAttemptReservation, str] | None:
+    """Standalone account-scope claim with current-source reproof."""
+    return _claim_pm_account_scope_worker_attempt(
+        attempt_id=attempt_id,
+        expected_source_head=expected_source_head,
+        expected_source_tree=expected_source_tree,
+        source_certification_run_id=source_certification_run_id,
+        selected_account_fingerprint=selected_account_fingerprint,
+        attempt_record_sha256=attempt_record_sha256,
+        reprove_source=True,
+    )
+
+
+def _claim_pm_account_scope_worker_attempt_from_parent_witness(
+    *,
+    attempt_id: str,
+    expected_source_head: str,
+    expected_source_tree: str,
+    source_certification_run_id: int,
+    selected_account_fingerprint: str,
+    attempt_record_sha256: str,
+) -> tuple[PMAccountScopeAttemptReservation, str] | None:
+    """Disk-only account-scope claim after parent source/native verification."""
+    return _claim_pm_account_scope_worker_attempt(
+        attempt_id=attempt_id,
+        expected_source_head=expected_source_head,
+        expected_source_tree=expected_source_tree,
+        source_certification_run_id=source_certification_run_id,
+        selected_account_fingerprint=selected_account_fingerprint,
+        attempt_record_sha256=attempt_record_sha256,
+        reprove_source=False,
+    )
+
+
+def _claim_pm_account_scope_worker_attempt(
+    *,
+    attempt_id: str,
+    expected_source_head: str,
+    expected_source_tree: str,
+    source_certification_run_id: int,
+    selected_account_fingerprint: str,
+    attempt_record_sha256: str,
+    reprove_source: bool,
+) -> tuple[PMAccountScopeAttemptReservation, str] | None:
+    if (
+        type(attempt_id) is not str
+        or _ATTEMPT_ID.fullmatch(attempt_id) is None
+        or type(expected_source_head) is not str
+        or _OBJECT_ID.fullmatch(expected_source_head) is None
+        or type(expected_source_tree) is not str
+        or _OBJECT_ID.fullmatch(expected_source_tree) is None
+        or type(source_certification_run_id) is not int
+        or source_certification_run_id <= 0
+        or type(selected_account_fingerprint) is not str
+        or _FINGERPRINT.fullmatch(selected_account_fingerprint) is None
+        or type(attempt_record_sha256) is not str
+        or _SHA256.fullmatch(attempt_record_sha256) is None
+    ):
+        return None
+    try:
+        directory = _resolve_attempt_root() / (
+            f"{_PM_BROKERAGE_ACCOUNT_SCOPE_PROFILE.attempt_prefix}{attempt_id}"
+        )
+        raw = _read_small_regular_file(
+            directory / "attempt.json",
+            maximum_bytes=_MAX_METADATA_RESERVATION_BYTES,
+        )
+        if raw is None or hashlib.sha256(raw).hexdigest() != attempt_record_sha256:
+            return None
+        material = json.loads(
+            raw.decode("ascii"), object_pairs_hook=_unique_json_object
+        )
+        required = {
+            "schema",
+            "attempt_id",
+            "expected_source_head",
+            "expected_source_tree",
+            "consumption",
+            "source",
+            "reserved_at_utc",
+            "selected_account_fingerprint",
+            "account_scope_authority",
+        }
+        if (
+            type(material) is not dict
+            or set(material) != required
+            or material.get("schema")
+            != _PM_BROKERAGE_ACCOUNT_SCOPE_PROFILE.reservation_schema
+            or material.get("attempt_id") != attempt_id
+            or material.get("expected_source_head") != expected_source_head
+            or material.get("expected_source_tree") != expected_source_tree
+            or material.get("consumption") != "CONSUMED_ON_RESERVATION"
+            or type(material.get("reserved_at_utc")) is not str
+            or material.get("selected_account_fingerprint")
+            != selected_account_fingerprint
+            or material.get("account_scope_authority")
+            != _account_scope_authority_material()
+        ):
+            return None
+        source_record = material.get("source")
+        if type(source_record) is not dict or set(source_record) != {
+            "repository",
+            "branch",
+            "head",
+            "tree",
+            "origin",
+            "remote_feature_head",
+            "remote_develop_head",
+            "feature_authority",
+            "prospective_develop_authority",
+            "source_certification_run_id",
+            "retained_source_proof_json",
+        }:
+            return None
+        source = _SourceIdentity(
+            repository=source_record["repository"],
+            branch=source_record["branch"],
+            head=source_record["head"],
+            tree=source_record["tree"],
+            origin=source_record["origin"],
+            remote_feature_head=source_record["remote_feature_head"],
+            remote_develop_head=source_record["remote_develop_head"],
+            feature_authority=source_record["feature_authority"],
+            prospective_develop_authority=source_record[
+                "prospective_develop_authority"
+            ],
+            source_certification_run_id=source_record["source_certification_run_id"],
+            retained_source_proof_json=source_record["retained_source_proof_json"],
+        )
+        reservation = PMAccountScopeAttemptReservation(
+            attempt_id=attempt_id,
+            expected_source_head=expected_source_head,
+            expected_source_tree=expected_source_tree,
+            selected_account_fingerprint=selected_account_fingerprint,
+            source=source,
+            attempt_directory=directory,
+            attempt_record_sha256=attempt_record_sha256,
+        )
+        if (
+            source.source_certification_run_id != source_certification_run_id
+            or not _valid_account_scope_reservation(
+                reservation, verify_source_proof=reprove_source
+            )
+            or (reprove_source and not pm_account_scope_source_is_current(reservation))
+        ):
+            return None
+        evidence_path = directory / "evidence.json"
+        try:
+            evidence_path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            return None
+        claim_material = {
+            "schema": "arch152-pm-account-scope-worker-claim/v1",
+            "attempt_id": attempt_id,
+            "expected_source_head": expected_source_head,
+            "expected_source_tree": expected_source_tree,
+            "source_certification_run_id": source_certification_run_id,
+            "selected_account_fingerprint": selected_account_fingerprint,
+            "attempt_record_sha256": attempt_record_sha256,
+            "consumption": "CONSUMED_ON_RESERVATION",
+        }
+        _, claim_digest = _write_once(directory / "worker-claim.json", claim_material)
+        return reservation, claim_digest
+    except (OSError, TypeError, ValueError, KeyError):
+        return None
+
+
+def pm_account_scope_worker_claim_sha256(
+    reservation: PMAccountScopeAttemptReservation,
+    *,
+    deadline_monotonic_ns: int | None = None,
+    monotonic_ns: Callable[[], int] | None = None,
+) -> str | None:
+    return _read_pm_account_scope_worker_claim_sha256(
+        reservation,
+        verify_source_proof=True,
+        deadline_monotonic_ns=deadline_monotonic_ns,
+        monotonic_ns=monotonic_ns,
+    )
+
+
+def _pm_account_scope_worker_claim_sha256_from_parent_witness(
+    reservation: PMAccountScopeAttemptReservation,
+) -> str | None:
+    return _read_pm_account_scope_worker_claim_sha256(
+        reservation, verify_source_proof=False
+    )
+
+
+def _read_pm_account_scope_worker_claim_sha256(
+    reservation: PMAccountScopeAttemptReservation,
+    *,
+    verify_source_proof: bool,
+    deadline_monotonic_ns: int | None = None,
+    monotonic_ns: Callable[[], int] | None = None,
+) -> str | None:
+    if not _valid_account_scope_reservation(
+        reservation,
+        verify_source_proof=verify_source_proof,
+        deadline_monotonic_ns=deadline_monotonic_ns,
+        monotonic_ns=monotonic_ns,
+    ):
+        return None
+    path = reservation.attempt_directory / "worker-claim.json"
+    raw = _read_small_regular_file(path, maximum_bytes=_MAX_METADATA_RESERVATION_BYTES)
+    if raw is None:
+        return None
+    expected = {
+        "schema": "arch152-pm-account-scope-worker-claim/v1",
+        "attempt_id": reservation.attempt_id,
+        "expected_source_head": reservation.expected_source_head,
+        "expected_source_tree": reservation.expected_source_tree,
+        "source_certification_run_id": reservation.source.source_certification_run_id,
+        "selected_account_fingerprint": reservation.selected_account_fingerprint,
+        "attempt_record_sha256": reservation.attempt_record_sha256,
+        "consumption": "CONSUMED_ON_RESERVATION",
+    }
+    expected_raw = (
+        json.dumps(
+            expected,
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        + "\n"
+    ).encode("ascii")
+    if raw != expected_raw:
+        return None
+    return hashlib.sha256(raw).hexdigest()
+
+
 def pm2a_metadata_worker_claim_sha256(
     reservation: PM2AMetadataAttemptReservation,
     *,
@@ -3130,6 +4021,416 @@ def write_pm2a_metadata_completion_receipt(
     )
 
 
+def write_pm_account_scope_evidence(
+    reservation: PMAccountScopeAttemptReservation,
+    outcome: PMAccountScopeAttemptOutcome,
+    *,
+    worker_claim_sha256: str | None,
+    deadline_monotonic_ns: int | None = None,
+    monotonic_ns: Callable[[], int] | None = None,
+    allow_late_failure_evidence: bool = False,
+) -> tuple[Path, str]:
+    """Persist only fixed account-scope classifications and bounded counts."""
+    if (
+        type(allow_late_failure_evidence) is not bool
+        or (
+            allow_late_failure_evidence
+            and (
+                type(outcome) is not PMAccountScopeAttemptOutcome
+                or outcome.status == "CAPTURED_FOR_REVIEW"
+                or deadline_monotonic_ns is not None
+                or monotonic_ns is not None
+            )
+        )
+        or not _valid_account_scope_reservation(
+            reservation,
+            verify_source_proof=not allow_late_failure_evidence,
+            deadline_monotonic_ns=deadline_monotonic_ns,
+            monotonic_ns=monotonic_ns,
+        )
+        or type(outcome) is not PMAccountScopeAttemptOutcome
+        or type(outcome.status) is not str
+        or outcome.status not in _ACCOUNT_SCOPE_OUTCOME_REASONS
+        or type(outcome.reason) is not str
+        or outcome.reason not in _ACCOUNT_SCOPE_OUTCOME_REASONS[outcome.status]
+        or type(outcome.source_stable) is not bool
+        or type(outcome.schema_status) is not str
+        or outcome.schema_status
+        not in {"NOT_ATTEMPTED", "INCOMPLETE", "MALFORMED", "MISMATCH", "MATCHED"}
+        or any(
+            type(value) is not int or value < 0
+            for value in (
+                outcome.schema_pages,
+                outcome.schema_tool_count,
+                outcome.tools_list_call_attempts,
+                outcome.account_call_attempts,
+                outcome.account_responses,
+                outcome.portfolio_call_attempts,
+                outcome.portfolio_responses,
+                outcome.position_call_attempts,
+                outcome.position_responses,
+                outcome.order_call_attempts,
+                outcome.order_responses,
+                outcome.quote_call_attempts,
+                outcome.quote_responses,
+                outcome.read_tool_call_count,
+                outcome.read_tool_response_count,
+                outcome.account_bound_call_count,
+                outcome.account_count,
+                outcome.eligible_account_count,
+                outcome.position_pages,
+                outcome.position_count,
+                outcome.order_pages,
+                outcome.order_count,
+                outcome.quote_call_count,
+            )
+        )
+        or outcome.schema_pages > 20
+        or outcome.tools_list_call_attempts > 20
+        or outcome.schema_pages > outcome.tools_list_call_attempts
+        or outcome.schema_tool_count > len(READ_TOOLS)
+        or outcome.read_tool_call_count > 58
+        or outcome.account_call_attempts > 1
+        or outcome.portfolio_call_attempts > 1
+        or outcome.position_call_attempts > 3
+        or outcome.order_call_attempts > 3
+        or outcome.quote_call_attempts > 50
+        or outcome.read_tool_response_count > outcome.read_tool_call_count
+        or outcome.account_responses > outcome.account_call_attempts
+        or outcome.portfolio_responses > outcome.portfolio_call_attempts
+        or outcome.position_responses > outcome.position_call_attempts
+        or outcome.order_responses > outcome.order_call_attempts
+        or outcome.quote_responses > outcome.quote_call_attempts
+        or outcome.read_tool_call_count
+        != sum(
+            (
+                outcome.account_call_attempts,
+                outcome.portfolio_call_attempts,
+                outcome.position_call_attempts,
+                outcome.order_call_attempts,
+                outcome.quote_call_attempts,
+            )
+        )
+        or outcome.read_tool_response_count
+        != sum(
+            (
+                outcome.account_responses,
+                outcome.portfolio_responses,
+                outcome.position_responses,
+                outcome.order_responses,
+                outcome.quote_responses,
+            )
+        )
+        or outcome.position_pages > outcome.position_responses
+        or outcome.order_pages > outcome.order_responses
+        or outcome.quote_call_count != outcome.quote_call_attempts
+        or outcome.account_bound_call_count
+        != outcome.portfolio_call_attempts
+        + outcome.position_call_attempts
+        + outcome.order_call_attempts
+        or outcome.account_bound_call_count > outcome.read_tool_call_count
+        or outcome.account_count > 100
+        or outcome.eligible_account_count > outcome.account_count
+        or outcome.position_pages > 3
+        or outcome.position_count > 1000
+        or outcome.order_pages > 3
+        or outcome.order_count > 300
+        or outcome.quote_call_count > 50
+        or any(
+            type(value) is not bool
+            for value in (
+                outcome.position_feed_complete,
+                outcome.order_feed_complete,
+                outcome.account_selection_bound,
+                outcome.request_counts_exact,
+                outcome.schema_counts_exact,
+            )
+        )
+        or any(
+            value is not None and type(value) is not bool
+            for value in (
+                outcome.portfolio_values_available,
+                outcome.quotes_fresh,
+                outcome.portfolio_echo_observed,
+                outcome.position_echo_observed,
+                outcome.order_echo_observed,
+            )
+        )
+        or type(outcome.raw_response_correlation_status) is not str
+        or outcome.raw_response_correlation_status
+        not in {
+            "VERIFIED_FOR_RECEIVED_RESPONSES",
+            "NOT_ESTABLISHED",
+            "REJECTED",
+        }
+        or (
+            outcome.containment is not None
+            and not _valid_metadata_containment(outcome.containment)
+        )
+        or (
+            outcome.status == "CAPTURED_FOR_REVIEW"
+            and (
+                not outcome.source_stable
+                or outcome.schema_status != "MATCHED"
+                or outcome.schema_pages < 1
+                or outcome.schema_tool_count != len(READ_TOOLS)
+                or outcome.read_tool_call_count != outcome.read_tool_response_count
+                or outcome.tools_list_call_attempts != outcome.schema_pages
+                or not outcome.schema_counts_exact
+                or not outcome.account_selection_bound
+                or outcome.raw_response_correlation_status
+                != "VERIFIED_FOR_RECEIVED_RESPONSES"
+                or outcome.account_call_attempts != 1
+                or outcome.account_responses != 1
+                or outcome.portfolio_call_attempts != 1
+                or outcome.portfolio_responses != 1
+                or outcome.position_call_attempts != outcome.position_responses
+                or outcome.order_call_attempts != outcome.order_responses
+                or outcome.quote_call_attempts != outcome.quote_responses
+                or outcome.account_bound_call_count
+                != outcome.portfolio_call_attempts
+                + outcome.position_call_attempts
+                + outcome.order_call_attempts
+                or outcome.account_count < 1
+                or outcome.eligible_account_count < 1
+                or not outcome.position_feed_complete
+                or not outcome.order_feed_complete
+                or outcome.position_pages < 1
+                or outcome.order_pages < 1
+                or outcome.containment is None
+                or outcome.containment.worker_creation
+                is not PM2AMetadataWorkerCreationStatus.SUSPENDED
+                or outcome.containment.job_assignment
+                is not PM2AMetadataJobAssignmentStatus.ASSIGNED
+                or outcome.containment.request_delivery
+                is not PM2AMetadataRequestDeliveryStatus.DELIVERED
+                or outcome.containment.resume_attempts != 1
+                or outcome.containment.process_exit
+                is not PM2AMetadataProcessExitStatus.EXITED_ZERO
+                or outcome.containment.process_exit_before_deadline is not True
+                or outcome.containment.loopback_cleanup
+                is not PM2AMetadataLoopbackCleanupStatus.NOT_REQUIRED
+                or outcome.containment.parent_cleanup
+                is not PM2AMetadataParentCleanupStatus.COMPLETE
+            )
+        )
+        or (
+            worker_claim_sha256 is not None
+            and (
+                type(worker_claim_sha256) is not str
+                or _SHA256.fullmatch(worker_claim_sha256) is None
+            )
+        )
+    ):
+        raise ValueError("account-scope outcome rejected")
+    material: dict[str, object] = {
+        "schema": _ACCOUNT_SCOPE_EVIDENCE_SCHEMA,
+        "attempt_id": reservation.attempt_id,
+        "expected_source_head": reservation.expected_source_head,
+        "expected_source_tree": reservation.expected_source_tree,
+        "source": _source_record(reservation.source, include_metadata_proof=True),
+        "selected_account_fingerprint": reservation.selected_account_fingerprint,
+        "attempt_record_sha256": reservation.attempt_record_sha256,
+        "worker_claim_sha256": worker_claim_sha256,
+        "status": outcome.status,
+        "reason": outcome.reason,
+        "source_stable_after_attempt": outcome.source_stable,
+        "attempt_consumption": "CONSUMED_ON_RESERVATION",
+        "automatic_retry": "FORBIDDEN",
+        "schema_qualification": {
+            "status": outcome.schema_status,
+            "tools_list_pages": outcome.schema_pages,
+            "tools_list_call_attempts": outcome.tools_list_call_attempts,
+            "count_basis": (
+                "EXACT_LOCAL_REQUEST_ATTEMPTS"
+                if outcome.schema_counts_exact
+                else "LOWER_BOUND_UNAVAILABLE_WORKER_REPLY"
+            ),
+            "recognized_read_tools": outcome.schema_tool_count,
+            "pinned_baseline_schema_sha256_pairs": [
+                {"tool_name": name, "input_sha256": pair[0], "output_sha256": pair[1]}
+                for name, pair in _ACCOUNT_SCOPE_SCHEMA_FINGERPRINTS
+            ],
+            "order_scope": "SCHEMA_ONLY_UNPROVEN",
+        },
+        "wire_observation": {
+            "read_tool_calls": outcome.read_tool_call_count,
+            "read_tool_responses": outcome.read_tool_response_count,
+            "account_bound_calls": outcome.account_bound_call_count,
+            "request_binding": (
+                "SELECTED_FROM_EXACT_DISCOVERY_RESPONSE"
+                if outcome.account_selection_bound
+                else "NOT_ESTABLISHED"
+            ),
+            "response_correlation": outcome.raw_response_correlation_status,
+            "response_format": "JSON_ONLY_NO_SSE",
+            "automatic_retry": "FORBIDDEN",
+            "maximum_response_bytes": 2_097_152,
+        },
+        "selected_account_scope": {
+            "account_count": outcome.account_count,
+            "eligible_account_count": outcome.eligible_account_count,
+            "portfolio_values_available": outcome.portfolio_values_available,
+            "portfolio_echo_observed": outcome.portfolio_echo_observed,
+            "positions": {
+                "pages": outcome.position_pages,
+                "rows": outcome.position_count,
+                "terminal_page_observed": outcome.position_feed_complete,
+                "account_echo_observed": outcome.position_echo_observed,
+            },
+            "orders": {
+                "pages": outcome.order_pages,
+                "rows": outcome.order_count,
+                "terminal_page_observed": outcome.order_feed_complete,
+                "account_echo_observed": outcome.order_echo_observed,
+                "provider_scope": "ALL_SOURCE_AND_AGE_COMPLETENESS_UNQUALIFIED",
+                "retention_window": "UNKNOWN",
+                "advanced_orders": "OUT_OF_SCOPE",
+            },
+            "quotes": {
+                "calls": outcome.quote_call_count,
+                "fresh": outcome.quotes_fresh,
+                "scope": "VALIDATED_SELECTED_ACCOUNT_POSITIONS_ONLY",
+            },
+            "independent_account_corroboration": "NOT_PERFORMED",
+            "account_exposure": "UNQUALIFIED",
+            "adoptable": False,
+        },
+        "dispatch_attempts": {
+            "count_basis": (
+                "EXACT_LOCAL_REQUEST_ATTEMPTS"
+                if outcome.request_counts_exact
+                else "LOWER_BOUND_UNAVAILABLE_WORKER_REPLY"
+            ),
+            "provider_receipt_count_basis": "LOWER_BOUND",
+            "responses_basis": "EXACT_RAW_HTTP_RESPONSE_BODIES_OBSERVED",
+            "accounts": {
+                "requests": outcome.account_call_attempts,
+                "responses": outcome.account_responses,
+            },
+            "portfolio": {
+                "requests": outcome.portfolio_call_attempts,
+                "responses": outcome.portfolio_responses,
+            },
+            "positions": {
+                "requests": outcome.position_call_attempts,
+                "responses": outcome.position_responses,
+            },
+            "orders": {
+                "requests": outcome.order_call_attempts,
+                "responses": outcome.order_responses,
+            },
+            "quotes": {
+                "requests": outcome.quote_call_attempts,
+                "responses": outcome.quote_responses,
+            },
+            "review": 0,
+            "placement": 0,
+            "cancellation": 0,
+            "other_tool": 0,
+        },
+    }
+    if outcome.containment is not None:
+        material["worker_containment"] = _metadata_containment_material(
+            outcome.containment
+        )
+    return _write_once(reservation.attempt_directory / "evidence.json", material)
+
+
+def write_pm_account_scope_completion_receipt(
+    reservation: PMAccountScopeAttemptReservation,
+    *,
+    evidence_sha256: str,
+    worker_claim_sha256: str,
+    outcome: PMAccountScopeAttemptOutcome,
+    source_verified_after_worker: bool,
+    accepted_monotonic_ns: int,
+    deadline_monotonic_ns: int,
+    monotonic_ns: Callable[[], int],
+) -> tuple[Path, str, PMAccountScopeCompletionReceipt]:
+    """Create a receipt only after on-time exact-profile parent acceptance."""
+    now = _native_monotonic_value(monotonic_ns)
+    if (
+        not _valid_account_scope_reservation(
+            reservation,
+            deadline_monotonic_ns=deadline_monotonic_ns,
+            monotonic_ns=monotonic_ns,
+        )
+        or type(outcome) is not PMAccountScopeAttemptOutcome
+        or outcome.status != "CAPTURED_FOR_REVIEW"
+        or outcome.reason != "ACCOUNT_SCOPE_OBSERVATION_COMPLETE"
+        or source_verified_after_worker is not True
+        or type(accepted_monotonic_ns) is not int
+        or type(deadline_monotonic_ns) is not int
+        or now is None
+        or accepted_monotonic_ns < 0
+        or now is None
+        or accepted_monotonic_ns > now
+        or accepted_monotonic_ns >= deadline_monotonic_ns
+        or not callable(monotonic_ns)
+        or type(evidence_sha256) is not str
+        or _SHA256.fullmatch(evidence_sha256) is None
+        or type(worker_claim_sha256) is not str
+        or _SHA256.fullmatch(worker_claim_sha256) is None
+    ):
+        raise ValueError("account-scope completion receipt rejected")
+    evidence_raw = _read_small_regular_file(
+        reservation.attempt_directory / "evidence.json", maximum_bytes=262_144
+    )
+    if (
+        evidence_raw is None
+        or hashlib.sha256(evidence_raw).hexdigest() != evidence_sha256
+        or _pm_account_scope_worker_claim_sha256_from_parent_witness(reservation)
+        != worker_claim_sha256
+    ):
+        raise ValueError("account-scope evidence or claim digest rejected")
+    material = {
+        "schema": _ACCOUNT_SCOPE_RECEIPT_SCHEMA,
+        "attempt_id": reservation.attempt_id,
+        "expected_source_head": reservation.expected_source_head,
+        "expected_source_tree": reservation.expected_source_tree,
+        "source_certification_run_id": reservation.source.source_certification_run_id,
+        "selected_account_fingerprint": reservation.selected_account_fingerprint,
+        "attempt_record_sha256": reservation.attempt_record_sha256,
+        "worker_claim_sha256": worker_claim_sha256,
+        "evidence_sha256": evidence_sha256,
+        "source_verified_after_worker": True,
+        "accepted_monotonic_ns": accepted_monotonic_ns,
+        "deadline_monotonic_ns": deadline_monotonic_ns,
+        "profile_outcome": "CAPTURED_FOR_REVIEW/ACCOUNT_SCOPE_OBSERVATION_COMPLETE",
+        "qualification": "REQUIRES_INDEPENDENT_REVIEW",
+        "adoptable": False,
+    }
+    path, digest = _write_once(
+        reservation.attempt_directory / "completion-receipt.json", material
+    )
+    raw = _read_small_regular_file(path, maximum_bytes=16_384)
+    if raw is None or hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError("account-scope receipt verification failed")
+    if not pm_account_scope_source_is_current(
+        reservation,
+        deadline_monotonic_ns=deadline_monotonic_ns,
+        monotonic_ns=monotonic_ns,
+    ):
+        raise ValueError("account-scope final source verification failed")
+    source_verified_ns = _native_monotonic_value(monotonic_ns)
+    if (
+        source_verified_ns is None
+        or accepted_monotonic_ns > source_verified_ns
+        or source_verified_ns >= deadline_monotonic_ns
+    ):
+        raise ValueError("account-scope receipt completed after its deadline")
+    receipt = PMAccountScopeCompletionReceipt(
+        attempt_id=reservation.attempt_id,
+        evidence_sha256=evidence_sha256,
+        receipt_sha256=digest,
+        accepted_monotonic_ns=accepted_monotonic_ns,
+        source_verified_monotonic_ns=source_verified_ns,
+        _issuer=_ACCOUNT_SCOPE_RECEIPT_ISSUER,
+    )
+    return path, digest, receipt
+
+
 def _metadata_containment_material(
     facts: PM2AMetadataContainmentFacts,
 ) -> dict[str, object]:
@@ -3312,6 +4613,116 @@ def _valid_metadata_containment(facts: PM2AMetadataContainmentFacts) -> bool:
         PM2AMetadataProcessExitStatus.EXITED_NONZERO,
         PM2AMetadataProcessExitStatus.UNCONFIRMED,
     }
+
+
+def _valid_account_scope_reservation(
+    reservation: PMAccountScopeAttemptReservation,
+    *,
+    verify_source_proof: bool = True,
+    deadline_monotonic_ns: int | None = None,
+    monotonic_ns: Callable[[], int] | None = None,
+) -> bool:
+    if type(reservation) is not PMAccountScopeAttemptReservation:
+        return False
+    session = reservation._authority_session
+    ambient = _NATIVE_GIT_IO_DEADLINE.get()
+    eff_deadline = (
+        deadline_monotonic_ns
+        if deadline_monotonic_ns is not None
+        else (
+            session.acceptance_deadline_monotonic_ns
+            if type(session) is _AccountScopeAuthoritySession
+            and session.acceptance_deadline_monotonic_ns is not None
+            else (ambient[0] if ambient is not None else None)
+        )
+    )
+    eff_clock = (
+        monotonic_ns
+        if monotonic_ns is not None
+        else (
+            session.monotonic_ns
+            if type(session) is _AccountScopeAuthoritySession
+            and session.monotonic_ns is not None
+            else (ambient[1] if ambient is not None else None)
+        )
+    )
+    if (
+        type(reservation.attempt_id) is not str
+        or _ATTEMPT_ID.fullmatch(reservation.attempt_id) is None
+        or type(reservation.expected_source_head) is not str
+        or _OBJECT_ID.fullmatch(reservation.expected_source_head) is None
+        or type(reservation.expected_source_tree) is not str
+        or _OBJECT_ID.fullmatch(reservation.expected_source_tree) is None
+        or type(reservation.selected_account_fingerprint) is not str
+        or _FINGERPRINT.fullmatch(reservation.selected_account_fingerprint) is None
+        or type(reservation.attempt_record_sha256) is not str
+        or _SHA256.fullmatch(reservation.attempt_record_sha256) is None
+        or type(reservation.source) is not _SourceIdentity
+        or type(reservation.source.retained_source_proof_json) is not str
+        or (
+            verify_source_proof
+            and not _valid_retained_source_proof(
+                reservation.source,
+                deadline_monotonic_ns=eff_deadline,
+                monotonic_ns=eff_clock,
+            )
+        )
+    ):
+        return False
+    try:
+        expected_directory = _resolve_attempt_root() / (
+            f"{_PM_BROKERAGE_ACCOUNT_SCOPE_PROFILE.attempt_prefix}{reservation.attempt_id}"
+        )
+        directory = reservation.attempt_directory
+        directory_info = directory.lstat()
+        if (
+            not stat.S_ISDIR(directory_info.st_mode)
+            or _is_reparse_point(directory_info)
+            or directory.resolve(strict=True) != expected_directory.resolve(strict=True)
+        ):
+            return False
+        raw = _read_small_regular_file(
+            directory / "attempt.json",
+            maximum_bytes=_MAX_METADATA_RESERVATION_BYTES,
+        )
+        if (
+            raw is None
+            or hashlib.sha256(raw).hexdigest() != reservation.attempt_record_sha256
+        ):
+            return False
+        material = json.loads(
+            raw.decode("ascii"), object_pairs_hook=_unique_json_object
+        )
+        return (
+            type(material) is dict
+            and set(material)
+            == {
+                "schema",
+                "attempt_id",
+                "expected_source_head",
+                "expected_source_tree",
+                "consumption",
+                "source",
+                "reserved_at_utc",
+                "selected_account_fingerprint",
+                "account_scope_authority",
+            }
+            and material.get("schema")
+            == _PM_BROKERAGE_ACCOUNT_SCOPE_PROFILE.reservation_schema
+            and material.get("attempt_id") == reservation.attempt_id
+            and material.get("expected_source_head") == reservation.expected_source_head
+            and material.get("expected_source_tree") == reservation.expected_source_tree
+            and material.get("consumption") == "CONSUMED_ON_RESERVATION"
+            and type(material.get("reserved_at_utc")) is str
+            and material.get("selected_account_fingerprint")
+            == reservation.selected_account_fingerprint
+            and material.get("account_scope_authority")
+            == _account_scope_authority_material()
+            and material.get("source")
+            == _source_record(reservation.source, include_metadata_proof=True)
+        )
+    except (AttributeError, OSError, TypeError, UnicodeDecodeError, ValueError):
+        return False
 
 
 def _valid_metadata_reservation(
@@ -3876,6 +5287,111 @@ def _schema_supports_current_read_surface(
     return all(item.result_schema_shape_complete for item in tools.values())
 
 
+def account_scope_schema_fingerprint_baseline() -> tuple[tuple[str, str, str], ...]:
+    """Return the immutable ten-digest baseline reviewed for account scope."""
+    return tuple(
+        (name, pair[0], pair[1]) for name, pair in _ACCOUNT_SCOPE_SCHEMA_FINGERPRINTS
+    )
+
+
+def account_scope_schema_fingerprints_match(
+    result: CurrentReadSchemaQualification,
+    *,
+    approved_baseline: tuple[tuple[str, str, str], ...] | None = None,
+) -> bool:
+    """Match live schema digests to the fixed baseline (fixture seam for tests)."""
+    baseline = (
+        account_scope_schema_fingerprint_baseline()
+        if approved_baseline is None
+        else approved_baseline
+    )
+    if (
+        type(result) is not CurrentReadSchemaQualification
+        or type(baseline) is not tuple
+        or len(baseline) != len(READ_TOOLS)
+    ):
+        return False
+    expected: dict[str, tuple[str, str]] = {}
+    for item in baseline:
+        if (
+            type(item) is not tuple
+            or len(item) != 3
+            or any(
+                type(value) is not str or _SHA256.fullmatch(value) is None
+                for value in item[1:]
+            )
+            or item[0] not in READ_TOOLS
+            or item[0] in expected
+        ):
+            return False
+        expected[item[0]] = (item[1], item[2])
+    observed = {item.name: item for item in result.read_tools}
+    return (
+        result.status is SchemaQualificationStatus.COMPLETE
+        and result.pagination_complete is True
+        and set(expected) == set(READ_TOOLS)
+        and set(observed) == set(READ_TOOLS)
+        and all(
+            observed[name].advertised
+            and observed[name].input_schema_sha256 == expected[name][0]
+            and observed[name].output_schema_sha256 == expected[name][1]
+            for name in READ_TOOLS
+        )
+    )
+
+
+def account_scope_schema_facts_compatible(
+    result: CurrentReadSchemaQualification,
+) -> bool:
+    """Check captured tool facts against account-scope's first-call policy."""
+    if (
+        type(result) is not CurrentReadSchemaQualification
+        or result.status is not SchemaQualificationStatus.COMPLETE
+        or result.pagination_complete is not True
+        or len(result.read_tools) != len(READ_TOOLS)
+    ):
+        return False
+    required_arguments = {
+        "get_accounts": frozenset(),
+        "get_portfolio": frozenset({"account_number"}),
+        "get_equity_positions": frozenset({"account_number"}),
+        "get_equity_quotes": frozenset({"symbols"}),
+        "get_equity_orders": frozenset({"account_number"}),
+    }
+    argument_types = {
+        "get_portfolio": {"account_number": {"string"}},
+        "get_equity_positions": {
+            "account_number": {"string"},
+            "cursor": {"string"},
+        },
+        "get_equity_quotes": {"symbols": {"array"}},
+        "get_equity_orders": {
+            "account_number": {"string"},
+            "cursor": {"string"},
+        },
+    }
+    for fact in result.read_tools:
+        expected = required_arguments.get(fact.name)
+        if (
+            expected is None
+            or not fact.advertised
+            or not fact.input_arguments_complete
+            or not fact.result_schema_shape_complete
+        ):
+            return False
+        arguments = {item.name: item for item in fact.arguments}
+        if {item.name for item in fact.arguments if item.required} != expected:
+            return False
+        if any(
+            name not in arguments
+            or arguments[name].types is None
+            or not types.issubset(set(arguments[name].types))
+            for name, types in argument_types.get(fact.name, {}).items()
+        ):
+            return False
+    return True
+
+
 def _merge_transport_counts(counts: _AttemptCounts, transport: object) -> None:
     provider = getattr(transport, "_provider_attempt_counts", ())
     for name, value in provider:
@@ -3912,6 +5428,15 @@ def _write_once(path: Path, material: Mapping[str, object]) -> tuple[Path, str]:
         stream.flush()
         os.fsync(stream.fileno())
     return path, hashlib.sha256(raw).hexdigest()
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
 
 
 def _git_text(root: Path, *arguments: str) -> str:

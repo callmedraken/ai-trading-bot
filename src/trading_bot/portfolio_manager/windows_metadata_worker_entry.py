@@ -342,6 +342,11 @@ async def _observe_account_scope_session(
                         if hasattr(page, "__await__"):
                             page = await page
                 except TimeoutError:
+                    guard.fail(
+                        "ACCOUNT_SCOPE_SESSION_FAILED",
+                        stage="RESPONSE_BODY_READ",
+                        detail="RESPONSE_TIMEOUT",
+                    )
                     raise transport_error_type("ACCOUNT_SCOPE_SESSION_FAILED") from None
                 entries = _account_scope_field(page, "tools")
                 if isinstance(entries, (list, tuple)):
@@ -395,6 +400,11 @@ async def _observe_account_scope_session(
                             if hasattr(result, "__await__"):
                                 result = await result
                     except TimeoutError:
+                        guard.fail(
+                            "ACCOUNT_SCOPE_SESSION_FAILED",
+                            stage="RESPONSE_BODY_READ",
+                            detail="RESPONSE_TIMEOUT",
+                        )
                         raise transport_error_type(
                             "ACCOUNT_SCOPE_SESSION_FAILED"
                         ) from None
@@ -1036,6 +1046,7 @@ def _with_account_scope_guard_counts(outcome, guard):
         quote_call_count=guard.quote_call_count,
         position_feed_complete=guard.position_feed_complete,
         order_feed_complete=guard.order_feed_complete,
+        transport_diagnostics=guard.transport_diagnostics,
     )
 
 

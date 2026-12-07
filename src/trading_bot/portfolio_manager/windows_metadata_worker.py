@@ -25,11 +25,13 @@ from trading_bot.portfolio_manager.qualification_attempt import (
     PM2AMetadataToolClassification,
     PMAccountScopeAttemptOutcome,
     PMAccountScopeAttemptReservation,
+    PMAccountScopeTransportDiagnostics,
     _claim_pm2a_metadata_worker_attempt_from_parent_witness,
     _claim_pm_account_scope_worker_attempt_from_parent_witness,
     _pm2a_metadata_worker_claim_sha256_from_parent_witness,
     _pm_account_scope_worker_claim_sha256_from_parent_witness,
     _valid_account_scope_reservation,
+    _valid_account_scope_transport_diagnostics,
     _valid_metadata_reservation,
     claim_pm2a_metadata_worker_attempt,
 )
@@ -55,7 +57,7 @@ _WORKER_WITNESS_ISSUER = object()
 ACCOUNT_SCOPE_WORKER_REQUEST_SCHEMA: Final = (
     "arch152-pm-account-scope-worker-request/v1"
 )
-ACCOUNT_SCOPE_WORKER_REPLY_SCHEMA: Final = "arch152-pm-account-scope-worker-reply/v1"
+ACCOUNT_SCOPE_WORKER_REPLY_SCHEMA: Final = "arch152-pm-account-scope-worker-reply/v2"
 
 
 class MetadataWorkerProtocolError(ValueError):
@@ -531,7 +533,11 @@ def _account_scope_outcome_material(
     ):
         raise MetadataWorkerProtocolError("account-scope outcome rejected")
     return {
-        field.name: getattr(outcome, field.name)
+        field.name: (
+            getattr(outcome, field.name).to_dict()
+            if field.name == "transport_diagnostics"
+            else getattr(outcome, field.name)
+        )
         for field in fields(PMAccountScopeAttemptOutcome)
         if field.name != "containment"
     }
@@ -543,8 +549,12 @@ def _account_scope_outcome_from_material(value: object) -> PMAccountScopeAttempt
     }
     if type(value) is not dict or set(value) != expected:
         raise ValueError("account-scope outcome fields rejected")
+    decoded = dict(value)
+    decoded["transport_diagnostics"] = PMAccountScopeTransportDiagnostics.from_material(
+        decoded["transport_diagnostics"]
+    )
     outcome = PMAccountScopeAttemptOutcome(
-        **value,
+        **decoded,
         containment=None,
     )
     _account_scope_outcome_material(outcome)
@@ -610,6 +620,7 @@ def _safe_account_scope_outcome(
             "NOT_ESTABLISHED",
             "REJECTED",
         }
+        and _valid_account_scope_transport_diagnostics(outcome.transport_diagnostics)
         and outcome.schema_pages <= 20
         and outcome.tools_list_call_attempts <= 20
         and outcome.schema_pages <= outcome.tools_list_call_attempts

@@ -990,6 +990,7 @@ def _persist_account_scope_parent_result(
             None,
             None,
             None,
+            transport_diagnostics=outcome.transport_diagnostics,
         )
 
     accepted_ns = _clock_value(monotonic_ns)
@@ -1011,6 +1012,7 @@ def _persist_account_scope_parent_result(
             None,
             None,
             None,
+            transport_diagnostics=outcome.transport_diagnostics,
         )
     try:
         receipt_path, receipt_digest, receipt = (
@@ -1034,6 +1036,7 @@ def _persist_account_scope_parent_result(
             None,
             None,
             None,
+            transport_diagnostics=outcome.transport_diagnostics,
         )
 
     final_now = _clock_value(monotonic_ns)
@@ -1073,6 +1076,7 @@ def _persist_account_scope_parent_result(
             receipt_path,
             receipt_digest,
             None,
+            transport_diagnostics=outcome.transport_diagnostics,
         )
     return PMAccountScopeAttemptResult(
         PMAccountScopeResultStatus.CAPTURED_FOR_REVIEW,
@@ -1082,6 +1086,7 @@ def _persist_account_scope_parent_result(
         receipt_path,
         receipt_digest,
         receipt,
+        transport_diagnostics=outcome.transport_diagnostics,
     )
 
 

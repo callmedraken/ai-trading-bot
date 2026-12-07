@@ -386,3 +386,104 @@ def test_private_parent_witness_claim_is_disk_only_and_create_once(
     assert witness.parent_source_verified is True
     assert witness.worker_claim_sha256 == reply.worker_claim_sha256
     assert (reservation.attempt_directory / "worker-claim.json").is_file()
+
+
+def test_account_scope_worker_reply_v2_round_trips_and_rejects_bad_diagnostics() -> (
+    None
+):
+    diag = custody.PMAccountScopeTransportDiagnostics(
+        phase="INITIALIZE",
+        session_response_validated=False,
+        http_status_class="HTTP_200",
+        media_type_class="SSE",
+        content_encoding_class="IDENTITY",
+        validation_stage="JSONRPC_CORRELATION",
+        rejection_detail="JSONRPC_ID_MISMATCH",
+        count_basis="EXACT_LOCAL_OBSERVED",
+        observed_response_bytes=128,
+        observed_sse_events=1,
+        observed_sse_messages=1,
+        json_responses_validated=0,
+        sse_responses_validated=0,
+    )
+    outcome = custody.PMAccountScopeAttemptOutcome(
+        status="AMBIGUOUS",
+        reason="ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED",
+        source_stable=True,
+        schema_status="NOT_ATTEMPTED",
+        schema_pages=0,
+        schema_tool_count=0,
+        tools_list_call_attempts=0,
+        schema_counts_exact=True,
+        account_selection_bound=False,
+        raw_response_correlation_status="REJECTED",
+        account_call_attempts=0,
+        account_responses=0,
+        portfolio_call_attempts=0,
+        portfolio_responses=0,
+        position_call_attempts=0,
+        position_responses=0,
+        order_call_attempts=0,
+        order_responses=0,
+        quote_call_attempts=0,
+        quote_responses=0,
+        read_tool_call_count=0,
+        read_tool_response_count=0,
+        request_counts_exact=True,
+        account_bound_call_count=0,
+        account_count=0,
+        eligible_account_count=0,
+        position_pages=0,
+        position_count=0,
+        order_pages=0,
+        order_count=0,
+        quote_call_count=0,
+        portfolio_values_available=None,
+        quotes_fresh=None,
+        portfolio_echo_observed=None,
+        position_echo_observed=None,
+        order_echo_observed=None,
+        position_feed_complete=False,
+        order_feed_complete=False,
+        transport_diagnostics=diag,
+    )
+    reply = worker_contract.AccountScopeWorkerReply(
+        attempt_id="a" * 32,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        selected_account_fingerprint="b" * 64,
+        attempt_record_sha256="c" * 64,
+        worker_claim_sha256="d" * 64,
+        outcome=outcome,
+    )
+    raw = worker_contract.encode_account_scope_worker_reply(reply)
+    decoded = worker_contract.decode_account_scope_worker_reply(raw)
+    assert decoded == reply
+    assert b'"schema":"arch152-pm-account-scope-worker-reply/v2"' in raw
+
+    bad_diag = custody.PMAccountScopeTransportDiagnostics(
+        phase="INITIALIZE",
+        rejection_detail="ARBITRARY_SERVER_TEXT",
+    )
+    bad_reply = worker_contract.AccountScopeWorkerReply(
+        attempt_id="a" * 32,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        selected_account_fingerprint="b" * 64,
+        attempt_record_sha256="c" * 64,
+        worker_claim_sha256="d" * 64,
+        outcome=custody.PMAccountScopeAttemptOutcome(
+            **{
+                **{
+                    k: getattr(outcome, k)
+                    for k in outcome.__dataclass_fields__
+                    if k != "transport_diagnostics"
+                },
+                "transport_diagnostics": bad_diag,
+            }
+        ),
+    )
+    with pytest.raises(worker_contract.MetadataWorkerProtocolError):
+        worker_contract.encode_account_scope_worker_reply(bad_reply)

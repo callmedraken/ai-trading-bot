@@ -1239,11 +1239,447 @@ def _test_account_scope_offline_real_sdk_json_session_uses_all_five_shapes(
     assert guard._server_session_id == session_id
     assert guard._session_closed is True
     assert selected not in repr(outcome)
+    assert outcome.transport_diagnostics.session_response_validated is True
+    assert outcome.transport_diagnostics.json_responses_validated == 7
+    assert outcome.transport_diagnostics.sse_responses_validated == 0
+    assert outcome.transport_diagnostics.validation_stage == "COMPLETE"
+
+
+def _sse_envelope(
+    payload: dict[str, object],
+    *,
+    sse_id: str = "sse-opaque-id",
+    multiline: bool = False,
+) -> bytes:
+    raw = json.dumps(
+        payload,
+        indent=2 if multiline else None,
+        separators=None if multiline else (",", ":"),
+    ).encode("utf-8")
+    data_lines = b"\r\n".join(b"data: " + line for line in raw.splitlines())
+    return (
+        b": keepalive\r\n"
+        b"id: prime-0\r\n"
+        b"retry: 2000\r\n\r\n"
+        b"event: message\r\n"
+        + f"id: {sse_id}\r\n".encode("ascii")
+        + data_lines
+        + b"\r\n\r\n"
+    )
+
+
+@pytest.mark.parametrize("mode", ["all_sse", "mixed_json_sse"])
+def _test_account_scope_offline_real_sdk_sse_and_mixed_session(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real installed MCP SDK + httpx2 over intercepted POST SSE and mixed responses."""
+    import httpx2
+
+    from trading_bot.robinhood_mcp.current_read_schema_qualification import (
+        SchemaQualificationStatus,
+        qualify_current_read_schemas,
+    )
+
+    now = datetime(2026, 12, 6, 18, 0, 0, tzinfo=UTC)
+    selected = "SYNTHETIC-ACCOUNT-SSE-001"
+    fingerprint = hashlib.sha256(selected.encode("ascii")).hexdigest()
+    session_id = "synthetic-sse-session-id"
+    tool_specs = _account_scope_tools()
+    payloads = {
+        "get_accounts": {
+            "data": {
+                "accounts": [
+                    {"account_number": selected, "agentic_allowed": True},
+                ]
+            }
+        },
+        "get_portfolio": {
+            "data": {
+                "account_number": None,
+                "currency": "USD",
+                "total_value": "1000.00",
+                "cash": "250.00",
+                "equity_value": "750.00",
+                "buying_power": {
+                    "display_currency": "USD",
+                    "buying_power": "250.00",
+                    "unleveraged_buying_power": "250.00",
+                },
+            }
+        },
+        "get_equity_positions": {
+            "data": {
+                "positions": [
+                    {
+                        "symbol": "SPY",
+                        "quantity": "1",
+                        "shares_available_for_sells": "1",
+                        "type": "stock",
+                        "average_buy_price": "500.00",
+                    }
+                ],
+                "next": None,
+            }
+        },
+        "get_equity_orders": {"data": {"orders": [], "next": None}},
+        "get_equity_quotes": {
+            "data": {
+                "results": [
+                    {
+                        "quote": {
+                            "symbol": "SPY",
+                            "has_traded": True,
+                            "adjusted_previous_close": "499.00",
+                            "ask_price": "501.00",
+                            "bid_price": "500.00",
+                            "last_trade_price": "500.50",
+                            "previous_close": "499.00",
+                            "state": "active",
+                            "venue_ask_time": "2026-12-06T17:59:00Z",
+                            "venue_bid_time": "2026-12-06T17:59:00Z",
+                            "venue_last_trade_time": "2026-12-06T17:59:00Z",
+                        }
+                    }
+                ]
+            }
+        },
+    }
+    dispatches: list[tuple[str, object]] = []
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    async def dispatch(self, request):
+        assert request.method == "POST"
+        assert "last-event-id" not in {k.casefold() for k in request.headers}
+        assert str(request.url) == transport.ROBINHOOD_TRADING_MCP_URL
+        body = json.loads((await request.aread()).decode("utf-8"))
+        method = body["method"]
+        if method == "initialize":
+            dispatches.append((method, None))
+            result = {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "synthetic-sse", "version": "1.0"},
+            }
+            use_sse = True
+        elif method == "notifications/initialized":
+            dispatches.append((method, None))
+            return httpx2.Response(202, headers={"Mcp-Session-Id": session_id})
+        elif method == "tools/list":
+            dispatches.append((method, body.get("params", {}).get("cursor")))
+            result = {"tools": tool_specs}
+            use_sse = mode == "all_sse"
+        else:
+            assert method == "tools/call"
+            name = body["params"]["name"]
+            arguments = body["params"]["arguments"]
+            dispatches.append((name, dict(arguments)))
+            calls.append((name, dict(arguments)))
+            result = {
+                "content": [{"type": "text", "text": "synthetic"}],
+                "structuredContent": payloads[name],
+            }
+            use_sse = mode == "all_sse" or name in {
+                "get_accounts",
+                "get_equity_positions",
+                "get_equity_quotes",
+            }
+        rpc_response = {"jsonrpc": "2.0", "id": body["id"], "result": result}
+        if use_sse:
+            return httpx2.Response(
+                200,
+                headers={
+                    "Content-Type": "text/event-stream; charset=utf-8",
+                    "Mcp-Session-Id": session_id,
+                },
+                content=_sse_envelope(
+                    rpc_response,
+                    sse_id=f"sse-evt-{len(dispatches)}",
+                    multiline=len(dispatches) % 2 == 1,
+                ),
+            )
+        return httpx2.Response(
+            200,
+            headers={"Mcp-Session-Id": session_id},
+            json=rpc_response,
+        )
+
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", dispatch)
+    fixture_baseline = tuple(
+        (
+            tool["name"],
+            hashlib.sha256(
+                json.dumps(
+                    tool["inputSchema"],
+                    ensure_ascii=True,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                ).encode()
+            ).hexdigest(),
+            hashlib.sha256(
+                json.dumps(
+                    tool["outputSchema"],
+                    ensure_ascii=True,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                ).encode()
+            ).hexdigest(),
+        )
+        for tool in tool_specs
+    )
+
+    class _Storage:
+        async def get_tokens(self):
+            return SimpleNamespace(
+                access_token="synthetic-account-token",
+                token_type="Bearer",
+                expires_in=3600,
+            )
+
+    oauth = transport.Stage2TokenOnlyAuth(
+        _Storage(),
+        last_written_reader=lambda _target: now - timedelta(seconds=30),
+        now_utc=lambda: now,
+    )
+    guard = transport.AccountScopeWireGuard(
+        deadline_monotonic_ns=time.monotonic_ns() + 30_000_000_000,
+        monotonic_ns=time.monotonic_ns,
+    )
+    account_summary = [0, 0]
+    outcome = asyncio.run(
+        worker_entry._observe_account_scope_session(
+            oauth,
+            transport.open_account_scope_robinhood_client,
+            guard,
+            fingerprint,
+            guard._deadline_ns,
+            time.monotonic_ns,
+            lambda: now,
+            SchemaQualificationStatus,
+            qualify_current_read_schemas,
+            lambda res: custody.account_scope_schema_fingerprints_match(
+                res, approved_baseline=fixture_baseline
+            ),
+            custody.account_scope_schema_facts_compatible,
+            importlib.import_module(
+                "trading_bot.portfolio_manager.account_scope_observation"
+            ).observe_account_scope,
+            importlib.import_module(
+                "trading_bot.portfolio_manager.account_scope_observation"
+            ).AccountScopeObservationError,
+            transport.AccountScopeTransportRejected,
+            importlib.import_module(
+                "trading_bot.portfolio_manager.account_scope_observation"
+            ).select_account,
+            importlib.import_module(
+                "trading_bot.portfolio_manager.account_scope_observation"
+            ).account_scope_next_cursor,
+            importlib.import_module(
+                "trading_bot.portfolio_manager.account_scope_observation"
+            ).position_page_symbols,
+            custody.PMAccountScopeAttemptOutcome,
+            account_summary,
+        )
+    )
+
+    assert outcome.status == "CAPTURED_FOR_REVIEW", (
+        outcome.reason,
+        outcome.transport_diagnostics,
+    )
+    assert outcome.schema_status == "MATCHED"
+    assert outcome.raw_response_correlation_status == "VERIFIED_FOR_RECEIVED_RESPONSES"
+    assert [name for name, _ in calls] == [
+        "get_accounts",
+        "get_portfolio",
+        "get_equity_positions",
+        "get_equity_orders",
+        "get_equity_quotes",
+    ]
+    diag = outcome.transport_diagnostics
+    assert diag.session_response_validated is True
+    assert diag.validation_stage == "COMPLETE"
+    assert diag.rejection_detail == "NONE"
+    if mode == "all_sse":
+        assert diag.sse_responses_validated == 7
+        assert diag.json_responses_validated == 0
+    else:
+        assert diag.sse_responses_validated == 4
+        assert diag.json_responses_validated == 3
+    assert selected not in repr(outcome)
+    assert session_id not in repr(outcome)
+    assert "sse-evt-" not in repr(outcome)
+
+
+def _test_account_scope_offline_real_sdk_sse_wrong_id_and_schema_drift_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wrong raw SSE ID fails before SDK rewrite; schema drift stays distinct."""
+    import httpx2
+
+    from trading_bot.robinhood_mcp.current_read_schema_qualification import (
+        SchemaQualificationStatus,
+        qualify_current_read_schemas,
+    )
+
+    now = datetime(2026, 12, 6, 18, 0, 0, tzinfo=UTC)
+    fingerprint = "b" * 64
+    session_id = "synthetic-diag-session"
+
+    class _Storage:
+        async def get_tokens(self):
+            return SimpleNamespace(
+                access_token="synthetic-account-token",
+                token_type="Bearer",
+                expires_in=3600,
+            )
+
+    def _run_case(dispatch_fn, baseline_matcher):
+        monkeypatch.setattr(
+            httpx2.AsyncHTTPTransport, "handle_async_request", dispatch_fn
+        )
+        oauth = transport.Stage2TokenOnlyAuth(
+            _Storage(),
+            last_written_reader=lambda _target: now - timedelta(seconds=30),
+            now_utc=lambda: now,
+        )
+        guard = transport.AccountScopeWireGuard(
+            deadline_monotonic_ns=time.monotonic_ns() + 30_000_000_000,
+            monotonic_ns=time.monotonic_ns,
+        )
+        return asyncio.run(
+            worker_entry._observe_account_scope_session(
+                oauth,
+                transport.open_account_scope_robinhood_client,
+                guard,
+                fingerprint,
+                guard._deadline_ns,
+                time.monotonic_ns,
+                lambda: now,
+                SchemaQualificationStatus,
+                qualify_current_read_schemas,
+                baseline_matcher,
+                custody.account_scope_schema_facts_compatible,
+                importlib.import_module(
+                    "trading_bot.portfolio_manager.account_scope_observation"
+                ).observe_account_scope,
+                importlib.import_module(
+                    "trading_bot.portfolio_manager.account_scope_observation"
+                ).AccountScopeObservationError,
+                transport.AccountScopeTransportRejected,
+                importlib.import_module(
+                    "trading_bot.portfolio_manager.account_scope_observation"
+                ).select_account,
+                importlib.import_module(
+                    "trading_bot.portfolio_manager.account_scope_observation"
+                ).account_scope_next_cursor,
+                importlib.import_module(
+                    "trading_bot.portfolio_manager.account_scope_observation"
+                ).position_page_symbols,
+                custody.PMAccountScopeAttemptOutcome,
+                [0, 0],
+            )
+        )
+
+    async def wrong_sse_id_dispatch(self, request):
+        body = json.loads((await request.aread()).decode("utf-8"))
+        assert body["method"] == "initialize"
+        # Raw JSON-RPC id is wrong ("forged-id"), even though SSE id matches request id.
+        return httpx2.Response(
+            200,
+            headers={
+                "Content-Type": "text/event-stream",
+                "Mcp-Session-Id": session_id,
+            },
+            content=_sse_envelope(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "forged-id",
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "synthetic", "version": "1.0"},
+                    },
+                },
+                sse_id=str(body["id"]),
+            ),
+        )
+
+    wrong_id_outcome = _run_case(wrong_sse_id_dispatch, lambda _res: True)
+    assert wrong_id_outcome.status == "AMBIGUOUS"
+    assert wrong_id_outcome.reason == "ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED"
+    assert wrong_id_outcome.schema_status == "NOT_ATTEMPTED"
+    assert wrong_id_outcome.tools_list_call_attempts == 0
+    assert wrong_id_outcome.read_tool_call_count == 0
+    assert wrong_id_outcome.transport_diagnostics.phase == "INITIALIZE"
+    assert wrong_id_outcome.transport_diagnostics.session_response_validated is False
+    assert wrong_id_outcome.transport_diagnostics.media_type_class == "SSE"
+    assert (
+        wrong_id_outcome.transport_diagnostics.rejection_detail == "JSONRPC_ID_MISMATCH"
+    )
+
+    tool_specs = _account_scope_tools()
+
+    async def schema_drift_dispatch(self, request):
+        body = json.loads((await request.aread()).decode("utf-8"))
+        method = body["method"]
+        if method == "initialize":
+            return httpx2.Response(
+                200,
+                headers={
+                    "Content-Type": "text/event-stream",
+                    "Mcp-Session-Id": session_id,
+                },
+                content=_sse_envelope(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "synthetic", "version": "1.0"},
+                        },
+                    }
+                ),
+            )
+        if method == "notifications/initialized":
+            return httpx2.Response(202, headers={"Mcp-Session-Id": session_id})
+        assert method == "tools/list"
+        return httpx2.Response(
+            200,
+            headers={
+                "Content-Type": "text/event-stream",
+                "Mcp-Session-Id": session_id,
+            },
+            content=_sse_envelope(
+                {
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {"tools": tool_specs},
+                }
+            ),
+        )
+
+    drift_outcome = _run_case(schema_drift_dispatch, lambda _res: False)
+    assert drift_outcome.status == "SCHEMA_MISMATCH"
+    assert drift_outcome.reason == "APPROVED_SCHEMA_FINGERPRINT_MISMATCH"
+    assert drift_outcome.read_tool_call_count == 0
+    assert drift_outcome.transport_diagnostics.phase == "TOOLS_LIST"
+    assert drift_outcome.transport_diagnostics.session_response_validated is True
+    assert drift_outcome.transport_diagnostics.media_type_class == "SSE"
+    assert drift_outcome.transport_diagnostics.validation_stage == "COMPLETE"
+    assert drift_outcome.transport_diagnostics.rejection_detail == "NONE"
 
 
 if all(importlib.util.find_spec(name) for name in ("httpx2", "mcp")):
     test_account_scope_offline_real_sdk_json_session_uses_all_five_shapes = (
         _test_account_scope_offline_real_sdk_json_session_uses_all_five_shapes
+    )
+    test_account_scope_offline_real_sdk_sse_and_mixed_session = (
+        _test_account_scope_offline_real_sdk_sse_and_mixed_session
+    )
+    test_account_scope_offline_real_sdk_sse_wrong_id_and_schema_drift_diagnostics = (
+        _test_account_scope_offline_real_sdk_sse_wrong_id_and_schema_drift_diagnostics
     )
 
 
@@ -1401,3 +1837,59 @@ def test_account_scope_cli_requires_interactive_consent_before_operator_route(
     assert op.main(args) == 0
     assert operator_calls[0]["selected_account_fingerprint"] == "a" * 64
     assert operator_calls[0]["owner_consent"] is True
+
+
+def test_account_scope_operator_emits_sanitized_transport_diagnostics(
+    tmp_path: Path,
+) -> None:
+    runtime = _runtime(tmp_path)
+    out = io.StringIO()
+    diagnostics = custody.PMAccountScopeTransportDiagnostics(
+        phase="INITIALIZE",
+        session_response_validated=False,
+        http_status_class="HTTP_200",
+        media_type_class="UNSUPPORTED",
+        content_encoding_class="IDENTITY",
+        validation_stage="RESPONSE_HEADERS",
+        rejection_detail="UNSUPPORTED_MEDIA_TYPE",
+        count_basis="EXACT_LOCAL_OBSERVED",
+        observed_response_bytes=0,
+        observed_sse_events=0,
+        observed_sse_messages=0,
+        json_responses_validated=0,
+        sse_responses_validated=0,
+    )
+
+    def _fake_supervise(**_kwargs):
+        return custody.PMAccountScopeAttemptResult(
+            status=custody.PMAccountScopeResultStatus.AMBIGUOUS,
+            reason="ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+            evidence_file=tmp_path / "evidence.json",
+            evidence_sha256="2" * 64,
+            receipt_file=None,
+            receipt_sha256=None,
+            verified_receipt=None,
+            transport_diagnostics=diagnostics,
+        )
+
+    code = op.run_account_scope_operator(
+        attempt_id=_ATTEMPT_ID,
+        expected_source_head=_HEAD,
+        expected_source_tree=_TREE,
+        source_certification_run_id=_SOURCE_RUN_ID,
+        selected_account_fingerprint="a" * 64,
+        owner_consent=True,
+        runtime=runtime,
+        cold_source_check=lambda **_kw: SimpleNamespace(
+            status=custody.PMAccountScopePreparationStatus.READY,
+            reason="READY",
+            session=object(),
+        ),
+        supervisor=_fake_supervise,
+        stream=out,
+    )
+    assert code == 2
+    emitted = json.loads(out.getvalue())
+    assert emitted["status"] == "AMBIGUOUS"
+    assert emitted["reason"] == "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED"
+    assert emitted["transport_diagnostics"] == diagnostics.to_dict()

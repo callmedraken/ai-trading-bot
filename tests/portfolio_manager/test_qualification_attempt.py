@@ -1027,3 +1027,129 @@ def test_concurrent_attempt_id_has_one_provider_winner(monkeypatch, tmp_path) ->
         ]
     )
     assert events == ["provider"]
+
+
+def test_account_scope_v2_evidence_persists_diagnostics_and_stays_non_adoptable(
+    monkeypatch, tmp_path: Path
+) -> None:
+    attempt_dir = tmp_path / "arch152-pm-account-scope-attempt-v2"
+    attempt_dir.mkdir()
+    reservation = attempt.PMAccountScopeAttemptReservation(
+        attempt_id="a" * 32,
+        expected_source_head="1" * 40,
+        expected_source_tree="2" * 40,
+        selected_account_fingerprint="3" * 64,
+        source=attempt._SourceIdentity(
+            repository=str(tmp_path),
+            branch="feature/robinhood-portfolio-manager-current",
+            head="1" * 40,
+            tree="2" * 40,
+            origin="https://github.com/callmedraken/ai-trading-bot.git",
+            remote_feature_head="1" * 40,
+            remote_develop_head="1" * 40,
+            feature_authority="PASS",
+            prospective_develop_authority="PASS",
+            source_certification_run_id=47762051154,
+            retained_source_proof_json="{}",
+        ),
+        attempt_directory=attempt_dir,
+        attempt_record_sha256="4" * 64,
+    )
+    monkeypatch.setattr(
+        attempt, "_valid_account_scope_reservation", lambda *_a, **_k: True
+    )
+    diagnostics = attempt.PMAccountScopeTransportDiagnostics(
+        phase="INITIALIZE",
+        session_response_validated=False,
+        http_status_class="HTTP_200",
+        media_type_class="SSE",
+        content_encoding_class="IDENTITY",
+        validation_stage="SSE_FRAMING",
+        rejection_detail="SSE_TRUNCATED_OR_NO_RESPONSE",
+        count_basis="EXACT_LOCAL_OBSERVED",
+        observed_response_bytes=42,
+        observed_sse_events=1,
+        observed_sse_messages=0,
+        json_responses_validated=0,
+        sse_responses_validated=0,
+    )
+    outcome = attempt.PMAccountScopeAttemptOutcome(
+        status="AMBIGUOUS",
+        reason="ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+        source_stable=True,
+        schema_status="NOT_ATTEMPTED",
+        schema_pages=0,
+        schema_tool_count=0,
+        tools_list_call_attempts=0,
+        schema_counts_exact=True,
+        account_selection_bound=False,
+        raw_response_correlation_status="NOT_ESTABLISHED",
+        account_call_attempts=0,
+        account_responses=0,
+        portfolio_call_attempts=0,
+        portfolio_responses=0,
+        position_call_attempts=0,
+        position_responses=0,
+        order_call_attempts=0,
+        order_responses=0,
+        quote_call_attempts=0,
+        quote_responses=0,
+        read_tool_call_count=0,
+        read_tool_response_count=0,
+        request_counts_exact=True,
+        account_bound_call_count=0,
+        account_count=0,
+        eligible_account_count=0,
+        position_pages=0,
+        position_count=0,
+        order_pages=0,
+        order_count=0,
+        quote_call_count=0,
+        portfolio_values_available=None,
+        quotes_fresh=None,
+        portfolio_echo_observed=None,
+        position_echo_observed=None,
+        order_echo_observed=None,
+        position_feed_complete=False,
+        order_feed_complete=False,
+        transport_diagnostics=diagnostics,
+    )
+    path, _digest = attempt.write_pm_account_scope_evidence(
+        reservation,
+        outcome,
+        worker_claim_sha256="5" * 64,
+    )
+    written = json.loads(path.read_text(encoding="ascii"))
+    assert written["schema"] == "arch152-pm-account-scope-observation/v2"
+    wire = written["wire_observation"]
+    assert wire["wire_policy_version"] == "account-scope-streamable-http/v2"
+    assert wire["response_format"] == "JSON_AND_BOUNDED_POST_SSE_NO_GET"
+    assert wire["maximum_response_bytes"] == 2_097_152
+    assert wire["maximum_sse_events"] == 64
+    assert wire["maximum_sse_lines"] == 4_096
+    assert wire["maximum_sse_messages_per_response"] == 1
+    assert wire["transport_diagnostics"] == diagnostics.to_dict()
+    assert written["selected_account_scope"]["adoptable"] is False
+    assert (
+        written["selected_account_scope"]["orders"]["provider_scope"]
+        == "ALL_SOURCE_AND_AGE_COMPLETENESS_UNQUALIFIED"
+    )
+
+    bad_outcome = attempt.PMAccountScopeAttemptOutcome(
+        **{
+            **{
+                k: getattr(outcome, k)
+                for k in outcome.__dataclass_fields__
+                if k != "transport_diagnostics"
+            },
+            "transport_diagnostics": attempt.PMAccountScopeTransportDiagnostics(
+                rejection_detail="RAW_PROVIDER_EXCEPTION_TEXT"
+            ),
+        }
+    )
+    with pytest.raises(ValueError, match="account-scope outcome rejected"):
+        attempt.write_pm_account_scope_evidence(
+            reservation,
+            bad_outcome,
+            worker_claim_sha256="5" * 64,
+        )

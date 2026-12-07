@@ -8,6 +8,8 @@ are not needed by this already-configured metadata observer and remain closed.
 
 from __future__ import annotations
 
+import asyncio
+import codecs
 import ipaddress
 import json
 import logging
@@ -18,17 +20,24 @@ from datetime import UTC, datetime, timedelta
 from typing import Final
 from urllib.parse import urlsplit
 
+from trading_bot.portfolio_manager.qualification_attempt import (
+    PMAccountScopeTransportDiagnostics,
+)
 from trading_bot.robinhood_mcp.sdk_transport import ROBINHOOD_TRADING_MCP_URL
 from trading_bot.robinhood_mcp.windows_oauth import WindowsOAuthStorageError
 
 METADATA_LIST_ATTEMPTS: Final = 20
 METADATA_REQUEST_SECONDS: Final = 10.0
 _MAX_CURSOR_BYTES: Final = 2048
+ACCOUNT_SCOPE_WIRE_POLICY_VERSION: Final = "account-scope-streamable-http/v2"
 ACCOUNT_SCOPE_READ_TOOL_CALLS: Final = 58
 ACCOUNT_SCOPE_MAX_QUOTE_CALLS: Final = 50
 ACCOUNT_SCOPE_MAX_QUOTE_SYMBOLS: Final = 20
 ACCOUNT_SCOPE_MAX_RESPONSE_BYTES: Final = 2_097_152
 ACCOUNT_SCOPE_MAX_REQUEST_BYTES: Final = 16_384
+ACCOUNT_SCOPE_MAX_SSE_EVENTS: Final = 64
+ACCOUNT_SCOPE_MAX_SSE_LINES: Final = 4_096
+ACCOUNT_SCOPE_MAX_SSE_MESSAGES: Final = 1
 _MCP_ENDPOINT = urlsplit(ROBINHOOD_TRADING_MCP_URL)
 
 
@@ -71,11 +80,13 @@ class _AccountScopePendingRequest:
 
 
 class AccountScopeWireGuard:
-    """One-session account-scope JSON wire authority with raw response checks.
+    """One-session account-scope Streamable HTTP wire guard with raw response checks.
 
-    The account-scope profile deliberately disallows GET/SSE.  The MCP SDK
-    rewrites SSE event IDs before returning them to its caller, so only a raw
-    JSON response at the HTTP boundary can prove request/response correlation.
+    Supports both ``application/json`` and bounded POST ``text/event-stream``
+    responses per MCP 2025-03-26 Streamable HTTP while prohibiting standalone
+    GET streams, Last-Event-ID resumption, reconnects, retries, and redirects.
+    Every response is validated against the original wire JSON-RPC ID before
+    SDK consumption so SDK ID normalization cannot mask correlation mismatches.
     """
 
     __slots__ = (
@@ -117,6 +128,19 @@ class AccountScopeWireGuard:
         "_quoted_symbols",
         "_position_feed_complete",
         "_order_feed_complete",
+        "_diag_phase",
+        "_diag_session_response_validated",
+        "_diag_http_status_class",
+        "_diag_media_type_class",
+        "_diag_content_encoding_class",
+        "_diag_validation_stage",
+        "_diag_rejection_detail",
+        "_diag_observed_response_bytes",
+        "_diag_observed_sse_events",
+        "_diag_observed_sse_messages",
+        "_diag_json_responses_validated",
+        "_diag_sse_responses_validated",
+        "_diag_frozen",
     )
 
     def __init__(self, *, deadline_monotonic_ns: int, monotonic_ns) -> None:
@@ -179,6 +203,19 @@ class AccountScopeWireGuard:
         self._quoted_symbols: set[str] = set()
         self._position_feed_complete = False
         self._order_feed_complete = False
+        self._diag_phase = "NONE"
+        self._diag_session_response_validated = False
+        self._diag_http_status_class = "NONE"
+        self._diag_media_type_class = "NONE"
+        self._diag_content_encoding_class = "NONE"
+        self._diag_validation_stage = "NONE"
+        self._diag_rejection_detail = "NONE"
+        self._diag_observed_response_bytes = 0
+        self._diag_observed_sse_events = 0
+        self._diag_observed_sse_messages = 0
+        self._diag_json_responses_validated = 0
+        self._diag_sse_responses_validated = 0
+        self._diag_frozen = False
 
     @property
     def tools_list_attempts(self) -> int:
@@ -255,6 +292,33 @@ class AccountScopeWireGuard:
     def failure_reason(self) -> str | None:
         return self._failure_reason
 
+    @property
+    def transport_diagnostics(self) -> PMAccountScopeTransportDiagnostics:
+        return PMAccountScopeTransportDiagnostics(
+            phase=self._diag_phase,
+            session_response_validated=self._diag_session_response_validated,
+            http_status_class=self._diag_http_status_class,
+            media_type_class=self._diag_media_type_class,
+            content_encoding_class=self._diag_content_encoding_class,
+            validation_stage=self._diag_validation_stage,
+            rejection_detail=self._diag_rejection_detail,
+            count_basis="EXACT_LOCAL_OBSERVED",
+            observed_response_bytes=min(
+                self._diag_observed_response_bytes,
+                ACCOUNT_SCOPE_MAX_RESPONSE_BYTES + 1,
+            ),
+            observed_sse_events=min(
+                self._diag_observed_sse_events,
+                ACCOUNT_SCOPE_MAX_SSE_EVENTS + 1,
+            ),
+            observed_sse_messages=min(
+                self._diag_observed_sse_messages,
+                ACCOUNT_SCOPE_MAX_SSE_MESSAGES + 1,
+            ),
+            json_responses_validated=self._diag_json_responses_validated,
+            sse_responses_validated=self._diag_sse_responses_validated,
+        )
+
     def begin_session(self) -> None:
         if self._session_started or self._session_closed or self._failed:
             self._reject()
@@ -263,7 +327,13 @@ class AccountScopeWireGuard:
     def close_session(self) -> None:
         self._session_closed = True
 
-    def fail(self, reason: str = "ACCOUNT_SCOPE_SESSION_FAILED") -> None:
+    def fail(
+        self,
+        reason: str = "ACCOUNT_SCOPE_SESSION_FAILED",
+        *,
+        stage: str | None = None,
+        detail: str | None = None,
+    ) -> None:
         self._failed = True
         if self._failure_reason is None:
             self._failure_reason = (
@@ -280,6 +350,18 @@ class AccountScopeWireGuard:
                 }
                 else "ACCOUNT_SCOPE_SESSION_FAILED"
             )
+        if not self._diag_frozen:
+            if stage is not None:
+                self._diag_validation_stage = stage
+            elif self._diag_validation_stage in {"NONE", "COMPLETE"}:
+                self._diag_validation_stage = "PRE_REQUEST"
+            if detail is not None:
+                self._diag_rejection_detail = detail
+            elif self._diag_rejection_detail == "NONE":
+                self._diag_rejection_detail = _default_rejection_detail(
+                    self._failure_reason
+                )
+            self._diag_frozen = True
 
     def request_timeout_seconds(self) -> float:
         return min(METADATA_REQUEST_SECONDS, self._remaining_seconds())
@@ -460,90 +542,518 @@ class AccountScopeWireGuard:
             self.fail(exc.reason)
             raise
 
-    async def validate_http_response(self, response: object) -> None:
+    async def validate_http_response(self, response: object) -> object:
         pending = self._pending
         if pending is None or self._failed:
             self._reject()
+        self._begin_response_diagnostics(pending)
         try:
             status = response.status_code
             headers = response.headers
         except Exception:
-            self._fail_with("ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED")
+            self._fail_with(
+                "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                stage="RESPONSE_STATUS",
+                detail="UNEXPECTED_HTTP_STATUS",
+            )
+        self._diag_http_status_class = _classify_http_status(status)
         if status in {401, 403}:
-            self._fail_with("ACCOUNT_SCOPE_HTTP_AUTHORIZATION_REJECTED")
+            self._fail_with(
+                "ACCOUNT_SCOPE_HTTP_AUTHORIZATION_REJECTED",
+                stage="RESPONSE_STATUS",
+                detail="HTTP_AUTHORIZATION_REJECTED",
+            )
+        content_encoding = _header(headers, "content-encoding")
+        self._diag_content_encoding_class = _classify_content_encoding(content_encoding)
         if pending.method == "notifications/initialized":
             if status not in {202, 204}:
-                self._fail_with("ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED")
-            raw = await _read_bounded_response(response, 0)
+                self._fail_with(
+                    "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                    stage="RESPONSE_STATUS",
+                    detail="UNEXPECTED_HTTP_STATUS",
+                )
+            if self._diag_content_encoding_class != "IDENTITY":
+                self._fail_with(
+                    "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                    stage="RESPONSE_HEADERS",
+                    detail="UNSUPPORTED_CONTENT_ENCODING",
+                )
+            session_id = _header(headers, "mcp-session-id")
+            if session_id is not None and session_id != self._server_session_id:
+                self._fail_with(
+                    "ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED",
+                    stage="SESSION_HEADER",
+                    detail="SESSION_ID_MISMATCH",
+                )
+            raw = await self._read_bounded_bytes(response, 0)
             if raw:
-                self._fail_with("ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED")
+                self._fail_with(
+                    "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                    stage="RESPONSE_BODY_READ",
+                    detail="NOTIFICATION_NONEMPTY_BODY",
+                )
+            self._diag_validation_stage = "COMPLETE"
             self._pending = None
-            return
+            return response
         if status != 200:
-            self._fail_with("ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED")
+            self._fail_with(
+                "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                stage="RESPONSE_STATUS",
+                detail="UNEXPECTED_HTTP_STATUS",
+            )
         content_type = _header(headers, "content-type")
-        if (
-            content_type is None
-            or content_type.split(";", 1)[0].strip().casefold() != "application/json"
-        ):
-            self._fail_with("ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED")
-        content_encoding = _header(headers, "content-encoding")
-        if content_encoding is not None and content_encoding.casefold() not in {
-            "",
-            "identity",
-        }:
-            self._fail_with("ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED")
-        raw = await _read_bounded_response(response, ACCOUNT_SCOPE_MAX_RESPONSE_BYTES)
+        media_class = _classify_media_type(content_type)
+        self._diag_media_type_class = media_class
+        if media_class == "MISSING":
+            self._fail_with(
+                "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                stage="RESPONSE_HEADERS",
+                detail="MISSING_CONTENT_TYPE",
+            )
+        if media_class not in {"JSON", "SSE"}:
+            self._fail_with(
+                "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                stage="RESPONSE_HEADERS",
+                detail="UNSUPPORTED_MEDIA_TYPE",
+            )
+        if self._diag_content_encoding_class != "IDENTITY":
+            self._fail_with(
+                "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                stage="RESPONSE_HEADERS",
+                detail="UNSUPPORTED_CONTENT_ENCODING",
+            )
+        if media_class == "JSON":
+            raw = await self._read_bounded_bytes(
+                response, ACCOUNT_SCOPE_MAX_RESPONSE_BYTES
+            )
+            self._validate_jsonrpc_response_payload(raw, pending, headers)
+            self._diag_json_responses_validated += 1
+            self._diag_validation_stage = "COMPLETE"
+            return response
+        payload_bytes = await self._read_bounded_sse_response(
+            response, pending, headers
+        )
+        self._diag_sse_responses_validated += 1
+        self._diag_validation_stage = "COMPLETE"
+        return _normalize_sse_response(response, payload_bytes)
+
+    def _begin_response_diagnostics(self, pending: _AccountScopePendingRequest) -> None:
+        if self._diag_frozen:
+            return
+        self._diag_phase = _diagnostic_phase(pending.method, pending.tool_name)
+        self._diag_http_status_class = "NONE"
+        self._diag_media_type_class = "NONE"
+        self._diag_content_encoding_class = "NONE"
+        self._diag_validation_stage = "RESPONSE_STATUS"
+        self._diag_rejection_detail = "NONE"
+        self._diag_observed_response_bytes = 0
+        self._diag_observed_sse_events = 0
+        self._diag_observed_sse_messages = 0
+
+    async def _read_bounded_bytes(self, response: object, maximum_bytes: int) -> bytes:
+        self._diag_validation_stage = "RESPONSE_BODY_READ"
+        timeout_seconds = self.request_timeout_seconds()
+        try:
+            async with asyncio.timeout(timeout_seconds):
+                raw = await _read_bounded_response(
+                    response,
+                    maximum_bytes,
+                    remaining_check=self._remaining_seconds,
+                    on_bytes=self._record_observed_bytes,
+                )
+        except TimeoutError:
+            await _close_response(response)
+            self._fail_with(
+                "ACCOUNT_SCOPE_SESSION_FAILED",
+                stage="RESPONSE_BODY_READ",
+                detail="RESPONSE_TIMEOUT",
+            )
+        except AccountScopeTransportRejected as exc:
+            detail = (
+                "RESPONSE_BYTES_EXCEEDED"
+                if exc.reason == "ACCOUNT_SCOPE_RESPONSE_TOO_LARGE"
+                else "RESPONSE_STREAM_ERROR"
+            )
+            self._fail_with(
+                exc.reason,
+                stage="RESPONSE_BODY_READ",
+                detail=detail,
+            )
+        return raw
+
+    def _record_observed_bytes(self, total: int) -> None:
+        if not self._diag_frozen:
+            self._diag_observed_response_bytes = min(
+                total, ACCOUNT_SCOPE_MAX_RESPONSE_BYTES + 1
+            )
+
+    async def _read_bounded_sse_response(
+        self,
+        response: object,
+        pending: _AccountScopePendingRequest,
+        headers: object,
+    ) -> bytes:
+        """Stream, frame, and validate a single bounded POST SSE response.
+
+        Closes the underlying POST response stream immediately after the single
+        correlated JSON-RPC response event is validated rather than waiting for
+        EOF. Rejects unsupported event types, unknown fields, server requests,
+        unrelated notifications, duplicate/conflicting events in the same chunk,
+        truncation, and any byte/line/event/deadline overrun.
+        """
+        self._diag_validation_stage = "RESPONSE_BODY_READ"
+        content_length = _header(headers, "content-length")
+        if content_length is not None:
+            if (
+                not content_length.isascii()
+                or not content_length.isdecimal()
+                or int(content_length) > ACCOUNT_SCOPE_MAX_RESPONSE_BYTES
+            ):
+                self._record_observed_bytes(ACCOUNT_SCOPE_MAX_RESPONSE_BYTES + 1)
+                await _close_response(response)
+                self._fail_with(
+                    "ACCOUNT_SCOPE_RESPONSE_TOO_LARGE",
+                    stage="RESPONSE_BODY_READ",
+                    detail="RESPONSE_BYTES_EXCEEDED",
+                )
+        iterator_factory = getattr(response, "aiter_bytes", None)
+        if not callable(iterator_factory):
+            await _close_response(response)
+            self._fail_with(
+                "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                stage="RESPONSE_BODY_READ",
+                detail="RESPONSE_STREAM_ERROR",
+            )
+
+        timeout_seconds = self.request_timeout_seconds()
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
+        first_text = True
+        pending_cr = False
+        line_parts: list[str] = []
+        bytes_read = 0
+        lines_seen = 0
+        events_seen = 0
+        messages_seen = 0
+        has_event_fields = False
+        event_type: str | None = None
+        data_lines: list[str] = []
+        validated_payload: bytes | None = None
+
+        def _dispatch_event() -> None:
+            nonlocal events_seen, messages_seen, has_event_fields, event_type
+            nonlocal data_lines, validated_payload
+            if not has_event_fields:
+                return
+            has_event_fields = False
+            dispatched_type = event_type
+            dispatched_data = data_lines
+            event_type = None
+            data_lines = []
+            events_seen += 1
+            if not self._diag_frozen:
+                self._diag_observed_sse_events = min(
+                    events_seen, ACCOUNT_SCOPE_MAX_SSE_EVENTS + 1
+                )
+            if events_seen > ACCOUNT_SCOPE_MAX_SSE_EVENTS:
+                self._fail_with(
+                    "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                    stage="SSE_FRAMING",
+                    detail="SSE_EVENT_LIMIT_EXCEEDED",
+                )
+            effective_type = (
+                "message" if dispatched_type in (None, "") else dispatched_type
+            )
+            if effective_type != "message":
+                self._fail_with(
+                    "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                    stage="SSE_FRAMING",
+                    detail="SSE_UNSUPPORTED_EVENT_TYPE",
+                )
+            if not dispatched_data:
+                return
+            data_str = "\n".join(dispatched_data)
+            if not data_str:
+                return
+            messages_seen += 1
+            if not self._diag_frozen:
+                self._diag_observed_sse_messages = min(
+                    messages_seen, ACCOUNT_SCOPE_MAX_SSE_MESSAGES + 1
+                )
+            if messages_seen > ACCOUNT_SCOPE_MAX_SSE_MESSAGES:
+                self._fail_with(
+                    "ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED",
+                    stage="JSONRPC_CORRELATION",
+                    detail="JSONRPC_DUPLICATE_OR_CONFLICTING_RESPONSE",
+                )
+            payload_bytes = data_str.encode("utf-8")
+            self._validate_jsonrpc_response_payload(payload_bytes, pending, headers)
+            validated_payload = payload_bytes
+
+        def _process_line(line: str) -> None:
+            nonlocal lines_seen, has_event_fields, event_type
+            lines_seen += 1
+            if lines_seen > ACCOUNT_SCOPE_MAX_SSE_LINES:
+                self._fail_with(
+                    "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                    stage="SSE_FRAMING",
+                    detail="SSE_LINE_LIMIT_EXCEEDED",
+                )
+            if line == "":
+                _dispatch_event()
+                return
+            if line.startswith(":"):
+                return
+            has_event_fields = True
+            if ":" in line:
+                field_name, field_value = line.split(":", 1)
+                if field_value.startswith(" "):
+                    field_value = field_value[1:]
+            else:
+                field_name, field_value = line, ""
+            if field_name == "event":
+                event_type = field_value
+            elif field_name == "data":
+                data_lines.append(field_value)
+            elif field_name == "id":
+                if "\x00" in field_value:
+                    self._fail_with(
+                        "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                        stage="SSE_FRAMING",
+                        detail="SSE_UNSUPPORTED_FIELD",
+                    )
+            elif field_name == "retry":
+                if (
+                    not field_value
+                    or not field_value.isascii()
+                    or not field_value.isdecimal()
+                ):
+                    self._fail_with(
+                        "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                        stage="SSE_FRAMING",
+                        detail="SSE_UNSUPPORTED_FIELD",
+                    )
+            else:
+                self._fail_with(
+                    "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                    stage="SSE_FRAMING",
+                    detail="SSE_UNSUPPORTED_FIELD",
+                )
+
+        try:
+            async with asyncio.timeout(timeout_seconds):
+                async for chunk in iterator_factory():
+                    self._remaining_seconds()
+                    if type(chunk) is not bytes:
+                        self._fail_with(
+                            "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                            stage="RESPONSE_BODY_READ",
+                            detail="RESPONSE_STREAM_ERROR",
+                        )
+                    if not chunk:
+                        continue
+                    bytes_read += len(chunk)
+                    self._record_observed_bytes(bytes_read)
+                    if bytes_read > ACCOUNT_SCOPE_MAX_RESPONSE_BYTES:
+                        self._fail_with(
+                            "ACCOUNT_SCOPE_RESPONSE_TOO_LARGE",
+                            stage="RESPONSE_BODY_READ",
+                            detail="RESPONSE_BYTES_EXCEEDED",
+                        )
+                    self._diag_validation_stage = "SSE_DECODE"
+                    try:
+                        text = decoder.decode(chunk, final=False)
+                    except UnicodeDecodeError:
+                        self._fail_with(
+                            "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                            stage="SSE_DECODE",
+                            detail="SSE_INVALID_UTF8",
+                        )
+                    if first_text and text:
+                        first_text = False
+                        if text.startswith("\ufeff"):
+                            text = text[1:]
+                    if not text:
+                        continue
+                    self._diag_validation_stage = "SSE_FRAMING"
+                    index = 0
+                    length = len(text)
+                    while index < length:
+                        if pending_cr:
+                            pending_cr = False
+                            if text[index] == "\n":
+                                index += 1
+                                continue
+                        nl = text.find("\n", index)
+                        cr = text.find("\r", index)
+                        if nl == -1 and cr == -1:
+                            line_parts.append(text[index:])
+                            break
+                        if nl != -1 and (cr == -1 or nl < cr):
+                            line_parts.append(text[index:nl])
+                            _process_line("".join(line_parts))
+                            line_parts.clear()
+                            index = nl + 1
+                        else:
+                            line_parts.append(text[index:cr])
+                            _process_line("".join(line_parts))
+                            line_parts.clear()
+                            if cr + 1 < length and text[cr + 1] == "\n":
+                                index = cr + 2
+                            else:
+                                pending_cr = True
+                                index = cr + 1
+                    if validated_payload is not None:
+                        break
+        except TimeoutError:
+            self._fail_with(
+                "ACCOUNT_SCOPE_SESSION_FAILED",
+                stage="RESPONSE_BODY_READ",
+                detail="RESPONSE_TIMEOUT",
+            )
+        except AccountScopeTransportRejected:
+            raise
+        except Exception:
+            self._fail_with(
+                "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                stage="RESPONSE_BODY_READ",
+                detail="RESPONSE_STREAM_ERROR",
+            )
+        finally:
+            await _close_response(response)
+
+        if validated_payload is None:
+            try:
+                decoder.decode(b"", final=True)
+            except UnicodeDecodeError:
+                self._fail_with(
+                    "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                    stage="SSE_DECODE",
+                    detail="SSE_INVALID_UTF8",
+                )
+            self._fail_with(
+                "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                stage="SSE_FRAMING",
+                detail="SSE_TRUNCATED_OR_NO_RESPONSE",
+            )
+        return validated_payload
+
+    def _validate_jsonrpc_response_payload(
+        self,
+        raw: bytes,
+        pending: _AccountScopePendingRequest,
+        headers: object,
+    ) -> None:
+        """Shared raw JSON-RPC validation for both JSON and POST SSE responses."""
+        self._diag_validation_stage = "JSON_PARSE"
         try:
             message = json.loads(
                 raw.decode("utf-8"),
                 object_pairs_hook=_unique_object,
                 parse_constant=_reject_json_constant,
             )
-            expected_id = pending.request_id
-            actual_id = (
-                _account_scope_request_id(message.get("id"))
-                if type(message) is dict
-                else None
-            )
         except (UnicodeDecodeError, ValueError, TypeError):
-            self._fail_with("ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED")
+            self._fail_with(
+                "ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED",
+                stage="JSON_PARSE",
+                detail="JSON_PARSE_ERROR",
+            )
+        self._diag_validation_stage = "JSONRPC_CORRELATION"
+        if type(message) is not dict:
+            self._fail_with(
+                "ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED",
+                stage="JSONRPC_CORRELATION",
+                detail="JSONRPC_MALFORMED_ENVELOPE",
+            )
+        if "method" in message:
+            detail = (
+                "JSONRPC_UNSUPPORTED_SERVER_REQUEST"
+                if "id" in message
+                else "JSONRPC_UNSUPPORTED_NOTIFICATION"
+            )
+            self._fail_with(
+                "ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED",
+                stage="JSONRPC_CORRELATION",
+                detail=detail,
+            )
         if (
-            type(message) is not dict
-            or set(message)
+            set(message)
             not in (
                 {"jsonrpc", "id", "result"},
                 {"jsonrpc", "id", "error"},
             )
             or message.get("jsonrpc") != "2.0"
-            or actual_id != expected_id
             or ("result" in message and type(message["result"]) is not dict)
         ):
-            self._fail_with("ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED")
+            self._fail_with(
+                "ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED",
+                stage="JSONRPC_CORRELATION",
+                detail="JSONRPC_MALFORMED_ENVELOPE",
+            )
+        try:
+            actual_id = _account_scope_request_id(message.get("id"))
+        except AccountScopeTransportRejected:
+            self._fail_with(
+                "ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED",
+                stage="JSONRPC_CORRELATION",
+                detail="JSONRPC_ID_MISMATCH",
+            )
+        if actual_id != pending.request_id:
+            self._fail_with(
+                "ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED",
+                stage="JSONRPC_CORRELATION",
+                detail="JSONRPC_ID_MISMATCH",
+            )
         if pending.method == "tools/call":
             self._response_count += 1
             if pending.tool_name in self._tool_response_counts:
                 self._tool_response_counts[pending.tool_name] += 1
         if "error" in message:
-            self._fail_with("ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED")
+            self._fail_with(
+                "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                stage="PAYLOAD_VALIDATION",
+                detail="JSONRPC_ERROR_RESPONSE",
+            )
+        self._diag_validation_stage = "SESSION_HEADER"
         session_id = _header(headers, "mcp-session-id")
         if pending.method == "initialize":
             if session_id is not None and not _valid_session_id(session_id):
-                self._fail_with("ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED")
+                self._fail_with(
+                    "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                    stage="SESSION_HEADER",
+                    detail="SESSION_ID_INVALID",
+                )
             self._server_session_id = session_id
+            self._diag_session_response_validated = True
         elif session_id is not None and session_id != self._server_session_id:
-            self._fail_with("ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED")
+            self._fail_with(
+                "ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED",
+                stage="SESSION_HEADER",
+                detail="SESSION_ID_MISMATCH",
+            )
+        self._diag_validation_stage = "PAYLOAD_VALIDATION"
         if pending.method == "tools/list":
             result = message["result"]
             if "nextCursor" in result and "next_cursor" in result:
-                self._fail_with("ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED")
+                self._fail_with(
+                    "ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED",
+                    stage="PAYLOAD_VALIDATION",
+                    detail="TOOLS_LIST_CURSOR_INVALID",
+                )
             next_cursor = result.get("nextCursor", result.get("next_cursor"))
             try:
                 self._validate_cursor(next_cursor)
             except AccountScopeTransportRejected:
-                self._fail_with("ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED")
+                self._fail_with(
+                    "ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED",
+                    stage="PAYLOAD_VALIDATION",
+                    detail="TOOLS_LIST_CURSOR_INVALID",
+                )
             if next_cursor is not None and next_cursor in self._list_cursors_seen:
-                self._fail_with("ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED")
+                self._fail_with(
+                    "ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED",
+                    stage="PAYLOAD_VALIDATION",
+                    detail="TOOLS_LIST_CURSOR_INVALID",
+                )
             if next_cursor is not None:
                 self._list_cursors_seen.add(next_cursor)
             self._list_page_count += 1
@@ -556,7 +1066,11 @@ class AccountScopeWireGuard:
                 result.get("isError") is True
                 or type(result.get("structuredContent")) is not dict
             ):
-                self._fail_with("ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED")
+                self._fail_with(
+                    "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                    stage="PAYLOAD_VALIDATION",
+                    detail="TOOL_RESULT_INVALID",
+                )
             self._completed_call = (
                 pending.tool_name or "",
                 pending.arguments_json or "",
@@ -626,6 +1140,7 @@ class AccountScopeWireGuard:
             self._remember_id(request_id)
             self._initialized = True
             self._pending = _AccountScopePendingRequest(request_id, "initialize")
+            self._diag_phase = "INITIALIZE"
             self._remaining_seconds()
             return
         if name == "notifications/initialized":
@@ -637,6 +1152,7 @@ class AccountScopeWireGuard:
                 self._fail_with("ACCOUNT_SCOPE_WIRE_POLICY_REJECTED")
             self._ready = True
             self._pending = _AccountScopePendingRequest(None, name)
+            self._diag_phase = "INITIALIZED_NOTIFICATION"
             self._remaining_seconds()
             return
         if name == "tools/list":
@@ -670,6 +1186,7 @@ class AccountScopeWireGuard:
             self._wire_list_cursors.add(cursor)
             self._list_count += 1
             self._pending = _AccountScopePendingRequest(request_id, "tools/list")
+            self._diag_phase = "TOOLS_LIST"
             self._remaining_seconds()
             return
         if (
@@ -720,6 +1237,7 @@ class AccountScopeWireGuard:
         self._pending = _AccountScopePendingRequest(
             request_id, "tools/call", tool_name, encoded
         )
+        self._diag_phase = _diagnostic_phase("tools/call", tool_name)
         self._remaining_seconds()
 
     def _validate_tool_call(self, name: str, arguments: dict[str, object]) -> None:
@@ -799,7 +1317,15 @@ class AccountScopeWireGuard:
         except Exception:
             now = None
         if type(now) is not int or now < 0 or now >= self._deadline_ns:
-            self._fail_with("ACCOUNT_SCOPE_SESSION_FAILED")
+            self._fail_with(
+                "ACCOUNT_SCOPE_SESSION_FAILED",
+                stage=(
+                    self._diag_validation_stage
+                    if self._diag_validation_stage not in {"NONE", "COMPLETE"}
+                    else "PRE_REQUEST"
+                ),
+                detail="DEADLINE_EXCEEDED",
+            )
         return (self._deadline_ns - now) / 1_000_000_000
 
     @staticmethod
@@ -809,12 +1335,22 @@ class AccountScopeWireGuard:
         ):
             raise AccountScopeTransportRejected("ACCOUNT_SCOPE_WIRE_POLICY_REJECTED")
 
-    def _fail_with(self, reason: str) -> None:
-        self.fail(reason)
+    def _fail_with(
+        self,
+        reason: str,
+        *,
+        stage: str | None = None,
+        detail: str | None = None,
+    ) -> None:
+        self.fail(reason, stage=stage, detail=detail)
         raise AccountScopeTransportRejected(reason)
 
     def _reject(self) -> None:
-        self._fail_with("ACCOUNT_SCOPE_WIRE_POLICY_REJECTED")
+        self._fail_with(
+            "ACCOUNT_SCOPE_WIRE_POLICY_REJECTED",
+            stage="REQUEST_POLICY",
+            detail="WIRE_POLICY_REJECTED",
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1435,11 +1971,13 @@ async def open_guarded_robinhood_client(oauth_auth: object, guard: MetadataWireG
 async def open_account_scope_robinhood_client(
     oauth_auth: object, guard: AccountScopeWireGuard
 ):
-    """Open one JSON-only MCP session for the separate account-scope profile.
+    """Open one Streamable HTTP MCP session for the separate account-scope profile.
 
-    HTTP response status, decoded byte bounds, JSON shape, and raw JSON-RPC ID
-    correlation are checked before the SDK can parse or rewrite a response.
-    This path has no SSE listener and no automatic retry or session recovery.
+    Accepts ``application/json`` and bounded POST ``text/event-stream`` responses.
+    HTTP status, decoded byte/event/line/message bounds, framing, JSON shape,
+    and original wire JSON-RPC ID correlation are checked before SDK consumption.
+    Standalone GET streams, Last-Event-ID resumption, reconnects, retries, and
+    redirect-based endpoint expansion remain prohibited.
     """
     if type(guard) is not AccountScopeWireGuard:
         raise TypeError("account-scope wire guard required")
@@ -1452,7 +1990,11 @@ async def open_account_scope_robinhood_client(
         from mcp.shared._compat import resync_tracer
         from mcp.shared._context_streams import create_context_streams
     except ImportError:
-        guard.fail("ACCOUNT_SCOPE_SESSION_FAILED")
+        guard.fail(
+            "ACCOUNT_SCOPE_SESSION_FAILED",
+            stage="PRE_REQUEST",
+            detail="SESSION_FAILED",
+        )
         guard.close_session()
         raise AccountScopeTransportRejected("ACCOUNT_SCOPE_SESSION_FAILED") from None
 
@@ -1463,12 +2005,20 @@ async def open_account_scope_robinhood_client(
                 kwargs["stream"] = True
                 response = await super().send(request, **kwargs)
             except MetadataCredentialRejected:
-                guard.fail("ACCOUNT_SCOPE_CREDENTIAL_REJECTED")
+                guard.fail(
+                    "ACCOUNT_SCOPE_CREDENTIAL_REJECTED",
+                    stage="PRE_REQUEST",
+                    detail="CREDENTIAL_REJECTED",
+                )
                 raise AccountScopeTransportRejected(
                     "ACCOUNT_SCOPE_CREDENTIAL_REJECTED"
                 ) from None
             except MetadataHttpAuthorizationRejected:
-                guard.fail("ACCOUNT_SCOPE_HTTP_AUTHORIZATION_REJECTED")
+                guard.fail(
+                    "ACCOUNT_SCOPE_HTTP_AUTHORIZATION_REJECTED",
+                    stage="RESPONSE_STATUS",
+                    detail="HTTP_AUTHORIZATION_REJECTED",
+                )
                 raise AccountScopeTransportRejected(
                     "ACCOUNT_SCOPE_HTTP_AUTHORIZATION_REJECTED"
                 ) from None
@@ -1480,31 +2030,47 @@ async def open_account_scope_robinhood_client(
             except Exception:
                 if response is not None:
                     await _close_response(response)
-                guard.fail("ACCOUNT_SCOPE_SESSION_FAILED")
+                guard.fail(
+                    "ACCOUNT_SCOPE_SESSION_FAILED",
+                    stage="HTTP_TRANSPORT",
+                    detail="HTTP_TRANSPORT_ERROR",
+                )
                 raise AccountScopeTransportRejected(
                     "ACCOUNT_SCOPE_SESSION_FAILED"
                 ) from None
             except BaseException:
                 if response is not None:
                     await _close_response(response)
-                guard.fail("ACCOUNT_SCOPE_SESSION_FAILED")
+                guard.fail(
+                    "ACCOUNT_SCOPE_SESSION_FAILED",
+                    stage="HTTP_TRANSPORT",
+                    detail="HTTP_TRANSPORT_ERROR",
+                )
                 raise
             try:
-                await guard.validate_http_response(response)
+                validated = await guard.validate_http_response(response)
             except AccountScopeTransportRejected:
                 await _close_response(response)
                 raise
             except Exception:
                 await _close_response(response)
-                guard.fail("ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED")
+                guard.fail(
+                    "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                    stage="RESPONSE_BODY_READ",
+                    detail="RESPONSE_STREAM_ERROR",
+                )
                 raise AccountScopeTransportRejected(
                     "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED"
                 ) from None
             except BaseException:
                 await _close_response(response)
-                guard.fail("ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED")
+                guard.fail(
+                    "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+                    stage="RESPONSE_BODY_READ",
+                    detail="RESPONSE_STREAM_ERROR",
+                )
                 raise
-            return response
+            return validated
 
     try:
         with _suppress_account_scope_sdk_logs():
@@ -1610,7 +2176,13 @@ def _suppress_account_scope_sdk_logs():
             logger.setLevel(level)
 
 
-async def _read_bounded_response(response: object, maximum_bytes: int) -> bytes:
+async def _read_bounded_response(
+    response: object,
+    maximum_bytes: int,
+    *,
+    remaining_check: Callable[[], float] | None = None,
+    on_bytes: Callable[[int], None] | None = None,
+) -> bytes:
     """Consume decoded HTTP bytes under a strict cap before the SDK sees them."""
     try:
         headers = response.headers
@@ -1621,6 +2193,8 @@ async def _read_bounded_response(response: object, maximum_bytes: int) -> bytes:
                 or not length.isdecimal()
                 or int(length) > maximum_bytes
             ):
+                if on_bytes is not None:
+                    on_bytes(maximum_bytes + 1)
                 raise AccountScopeTransportRejected("ACCOUNT_SCOPE_RESPONSE_TOO_LARGE")
         iterator_factory = getattr(response, "aiter_bytes", None)
         if not callable(iterator_factory):
@@ -1628,11 +2202,15 @@ async def _read_bounded_response(response: object, maximum_bytes: int) -> bytes:
         chunks: list[bytes] = []
         total = 0
         async for chunk in iterator_factory():
+            if remaining_check is not None:
+                remaining_check()
             if type(chunk) is not bytes:
                 raise AccountScopeTransportRejected(
                     "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED"
                 )
             total += len(chunk)
+            if on_bytes is not None:
+                on_bytes(total)
             if total > maximum_bytes:
                 closer = getattr(response, "aclose", None)
                 if callable(closer):
@@ -1654,6 +2232,123 @@ async def _read_bounded_response(response: object, maximum_bytes: int) -> bytes:
         raise AccountScopeTransportRejected(
             "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED"
         ) from None
+
+
+def _normalize_sse_response(response: object, payload_bytes: bytes) -> object:
+    """Wrap a validated SSE response payload as an in-memory JSON response.
+
+    Preserves the exact original correlated JSON-RPC payload bytes, status code,
+    and session header without fabricating or replacing the JSON-RPC ID or
+    altering the payload content.
+    """
+    try:
+        import httpx2
+    except ImportError:
+        httpx2 = None
+    if httpx2 is not None and isinstance(response, httpx2.Response):
+        filtered_headers = [
+            (key, value)
+            for key, value in response.headers.multi_items()
+            if key.casefold()
+            not in {
+                "content-type",
+                "content-length",
+                "content-encoding",
+                "transfer-encoding",
+            }
+        ]
+        filtered_headers.append(("content-type", "application/json; charset=utf-8"))
+        filtered_headers.append(("content-length", str(len(payload_bytes))))
+        return httpx2.Response(
+            status_code=response.status_code,
+            headers=filtered_headers,
+            content=payload_bytes,
+            request=getattr(response, "request", None),
+        )
+    response._content = payload_bytes
+    response._stream_consumed = True
+    return response
+
+
+def _diagnostic_phase(method: str, tool_name: str | None) -> str:
+    if method == "initialize":
+        return "INITIALIZE"
+    if method == "notifications/initialized":
+        return "INITIALIZED_NOTIFICATION"
+    if method == "tools/list":
+        return "TOOLS_LIST"
+    if method == "tools/call" and tool_name is not None:
+        return {
+            "get_accounts": "GET_ACCOUNTS",
+            "get_portfolio": "GET_PORTFOLIO",
+            "get_equity_positions": "GET_EQUITY_POSITIONS",
+            "get_equity_orders": "GET_EQUITY_ORDERS",
+            "get_equity_quotes": "GET_EQUITY_QUOTES",
+        }.get(tool_name, "NONE")
+    return "NONE"
+
+
+def _classify_http_status(status: object) -> str:
+    if type(status) is not int:
+        return "UNKNOWN"
+    exact = {
+        200: "HTTP_200",
+        202: "HTTP_202",
+        204: "HTTP_204",
+        400: "HTTP_400",
+        401: "HTTP_401",
+        403: "HTTP_403",
+        404: "HTTP_404",
+        405: "HTTP_405",
+        406: "HTTP_406",
+        415: "HTTP_415",
+        429: "HTTP_429",
+    }
+    if status in exact:
+        return exact[status]
+    if 200 <= status <= 299:
+        return "HTTP_2XX_OTHER"
+    if 300 <= status <= 399:
+        return "HTTP_3XX"
+    if 400 <= status <= 499:
+        return "HTTP_4XX_OTHER"
+    if 500 <= status <= 599:
+        return "HTTP_5XX"
+    return "UNKNOWN"
+
+
+def _classify_media_type(content_type: str | None) -> str:
+    if content_type is None:
+        return "MISSING"
+    media = content_type.split(";", 1)[0].strip().casefold()
+    if not media:
+        return "MISSING"
+    if media == "application/json":
+        return "JSON"
+    if media == "text/event-stream":
+        return "SSE"
+    return "UNSUPPORTED"
+
+
+def _classify_content_encoding(content_encoding: str | None) -> str:
+    if content_encoding is None:
+        return "IDENTITY"
+    normalized = content_encoding.strip().casefold()
+    if normalized in {"", "identity"}:
+        return "IDENTITY"
+    return "COMPRESSED_OR_UNSUPPORTED"
+
+
+def _default_rejection_detail(reason: str | None) -> str:
+    return {
+        "ACCOUNT_SCOPE_WIRE_POLICY_REJECTED": "WIRE_POLICY_REJECTED",
+        "ACCOUNT_SCOPE_CREDENTIAL_REJECTED": "CREDENTIAL_REJECTED",
+        "ACCOUNT_SCOPE_HTTP_AUTHORIZATION_REJECTED": "HTTP_AUTHORIZATION_REJECTED",
+        "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED": "RESPONSE_STREAM_ERROR",
+        "ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED": "JSONRPC_MALFORMED_ENVELOPE",
+        "ACCOUNT_SCOPE_RESPONSE_TOO_LARGE": "RESPONSE_BYTES_EXCEEDED",
+        "ACCOUNT_SCOPE_SESSION_FAILED": "SESSION_FAILED",
+    }.get(reason or "", "SESSION_FAILED")
 
 
 def _canonical_json(value: object) -> str:

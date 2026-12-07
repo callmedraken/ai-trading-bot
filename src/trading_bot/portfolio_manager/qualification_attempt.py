@@ -191,9 +191,126 @@ _ACCOUNT_SCOPE_OUTCOME_REASONS: Final = {
     "SOURCE_CHANGED_DURING_ATTEMPT": frozenset({"SOURCE_CHANGED_DURING_ATTEMPT"}),
     "EVIDENCE_WRITE_FAILURE": frozenset({"ACCOUNT_SCOPE_EVIDENCE_WRITE_FAILED"}),
 }
-_ACCOUNT_SCOPE_EVIDENCE_SCHEMA: Final = "arch152-pm-account-scope-observation/v1"
+_ACCOUNT_SCOPE_EVIDENCE_SCHEMA: Final = "arch152-pm-account-scope-observation/v2"
+_ACCOUNT_SCOPE_WIRE_POLICY_VERSION: Final = "account-scope-streamable-http/v2"
 _ACCOUNT_SCOPE_RECEIPT_SCHEMA: Final = "arch152-pm-account-scope-completion-receipt/v1"
 _ACCOUNT_SCOPE_RECEIPT_ISSUER = object()
+_ACCOUNT_SCOPE_MAX_RESPONSE_BYTES: Final = 2_097_152
+_ACCOUNT_SCOPE_MAX_SSE_EVENTS: Final = 64
+_ACCOUNT_SCOPE_MAX_SSE_LINES: Final = 4_096
+_ACCOUNT_SCOPE_MAX_SSE_MESSAGES: Final = 1
+_ACCOUNT_SCOPE_DIAGNOSTIC_PHASES: Final = frozenset(
+    {
+        "NONE",
+        "INITIALIZE",
+        "INITIALIZED_NOTIFICATION",
+        "TOOLS_LIST",
+        "GET_ACCOUNTS",
+        "GET_PORTFOLIO",
+        "GET_EQUITY_POSITIONS",
+        "GET_EQUITY_ORDERS",
+        "GET_EQUITY_QUOTES",
+    }
+)
+_ACCOUNT_SCOPE_HTTP_STATUS_CLASSES: Final = frozenset(
+    {
+        "NONE",
+        "HTTP_200",
+        "HTTP_202",
+        "HTTP_204",
+        "HTTP_2XX_OTHER",
+        "HTTP_3XX",
+        "HTTP_400",
+        "HTTP_401",
+        "HTTP_403",
+        "HTTP_404",
+        "HTTP_405",
+        "HTTP_406",
+        "HTTP_415",
+        "HTTP_429",
+        "HTTP_4XX_OTHER",
+        "HTTP_5XX",
+        "UNKNOWN",
+    }
+)
+_ACCOUNT_SCOPE_MEDIA_TYPE_CLASSES: Final = frozenset(
+    {
+        "NONE",
+        "JSON",
+        "SSE",
+        "MISSING",
+        "UNSUPPORTED",
+        "UNKNOWN",
+    }
+)
+_ACCOUNT_SCOPE_CONTENT_ENCODING_CLASSES: Final = frozenset(
+    {
+        "NONE",
+        "IDENTITY",
+        "COMPRESSED_OR_UNSUPPORTED",
+        "UNKNOWN",
+    }
+)
+_ACCOUNT_SCOPE_VALIDATION_STAGES: Final = frozenset(
+    {
+        "NONE",
+        "PRE_REQUEST",
+        "REQUEST_POLICY",
+        "HTTP_TRANSPORT",
+        "RESPONSE_STATUS",
+        "RESPONSE_HEADERS",
+        "RESPONSE_BODY_READ",
+        "SSE_DECODE",
+        "SSE_FRAMING",
+        "JSON_PARSE",
+        "JSONRPC_CORRELATION",
+        "SESSION_HEADER",
+        "PAYLOAD_VALIDATION",
+        "COMPLETE",
+    }
+)
+_ACCOUNT_SCOPE_REJECTION_DETAILS: Final = frozenset(
+    {
+        "NONE",
+        "WIRE_POLICY_REJECTED",
+        "CREDENTIAL_REJECTED",
+        "HTTP_AUTHORIZATION_REJECTED",
+        "HTTP_TRANSPORT_ERROR",
+        "UNEXPECTED_HTTP_STATUS",
+        "NOTIFICATION_NONEMPTY_BODY",
+        "MISSING_CONTENT_TYPE",
+        "UNSUPPORTED_MEDIA_TYPE",
+        "UNSUPPORTED_CONTENT_ENCODING",
+        "RESPONSE_BYTES_EXCEEDED",
+        "RESPONSE_STREAM_ERROR",
+        "RESPONSE_TIMEOUT",
+        "SSE_INVALID_UTF8",
+        "SSE_LINE_LIMIT_EXCEEDED",
+        "SSE_EVENT_LIMIT_EXCEEDED",
+        "SSE_UNSUPPORTED_FIELD",
+        "SSE_UNSUPPORTED_EVENT_TYPE",
+        "SSE_TRUNCATED_OR_NO_RESPONSE",
+        "JSON_PARSE_ERROR",
+        "JSONRPC_UNSUPPORTED_SERVER_REQUEST",
+        "JSONRPC_UNSUPPORTED_NOTIFICATION",
+        "JSONRPC_MALFORMED_ENVELOPE",
+        "JSONRPC_ID_MISMATCH",
+        "JSONRPC_DUPLICATE_OR_CONFLICTING_RESPONSE",
+        "JSONRPC_ERROR_RESPONSE",
+        "SESSION_ID_INVALID",
+        "SESSION_ID_MISMATCH",
+        "TOOLS_LIST_CURSOR_INVALID",
+        "TOOL_RESULT_INVALID",
+        "DEADLINE_EXCEEDED",
+        "SESSION_FAILED",
+    }
+)
+_ACCOUNT_SCOPE_DIAGNOSTIC_COUNT_BASES: Final = frozenset(
+    {
+        "EXACT_LOCAL_OBSERVED",
+        "LOWER_BOUND_UNAVAILABLE_WORKER_REPLY",
+    }
+)
 _METADATA_OUTCOME_REASONS: Final = {
     "CAPTURED_FOR_REVIEW": frozenset({"SCHEMAS_CAPTURED_FOR_REVIEW_ONLY"}),
     "SCHEMA_INCOMPLETE": frozenset(
@@ -450,6 +567,112 @@ class PMAccountScopeAttemptReservation:
 
 
 @dataclass(frozen=True, slots=True)
+class PMAccountScopeTransportDiagnostics:
+    """Bounded, allowlisted transport diagnostics with zero raw provider text."""
+
+    phase: str = "NONE"
+    session_response_validated: bool = False
+    http_status_class: str = "NONE"
+    media_type_class: str = "NONE"
+    content_encoding_class: str = "NONE"
+    validation_stage: str = "NONE"
+    rejection_detail: str = "NONE"
+    count_basis: str = "LOWER_BOUND_UNAVAILABLE_WORKER_REPLY"
+    observed_response_bytes: int = 0
+    observed_sse_events: int = 0
+    observed_sse_messages: int = 0
+    json_responses_validated: int = 0
+    sse_responses_validated: int = 0
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "phase": self.phase,
+            "session_response_validated": self.session_response_validated,
+            "http_status_class": self.http_status_class,
+            "media_type_class": self.media_type_class,
+            "content_encoding_class": self.content_encoding_class,
+            "validation_stage": self.validation_stage,
+            "rejection_detail": self.rejection_detail,
+            "count_basis": self.count_basis,
+            "observed_response_bytes": self.observed_response_bytes,
+            "observed_sse_events": self.observed_sse_events,
+            "observed_sse_messages": self.observed_sse_messages,
+            "json_responses_validated": self.json_responses_validated,
+            "sse_responses_validated": self.sse_responses_validated,
+        }
+
+    @classmethod
+    def from_material(cls, value: object) -> PMAccountScopeTransportDiagnostics:
+        expected = {
+            "phase",
+            "session_response_validated",
+            "http_status_class",
+            "media_type_class",
+            "content_encoding_class",
+            "validation_stage",
+            "rejection_detail",
+            "count_basis",
+            "observed_response_bytes",
+            "observed_sse_events",
+            "observed_sse_messages",
+            "json_responses_validated",
+            "sse_responses_validated",
+        }
+        if type(value) is not dict or set(value) != expected:
+            raise ValueError("account-scope transport diagnostics fields rejected")
+        diagnostics = cls(
+            phase=value["phase"],
+            session_response_validated=value["session_response_validated"],
+            http_status_class=value["http_status_class"],
+            media_type_class=value["media_type_class"],
+            content_encoding_class=value["content_encoding_class"],
+            validation_stage=value["validation_stage"],
+            rejection_detail=value["rejection_detail"],
+            count_basis=value["count_basis"],
+            observed_response_bytes=value["observed_response_bytes"],
+            observed_sse_events=value["observed_sse_events"],
+            observed_sse_messages=value["observed_sse_messages"],
+            json_responses_validated=value["json_responses_validated"],
+            sse_responses_validated=value["sse_responses_validated"],
+        )
+        if not _valid_account_scope_transport_diagnostics(diagnostics):
+            raise ValueError("account-scope transport diagnostics values rejected")
+        return diagnostics
+
+
+def _valid_account_scope_transport_diagnostics(value: object) -> bool:
+    return (
+        type(value) is PMAccountScopeTransportDiagnostics
+        and type(value.phase) is str
+        and value.phase in _ACCOUNT_SCOPE_DIAGNOSTIC_PHASES
+        and type(value.session_response_validated) is bool
+        and type(value.http_status_class) is str
+        and value.http_status_class in _ACCOUNT_SCOPE_HTTP_STATUS_CLASSES
+        and type(value.media_type_class) is str
+        and value.media_type_class in _ACCOUNT_SCOPE_MEDIA_TYPE_CLASSES
+        and type(value.content_encoding_class) is str
+        and value.content_encoding_class in _ACCOUNT_SCOPE_CONTENT_ENCODING_CLASSES
+        and type(value.validation_stage) is str
+        and value.validation_stage in _ACCOUNT_SCOPE_VALIDATION_STAGES
+        and type(value.rejection_detail) is str
+        and value.rejection_detail in _ACCOUNT_SCOPE_REJECTION_DETAILS
+        and type(value.count_basis) is str
+        and value.count_basis in _ACCOUNT_SCOPE_DIAGNOSTIC_COUNT_BASES
+        and type(value.observed_response_bytes) is int
+        and 0 <= value.observed_response_bytes <= _ACCOUNT_SCOPE_MAX_RESPONSE_BYTES + 1
+        and type(value.observed_sse_events) is int
+        and 0 <= value.observed_sse_events <= _ACCOUNT_SCOPE_MAX_SSE_EVENTS + 1
+        and type(value.observed_sse_messages) is int
+        and 0 <= value.observed_sse_messages <= _ACCOUNT_SCOPE_MAX_SSE_MESSAGES + 1
+        and type(value.json_responses_validated) is int
+        and 0 <= value.json_responses_validated <= 80
+        and type(value.sse_responses_validated) is int
+        and 0 <= value.sse_responses_validated <= 80
+        and value.json_responses_validated + value.sse_responses_validated <= 80
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class PMAccountScopeAttemptOutcome:
     """Sanitized account-scope worker facts; never an adoptable observation."""
 
@@ -492,6 +715,9 @@ class PMAccountScopeAttemptOutcome:
     position_feed_complete: bool
     order_feed_complete: bool
     containment: PM2AMetadataContainmentFacts | None = None
+    transport_diagnostics: PMAccountScopeTransportDiagnostics = field(
+        default_factory=PMAccountScopeTransportDiagnostics
+    )
 
 
 class PMAccountScopePreparationStatus(StrEnum):
@@ -540,6 +766,7 @@ class PMAccountScopeAttemptResult:
     receipt_sha256: str | None
     verified_receipt: PMAccountScopeCompletionReceipt | None
     persistence_ms: float | None = None
+    transport_diagnostics: PMAccountScopeTransportDiagnostics | None = None
 
 
 @dataclass(slots=True)
@@ -4167,6 +4394,7 @@ def write_pm_account_scope_evidence(
             outcome.containment is not None
             and not _valid_metadata_containment(outcome.containment)
         )
+        or not _valid_account_scope_transport_diagnostics(outcome.transport_diagnostics)
         or (
             outcome.status == "CAPTURED_FOR_REVIEW"
             and (
@@ -4254,6 +4482,7 @@ def write_pm_account_scope_evidence(
             "order_scope": "SCHEMA_ONLY_UNPROVEN",
         },
         "wire_observation": {
+            "wire_policy_version": _ACCOUNT_SCOPE_WIRE_POLICY_VERSION,
             "read_tool_calls": outcome.read_tool_call_count,
             "read_tool_responses": outcome.read_tool_response_count,
             "account_bound_calls": outcome.account_bound_call_count,
@@ -4263,9 +4492,13 @@ def write_pm_account_scope_evidence(
                 else "NOT_ESTABLISHED"
             ),
             "response_correlation": outcome.raw_response_correlation_status,
-            "response_format": "JSON_ONLY_NO_SSE",
+            "response_format": "JSON_AND_BOUNDED_POST_SSE_NO_GET",
             "automatic_retry": "FORBIDDEN",
-            "maximum_response_bytes": 2_097_152,
+            "maximum_response_bytes": _ACCOUNT_SCOPE_MAX_RESPONSE_BYTES,
+            "maximum_sse_events": _ACCOUNT_SCOPE_MAX_SSE_EVENTS,
+            "maximum_sse_lines": _ACCOUNT_SCOPE_MAX_SSE_LINES,
+            "maximum_sse_messages_per_response": _ACCOUNT_SCOPE_MAX_SSE_MESSAGES,
+            "transport_diagnostics": outcome.transport_diagnostics.to_dict(),
         },
         "selected_account_scope": {
             "account_count": outcome.account_count,

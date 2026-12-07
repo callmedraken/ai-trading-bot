@@ -10,6 +10,10 @@ import pytest
 
 from trading_bot.portfolio_manager.windows_metadata_transport import (
     ACCOUNT_SCOPE_MAX_QUOTE_SYMBOLS,
+    ACCOUNT_SCOPE_MAX_RESPONSE_BYTES,
+    ACCOUNT_SCOPE_MAX_SSE_EVENTS,
+    ACCOUNT_SCOPE_MAX_SSE_LINES,
+    ACCOUNT_SCOPE_WIRE_POLICY_VERSION,
     METADATA_LIST_ATTEMPTS,
     AccountScopeTransportRejected,
     AccountScopeWireGuard,
@@ -706,3 +710,400 @@ def test_account_scope_quote_batch_limit_is_applied_by_guard() -> None:
             },
         )
     assert guard.failed
+
+
+class _SseResponse:
+    def __init__(
+        self,
+        chunks: list[bytes],
+        *,
+        status_code: int = 200,
+        session_id: str | None = None,
+        content_type: str | None = "text/event-stream; charset=utf-8",
+        extra_headers: dict[str, str] | None = None,
+        hang_after_chunks: bool = False,
+        error_after_chunks: Exception | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self.headers: dict[str, str] = {}
+        if content_type is not None:
+            self.headers["Content-Type"] = content_type
+        if session_id is not None:
+            self.headers["Mcp-Session-Id"] = session_id
+        if extra_headers:
+            self.headers.update(extra_headers)
+        self._chunks = list(chunks)
+        self._hang_after_chunks = hang_after_chunks
+        self._error_after_chunks = error_after_chunks
+        self.closed = False
+        self.chunks_yielded = 0
+
+    async def aiter_bytes(self):
+        for chunk in self._chunks:
+            self.chunks_yielded += 1
+            yield chunk
+        if self._error_after_chunks is not None:
+            raise self._error_after_chunks
+        if self._hang_after_chunks:
+            await asyncio.Event().wait()
+
+    async def aclose(self):
+        self.closed = True
+
+
+def _start_initialize_guard() -> tuple[AccountScopeWireGuard, _Clock]:
+    clock = _Clock()
+    guard = AccountScopeWireGuard(
+        deadline_monotonic_ns=20_000_000_000,
+        monotonic_ns=clock,
+    )
+    guard.begin_session()
+    initialize = {
+        "jsonrpc": "2.0",
+        "method": "initialize",
+        "id": 1,
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"},
+        },
+    }
+    guard.validate_wire_request(
+        "POST",
+        ROBINHOOD_TRADING_MCP_URL,
+        json.dumps(initialize, separators=(",", ":")).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "Accept-Encoding": "identity",
+        },
+    )
+    return guard, clock
+
+
+def test_account_scope_sse_chunked_framing_comments_bom_multiline_and_early_close() -> (
+    None
+):
+    guard, _clock = _start_initialize_guard()
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "synthetic-\u00e9", "version": "1"},
+        },
+    }
+    raw_json = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    data_lines = b"\r\n".join(b"data: " + line for line in raw_json.splitlines())
+    stream_bytes = (
+        b"\xef\xbb\xbf"
+        b": keepalive comment\r\n"
+        b"id: sse-priming-1\r"
+        b"\nretry: 1500\r\n\r\n"
+        b"event: message\r\n"
+        b"id: sse-event-999\r\n" + data_lines + b"\r\n\r\n"
+    )
+    # Split into tiny 5-byte chunks so UTF-8, CRLF, and field boundaries all split.
+    chunks = [stream_bytes[i : i + 5] for i in range(0, len(stream_bytes), 5)]
+    response = _SseResponse(
+        chunks,
+        session_id="sess-sse-1",
+        hang_after_chunks=True,
+    )
+
+    validated = asyncio.run(guard.validate_http_response(response))
+    assert response.closed is True
+    assert validated._content == b"\n".join(raw_json.splitlines())
+    assert ACCOUNT_SCOPE_WIRE_POLICY_VERSION == "account-scope-streamable-http/v2"
+    diag = guard.transport_diagnostics
+    assert diag.phase == "INITIALIZE"
+    assert diag.session_response_validated is True
+    assert diag.http_status_class == "HTTP_200"
+    assert diag.media_type_class == "SSE"
+    assert diag.content_encoding_class == "IDENTITY"
+    assert diag.validation_stage == "COMPLETE"
+    assert diag.rejection_detail == "NONE"
+    assert diag.sse_responses_validated == 1
+    assert diag.json_responses_validated == 0
+    assert diag.observed_sse_events == 2
+    assert diag.observed_sse_messages == 1
+    assert "sse-event-999" not in repr(diag)
+    assert "sess-sse-1" not in repr(diag)
+
+
+def test_account_scope_sse_rejects_wrong_id_even_when_sse_id_matches_request_id() -> (
+    None
+):
+    guard, _clock = _start_initialize_guard()
+    bad_payload = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 999,
+            "result": {"protocolVersion": "2025-03-26"},
+        },
+        separators=(",", ":"),
+    ).encode()
+    response = _SseResponse(
+        [b"event: message\nid: 1\ndata: " + bad_payload + b"\n\n"],
+        session_id="sess-1",
+    )
+    with pytest.raises(
+        AccountScopeTransportRejected,
+        match="ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED",
+    ):
+        asyncio.run(guard.validate_http_response(response))
+    assert response.closed is True
+    diag = guard.transport_diagnostics
+    assert diag.phase == "INITIALIZE"
+    assert diag.session_response_validated is False
+    assert diag.media_type_class == "SSE"
+    assert diag.validation_stage == "JSONRPC_CORRELATION"
+    assert diag.rejection_detail == "JSONRPC_ID_MISMATCH"
+
+
+def test_account_scope_sse_rejects_duplicate_conflicting_events_in_same_chunk() -> None:
+    guard, _clock = _start_initialize_guard()
+    first = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"protocolVersion": "2025-03-26"},
+        },
+        separators=(",", ":"),
+    ).encode()
+    second = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"protocolVersion": "2025-03-26", "conflicting": True},
+        },
+        separators=(",", ":"),
+    ).encode()
+    response = _SseResponse(
+        [b"data: " + first + b"\n\ndata: " + second + b"\n\n"],
+        session_id="sess-1",
+    )
+    with pytest.raises(
+        AccountScopeTransportRejected,
+        match="ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED",
+    ):
+        asyncio.run(guard.validate_http_response(response))
+    assert response.closed is True
+    diag = guard.transport_diagnostics
+    assert diag.rejection_detail == "JSONRPC_DUPLICATE_OR_CONFLICTING_RESPONSE"
+
+
+@pytest.mark.parametrize(
+    ("chunks", "expected_reason", "expected_detail"),
+    [
+        (
+            [b"\xff\xfe\n\n"],
+            "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+            "SSE_INVALID_UTF8",
+        ),
+        (
+            [b"event: custom\ndata: {}\n\n"],
+            "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+            "SSE_UNSUPPORTED_EVENT_TYPE",
+        ),
+        (
+            [b"unknown-field: x\ndata: {}\n\n"],
+            "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+            "SSE_UNSUPPORTED_FIELD",
+        ),
+        (
+            [b"retry: not-a-number\ndata: {}\n\n"],
+            "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+            "SSE_UNSUPPORTED_FIELD",
+        ),
+        (
+            [b"id: bad\x00id\ndata: {}\n\n"],
+            "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+            "SSE_UNSUPPORTED_FIELD",
+        ),
+        (
+            [b'data: {"jsonrpc":"2.0","id":1,"result":{}}'],
+            "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+            "SSE_TRUNCATED_OR_NO_RESPONSE",
+        ),
+        (
+            [b": comment only\n\n"],
+            "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+            "SSE_TRUNCATED_OR_NO_RESPONSE",
+        ),
+        (
+            [b"id: prime-only\nretry: 100\n\n"],
+            "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+            "SSE_TRUNCATED_OR_NO_RESPONSE",
+        ),
+        (
+            [b'data: {"jsonrpc":"2.0","id":1,"method":"sampling/createMessage"}\n\n'],
+            "ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED",
+            "JSONRPC_UNSUPPORTED_SERVER_REQUEST",
+        ),
+        (
+            [
+                b'data: {"jsonrpc":"2.0","method":"notifications/progress",'
+                b'"params":{}}\n\n'
+            ],
+            "ACCOUNT_SCOPE_RESPONSE_CORRELATION_REJECTED",
+            "JSONRPC_UNSUPPORTED_NOTIFICATION",
+        ),
+        (
+            [
+                b'data: {"jsonrpc":"2.0","id":1,"error":'
+                b'{"code":-32000,"message":"secret-err"}}\n\n'
+            ],
+            "ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED",
+            "JSONRPC_ERROR_RESPONSE",
+        ),
+    ],
+)
+def test_account_scope_sse_malformed_and_unsupported_frames_fail_closed(
+    chunks: list[bytes],
+    expected_reason: str,
+    expected_detail: str,
+) -> None:
+    guard, _clock = _start_initialize_guard()
+    response = _SseResponse(chunks, session_id="sess-1")
+    with pytest.raises(AccountScopeTransportRejected, match=expected_reason):
+        asyncio.run(guard.validate_http_response(response))
+    assert response.closed is True
+    diag = guard.transport_diagnostics
+    assert diag.rejection_detail == expected_detail
+    assert "secret-err" not in repr(diag)
+
+
+def test_account_scope_sse_limits_bytes_events_lines_and_stream_error_cleanup() -> None:
+    # Excessive events
+    guard, _clock = _start_initialize_guard()
+    many_events = [b"id: p\n\n" * (ACCOUNT_SCOPE_MAX_SSE_EVENTS + 1)]
+    resp_events = _SseResponse(many_events)
+    with pytest.raises(
+        AccountScopeTransportRejected, match="ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED"
+    ):
+        asyncio.run(guard.validate_http_response(resp_events))
+    assert resp_events.closed is True
+    assert guard.transport_diagnostics.rejection_detail == "SSE_EVENT_LIMIT_EXCEEDED"
+
+    # Excessive lines
+    guard, _clock = _start_initialize_guard()
+    many_lines = [b": c\n" * (ACCOUNT_SCOPE_MAX_SSE_LINES + 1)]
+    resp_lines = _SseResponse(many_lines)
+    with pytest.raises(
+        AccountScopeTransportRejected, match="ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED"
+    ):
+        asyncio.run(guard.validate_http_response(resp_lines))
+    assert resp_lines.closed is True
+    assert guard.transport_diagnostics.rejection_detail == "SSE_LINE_LIMIT_EXCEEDED"
+
+    # Oversized bytes
+    guard, _clock = _start_initialize_guard()
+    oversized = _SseResponse([b"a" * (ACCOUNT_SCOPE_MAX_RESPONSE_BYTES + 1)])
+    with pytest.raises(
+        AccountScopeTransportRejected, match="ACCOUNT_SCOPE_RESPONSE_TOO_LARGE"
+    ):
+        asyncio.run(guard.validate_http_response(oversized))
+    assert oversized.closed is True
+    assert guard.transport_diagnostics.rejection_detail == "RESPONSE_BYTES_EXCEEDED"
+
+    # Mid-stream error
+    guard, _clock = _start_initialize_guard()
+    broken = _SseResponse(
+        [b": partial\n"],
+        error_after_chunks=RuntimeError("provider-reset-text"),
+    )
+    with pytest.raises(
+        AccountScopeTransportRejected, match="ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED"
+    ):
+        asyncio.run(guard.validate_http_response(broken))
+    assert broken.closed is True
+    assert guard.transport_diagnostics.rejection_detail == "RESPONSE_STREAM_ERROR"
+    assert "provider-reset-text" not in repr(guard.transport_diagnostics)
+
+    # Stalled SSE timeout against remaining acceptance deadline
+    clock = _Clock()
+    guard = AccountScopeWireGuard(
+        deadline_monotonic_ns=clock.now + 50_000_000,  # 50 ms remaining
+        monotonic_ns=clock,
+    )
+    guard.begin_session()
+    guard.validate_wire_request(
+        "POST",
+        ROBINHOOD_TRADING_MCP_URL,
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "method": "initialize",
+                "id": 1,
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "1"},
+                },
+            },
+            separators=(",", ":"),
+        ).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "Accept-Encoding": "identity",
+        },
+    )
+    stalled = _SseResponse([b": keepalive\n"], hang_after_chunks=True)
+    with pytest.raises(
+        AccountScopeTransportRejected, match="ACCOUNT_SCOPE_SESSION_FAILED"
+    ):
+        asyncio.run(guard.validate_http_response(stalled))
+    assert stalled.closed is True
+    assert guard.transport_diagnostics.rejection_detail == "RESPONSE_TIMEOUT"
+
+
+def test_account_scope_notification_ack_and_unsupported_media_diagnostics() -> None:
+    # 204 empty ack accepted; 202 with nonempty body rejected; session mismatch rejected
+    guard, _clock = _start_initialize_guard()
+    asyncio.run(
+        guard.validate_http_response(
+            _JsonResponse(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {"protocolVersion": "2025-03-26"},
+                },
+                session_id="sess-ack",
+            )
+        )
+    )
+    guard.validate_wire_request(
+        "POST",
+        ROBINHOOD_TRADING_MCP_URL,
+        json.dumps(
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            separators=(",", ":"),
+        ).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "Accept-Encoding": "identity",
+            "Mcp-Session-Id": "sess-ack",
+        },
+    )
+    ack_204 = _JsonResponse(None, session_id="sess-ack")
+    ack_204.status_code = 204
+    asyncio.run(guard.validate_http_response(ack_204))
+    assert guard.transport_diagnostics.phase == "INITIALIZED_NOTIFICATION"
+    assert guard.transport_diagnostics.http_status_class == "HTTP_204"
+    assert guard.transport_diagnostics.validation_stage == "COMPLETE"
+
+    # Unsupported media type on initialize gives sanitized diagnostics
+    guard2, _clock2 = _start_initialize_guard()
+    plain = _SseResponse([b"hello"], content_type="text/plain")
+    with pytest.raises(
+        AccountScopeTransportRejected, match="ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED"
+    ):
+        asyncio.run(guard2.validate_http_response(plain))
+    diag = guard2.transport_diagnostics
+    assert diag.phase == "INITIALIZE"
+    assert diag.session_response_validated is False
+    assert diag.http_status_class == "HTTP_200"
+    assert diag.media_type_class == "UNSUPPORTED"
+    assert diag.validation_stage == "RESPONSE_HEADERS"
+    assert diag.rejection_detail == "UNSUPPORTED_MEDIA_TYPE"

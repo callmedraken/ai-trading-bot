@@ -1,5 +1,81 @@
 # Portfolio Manager brokerage operating boundary
 
+## PM-BROKERAGE-ACCOUNT-SCOPE-Q3-C1 Streamable HTTP response compatibility and diagnostic correction
+
+Actual Q3 account-scope attempt `8883deb0da1f4b7d8c01a1611fdc5a50` on
+`d16dde7301ba0d68a26084e1220e2260db16b1ab` / tree
+`a40bb8536020533dc2b0ff7a2d756f207dec6d6d` (retained executable FULL
+`47762051154`) is permanently consumed. It returned
+`AMBIGUOUS / ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED`, operator exit 2, in
+86.8523292 s wall time, with `LIVE_VERIFIED_ACCEPTANCE=NO`,
+`SCHEMA_STATUS=NOT_ATTEMPTED`, `TOOLS_LIST_CALL_ATTEMPTS=0`,
+`TOOLS_LIST_PAGES=0`, `READ_TOOL_CALLS=0`, `READ_TOOL_RESPONSES=0`,
+`ACCOUNT_BINDING=NOT_ESTABLISHED`, zero prohibited dispatch counters, and
+`COMPLETION_RECEIPT=ABSENT`. Native containment completed cleanly: suspended
+worker creation, Job assignment, request delivery, one resume, `EXITED_ZERO`
+before deadline, loopback cleanup `NOT_REQUIRED`, parent cleanup `COMPLETE`,
+zero unresolved native resources, and `SOURCE_STABLE=YES`. No account or order
+data was retrieved. Because the v1 packet discarded the HTTP status, media
+type, and exact rejection predicate, the actual Q3 incident cause remains
+unconfirmed; it must not be characterized as an account selection, schema
+drift, or order parser failure.
+
+Custody extends from 61 to 64 immutable protected files without modifying prior
+manifests or fingerprints, preserving
+`F:\AI\temp\arch152-pm-account-scope-attempt-8883deb0da1f4b7d8c01a1611fdc5a50`:
+- `attempt.json` (9,542 bytes, SHA-256 `e73106ae4c2a16d8c327e52dca44705aaa9dbf2e6596649f5f2f12cdd662bf80`)
+- `worker-claim.json` (505 bytes, SHA-256 `c9c8df2bdfbc4e40da7abdaf64ba42d050f9022fee15e3f6249bf6e88a8fb2f9`)
+- `evidence.json` (10,823 bytes, SHA-256 `cf2ae2ccf41267685e9aeeb4affc509f408a615b8075575c0f345b7455a81fa8`)
+
+The owner live transcript is also preserved at
+`F:\AI\temp\pm-account-scope-q3-owner-output-8883deb0da1f4b7d8c01a1611fdc5a50.txt`
+(1,368 bytes, SHA-256
+`fdc0f7671389f38ae2aa7e21fbd02602e1d1172212c0376894be4265cf99bbf1`). All 31
+registered worktrees remain intact with zero removals.
+
+Offline reproduction on Windows Python 3.14.3 with installed `mcp` 2.2.0,
+`mcp-types` 2.2.0, `httpx2` 2.13.1, `httpcore2` 2.13.1, `anyio` 4.15.1, and
+`pydantic` 2.13.4 proved a concrete protocol compatibility deficiency before
+`tools/list`: `AccountScopeWireGuard.validate_http_response` rejected any POST
+response whose media type was not `application/json`, even though the MCP
+2025-03-26 Streamable HTTP transport permits both `application/json` and
+`text/event-stream` responses to POST requests (and `StreamableHTTPTransport`
+advertises both in `Accept`). This proves a concrete offline defect; it does
+not prove that the actual Q3 provider response was SSE.
+
+Q3-C1 updates the account-scope wire policy to
+`account-scope-streamable-http/v2` (`JSON_AND_BOUNDED_POST_SSE_NO_GET`),
+preserving the existing JSON path and adding bounded POST `text/event-stream`
+support through one shared raw JSON-RPC validation path. Correlation validates
+the original wire JSON-RPC response `id` before SDK consumption (preventing
+`StreamableHTTPTransport._handle_sse_event` ID normalization from masking
+mismatches), distinguishes SSE `id:` from JSON-RPC `id`, handles chunked
+UTF-8, BOM, `\r\n`/`\r`/`\n` endings, comments, priming/control events with
+empty `data`, and multiline `data:`, rejects unsupported event types, unknown
+fields, server requests, unrelated notifications, duplicate/conflicting events,
+truncation, and compression (`Accept-Encoding: identity`), and closes the POST
+response stream immediately after the single validated response event without
+waiting for EOF. Finite bounds within the unchanged 2,097,152-byte response
+ceiling are `ACCOUNT_SCOPE_MAX_SSE_EVENTS=64`,
+`ACCOUNT_SCOPE_MAX_SSE_LINES=4096`, and `ACCOUNT_SCOPE_MAX_SSE_MESSAGES=1`,
+enforced under the absolute remaining acceptance deadline (60 s acceptance,
+10 s per request, 120 s cold preparation, 1 session, 20 metadata pages, 58 read
+calls, automatic retry forbidden). Standalone GET streams, `Last-Event-ID`,
+resumption, reconnects, retries, and redirect endpoint expansion remain
+forbidden.
+
+Sanitized transport diagnostics (`PMAccountScopeTransportDiagnostics`) propagate
+closed, allowlisted phase, session-response-validated, HTTP status class, media
+type class, content-encoding class, validation stage, fixed rejection detail,
+count basis, and bounded observed byte/event/message/response counts through
+`arch152-pm-account-scope-worker-reply/v2`, `PMAccountScopeAttemptResult`,
+`arch152-pm-account-scope-observation/v2`, and safe operator stdout, without
+persisting raw bodies, headers, session IDs, SSE IDs, exception text, or
+financial data. Historical v1 packets (including Q3) remain immutable and are
+never rewritten. The five-tool allowlist, ten pinned Stage 2 schema digests,
+account-selection rules, `CURRENT_PROVIDER_ORDER_SCOPE_UNQUALIFIED`, and
+`adoptable=false` remain unchanged. No live provider operation was performed.
+
 ## Accepted PM-BROKERAGE-ACCOUNT-SCOPE-Q2-C1 executable integration
 
 Accepted source 22ae435cdb20237401aca38f300fe37512eab39c /

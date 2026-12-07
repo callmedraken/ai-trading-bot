@@ -342,6 +342,7 @@ def _run_operator_profile(
 
     outstanding = _read_unresolved_count(unresolved_count)
     if account_scope:
+        diagnostics = getattr(result, "transport_diagnostics", None)
         _safe_emit(
             out,
             {
@@ -358,6 +359,11 @@ def _run_operator_profile(
                 else None,
                 "receipt_sha256": result.receipt_sha256,
                 "accepted": result.verified_receipt is not None,
+                "transport_diagnostics": (
+                    diagnostics.to_dict()
+                    if diagnostics is not None and hasattr(diagnostics, "to_dict")
+                    else None
+                ),
                 "unresolved_native_resources": outstanding,
             },
         )

@@ -1,6 +1,72 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-BROKERAGE-METADATA-Q1-C1 actual Stage 2 accepted
+## Current transition — PM-BROKERAGE-ACCOUNT-SCOPE-Q2-C1 integrated
+
+Q1 design accepted with amendments: request-bound observation only,
+exact schema compatibility, bounded quote batching, no relaxation of
+old PM2A gate. Sol High coordinated two Luna Extra High implementation
+owners. Base 8f0a201409687970e0d04d8ab6829d0a413f1371;
+Q2 d6d705e3fb851dee14b1e005277d7ac431f080fb; accepted executable C1
+22ae435cdb20237401aca38f300fe37512eab39c /
+fba93421141b5d63950f8850431dcee7bf7c107b. Exact two-commit 16-path range;
+C1 changes only tests/portfolio_manager/test_windows_metadata_operator.py.
+Feature FULL 47762051154 and develop 47769809562 terminal SUCCESS;
+nine FULL lanes, source-static, active coverage and source-gates passed,
+all eleven artifacts available. Develop source-static job 146463315207
+confirms exact identity, DEVELOP_CERTIFICATION_REUSE=True,
+REASON=exact_feature_certification, IDENTITY_STABLE=True, OVERALL=PASS.
+Redundant functional routes skipped; no duplicate local FULL.
+
+Original red 47757237227 broad-3 optional-SDK absence failure retained.
+C1 conditional collection and two always-run dependency absence
+regressions accepted. Implementer reports original failing node ran
+successfully in admission and absent-SDK failure reproduced; final
+273 focused, nine absent-SDK and 2061 admission passes, zero skips.
+Initial temp-path/setup failures preserved, final compliant runs supersede.
+Local evidence not independently accessed. Owner ordinary develop FF/push
+PASS, 61/61 protected files, 31 worktrees, no removals. Preserve all prior
+manifests, packets, local logs and exceptions; no cleanup or rebaseline.
+
+### Next owner boundary — first actual account-scope qualification
+
+Terminal docs-only feature gate, guarded local feature catch-up/develop
+FF with 61-file custody, terminal develop docs gate; no recursive closeout.
+After independent exact command review, one fresh owner operation on
+synchronized docs descendant: canonical interpreter and scoped src,
+trading_bot.portfolio_manager.windows_metadata_operator
+--execute-pm-account-scope --selected-account-fingerprint --attempt-id
+--expected-source-head --expected-source-tree --source-certification-run-id
+47762051154. Locally derive SHA-256 of intended exact account number;
+never share raw account numbers. Interactive terminal consent phrase
+AUTHORIZE ONE READ-ONLY PM ACCOUNT-SCOPE QUALIFICATION. Revalidate stored
+token freshness; no refresh, OAuth, browser, reconnect, retry or additional
+metadata-only operation. Fresh 32-hex attempt ID consumed on reservation.
+Preserve foreground native ownership hold until resolved.
+
+120 s cold preparation, 60 s acceptance including final source and cleanup,
+10 s per request, one session, max 20 metadata pages, 100 account rows,
+3 position pages/1000 rows, 3 order pages/300 rows, at most 20 symbols/batch,
+50 quote calls, 58 total reads. Pinned ten Stage 2 fingerprints and runtime
+compatibility before dispatch. Five exact read shapes; explicit empty
+arguments for get_accounts (omission fails closed despite report);
+same-account one-use cursors, unfiltered ordinary orders, quotes only for
+validated position symbols. JSON-only correlated HTTP responses, no SSE
+or compressed response; actual provider compatibility unknown. No
+speculative correction or retry. CAPTURED_FOR_REVIEW, live verified parent
+acceptance, exit zero and zero unresolved native resources eligible for
+independent review. Return sanitized packet JSON, hashes and live result,
+not raw account data; incomplete/ambiguous attempts retained, never replayed.
+
+Request-bound observations and returned-feed exhaustion do not prove
+independent account identity, all-source/all-age order coverage, terminal
+retention or advanced-order exposure. No adoptable PortfolioObservation,
+risk authority or broker effects. Provider order scope remains unqualified.
+A149 remains research-only; account adoption and durable reconciliation,
+current market input and operating strategy admission, real-input preview,
+shadow and supervised pilot remain gated. No FINAL_HOLDOUT, trading,
+production or scheduler.
+
+## Historical transition — PM-BROKERAGE-METADATA-Q1-C1 actual Stage 2 accepted
 
 Accepted actual owner invocation 41396c3bfff9422ab9a31de38172396e on
 `dd3a21f25219c1ca2f279059ece77a16e255c0f1` / tree
@@ -41,7 +107,7 @@ new baseline 61 files (17 canonical, 14 preparation, 12 native attempts,
 8 historical, 2 OAuth, 4 failed metadata, 4 accepted metadata). Both
 metadata attempts permanently consumed, no retry. No cleanup or removal.
 
-### Next milestone — PM-BROKERAGE-ACCOUNT-SCOPE-Q1
+### Historical milestone — PM-BROKERAGE-ACCOUNT-SCOPE-Q1 (completed)
 
 After this closeout's terminal feature docs gate, owner fast-forwards local
 feature and develop using exact 61-file custody and ordinary develop push.

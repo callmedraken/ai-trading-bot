@@ -1,6 +1,31 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-BROKERAGE-METADATA-Q1-C1 actual Stage 2 accepted
+## Current milestone — PM-BROKERAGE-ACCOUNT-SCOPE-Q2-C1 integrated
+
+Executable HEAD 22ae435cdb20237401aca38f300fe37512eab39c / tree
+fba93421141b5d63950f8850431dcee7bf7c107b accepted for source only.
+Feature FULL 47762051154 and develop 47769809562 terminal SUCCESS;
+exact feature certification reuse verified, nine lanes and authenticated
+active coverage passed, eleven artifacts available. Original red
+47757237227 preserved; C1 test-only optional-SDK correction accepted.
+Owner integration PASS, 61/61 protected files and 31 worktrees retained.
+
+Next: terminal docs-only feature and develop synchronization, then one
+separately reviewed owner account-scope attempt with locally derived
+selected-account SHA-256, fresh ID, existing fresh token and interactive
+consent. Exact schema pins and compatible shapes before dispatch; five
+read tools, bounded unfiltered ordinary-equity order feed, JSON-only raw
+response correlation. No refresh, reconnect, retry or metadata replay.
+Actual provider response compatibility remains unqualified.
+
+Request-bound observation only; independent identity, all-source/all-age
+coverage, terminal retention and advanced orders remain unresolved.
+No adoption, reconciliation, risk preview, trading or scheduler authority.
+A149 remains CONFIRMATION_CANDIDATE_ONLY; current market inputs and
+operating strategy admission gated. No FINAL_HOLDOUT, historical replay
+or duplicate local FULL.
+
+## Historical milestone — PM-BROKERAGE-METADATA-Q1-C1 actual Stage 2 accepted
 
 Actual Stage 2 attempt 41396c3bfff9422ab9a31de38172396e returned
 CAPTURED_FOR_REVIEW / SCHEMAS_CAPTURED_FOR_REVIEW_ONLY, exit 0, live
@@ -22,7 +47,7 @@ The existing PM2A read gate requires those echoes and its agentic seven-day
 order route is insufficient; do not invoke or relax that route.
 Provider status CURRENT_PROVIDER_ORDER_SCOPE_UNQUALIFIED remains.
 
-Next: docs-only closeout integration, then PM-BROKERAGE-ACCOUNT-SCOPE-Q1
+Historical next step: docs-only closeout integration, then PM-BROKERAGE-ACCOUNT-SCOPE-Q1
 read-only source/design review (Astra, no provider or credential access).
 Determine whether a separately scoped reader can establish selected-account
 binding and all-source open-equity-order visibility with documented

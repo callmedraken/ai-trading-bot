@@ -1,5 +1,27 @@
 # Portfolio Manager brokerage operating boundary
 
+## Accepted PM-BROKERAGE-ACCOUNT-SCOPE-Q2-C1 executable integration
+
+Accepted source 22ae435cdb20237401aca38f300fe37512eab39c /
+fba93421141b5d63950f8850431dcee7bf7c107b. Two-commit 16-path range from
+8f0a201409687970e0d04d8ab6829d0a413f1371. Original red FULL
+47757237227 preserved; C1 test-only optional-SDK absence correction.
+Final feature FULL 47762051154 and develop 47769809562 terminal SUCCESS;
+exact feature certification reuse, nine lanes and active coverage passed.
+Eleven artifacts available. Owner reports 61/61 files and 31 worktrees
+preserved. No local FULL duplication. Source acceptance only; actual
+account-scope attempt not executed.
+
+Next: terminal docs synchronization and separately reviewed owner command,
+explicit local selected-account fingerprint, fresh attempt ID and exact
+interactive consent. Current guard requires explicit empty arguments
+for get_accounts; omission fails closed. JSON-only/no SSE or compression
+is conservative and not actual provider response qualification. Exact pins
+and compatible schema shapes before reads. No refresh, reconnect, retry
+or legacy PM2A read. Preserve sanitized packet and live parent acceptance;
+disk receipt alone insufficient. Returned-feed exhaustion is not
+account-wide coverage; no adoption or trading authority follows.
+
 ## Actual PM-BROKERAGE-METADATA-Q1-C1 Stage 2 acceptance
 
 Actual attempt 41396c3bfff9422ab9a31de38172396e on
@@ -42,8 +64,8 @@ and position/order account echoes; its bounded agentic-only query remains
 insufficient for account-wide synchronization. A required account argument
 and cursor support do not establish all-source coverage or independent
 account binding. SCHEMA_ONLY_UNPROVEN and
-CURRENT_PROVIDER_ORDER_SCOPE_UNQUALIFIED remain. Next is bounded
-source/design review of account binding and order coverage; no actual read,
+CURRENT_PROVIDER_ORDER_SCOPE_UNQUALIFIED remain. At that boundary, the next
+step was source/design review of account binding and order coverage; no actual read,
 account adoption, reconciliation, preview, or execution authorized.
 
 ## Historical C1 executable integration

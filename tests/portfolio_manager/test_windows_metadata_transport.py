@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import importlib.util
 import json
+import subprocess
 import sys
+import sysconfig
 import types
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -23,6 +28,7 @@ from trading_bot.portfolio_manager.windows_metadata_transport import (
     open_guarded_robinhood_client,
 )
 from trading_bot.portfolio_manager.windows_metadata_worker_entry import (
+    _STAGE2_ALLOWED_THIRD_PARTY,
     install_stage2_import_closure_guard,
 )
 from trading_bot.robinhood_mcp.sdk_transport import ROBINHOOD_TRADING_MCP_URL
@@ -1371,3 +1377,500 @@ def test_account_scope_notification_nonempty_body_header_and_stream() -> None:
     assert d2.rejection_detail == "NOTIFICATION_NONEMPTY_BODY"
     assert d2.observed_response_bytes == 5
     assert d2.count_basis == "EXACT_LOCAL_OBSERVED"
+
+
+def test_stage2_import_closure_admits_attrs_for_jsonschema_and_blocks_unlisted_modules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for required_name in (
+        "attr",
+        "attrs",
+        "jsonschema",
+        "jsonschema_specifications",
+        "referencing",
+        "rpds",
+    ):
+        assert required_name in _STAGE2_ALLOWED_THIRD_PARTY
+
+    trusted = tmp_path / "site-packages"
+    trusted.mkdir()
+    untrusted = tmp_path / "outside"
+    untrusted.mkdir()
+    for name in ("attr", "attrs"):
+        (trusted / f"{name}.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (untrusted / f"{name}.py").write_text(
+            "raise AssertionError\n", encoding="utf-8"
+        )
+    (trusted / "unlisted_third_party_pkg.py").write_text(
+        "VALUE = 1\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
+    finder = install_stage2_import_closure_guard((str(trusted),))
+
+    for name in ("attr", "attrs"):
+        spec = finder.find_spec(name, [str(trusted)])
+        assert spec is not None
+        assert name in finder.verified_origins
+        with pytest.raises(ImportError, match="outside trusted Stage 2 roots"):
+            finder.find_spec(name, [str(untrusted)])
+
+    with pytest.raises(
+        ModuleNotFoundError, match="blocked non-allowlisted third-party module"
+    ):
+        finder.find_spec("unlisted_third_party_pkg", [str(trusted)])
+
+
+def _test_account_scope_isolated_worker_closure_validates_all_five_sse_tools(
+    tmp_path: Path,
+) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    stdlib = str(Path(sysconfig.get_path("stdlib")).resolve(strict=True))
+    site_packages = str(Path(sysconfig.get_path("purelib")).resolve(strict=True))
+    dlls_path = Path(sys.base_prefix, "DLLs")
+    dlls = str(dlls_path.resolve(strict=True)) if dlls_path.is_dir() else None
+    roots = [str((repo_root / "src").resolve(strict=True)), stdlib]
+    if dlls is not None:
+        roots.append(dlls)
+    roots.append(site_packages)
+    for extra in ("win32", "win32/lib", "Pythonwin"):
+        candidate = Path(site_packages) / extra
+        if candidate.is_dir():
+            roots.append(str(candidate.resolve(strict=True)))
+
+    account = "SYNTHETIC-ACCOUNT-ISOLATED-CLOSURE"
+    fingerprint = hashlib.sha256(account.encode("utf-8")).hexdigest()
+    stamp = (
+        (datetime.now(UTC) - timedelta(seconds=10)).isoformat().replace("+00:00", "Z")
+    )
+    tools_payload = [
+        {
+            "name": "get_accounts",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+            "outputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["data"],
+                "properties": {
+                    "data": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["accounts"],
+                        "properties": {
+                            "accounts": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "additionalProperties": False,
+                                    "required": ["account_number", "agentic_allowed"],
+                                    "properties": {
+                                        "account_number": {"type": "string"},
+                                        "agentic_allowed": {"type": "boolean"},
+                                    },
+                                },
+                            }
+                        },
+                    }
+                },
+            },
+        },
+        {
+            "name": "get_portfolio",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["account_number"],
+                "properties": {"account_number": {"type": "string"}},
+            },
+            "outputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["data"],
+                "properties": {
+                    "data": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "currency": {"type": "string"},
+                            "total_value": {"type": "string"},
+                            "cash": {"type": "string"},
+                            "equity_value": {"type": "string"},
+                            "buying_power": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "properties": {
+                                    "display_currency": {"type": "string"},
+                                    "buying_power": {"type": "string"},
+                                    "unleveraged_buying_power": {"type": "string"},
+                                },
+                            },
+                        },
+                    }
+                },
+            },
+        },
+        {
+            "name": "get_equity_positions",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["account_number"],
+                "properties": {
+                    "account_number": {"type": "string"},
+                    "cursor": {"type": ["string", "null"]},
+                },
+            },
+            "outputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["data"],
+                "properties": {
+                    "data": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "next": {"type": ["string", "null"]},
+                            "positions": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "additionalProperties": False,
+                                    "properties": {
+                                        "symbol": {"type": "string"},
+                                        "quantity": {"type": "string"},
+                                        "shares_available_for_sells": {
+                                            "type": "string"
+                                        },
+                                        "average_buy_price": {
+                                            "type": ["string", "null"]
+                                        },
+                                        "type": {"type": "string"},
+                                    },
+                                },
+                            },
+                        },
+                    }
+                },
+            },
+        },
+        {
+            "name": "get_equity_orders",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["account_number"],
+                "properties": {
+                    "account_number": {"type": "string"},
+                    "cursor": {"type": ["string", "null"]},
+                },
+            },
+            "outputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["data"],
+                "properties": {
+                    "data": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "next": {"type": ["string", "null"]},
+                            "orders": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "additionalProperties": False,
+                                    "properties": {
+                                        "id": {"type": "string"},
+                                        "symbol": {"type": "string"},
+                                        "side": {"type": "string"},
+                                        "state": {"type": "string"},
+                                        "placed_agent": {"type": "string"},
+                                        "created_at": {"type": "string"},
+                                        "market_hours": {"type": "string"},
+                                        "time_in_force": {"type": "string"},
+                                        "type": {"type": "string"},
+                                        "trigger": {"type": "string"},
+                                        "cumulative_quantity": {"type": "string"},
+                                        "fees": {"type": "string"},
+                                        "instrument_id": {"type": "string"},
+                                        "quantity": {"type": ["string", "null"]},
+                                        "executions": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "object",
+                                                "additionalProperties": False,
+                                                "properties": {
+                                                    "id": {"type": "string"},
+                                                    "fees": {"type": "string"},
+                                                    "price": {"type": "string"},
+                                                    "quantity": {"type": "string"},
+                                                    "timestamp": {"type": "string"},
+                                                },
+                                            },
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    }
+                },
+            },
+        },
+        {
+            "name": "get_equity_quotes",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["symbols"],
+                "properties": {
+                    "symbols": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "maxItems": 20,
+                        "minItems": 1,
+                    }
+                },
+            },
+            "outputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["data"],
+                "properties": {
+                    "data": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "results": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "additionalProperties": False,
+                                    "properties": {
+                                        "quote": {
+                                            "type": "object",
+                                            "additionalProperties": False,
+                                            "properties": {
+                                                "symbol": {"type": "string"},
+                                                "has_traded": {"type": "boolean"},
+                                                "adjusted_previous_close": {
+                                                    "type": "string"
+                                                },
+                                                "ask_price": {"type": "string"},
+                                                "bid_price": {"type": "string"},
+                                                "last_trade_price": {"type": "string"},
+                                                "previous_close": {"type": "string"},
+                                                "state": {"type": "string"},
+                                                "venue_ask_time": {"type": "string"},
+                                                "venue_bid_time": {"type": "string"},
+                                                "venue_last_trade_time": {
+                                                    "type": "string"
+                                                },
+                                            },
+                                        }
+                                    },
+                                },
+                            }
+                        },
+                    }
+                },
+            },
+        },
+    ]
+    tool_results_payload = {
+        "get_accounts": {
+            "data": {"accounts": [{"account_number": account, "agentic_allowed": True}]}
+        },
+        "get_portfolio": {
+            "data": {
+                "currency": "USD",
+                "total_value": "10000.00",
+                "cash": "5000.00",
+                "equity_value": "5000.00",
+                "buying_power": {
+                    "display_currency": "USD",
+                    "buying_power": "5000.00",
+                    "unleveraged_buying_power": "5000.00",
+                },
+            }
+        },
+        "get_equity_positions": {
+            "data": {
+                "next": None,
+                "positions": [
+                    {
+                        "symbol": "SPY",
+                        "quantity": "10",
+                        "shares_available_for_sells": "10",
+                        "average_buy_price": "500.00",
+                        "type": "long",
+                    }
+                ],
+            }
+        },
+        "get_equity_orders": {"data": {"next": None, "orders": []}},
+        "get_equity_quotes": {
+            "data": {
+                "results": [
+                    {
+                        "quote": {
+                            "symbol": "SPY",
+                            "has_traded": True,
+                            "adjusted_previous_close": "500.00",
+                            "ask_price": "501.00",
+                            "bid_price": "499.00",
+                            "last_trade_price": "500.50",
+                            "previous_close": "500.00",
+                            "state": "active",
+                            "venue_ask_time": stamp,
+                            "venue_bid_time": stamp,
+                            "venue_last_trade_time": stamp,
+                        }
+                    }
+                ]
+            }
+        },
+    }
+    config_file = tmp_path / "isolated_closure_config.json"
+    config_file.write_text(
+        json.dumps(
+            {
+                "roots": roots,
+                "fingerprint": fingerprint,
+                "tools": tools_payload,
+                "tool_results": tool_results_payload,
+            }
+        ),
+        encoding="utf-8",
+    )
+    script = tmp_path / "isolated_account_scope_closure_check.py"
+    script.write_text(
+        "\n".join(
+            (
+                "from __future__ import annotations",
+                "import asyncio, json, sys, time",
+                "from pathlib import Path",
+                "cfg = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))",
+                "roots = cfg['roots']",
+                "sys.path[:] = roots",
+                "from trading_bot.portfolio_manager import (",
+                "    windows_metadata_worker_entry as entry,",
+                ")",
+                "entry.install_stage2_import_closure_guard(tuple(roots))",
+                "import httpx2",
+                "from trading_bot.portfolio_manager import (",
+                "    account_scope_observation,",
+                "    qualification_attempt,",
+                "    windows_metadata_transport,",
+                ")",
+                "from trading_bot.robinhood_mcp import (",
+                "    current_read_schema_qualification,",
+                ")",
+                "def _sse(obj):",
+                "    encoded = json.dumps(obj, separators=(',', ':'))",
+                "    return ('event: message\\ndata: ' + encoded + '\\n\\n').encode()",
+                "class _FakeTransport(httpx2.AsyncBaseTransport):",
+                "    async def handle_async_request(self, request):",
+                "        body = json.loads(request.content.decode('utf-8'))",
+                "        method = body['method']",
+                "        hdrs = {'content-type': 'text/event-stream',",
+                "                'mcp-session-id': 's1'}",
+                "        if method == 'initialize':",
+                "            res = {'protocolVersion': '2025-03-26',",
+                "                   'capabilities': {'tools': {}},",
+                "                   'serverInfo': {'name': 's', 'version': '1'}}",
+                "            return httpx2.Response(200, headers=hdrs,",
+                "                content=_sse({'jsonrpc': '2.0', 'id': body['id'],",
+                "                              'result': res}), request=request)",
+                "        if method == 'notifications/initialized':",
+                "            return httpx2.Response(202,",
+                "                headers={'mcp-session-id': 's1'},",
+                "                content=b'', request=request)",
+                "        if method == 'tools/list':",
+                "            return httpx2.Response(200, headers=hdrs,",
+                "                content=_sse({'jsonrpc': '2.0', 'id': body['id'],",
+                "                              'result': {'tools': cfg['tools']}}),",
+                "                request=request)",
+                "        if method == 'tools/call':",
+                "            sc = cfg['tool_results'][body['params']['name']]",
+                "            res = {'content': [{'type': 'text',",
+                "                                'text': json.dumps(sc)}],",
+                "                   'structuredContent': sc, 'isError': False}",
+                "            return httpx2.Response(200, headers=hdrs,",
+                "                content=_sse({'jsonrpc': '2.0', 'id': body['id'],",
+                "                              'result': res}), request=request)",
+                "        raise AssertionError(method)",
+                "orig_init = httpx2.AsyncClient.__init__",
+                "def _patched_init(self, *args, **kwargs):",
+                "    kwargs['transport'] = _FakeTransport()",
+                "    return orig_init(self, *args, **kwargs)",
+                "httpx2.AsyncClient.__init__ = _patched_init",
+                "class _DummyAuth(httpx2.Auth):",
+                "    async def async_auth_flow(self, request):",
+                "        request.headers['Authorization'] = 'Bearer synthetic'",
+                "        yield request",
+                "deadline = time.monotonic_ns() + 30_000_000_000",
+                "guard = windows_metadata_transport.AccountScopeWireGuard(",
+                "    deadline_monotonic_ns=deadline, monotonic_ns=time.monotonic_ns)",
+                "outcome = asyncio.run(entry._observe_account_scope_session(",
+                "    _DummyAuth(),",
+                "    windows_metadata_transport.open_account_scope_robinhood_client,",
+                "    guard, cfg['fingerprint'], deadline, time.monotonic_ns, None,",
+                "    current_read_schema_qualification.SchemaQualificationStatus,",
+                "    current_read_schema_qualification.qualify_current_read_schemas,",
+                "    lambda _s: True,",
+                "    qualification_attempt.account_scope_schema_facts_compatible,",
+                "    account_scope_observation.observe_account_scope,",
+                "    account_scope_observation.AccountScopeObservationError,",
+                "    windows_metadata_transport.AccountScopeTransportRejected,",
+                "    account_scope_observation.select_account,",
+                "    account_scope_observation.account_scope_next_cursor,",
+                "    account_scope_observation.position_page_symbols,",
+                "    qualification_attempt.PMAccountScopeAttemptOutcome, [0, 0]))",
+                "print(json.dumps({",
+                "    'status': outcome.status, 'reason': outcome.reason,",
+                "    'schema_status': outcome.schema_status,",
+                "    'calls': outcome.read_tool_call_count,",
+                "    'responses': outcome.read_tool_response_count,",
+                "    'bound': outcome.account_selection_bound,",
+                "    'sse_validated': (",
+                "        outcome.transport_diagnostics.sse_responses_validated",
+                "    ),",
+                "    'stage': outcome.transport_diagnostics.validation_stage,",
+                "    'detail': outcome.transport_diagnostics.rejection_detail,",
+                "}))",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    completed = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", str(script), str(config_file)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    result = json.loads(completed.stdout.strip())
+    assert result == {
+        "status": "CAPTURED_FOR_REVIEW",
+        "reason": "ACCOUNT_SCOPE_OBSERVATION_COMPLETE",
+        "schema_status": "MATCHED",
+        "calls": 5,
+        "responses": 5,
+        "bound": True,
+        "sse_validated": 7,
+        "stage": "COMPLETE",
+        "detail": "NONE",
+    }
+
+
+if all(
+    importlib.util.find_spec(name) is not None
+    for name in ("httpx2", "mcp", "jsonschema", "attrs")
+):
+    test_account_scope_isolated_worker_closure_validates_all_five_sse_tools = (
+        _test_account_scope_isolated_worker_closure_validates_all_five_sse_tools
+    )

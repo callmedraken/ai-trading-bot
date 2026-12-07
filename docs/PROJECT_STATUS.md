@@ -1,46 +1,66 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-BROKERAGE-ACCOUNT-SCOPE-Q3-C3 reservation authority consistency
+## Current milestone — PM-BROKERAGE-ACCOUNT-SCOPE-Q4-C1 worker import-closure correction
+
+Q3-C3 executable HEAD `c16244bebfd76a0c650987152dbdac88942e13f1` / tree
+`1cf00c8ad8e8e6c993a8dc0ea0e899975a3e25db` accepted and fast-forward
+integrated: feature FULL `47807606465` and develop `47809107689` terminal
+SUCCESS with exact feature certification reuse (`DEVELOP_CERTIFICATION_REUSE=True`,
+`REASON=exact_feature_certification`, 9/9 lanes, authenticated active coverage,
+11 retained artifacts).
+
+Actual Q4 owner attempt `ca8e95b84e11427e9e96187988413b3c` on accepted C3
+source is permanently consumed: `AMBIGUOUS / TOOL_READ_FAILED`, exit 2,
+no completion receipt, `unresolved_native_resources=0`, worker exited zero
+before deadline, parent cleanup `COMPLETE`, source stable. Q4 verified live
+v2 reservation authority (`arch152-pm-account-scope-authority/v2`), live
+Robinhood MCP POST SSE across `initialize`, `tools/list`, and `get_accounts`
+(`sse_responses_validated=3`), `schema_qualification.status=MATCHED` (all 10
+pinned Stage 2 schema SHA-256 digests matched), and `get_accounts` HTTP 200 SSE
+(11,042 bytes) wire-validated `COMPLETE` / `rejection_detail=NONE` /
+`response_correlation=VERIFIED_FOR_RECEIVED_RESPONSES`. Custody extends from 64
+to 67 immutable protected files plus separately pinned Q4 live transcript; all
+31 worktrees preserved.
+
+Offline reproduction under the worker's isolated `python -I -S -B` and
+`install_stage2_import_closure_guard` reproduced the exact Q4 signature:
+`mcp` 2.2.0 `ClientSession.validate_tool_result` lazily imports `jsonschema`
+on the first `tools/call` with an `outputSchema`, and `_STAGE2_ALLOWED_THIRD_PARTY`
+omitted `jsonschema`/`referencing`'s required dependency `attrs`/`attr`,
+raising `ModuleNotFoundError` and mapping to `TOOL_READ_FAILED`. Original Q4
+worker exception text was discarded by `account_scope_observation.py`, so while
+this `-I -S -B` closure omission unconditionally blocks any `outputSchema`-
+validated `tools/call`, it is recorded with exact evidence limits. Q4-C1 adds
+`"attr"` and `"attrs"` to `_STAGE2_ALLOWED_THIRD_PARTY` and adds both
+always-run closure coverage and an isolated `-I -S -B` 5-tool SSE +
+`outputSchema` regression test.
+
+Next: Q5 actual account-scope qualification is BLOCKED pending Q4-C1 source
+acceptance, its own terminal hosted FULL certification (do not reuse
+`47807606465`), and exact-SHA fast-forward `develop` integration with verified
+certification reuse. No recursive docs closeout is needed after Q4-C1. Only
+after Q4-C1 acceptance and integration may one fresh separately reviewed owner
+Q5 attempt proceed (using direct console I/O without piping `input()` through
+`Tee-Object`), existing fresh token, explicit local account fingerprint, and
+interactive consent. No replay, refresh, reconnect, retry or metadata-only
+operation. No adoption, reconciliation, risk preview, trading or scheduler.
+Provider order scope and independent account identity remain unqualified. A149
+remains `CONFIRMATION_CANDIDATE_ONLY`; current market inputs and operating
+strategy admission gated. No `FINAL_HOLDOUT` or duplicate local FULL.
+
+## Historical milestone — PM-BROKERAGE-ACCOUNT-SCOPE-Q3-C3 integrated
 
 Q3-C1/C2 transport corrections remain accepted. Q3-C2 executable HEAD
 ac6d32d85a56b1e22a1f786d1d21b2ec3505c9b4 / tree
 31e07e9cb2ce3c98b78ea88ff1edac6929cc8920 (feature FULL 47790160261, develop
-47792446249 terminal SUCCESS with exact certification reuse) and its docs
-closeout c8ae6002e93f0e14ada35438d8ccf79e255c829f / tree
-74310ffffe36498763223bccdbf48a55f6234694 (feature docs 47792987881, develop
-docs 47793452200 terminal SUCCESS) are completely integrated. Prior C1 FULL
-47779604952, 64/64 protected files, pinned Q3 transcript and 31 worktrees
-remain preserved.
-
-Final Q4 preflight discovered a reservation-authority mismatch:
-`_account_scope_authority_material()` still emitted the obsolete v1 JSON-only
-wire policy (`arch152-pm-account-scope-json-wire/v1`, `CORRELATED_JSON_ONLY`,
-`sse=REJECTED`) while the accepted transport and v2 evidence use
-`account-scope-streamable-http/v2` and `JSON_AND_BOUNDED_POST_SSE_NO_GET`.
-C3 bumps the embedded reservation authority to
-`arch152-pm-account-scope-authority/v2`, aligns nested `wire_policy` with
-`_ACCOUNT_SCOPE_WIRE_POLICY_VERSION` and enforced response/SSE bounds, and adds
-persisted reservation-authority regression coverage without modifying the
-accepted transport parser, worker, supervisor, containment or reader.
-
-Existing Q3 actual attempt 8883deb0da1f4b7d8c01a1611fdc5a50 remains
-permanently consumed and unchanged (AMBIGUOUS /
-ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED, exit 2, no receipt, no tools/list or
-reads, cleanup complete; exact incident cause unknown). No Q4 attempt has been
-reserved or executed.
-
-Next: Q4 actual account-scope qualification is BLOCKED pending C3 source
-acceptance, its own terminal hosted FULL certification (do not reuse
-47790160261), and exact-SHA fast-forward develop integration with verified
-certification reuse. No recursive docs closeout is needed after C3. Only after
-C3 acceptance and integration may one fresh separately reviewed owner Q4
-account-scope observation proceed using existing fresh token, explicit local
-account fingerprint and interactive consent. No replay, refresh, reconnect,
-retry or metadata-only operation. No adoption, reconciliation, risk preview,
-trading or scheduler. Provider order scope and independent account identity
-remain unqualified. A149 remains CONFIRMATION_CANDIDATE_ONLY; current market
-inputs and operating strategy admission gated. No FINAL_HOLDOUT or duplicate
-local FULL.
+47792446249) and docs closeout c8ae6002e93f0e14ada35438d8ccf79e255c829f
+(feature 47792987881, develop 47793452200) were succeeded by Q3-C3
+(`c16244bebfd76a0c650987152dbdac88942e13f1` / tree
+`1cf00c8ad8e8e6c993a8dc0ea0e899975a3e25db`, feature FULL `47807606465`, develop
+`47809107689` SUCCESS with exact reuse), aligning `_account_scope_authority_material()`
+to `arch152-pm-account-scope-authority/v2` and `account-scope-streamable-http/v2`.
+Prior Q3 attempt `8883deb0da1f4b7d8c01a1611fdc5a50` remains permanently
+consumed and unchanged.
 
 ## Historical milestone — PM-BROKERAGE-ACCOUNT-SCOPE-Q2-C1 integrated
 

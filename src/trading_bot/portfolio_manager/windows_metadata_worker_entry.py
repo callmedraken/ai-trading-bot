@@ -45,6 +45,8 @@ _STAGE2_ALLOWED_THIRD_PARTY: Final = frozenset(
         "_win32sysloader",
         "annotated_types",
         "anyio",
+        "attr",
+        "attrs",
         "click",
         "cryptography",
         "h11",

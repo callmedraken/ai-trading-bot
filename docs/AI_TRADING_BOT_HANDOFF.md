@@ -1,78 +1,94 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-BROKERAGE-ACCOUNT-SCOPE-Q3-C3 reservation authority consistency
+## Current transition — PM-BROKERAGE-ACCOUNT-SCOPE-Q4-C1 worker import-closure correction
 
-Q3 owner attempt 8883deb0da1f4b7d8c01a1611fdc5a50 on d16dde7301ba0d68a26084e1220e2260db16b1ab /
-a40bb8536020533dc2b0ff7a2d756f207dec6d6d remains permanently consumed and
-unchanged: AMBIGUOUS / ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED, exit 2,
-86.8523292 s total wall. No tools/list or read dispatch, no account binding,
-all prohibited counters zero, no receipt. Worker EXITED_ZERO before deadline,
-parent cleanup COMPLETE, loopback NOT_REQUIRED, zero unresolved native
-resources. Three packet lengths/hashes/cross-links independently reconstructed
-from owner transcript. Original HTTP status/media/rejection predicate unknown;
-do not attribute actual incident to SSE as established fact.
+Q3-C3 executable `c16244bebfd76a0c650987152dbdac88942e13f1` / tree
+`1cf00c8ad8e8e6c993a8dc0ea0e899975a3e25db` passed feature FULL `47807606465`
+(attempt 1, 9/9 lanes + `active-coverage-from-full` + 11 unexpired artifacts)
+and develop `47809107689` (`DEVELOP_CERTIFICATION_REUSE=True`,
+`REASON=exact_feature_certification`, `IDENTITY_STABLE=True`, `OVERALL=PASS`,
+develop static artifact `16054372943`). Local/remote `develop` and
+`feature/robinhood-portfolio-manager-current` synchronized at `c16244be`.
 
-### Custody extension — 64 files plus separately pinned Q3 transcript
+Actual Q4 owner attempt `ca8e95b84e11427e9e96187988413b3c` on `c16244be` /
+`1cf00c8a` (FULL `47807606465`) is permanently consumed: `AMBIGUOUS /
+TOOL_READ_FAILED`, operator exit 2, no completion receipt, `SOURCE_STABLE=YES`,
+`unresolved_native_resources=0`. Native containment clean: `SUSPENDED`,
+`ASSIGNED`, `DELIVERED`, 1 resume, `EXITED_ZERO` before 60 s acceptance
+deadline, `loopback_cleanup=NOT_REQUIRED`, `parent_cleanup=COMPLETE`. Reported
+wrapper wall time 3,561.3040101 s reflected a pre-consent PowerShell wrapper
+piping defect (`| Tee-Object` buffered Python's no-newline interactive `input()`
+prompt before consent); future operator commands must never pipe interactive
+Python `input()` through `Tee-Object`.
 
-Preserve prior 61-file manifest baseline and all associated logs. Add:
-F:\AI\temp\arch152-pm-account-scope-attempt-8883deb0da1f4b7d8c01a1611fdc5a50
-- attempt.json: 9542 bytes, SHA-256 e73106ae4c2a16d8c327e52dca44705aaa9dbf2e6596649f5f2f12cdd662bf80
-- worker-claim.json: 505 bytes, SHA-256 c9c8df2bdfbc4e40da7abdaf64ba42d050f9022fee15e3f6249bf6e88a8fb2f9
-- evidence.json: 10823 bytes, SHA-256 cf2ae2ccf41267685e9aeeb4affc509f408a615b8075575c0f345b7455a81fa8
+Q4 verified live:
+- v2 reservation authority persisted in `attempt.json`
+  (`arch152-pm-account-scope-authority/v2`, `account-scope-streamable-http/v2`).
+- `schema_qualification.status=MATCHED`, 1 `tools/list` call/page, 5 recognized
+  read tools, all 10 pinned Stage 2 schema SHA-256 digests matched live.
+- Live Robinhood MCP POST SSE validated across 3 responses (`initialize`,
+  `tools/list`, `get_accounts`; `sse_responses_validated=3`,
+  `json_responses_validated=0`, `session_response_validated=true`).
+- `get_accounts` HTTP 200 SSE (11,042 bytes, 1 SSE event, 1 JSON-RPC message)
+  completed wire validation (`validation_stage=COMPLETE`,
+  `rejection_detail=NONE`, `read_tool_calls=1`, `read_tool_responses=1`,
+  `response_correlation=VERIFIED_FOR_RECEIVED_RESPONSES`, all prohibited
+  counters zero).
 
-Separately preserve F:\AI\temp\pm-account-scope-q3-owner-output-8883deb0da1f4b7d8c01a1611fdc5a50.txt
-(1368 bytes, SHA-256
-fdc0f7671389f38ae2aa7e21fbd02602e1d1172212c0376894be4265cf99bbf1).
-No completion receipt exists; no reconstruction or replay. Custody remains
-64/64 protected files plus separately pinned Q3 transcript and 31 registered
-worktrees with zero removals.
+Offline reproduction on Windows Python 3.14.3 under the worker's exact
+`-I -S -B` and `install_stage2_import_closure_guard` proved that `mcp` 2.2.0
+`ClientSession.validate_tool_result` lazily imports `jsonschema` on the first
+`tools/call` with an `outputSchema`, and `_STAGE2_ALLOWED_THIRD_PARTY` in
+`src/trading_bot/portfolio_manager/windows_metadata_worker_entry.py` included
+`jsonschema`/`jsonschema_specifications`/`referencing`/`rpds` while omitting
+their required runtime dependency `attrs`/`attr`, throwing
+`ModuleNotFoundError: blocked non-allowlisted third-party module: attrs` and
+mapping to `TOOL_READ_FAILED` with the exact Q4 diagnostic signature. Original
+Q4 worker exception text was not persisted; offline reproduction proves this
+closure gap unconditionally blocks any `outputSchema`-validated `tools/call`.
+Q4-C1 adds `"attr"` and `"attrs"` to `_STAGE2_ALLOWED_THIRD_PARTY` and adds
+always-run closure coverage plus an optional-SDK isolated `python -I -S -B`
+5-tool SSE + `outputSchema` end-to-end test proving
+`CAPTURED_FOR_REVIEW / ACCOUNT_SCOPE_OBSERVATION_COMPLETE` (`calls=5`,
+`responses=5`, `sse_validated=7`, `bound=True`).
 
-### Accepted Q3-C1/C2 integration and C3 reservation-authority correction
+### Custody extension — 67 files plus separately pinned Q3 and Q4 transcripts
 
-Q3-C1 (`499ef0ff0645106ab19050d71bf2a22beb382da9` /
-`61cfc7e196d8e244fb1c5acf21f353feb0a95ad8`, FULL 47779604952 SUCCESS) and
-Q3-C2 (`ac6d32d85a56b1e22a1f786d1d21b2ec3505c9b4` /
-`31e07e9cb2ce3c98b78ea88ff1edac6929cc8920`, feature FULL 47790160261 and
-develop 47792446249 SUCCESS with exact certification reuse) transport
-corrections remain accepted. Q3-C2 docs closeout
-`c8ae6002e93f0e14ada35438d8ccf79e255c829f` /
-`74310ffffe36498763223bccdbf48a55f6234694` (feature docs 47792987881 and
-develop docs 47793452200 SUCCESS) completed Q3-C2 executable and documentation
-integration.
+Preserve prior 64-file manifest baseline (including consumed Q3 attempt
+`8883deb0da1f4b7d8c01a1611fdc5a50` and pinned Q3 transcript
+`F:\AI\temp\pm-account-scope-q3-owner-output-8883deb0da1f4b7d8c01a1611fdc5a50.txt`,
+1,368 bytes, SHA-256
+`fdc0f7671389f38ae2aa7e21fbd02602e1d1172212c0376894be4265cf99bbf1`). Add 3
+immutable Q4 packet files under
+`F:\AI\temp\arch152-pm-account-scope-attempt-ca8e95b84e11427e9e96187988413b3c`:
+- `attempt.json`: 9,897 bytes, SHA-256 `95d18f331f960417332464452cafdf88be79ad013fedf6ee1a80d4130510687a`
+- `worker-claim.json`: 505 bytes, SHA-256 `e8a9de97fd85d9e65397eaa7547b71bc2039dbba9485d517592d3dac9904895a`
+- `evidence.json`: 11,491 bytes, SHA-256 `3b56f11a457070c67e5b8ad63b8ee8315dca81077f312fcfc2f4f2ed32c2a71d`
 
-Final Q4 preflight discovered an attempt-authority/evidence inconsistency in
-`src/trading_bot/portfolio_manager/qualification_attempt.py`:
-`_account_scope_authority_material()` still persisted the legacy JSON-only
-wire policy (`arch152-pm-account-scope-authority/v1`,
-`arch152-pm-account-scope-json-wire/v1`, `CORRELATED_JSON_ONLY`,
-`sse=REJECTED`), whereas accepted transport and v2 evidence use
-`account-scope-streamable-http/v2` and `JSON_AND_BOUNDED_POST_SSE_NO_GET`.
-C3 updates `_account_scope_authority_material()` to
-`arch152-pm-account-scope-authority/v2` with nested `wire_policy_version`
-bound to `_ACCOUNT_SCOPE_WIRE_POLICY_VERSION`, `response_format` bound to
-`_ACCOUNT_SCOPE_RESPONSE_FORMAT`, `sse=BOUNDED_POST_RESPONSE_ONLY`, explicit
-`standalone_get_stream=REJECTED`, `last_event_id=REJECTED`,
-`resumption=REJECTED`, `automatic_retry=False`, and the four enforced response/
-SSE numeric bounds from existing source constants, keeping the reservation
-envelope, five-tool allowlist, schema baseline, deadlines, limits and
-non-adoptable disposition unchanged. Historical v1 attempts/packets remain
-immutable. Accepted transport parser, worker, supervisor, containment and
-account reader are unmodified.
+Separately preserve Q4 transcript
+`F:\AI\temp\pm-account-scope-q4-owner-output-ca8e95b84e11427e9e96187988413b3c.txt`
+(1,984 bytes, SHA-256
+`5a681cc81f0b7287d6742db114368bd44e9dbbc0e5e11d67c89ee20068f73370`).
+No Q4 completion receipt exists; no replay or modification. All 67 protected
+files, both transcripts, and all 31 registered worktrees remain preserved with
+zero removals.
 
-### Next owner boundary — Q4 blocked pending C3 FULL certification and integration
+### Next owner boundary — Q5 blocked pending Q4-C1 FULL certification and integration
 
-No Q4 attempt has been reserved or executed. Q4 actual account-scope
-qualification is BLOCKED pending C3 exact-source acceptance, C3's own terminal
-hosted FULL certification (do not reuse `47790160261` for the changed
-executable), and ordinary fast-forward `develop` integration with verified
-develop certification reuse. Because C3 includes these current documentation
-updates, no recursive docs-only closeout commit is needed after C3 integration.
-Do not run a duplicate local FULL suite.
+No Q5 attempt has been reserved or executed. Q5 actual account-scope
+qualification is BLOCKED pending Q4-C1 exact-source acceptance, Q4-C1's own
+terminal hosted FULL certification (do not reuse `47807606465`), and ordinary
+fast-forward `develop` integration with verified develop certification reuse.
+Because Q4-C1 includes these current documentation updates, no recursive
+docs-only closeout commit is needed after Q4-C1 integration. Do not run a
+duplicate local FULL suite.
 
-Only after C3 source acceptance, new terminal FULL certification and `develop`
-fast-forward integration may one fresh separately reviewed owner Q4 attempt
-proceed on the synchronized C3 HEAD/tree using C3's new FULL run ID, canonical
-interpreter and exact worktree `src`. Operator
+Only after Q4-C1 source acceptance, new terminal FULL certification and
+`develop` fast-forward integration may one fresh separately reviewed owner Q5
+attempt proceed on the synchronized Q4-C1 HEAD/tree using Q4-C1's new FULL run
+ID, canonical interpreter, exact worktree `src`, and direct interactive console
+I/O (no `| Tee-Object` pipe; `Start-Transcript` only after local SHA-256
+derivation). Operator
 `trading_bot.portfolio_manager.windows_metadata_operator
 --execute-pm-account-scope --selected-account-fingerprint --attempt-id
 --expected-source-head --expected-source-tree --source-certification-run-id`.
@@ -80,27 +96,31 @@ Derive exact intended account SHA-256 locally, never share raw number.
 Interactive consent `AUTHORIZE ONE READ-ONLY PM ACCOUNT-SCOPE QUALIFICATION`.
 Existing token only, freshness checked; no refresh, OAuth, retry, reconnect,
 metadata-only replay, GET stream, resume or Last-Event-ID. No old attempt ID.
-120 s cold preparation, 60 s acceptance, 10 s/request, one session,
-20 metadata pages, 100 accounts, 3 position pages/1000 rows, 3 order
-pages/300 rows, max 20 symbols/quote batch, 50 quote calls, 58 total reads.
-Exact ten schema digests and compatible shapes before any read; five
-approved read tools only, same-account unfiltered ordinary orders and
-one-use cursors, validated position quote scope. JSON or bounded POST SSE,
-original raw correlation, 2 MiB/64 events/4096 lines/one response message,
-identity encoding. Fixed v2 diagnostics, no raw provider or financial data.
-Preserve native foreground ownership hold. Return sanitized packet JSON,
-hashes and live operator result, not raw account data. Accept for independent
-review only with CAPTURED_FOR_REVIEW, live accepted receipt, exit zero,
-zero unresolved native resources. Failed/ambiguous attempt retained,
-never replayed; diagnosis based on exact new sanitized fields.
+Preserve all 120/60/10 s deadlines, read/page/row/quote budgets, v2 diagnostics,
+and foreground native ownership hold. Accept for independent review only with
+`CAPTURED_FOR_REVIEW`, live accepted receipt, exit zero, zero unresolved native
+resources. Request-bound observation remains non-adoptable
+(`CURRENT_PROVIDER_ORDER_SCOPE_UNQUALIFIED`); no adoption, reconciliation, risk
+preview, shadow authority, order effects, production, scheduler, or
+`FINAL_HOLDOUT`.
 
-Request-bound observation does not prove independent account identity,
-all-source/all-age ordinary-order coverage, retention or advanced-order
-exposure. CURRENT_PROVIDER_ORDER_SCOPE_UNQUALIFIED and non-adoptable.
-No adoption, durable reconciliation, risk preview, shadow authority,
-order effects, production or scheduler. A149 remains research-only;
-current adjusted signal/raw execution inputs and operating strategy
-admission gated. No FINAL_HOLDOUT or historical replay.
+## Historical transition — PM-BROKERAGE-ACCOUNT-SCOPE-Q3-C3 accepted and integrated
+
+Q3 owner attempt 8883deb0da1f4b7d8c01a1611fdc5a50 on d16dde7301ba0d68a26084e1220e2260db16b1ab /
+a40bb8536020533dc2b0ff7a2d756f207dec6d6d remains permanently consumed and
+unchanged: AMBIGUOUS / ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED, exit 2,
+86.8523292 s total wall.
+F:\AI\temp\arch152-pm-account-scope-attempt-8883deb0da1f4b7d8c01a1611fdc5a50
+- attempt.json: 9542 bytes, SHA-256 e73106ae4c2a16d8c327e52dca44705aaa9dbf2e6596649f5f2f12cdd662bf80
+- worker-claim.json: 505 bytes, SHA-256 c9c8df2bdfbc4e40da7abdaf64ba42d050f9022fee15e3f6249bf6e88a8fb2f9
+- evidence.json: 10823 bytes, SHA-256 cf2ae2ccf41267685e9aeeb4affc509f408a615b8075575c0f345b7455a81fa8
+Q3-C1 (`499ef0ff0645106ab19050d71bf2a22beb382da9`, FULL 47779604952), Q3-C2
+(`ac6d32d85a56b1e22a1f786d1d21b2ec3505c9b4`, FULL 47790160261 / develop
+47792446249, docs `c8ae6002e93f0e14ada35438d8ccf79e255c829f`, feature
+47792987881 / develop 47793452200), and Q3-C3
+(`c16244bebfd76a0c650987152dbdac88942e13f1` /
+`1cf00c8ad8e8e6c993a8dc0ea0e899975a3e25db`, FULL 47807606465 / develop
+47809107689) all completed terminal SUCCESS and were fast-forward integrated.
 
 ## Historical transition — PM-BROKERAGE-ACCOUNT-SCOPE-Q2-C1 integrated
 

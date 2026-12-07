@@ -1,6 +1,80 @@
 # Portfolio Manager brokerage operating boundary
 
-## PM-BROKERAGE-ACCOUNT-SCOPE-Q3-C3 reservation authority and wire-policy consistency
+## PM-BROKERAGE-ACCOUNT-SCOPE-Q4-C1 worker import-closure correction
+
+Q3-C3 (`c16244bebfd76a0c650987152dbdac88942e13f1` / tree
+`1cf00c8ad8e8e6c993a8dc0ea0e899975a3e25db`) was accepted and fast-forward
+integrated after terminal feature FULL `47807606465` (attempt 1, 9/9 lanes +
+`active-coverage-from-full` + 11 unexpired artifacts) and develop `47809107689`
+(`DEVELOP_CERTIFICATION_REUSE=True`, `REASON=exact_feature_certification`).
+
+Actual Q4 account-scope attempt `ca8e95b84e11427e9e96187988413b3c` on accepted
+C3 source is permanently consumed. It returned `AMBIGUOUS / TOOL_READ_FAILED`,
+operator exit 2, with `COMPLETION_RECEIPT=ABSENT`, `SOURCE_STABLE=YES`, and
+clean native containment (`SUSPENDED`, `ASSIGNED`, `DELIVERED`, 1 resume,
+`EXITED_ZERO` before the 60 s acceptance deadline, `loopback_cleanup=NOT_REQUIRED`,
+`parent_cleanup=COMPLETE`, `unresolved_native_resources=0`). Wrapper wall time
+(3,561.3040101 s) reflected a pre-consent PowerShell piping defect (`| Tee-Object`
+buffered Python's no-newline interactive `input()` prompt before consent);
+operator commands must never pipe interactive Python `input()` through
+`Tee-Object`.
+
+Q4 established live wire and schema facts:
+- `attempt.json` persisted `arch152-pm-account-scope-authority/v2` and
+  `account-scope-streamable-http/v2`.
+- `schema_qualification.status=MATCHED`, 1 `tools/list` call/page, 5 recognized
+  read tools, all 10 pinned Stage 2 schema SHA-256 digests matched live.
+- Live Robinhood MCP POST SSE responses passed wire validation for
+  `initialize`, `tools/list`, and `get_accounts` (`sse_responses_validated=3`,
+  `json_responses_validated=0`, `session_response_validated=true`).
+- `get_accounts` returned HTTP 200 `text/event-stream` (`content_encoding_class=IDENTITY`,
+  11,042 bytes, 1 SSE event, 1 JSON-RPC message) and completed wire validation
+  (`validation_stage=COMPLETE`, `rejection_detail=NONE`, `read_tool_calls=1`,
+  `read_tool_responses=1`, `response_correlation=VERIFIED_FOR_RECEIVED_RESPONSES`,
+  all prohibited dispatch counters zero).
+
+Custody extends from 64 to 67 immutable protected files plus the separately
+pinned Q4 transcript, preserving
+`F:\AI\temp\arch152-pm-account-scope-attempt-ca8e95b84e11427e9e96187988413b3c`:
+- `attempt.json` (9,897 bytes, SHA-256 `95d18f331f960417332464452cafdf88be79ad013fedf6ee1a80d4130510687a`)
+- `worker-claim.json` (505 bytes, SHA-256 `e8a9de97fd85d9e65397eaa7547b71bc2039dbba9485d517592d3dac9904895a`)
+- `evidence.json` (11,491 bytes, SHA-256 `3b56f11a457070c67e5b8ad63b8ee8315dca81077f312fcfc2f4f2ed32c2a71d`)
+
+Q4 owner transcript preserved at
+`F:\AI\temp\pm-account-scope-q4-owner-output-ca8e95b84e11427e9e96187988413b3c.txt`
+(1,984 bytes, SHA-256
+`5a681cc81f0b7287d6742db114368bd44e9dbbc0e5e11d67c89ee20068f73370`). All 31
+registered worktrees remain intact with zero removals.
+
+Offline reproduction on Windows Python 3.14.3 under the worker's exact
+`python -I -S -B` and `install_stage2_import_closure_guard` with installed
+`mcp` 2.2.0, `httpx2` 2.13.1, `jsonschema` 4.26.0, `referencing` 0.37.0, and
+`attrs` 26.1.0 reproduced the exact Q4 signature (`AMBIGUOUS / TOOL_READ_FAILED`,
+`schema_status=MATCHED`, `read_tool_calls=1`, `read_tool_responses=1`,
+`sse_responses_validated=3`, `phase=GET_ACCOUNTS`, `validation_stage=COMPLETE`,
+`rejection_detail=NONE`, `account_selection_bound=False`): `ClientSession.validate_tool_result`
+lazily imports `jsonschema` on the first `tools/call` with an `outputSchema`,
+and `_STAGE2_ALLOWED_THIRD_PARTY` in `windows_metadata_worker_entry.py`
+admitted `jsonschema`, `jsonschema_specifications`, `referencing`, and `rpds`
+while omitting their required runtime dependency `attrs`/`attr`, causing
+`ModuleNotFoundError: blocked non-allowlisted third-party module: attrs`
+inside `call_tool`, which `account_scope_observation.py` maps to
+`TOOL_READ_FAILED`. Because the original Q4 worker exception text was discarded,
+exact retrospective exception text is unrecorded; offline reproduction proves
+this missing allowlist dependency unconditionally prevents any `outputSchema`-
+validated `tools/call` from succeeding in the isolated worker.
+
+Q4-C1 adds `"attr"` and `"attrs"` to `_STAGE2_ALLOWED_THIRD_PARTY` and adds
+both always-run import-closure unit coverage and an optional-SDK isolated
+`python -I -S -B` five-tool POST SSE + `outputSchema` regression test proving
+`CAPTURED_FOR_REVIEW / ACCOUNT_SCOPE_OBSERVATION_COMPLETE` (`calls=5`,
+`responses=5`, `sse_validated=7`, `bound=True`). No other transport, wire
+policy, reservation authority, schema, or worker contract is altered. Q5 actual
+account-scope qualification is BLOCKED pending Q4-C1 acceptance, its own
+terminal hosted FULL certification (do not reuse `47807606465`), and exact-SHA
+fast-forward `develop` integration with verified certification reuse.
+
+## Historical — PM-BROKERAGE-ACCOUNT-SCOPE-Q3-C3 reservation authority and wire-policy consistency
 
 Q3-C1/C2 transport corrections remain accepted, and Q3-C2 executable
 (`ac6d32d85a56b1e22a1f786d1d21b2ec3505c9b4` / tree

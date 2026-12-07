@@ -1,5 +1,26 @@
 # Portfolio Manager brokerage operating boundary
 
+## Accepted Q3-C1/C2 executable integration — next Q4 owner observation
+
+Executable ac6d32d85a56b1e22a1f786d1d21b2ec3505c9b4 /
+31e07e9cb2ce3c98b78ea88ff1edac6929cc8920 accepted for source only.
+C1 FULL 47779604952 retained; C2 feature FULL 47790160261 and develop
+47792446249 terminal SUCCESS, exact feature certification reuse verified.
+Combined eleven-path two-commit range; seven C2 paths. All nine FULL
+lanes, active coverage and eleven retained artifacts verified. Owner
+ordinary integration PASS, 64/64 protected files, pinned Q3 transcript
+and 31 worktrees preserved. No duplicate FULL.
+
+Next is terminal docs synchronization then one fresh Q4 owner operation
+with existing fresh token, explicit local account fingerprint and exact
+interactive consent. Bounded JSON/POST SSE original-ID correlation,
+no GET or Last-Event-ID, no reconnect, refresh or retry. Versioned
+sanitized diagnostics retain exact phase and truthful count basis.
+Original Q3 cause remains unconfirmed; actual provider compatibility
+and order semantics unqualified. Preserve failed packets and live result;
+disk receipt alone insufficient. No adoptable account state or trade
+authority follows from a successful observation.
+
 ## PM-BROKERAGE-ACCOUNT-SCOPE-Q3-C2 wire prohibition and diagnostic integrity correction
 
 Independent exact-source review of Q3-C1 (`499ef0ff0645106ab19050d71bf2a22beb382da9`

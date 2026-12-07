@@ -1,6 +1,89 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-BROKERAGE-ACCOUNT-SCOPE-Q2-C1 integrated
+## Current transition — PM-BROKERAGE-ACCOUNT-SCOPE-Q3-C2 integrated
+
+Q3 owner attempt 8883deb0da1f4b7d8c01a1611fdc5a50 on d16dde7301ba0d68a26084e1220e2260db16b1ab /
+a40bb8536020533dc2b0ff7a2d756f207dec6d6d returned AMBIGUOUS /
+ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED, exit 2, 86.8523292 s total wall.
+No tools/list or read dispatch, no account binding, all prohibited counters
+zero, no receipt. Worker EXITED_ZERO before deadline, parent cleanup
+COMPLETE, loopback NOT_REQUIRED, zero unresolved native resources.
+Three packet lengths/hashes/cross-links independently reconstructed from
+owner transcript. Original HTTP status/media/rejection predicate unknown;
+do not attribute actual incident to SSE as established fact.
+
+### Custody extension — 64 files plus separately pinned Q3 transcript
+
+Preserve prior 61-file manifest baseline and all associated logs. Add:
+F:\AI\temp\arch152-pm-account-scope-attempt-8883deb0da1f4b7d8c01a1611fdc5a50
+- attempt.json: 9542 bytes, SHA-256 e73106ae4c2a16d8c327e52dca44705aaa9dbf2e6596649f5f2f12cdd662bf80
+- worker-claim.json: 505 bytes, SHA-256 c9c8df2bdfbc4e40da7abdaf64ba42d050f9022fee15e3f6249bf6e88a8fb2f9
+- evidence.json: 10823 bytes, SHA-256 cf2ae2ccf41267685e9aeeb4affc509f408a615b8075575c0f345b7455a81fa8
+
+Separately preserve F:\AI\temp\pm-account-scope-q3-owner-output-8883deb0da1f4b7d8c01a1611fdc5a50.txt
+(1368 bytes per implementer, SHA-256
+fdc0f7671389f38ae2aa7e21fbd02602e1d1172212c0376894be4265cf99bbf1).
+No completion receipt exists; no reconstruction or replay. Owner and
+implementer custody 64/64 and 31 registered worktrees, zero removals.
+No local filesystem access by ChatGPT; transcript hash owner-reported.
+
+### Accepted executable correction
+
+C1 499ef0ff0645106ab19050d71bf2a22beb382da9 /
+61cfc7e196d8e244fb1c5acf21f353feb0a95ad8, FULL 47779604952 SUCCESS:
+offline reproduction of valid POST SSE rejection, original JSON-RPC ID
+checked before SDK normalization, bounded JSON/POST SSE support, v2
+worker/evidence and fixed diagnostics. C2 ac6d32d85a56b1e22a1f786d1d21b2ec3505c9b4 /
+31e07e9cb2ce3c98b78ea88ff1edac6929cc8920: seven-path correction of
+Last-Event-ID guard, stale phase diagnostics and declared/observed count
+integrity. Both offline defects reproduced before correction per implementer.
+Combined exact two-commit eleven-path range. Final feature FULL 47790160261
+and develop 47792446249 terminal SUCCESS; develop static job 146537784328
+confirms exact identity, DEVELOP_CERTIFICATION_REUSE=True,
+REASON=exact_feature_certification, IDENTITY_STABLE=True, OVERALL=PASS.
+Nine lanes, source-static, authenticated active coverage and source-gates
+passed; all eleven retained artifacts verified. Implementer reports C1
+254 focused and 50 SDK-absent passes, C2 147 focused and 58 SDK-absent
+passes, zero skips, admission PASS. Owner ordinary FF/push PASS.
+No duplicate local FULL, no separate infrastructure checkpoint.
+
+### Next owner boundary — Q4 actual account-scope observation
+
+Terminal docs-only feature gate, guarded local feature catch-up/develop FF
+with 64-file custody and pinned Q3 transcript, terminal develop docs gate;
+no recursive closeout. After exact command review, fresh 32-hex attempt
+on synchronized docs descendant; use executable certification 47790160261,
+canonical interpreter and exact worktree src. Operator
+trading_bot.portfolio_manager.windows_metadata_operator
+--execute-pm-account-scope --selected-account-fingerprint --attempt-id
+--expected-source-head --expected-source-tree --source-certification-run-id.
+Derive exact intended account SHA-256 locally, never share raw number.
+Interactive consent AUTHORIZE ONE READ-ONLY PM ACCOUNT-SCOPE QUALIFICATION.
+Existing token only, freshness checked; no refresh, OAuth, retry, reconnect,
+metadata-only replay, GET stream, resume or Last-Event-ID. No old attempt ID.
+120 s cold preparation, 60 s acceptance, 10 s/request, one session,
+20 metadata pages, 100 accounts, 3 position pages/1000 rows, 3 order
+pages/300 rows, max 20 symbols/quote batch, 50 quote calls, 58 total reads.
+Exact ten schema digests and compatible shapes before any read; five
+approved read tools only, same-account unfiltered ordinary orders and
+one-use cursors, validated position quote scope. JSON or bounded POST SSE,
+original raw correlation, 2 MiB/64 events/4096 lines/one response message,
+identity encoding. Fixed v2 diagnostics, no raw provider or financial data.
+Preserve native foreground ownership hold. Return sanitized packet JSON,
+hashes and live operator result, not raw account data. Accept for independent
+review only with CAPTURED_FOR_REVIEW, live accepted receipt, exit zero,
+zero unresolved native resources. Failed/ambiguous attempt retained,
+never replayed; diagnosis based on exact new sanitized fields.
+
+Request-bound observation does not prove independent account identity,
+all-source/all-age ordinary-order coverage, retention or advanced-order
+exposure. CURRENT_PROVIDER_ORDER_SCOPE_UNQUALIFIED and non-adoptable.
+No adoption, durable reconciliation, risk preview, shadow authority,
+order effects, production or scheduler. A149 remains research-only;
+current adjusted signal/raw execution inputs and operating strategy
+admission gated. No FINAL_HOLDOUT or historical replay.
+
+## Historical transition — PM-BROKERAGE-ACCOUNT-SCOPE-Q2-C1 integrated
 
 Q1 design accepted with amendments: request-bound observation only,
 exact schema compatibility, bounded quote batching, no relaxation of
@@ -27,7 +110,7 @@ Local evidence not independently accessed. Owner ordinary develop FF/push
 PASS, 61/61 protected files, 31 worktrees, no removals. Preserve all prior
 manifests, packets, local logs and exceptions; no cleanup or rebaseline.
 
-### Next owner boundary — first actual account-scope qualification
+### Historical owner boundary — first actual account-scope qualification (consumed)
 
 Terminal docs-only feature gate, guarded local feature catch-up/develop
 FF with 61-file custody, terminal develop docs gate; no recursive closeout.

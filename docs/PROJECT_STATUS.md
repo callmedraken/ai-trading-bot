@@ -1,6 +1,33 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-BROKERAGE-ACCOUNT-SCOPE-Q2-C1 integrated
+## Current milestone — PM-BROKERAGE-ACCOUNT-SCOPE-Q3-C2 integrated
+
+Executable HEAD ac6d32d85a56b1e22a1f786d1d21b2ec3505c9b4 / tree
+31e07e9cb2ce3c98b78ea88ff1edac6929cc8920 accepted and fast-forward
+integrated. Feature FULL 47790160261 and develop 47792446249 terminal
+SUCCESS; exact feature certification reuse independently confirmed.
+Nine FULL lanes, authenticated active coverage and eleven retained
+artifacts verified. C1 FULL 47779604952 preserved. Owner integration
+PASS; 64/64 protected files, Q3 transcript and 31 worktrees preserved.
+
+Q3 actual attempt 8883deb0da1f4b7d8c01a1611fdc5a50 permanently consumed:
+AMBIGUOUS / ACCOUNT_SCOPE_HTTP_RESPONSE_REJECTED, exit 2, no receipt,
+no tools/list or reads, cleanup complete. Exact incident cause unknown.
+C1 corrects documented JSON-only compatibility deficiency with bounded
+POST SSE and v2 diagnostics. C2 enforces Last-Event-ID prohibition,
+per-request diagnostic reset and truthful observed counts. Both source
+corrections accepted; no actual compatibility claim.
+
+Next: terminal docs-only feature/develop synchronization, then Q4, one
+fresh separately reviewed owner account-scope observation using existing
+fresh token, explicit local account fingerprint and interactive consent.
+No replay, refresh, reconnect, retry or metadata-only operation.
+No adoption, reconciliation, risk preview, trading or scheduler.
+Provider order scope and independent account identity remain unqualified.
+A149 remains CONFIRMATION_CANDIDATE_ONLY; current market inputs and
+operating strategy admission gated. No FINAL_HOLDOUT or duplicate FULL.
+
+## Historical milestone — PM-BROKERAGE-ACCOUNT-SCOPE-Q2-C1 integrated
 
 Executable HEAD 22ae435cdb20237401aca38f300fe37512eab39c / tree
 fba93421141b5d63950f8850431dcee7bf7c107b accepted for source only.
@@ -10,7 +37,7 @@ active coverage passed, eleven artifacts available. Original red
 47757237227 preserved; C1 test-only optional-SDK correction accepted.
 Owner integration PASS, 61/61 protected files and 31 worktrees retained.
 
-Next: terminal docs-only feature and develop synchronization, then one
+Historical next step: terminal docs-only feature and develop synchronization, then one
 separately reviewed owner account-scope attempt with locally derived
 selected-account SHA-256, fresh ID, existing fresh token and interactive
 consent. Exact schema pins and compatible shapes before dispatch; five

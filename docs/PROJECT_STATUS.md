@@ -1,6 +1,54 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-SHADOW-PREVIEW-Q1 combined disarmed shadow adoption, operational dual-basis market inputs, desktop shadow wiring, and delegation workflow
+## Current milestone — PM-SHADOW-PREVIEW-Q1 live operational market inputs admitted, offline A149 shadow signal computed, and worktrees retired (31 -> 22)
+
+`PM-SHADOW-PREVIEW-Q1` executable HEAD `ad29140f2589687bab497fb405a9b0187177d1ef`
+/ tree `133ffe9cf8311ac5165bab89eacb3513c8495828` was accepted and fast-forward
+integrated: feature FULL `47963414084` and develop `47964507223` terminal
+SUCCESS attempt 1 with exact feature certification reuse
+(`DEVELOP_CERTIFICATION_REUSE=True`, `REASON=exact_feature_certification`,
+9/9 lanes, authenticated active coverage, 11 retained artifacts).
+
+Actual owner operational dual-basis Alpaca market-input acquisition for
+valuation session `2026-12-07` (`as_of_utc=2026-12-08T05:19:00+00:00`) succeeded
+and passed offline admission (`shadow_market_inputs_admitted=true`,
+`live_trading_approved=false`, `provider_signature_claimed=false`,
+`raw_responses_retained=false`): 16/16 single-page SIP requests (8
+`adjustment=all` spanning `2025-11-26` through `2026-12-07`, 258 sessions/ETF;
+8 `adjustment=raw` for `2026-12-07`), packet UUID
+`4af21475-9386-5fca-a866-deee12a57323`, manifest UUID
+`cd385eed-cf1d-54f7-824f-78946fd96134`. All five immutable packet files were
+independently verified on disk, extending protected custody from 74 to **79
+immutable files** plus 4 account-scope owner transcripts.
+
+Offline disarmed A149 shadow signal (`compute_a149_shadow_signal`,
+`signal_identity=9d5a73e3-3707-5014-8dbf-e162105bdcac`, bound to Q2
+confirmation pair `e415b7ad-16e1-5e13-a58c-3cef6ee0ca80`,
+`signal_date=2026-11-30`, `valuation_session=2026-12-07`): target **`PDBC`**
+(`+53.69%` 12-1m momentum, raw close `13.16`; followed by `EEM +17.89%`,
+`QQQ +17.00%`, `IWM +16.01%`, `SPY +14.42%`, `EFA +13.76%`, `GLD -3.80%`,
+`TLT -6.27%`). Disarmed shadow signal only; no broker dispatch or live
+authority.
+
+Reviewed ordinary non-force temporary-worktree retirement completed
+(`PASS_WITH_EXCEPTIONS`): registered worktrees reduced `31 -> 29 -> 22`,
+7 durable retained refs created (`refs/retired/pm-shadow-20261207/*`), 7 merged
+local branches deleted via `git branch -d`, 22 active/dirty/unmerged/custody
+worktrees retained (including `pm-windows-backend-prep`, C3-E37, and
+17/17 canonical untracked artifacts). Six retired paths retained leftover
+ignored cache directories (`Directory not empty` on final unlink); zero force,
+prune, clean, recursive deletion, or remote branch deletion was used.
+
+Next: finish docs-only closeout CI and exact-SHA `develop` fast-forward (no
+recursive closeout), then choose the next bounded product milestone:
+1. **End-to-end disarmed desktop `READ_ONLY_SHADOW` session** (live read-only
+   in-memory Q6-class account observation paired with the admitted `2026-12-07`
+   dual-basis market-input packet in `operational_window.py`), or
+2. **Supervised small-money execution readiness review** (designing the
+   separate broker-execution / order-reconciliation / operator-interlock gates;
+   live trading remains NO-GO until separately reviewed and accepted).
+
+## Historical milestone — PM-SHADOW-PREVIEW-Q1 source accepted and integrated
 
 Building on accepted live Q6 account-scope observation
 (`14caf747bc4c4c94a6c6122b3bf19fc6`, docs closeout

@@ -1,6 +1,76 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-SHADOW-PREVIEW-Q1 combined disarmed shadow adoption, operational market inputs, desktop shadow wiring, and delegation workflow
+## Current transition — PM-SHADOW-PREVIEW-Q1 operational market inputs admitted, offline A149 shadow signal computed, and worktrees retired (31 -> 22)
+
+`PM-SHADOW-PREVIEW-Q1` executable `ad29140f2589687bab497fb405a9b0187177d1ef` /
+tree `133ffe9cf8311ac5165bab89eacb3513c8495828` passed feature FULL
+`47963414084` (attempt 1, 9/9 lanes + `active-coverage-from-full` + 11
+unexpired artifacts) and develop `47964507223` (`DEVELOP_CERTIFICATION_REUSE=True`,
+`REASON=exact_feature_certification`, `IDENTITY_STABLE=True`, `OVERALL=PASS`,
+develop static artifact `16124722241`).
+
+### Accepted 2026-12-07 dual-basis operational market-input packet & offline A149 shadow signal
+
+Owner-executed operational Alpaca acquisition and offline admission succeeded
+for `valuation_session=2026-12-07`, `signal_date=2026-11-30`,
+`signal_start_session=2025-11-26`, `as_of_utc=2026-12-08T05:19:00+00:00`:
+16/16 single-page SIP requests (258 `adjustment=all` sessions/ETF + 1
+`adjustment=raw` session/ETF), `shadow_market_inputs_admitted=true`,
+`live_trading_approved=false`, `provider_signature_claimed=false`,
+`raw_responses_retained=false`.
+
+Packet UUID `4af21475-9386-5fca-a866-deee12a57323`, manifest UUID
+`cd385eed-cf1d-54f7-824f-78946fd96134`, signal dataset UUID
+`a47db7eb-4154-582c-9d4f-9df3c01b7000`, execution dataset UUID
+`e622545d-4a6e-5e9e-a696-07d84a435f87`. Custody extends from 74 to **79
+immutable protected files** plus 4 account-scope transcripts, preserving
+`F:\AI\temp\alpaca-operational-shadow-2026-12-07-ada7e232c6a2459b8570f0867a98f97b`
+(all 5 byte sizes and SHA-256 digests independently verified on disk):
+- `acquisition-request.json`: 971 bytes, SHA-256 `16890af3ccbf446217a67a2f11f2be0be77a6e1ac52f8314481816bebf4291d5`
+- `acquisition-outcome.json`: 8,734 bytes, SHA-256 `e7f922a23718a300c2d8348710ada065d2bb785a72658fcc8facaeba08546d51`
+- `signal-dataset.json`: 239,727 bytes, SHA-256 `58dd9aae69a1d7f1df951400508f2c158b780dc58ea976492c25c6990a766741`
+- `execution-dataset.json`: 1,451 bytes, SHA-256 `484a13713d4d33e8a9fa21db0cd3eac86468e50efa8192d4131dd262eec307bf`
+- `operational-market-inputs-manifest.json`: 10,134 bytes, SHA-256 `24bc26ade063e9baf9e7a2ab751cc5b4898d3c167c9d091fb2d97d884a24ec22`
+
+Offline A149 shadow signal (`compute_a149_shadow_signal`,
+`signal_identity=9d5a73e3-3707-5014-8dbf-e162105bdcac`,
+`strategy_id=MONTHLY_CROSS_ASSET_DEFENSIVE_ROTATION_V1`, bound to Q2
+confirmation pair `e415b7ad-16e1-5e13-a58c-3cef6ee0ca80`):
+- Target: **`PDBC`** (12-1m score `+0.5368936`, `2026-12-07` raw close `13.16`)
+- Remaining ranked scores: `EEM +0.1789474` (`58.03`), `QQQ +0.1700033`
+  (`644.16`), `IWM +0.1601242` (`271.44`), `SPY +0.1442169` (`721.14`),
+  `EFA +0.1375777` (`101.52`), `GLD -0.0379777` (`346.38`), `TLT -0.0627392`
+  (`80.63`). Disarmed shadow signal only; no dispatch or trading authority.
+
+### Reviewed temporary-worktree retirement (`31 -> 22`, `PASS_WITH_EXCEPTIONS`)
+
+With explicit owner authorization, ordinary non-force retirement reduced
+registered worktrees `31 -> 29 -> 22` (`pm-sync-c1-prep` and `pm-ai-strategy`
+were already unregistered prior to execution; 7 remaining reviewed clean/merged
+temporary worktrees were unregistered via ordinary `git worktree remove`, 7
+durable retained refs created under `refs/retired/pm-shadow-20261207/*`, and 7
+merged local branches deleted via `git branch -d`:
+`feature/robinhood-pm-brokerage`, `feature/research-pm-desktop`,
+`feature/research-pm-market-data`, `feature/research-pm-par2-c1-brokerage`,
+`feature/research-pm-par2-c1-certification`,
+`feature/research-pm-par2-certification`, `feature/research-pm-par3-strategy`).
+Six of the seven retired paths left ignored cache subdirectories on disk
+(`Directory not empty` on final directory unlink); per `AGENTS.md`, no force,
+prune, clean, recursive deletion, or remote branch deletion was used. All 22
+active, dirty, historical custody (`pm-windows-backend-prep`, C3-E37), and
+unmerged/reflog-unique worktrees plus 17/17 canonical untracked artifacts and
+79/79 protected custody files remain intact.
+
+### Next boundary
+
+Finish terminal docs-only feature CI and exact-SHA `develop` fast-forward for
+this closeout (no recursive closeout; no duplicate local FULL). Next bounded
+options: (1) wire end-to-end disarmed `READ_ONLY_SHADOW` desktop preview using
+the admitted `2026-12-07` market-input packet + a live read-only Q6-class
+account observation, or (2) begin supervised small-money execution readiness
+design review (live trading remains NO-GO until separately reviewed/accepted).
+
+## Historical transition — PM-SHADOW-PREVIEW-Q1 source accepted and integrated
 
 Accepted live Q6 account-scope observation (`14caf747bc4c4c94a6c6122b3bf19fc6`)
 was closed out and synchronized at `e992394357d739e60e4c18e526306acdfea0636d` /

@@ -1,5 +1,27 @@
 # PM-COMPLETION B — A149 market-input source contract
 
+## Actual PM-OPERATIONAL-MARKET-INPUTS-Q1 2026-12-07 dual-basis admission
+
+Owner-executed operational dual-basis Alpaca acquisition on accepted
+`PM-SHADOW-PREVIEW-Q1` source (`ad29140f2589687bab497fb405a9b0187177d1ef` /
+tree `133ffe9cf8311ac5165bab89eacb3513c8495828`, FULL `47963414084`, develop
+`47964507223`) completed 16/16 single-page SIP requests (8 `adjustment=all`
+spanning `2025-11-26` through `2026-12-07`, 258 sessions/ETF; 8 `adjustment=raw`
+for `2026-12-07`, `as_of_utc=2026-12-08T05:19:00+00:00`) and passed offline
+admission (`shadow_market_inputs_admitted=true`, `live_trading_approved=false`,
+`provider_signature_claimed=false`, `raw_responses_retained=false`).
+
+Packet UUID `4af21475-9386-5fca-a866-deee12a57323`, manifest UUID
+`cd385eed-cf1d-54f7-824f-78946fd96134`, preserved at
+`F:\AI\temp\alpaca-operational-shadow-2026-12-07-ada7e232c6a2459b8570f0867a98f97b`
+(all 5 hashes independently verified on disk, extending protected custody
+`74 -> 79` immutable files):
+- `acquisition-request.json` (971 bytes, SHA-256 `16890af3ccbf446217a67a2f11f2be0be77a6e1ac52f8314481816bebf4291d5`)
+- `acquisition-outcome.json` (8,734 bytes, SHA-256 `e7f922a23718a300c2d8348710ada065d2bb785a72658fcc8facaeba08546d51`)
+- `signal-dataset.json` (239,727 bytes, SHA-256 `58dd9aae69a1d7f1df951400508f2c158b780dc58ea976492c25c6990a766741`)
+- `execution-dataset.json` (1,451 bytes, SHA-256 `484a13713d4d33e8a9fa21db0cd3eac86468e50efa8192d4131dd262eec307bf`)
+- `operational-market-inputs-manifest.json` (10,134 bytes, SHA-256 `24bc26ade063e9baf9e7a2ab751cc5b4898d3c167c9d091fb2d97d884a24ec22`)
+
 ## PM-OPERATIONAL-MARKET-INPUTS-Q1 dual-basis operational shadow acquisition (source-only)
 
 `src/trading_bot/portfolio_manager/operational_market_inputs.py` adds a

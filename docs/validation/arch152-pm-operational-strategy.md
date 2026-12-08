@@ -1,5 +1,17 @@
 # Portfolio Manager operating strategy and market inputs
 
+## Actual PM-OPERATIONAL-STRATEGY-Q1 offline 2026-12-07 A149 shadow signal
+
+Offline `compute_a149_shadow_signal()` on admitted `2026-12-07` dual-basis
+packet `4af21475-9386-5fca-a866-deee12a57323` (`signal_date=2026-11-30`,
+`valuation_session=2026-12-07`, bound to accepted Q2 confirmation pair
+`e415b7ad-16e1-5e13-a58c-3cef6ee0ca80`) produced deterministic
+`signal_identity=9d5a73e3-3707-5014-8dbf-e162105bdcac`: target **`PDBC`**
+(12-1m momentum `+0.5368936`, raw `2026-12-07` close `13.16`; followed by
+`EEM +0.1789474`, `QQQ +0.1700033`, `IWM +0.1601242`, `SPY +0.1442169`,
+`EFA +0.1375777`, `GLD -0.0379777`, `TLT -0.0627392`). Disarmed shadow signal
+only (`live_trading_approved=false`); no broker dispatch or live authority.
+
 ## PM-OPERATIONAL-STRATEGY-Q1 disarmed A149 shadow strategy admission (source-only)
 
 `src/trading_bot/portfolio_manager/pm_shadow_strategy.py` adds a dedicated,

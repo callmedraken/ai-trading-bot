@@ -33,6 +33,10 @@ from trading_bot.portfolio_manager.supervised_execution import (
     SupervisedExecutionStore,
     SupervisedOrderIntent,
 )
+from trading_bot.portfolio_manager.trading_window import (
+    TradingWindowEvaluator,
+    TradingWindowState,
+)
 
 _ACCOUNT = hashlib.sha256(b"supervised-exec-test-account/v1").hexdigest()
 _OTHER_ACCOUNT = hashlib.sha256(b"supervised-exec-other-account/v1").hexdigest()
@@ -1180,3 +1184,165 @@ def test_review_gate_and_cancel_open_bot_orders_and_readonly_store(
     assert len(cancel_transport.cancel_calls) == 1
     assert cancel_transport.cancel_calls[0]["provider_order_id"] == "rh-order-001"
     assert store_cancel.has_ambiguous_hold() is False
+
+
+def test_trading_window_init_validation_and_evaluate_helper(tmp_path: Path) -> None:
+    store = SupervisedExecutionStore(tmp_path / "tw-init", _ACCOUNT)
+    transport = FakeExecutionTransport()
+    with pytest.raises(TypeError, match="enforce_trading_window"):
+        SupervisedExecutionCoordinator(
+            account_binding=AccountBinding(_ACCOUNT),
+            policy=_policy(),
+            store=store,
+            transport=transport,
+            enforce_trading_window=1,  # type: ignore[arg-type]
+        )
+    with pytest.raises(TypeError, match="trading_window_evaluator"):
+        SupervisedExecutionCoordinator(
+            account_binding=AccountBinding(_ACCOUNT),
+            policy=_policy(),
+            store=store,
+            transport=transport,
+            trading_window_evaluator="not-an-evaluator",  # type: ignore[arg-type]
+        )
+
+    coordinator = SupervisedExecutionCoordinator(
+        account_binding=AccountBinding(_ACCOUNT),
+        policy=_policy(),
+        store=store,
+        transport=transport,
+        enforce_trading_window=True,
+        trading_window_evaluator=TradingWindowEvaluator(),
+    )
+    open_assessment = coordinator.evaluate_trading_window(
+        datetime(2026, 12, 8, 15, 0, tzinfo=UTC)
+    )
+    assert open_assessment.is_within_trading_window is True
+    assert open_assessment.state is TradingWindowState.OPEN_TRADING_WINDOW
+
+    after_hours = coordinator.evaluate_trading_window(
+        datetime(2026, 12, 8, 22, 0, tzinfo=UTC)
+    )
+    assert after_hours.is_within_trading_window is False
+    assert after_hours.state is TradingWindowState.AFTER_HOURS
+
+    weekend = coordinator.evaluate_trading_window(
+        datetime(2026, 12, 6, 15, 0, tzinfo=UTC)
+    )
+    assert weekend.is_within_trading_window is False
+    assert weekend.state is TradingWindowState.CLOSED_WEEKEND_OR_HOLIDAY
+
+    holiday = coordinator.evaluate_trading_window(
+        datetime(2026, 12, 25, 15, 0, tzinfo=UTC)
+    )
+    assert holiday.is_within_trading_window is False
+    assert holiday.state is TradingWindowState.CLOSED_WEEKEND_OR_HOLIDAY
+
+
+@pytest.mark.parametrize(
+    ("label", "blocked_time"),
+    [
+        ("after-hours", datetime(2026, 12, 8, 22, 0, tzinfo=UTC)),
+        ("weekend", datetime(2026, 12, 6, 15, 0, tzinfo=UTC)),
+        ("christmas", datetime(2026, 12, 25, 15, 0, tzinfo=UTC)),
+    ],
+)
+def test_trading_window_gate_blocks_outside_hours_with_zero_transport_calls(
+    tmp_path: Path,
+    label: str,
+    blocked_time: datetime,
+) -> None:
+    store = SupervisedExecutionStore(tmp_path / f"tw-block-{label}", _ACCOUNT)
+    transport = FakeExecutionTransport()
+    coordinator = SupervisedExecutionCoordinator(
+        account_binding=AccountBinding(_ACCOUNT),
+        policy=_policy(),
+        store=store,
+        transport=transport,
+        enforce_trading_window=True,
+    )
+    intent = _intent(label=f"tw-{label}")
+    approval = coordinator.authorize_order(
+        intent,
+        approved_by="operator",
+        approved_at=blocked_time,
+        approved_monotonic_ns=1_000,
+    )
+    result = coordinator.dispatch_order(
+        approval,
+        _observation(),
+        now_utc=blocked_time,
+        now_monotonic_ns=2_000,
+    )
+
+    assert result.status == "REJECTED"
+    assert result.reason == "OUTSIDE_TRADING_WINDOW"
+    assert result.dispatched is False
+    assert result.ambiguous_hold_latched is False
+    assert result.provider_order_id is None
+    assert transport.review_calls == []
+    assert transport.place_calls == []
+    assert transport.cancel_calls == []
+    assert store.list_intents() == ()
+
+
+def test_trading_window_gate_allows_regular_nyse_hours_and_fails_closed_on_error(
+    tmp_path: Path,
+) -> None:
+    store = SupervisedExecutionStore(tmp_path / "tw-open", _ACCOUNT)
+    transport = FakeExecutionTransport()
+    coordinator = SupervisedExecutionCoordinator(
+        account_binding=AccountBinding(_ACCOUNT),
+        policy=_policy(),
+        store=store,
+        transport=transport,
+        enforce_trading_window=True,
+    )
+    intent = _intent(label="tw-open")
+    approval = coordinator.authorize_order(
+        intent,
+        approved_by="operator",
+        approved_at=_NOW,
+        approved_monotonic_ns=1_000,
+    )
+    submitted = coordinator.dispatch_order(
+        approval,
+        _observation(),
+        now_utc=_NOW,
+        now_monotonic_ns=2_000,
+    )
+    assert submitted.status == "SUBMITTED"
+    assert submitted.dispatched is True
+    assert len(transport.review_calls) == 1
+    assert len(transport.place_calls) == 1
+
+    # Out-of-range calendar year raises TradingWindowError and must fail closed.
+    out_of_range = datetime(1990, 1, 2, 15, 0, tzinfo=UTC)
+    err_store = SupervisedExecutionStore(tmp_path / "tw-err", _ACCOUNT)
+    err_transport = FakeExecutionTransport()
+    err_coordinator = SupervisedExecutionCoordinator(
+        account_binding=AccountBinding(_ACCOUNT),
+        policy=_policy(),
+        store=err_store,
+        transport=err_transport,
+        enforce_trading_window=True,
+    )
+    err_intent = _intent(label="tw-err")
+    err_approval = err_coordinator.authorize_order(
+        err_intent,
+        approved_by="operator",
+        approved_at=out_of_range,
+        approved_monotonic_ns=1_000,
+    )
+    err_result = err_coordinator.dispatch_order(
+        err_approval,
+        _observation(),
+        now_utc=out_of_range,
+        now_monotonic_ns=2_000,
+    )
+    assert err_result.status == "REJECTED"
+    assert err_result.reason == "OUTSIDE_TRADING_WINDOW"
+    assert err_result.dispatched is False
+    assert err_transport.review_calls == []
+    assert err_transport.place_calls == []
+    assert err_store.list_intents() == ()

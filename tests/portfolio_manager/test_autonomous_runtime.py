@@ -19,6 +19,8 @@ from trading_bot.portfolio_manager.autonomous_runtime import (
     EquityCurveStore,
     OAuthTokenExpiryStatus,
     ScheduledCycleAction,
+    TradingWindowEvaluator,
+    TradingWindowState,
     evaluate_oauth_token_expiry,
     verify_state_backup_integrity,
 )
@@ -663,3 +665,93 @@ def test_scheduler_restart_deduplicates_session_and_no_coordinator_reconciliatio
     assert observe_calls == 1
     assert preview_calls == 1
     assert len(reopened_store.list_points()) == 1
+
+
+def test_scheduler_evaluate_trading_window_sessions_and_custom_evaluator(
+    tmp_path: Path,
+) -> None:
+    equity_store = EquityCurveStore(tmp_path / "window-state", _ACCOUNT)
+    scheduler = AutonomousDesktopScheduler(
+        account_binding=AccountBinding(_ACCOUNT),
+        equity_store=equity_store,
+        oauth_expires_at_utc=_STAGE1_EXPIRY,
+        observe_fn=lambda: _observation(),
+        preview_fn=lambda obs, dt: None,
+    )
+
+    # Regular hours: Tuesday 2026-12-08 11:00 EST (16:00 UTC)
+    regular = scheduler.evaluate_trading_window(
+        datetime(2026, 12, 8, 16, 0, tzinfo=UTC)
+    )
+    assert regular.state is TradingWindowState.OPEN_TRADING_WINDOW
+    assert regular.is_within_trading_window is True
+    assert regular.session_date == date(2026, 12, 8)
+
+    # Pre-market: Tuesday 2026-12-08 08:30 EST (13:30 UTC)
+    pre_market = scheduler.evaluate_trading_window(
+        datetime(2026, 12, 8, 13, 30, tzinfo=UTC)
+    )
+    assert pre_market.state is TradingWindowState.PRE_MARKET
+    assert pre_market.is_within_trading_window is False
+    assert pre_market.session_date == date(2026, 12, 8)
+    assert pre_market.next_window_open_utc == datetime(2026, 12, 8, 14, 30, tzinfo=UTC)
+
+    # After-hours: Tuesday 2026-12-08 16:05 EST (21:05 UTC)
+    after_hours = scheduler.evaluate_trading_window(
+        datetime(2026, 12, 8, 21, 5, tzinfo=UTC)
+    )
+    assert after_hours.state is TradingWindowState.AFTER_HOURS
+    assert after_hours.is_within_trading_window is False
+    assert after_hours.session_date == date(2026, 12, 8)
+    assert after_hours.next_window_open_utc == datetime(2026, 12, 9, 14, 30, tzinfo=UTC)
+
+    # Weekend: Sunday 2026-12-06 12:00 UTC
+    weekend = scheduler.evaluate_trading_window(
+        datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    )
+    assert weekend.state is TradingWindowState.CLOSED_WEEKEND_OR_HOLIDAY
+    assert weekend.is_within_trading_window is False
+    assert weekend.session_date is None
+    assert weekend.next_window_open_utc == datetime(2026, 12, 7, 14, 30, tzinfo=UTC)
+
+    # Early-close day: Black Friday 2026-11-27 closes at 13:00 EST (18:00 UTC)
+    early_open = scheduler.evaluate_trading_window(
+        datetime(2026, 11, 27, 17, 59, tzinfo=UTC)
+    )
+    assert early_open.state is TradingWindowState.OPEN_TRADING_WINDOW
+    assert early_open.is_within_trading_window is True
+    assert early_open.window_close_utc == datetime(2026, 11, 27, 18, 0, tzinfo=UTC)
+
+    early_after = scheduler.evaluate_trading_window(
+        datetime(2026, 11, 27, 18, 0, tzinfo=UTC)
+    )
+    assert early_after.state is TradingWindowState.AFTER_HOURS
+    assert early_after.is_within_trading_window is False
+    assert early_after.window_close_utc == datetime(2026, 11, 27, 18, 0, tzinfo=UTC)
+
+    # Custom evaluator with open buffer
+    buffered_scheduler = AutonomousDesktopScheduler(
+        account_binding=AccountBinding(_ACCOUNT),
+        equity_store=equity_store,
+        oauth_expires_at_utc=_STAGE1_EXPIRY,
+        observe_fn=lambda: _observation(),
+        preview_fn=lambda obs, dt: None,
+        trading_window_evaluator=TradingWindowEvaluator(open_buffer_minutes=15),
+    )
+    buffered_pre = buffered_scheduler.evaluate_trading_window(
+        datetime(2026, 12, 8, 14, 40, tzinfo=UTC)
+    )
+    assert buffered_pre.state is TradingWindowState.PRE_MARKET
+    assert buffered_pre.is_within_trading_window is False
+    assert buffered_pre.window_open_utc == datetime(2026, 12, 8, 14, 45, tzinfo=UTC)
+
+    # Invalid trading_window_evaluator type fails closed
+    with pytest.raises(TypeError, match="trading_window_evaluator"):
+        AutonomousDesktopScheduler(
+            account_binding=AccountBinding(_ACCOUNT),
+            equity_store=equity_store,
+            oauth_expires_at_utc=_STAGE1_EXPIRY,
+            observe_fn=lambda: _observation(),
+            preview_fn=lambda obs, dt: None,
+            trading_window_evaluator="not-an-evaluator",  # type: ignore[arg-type]
+        )

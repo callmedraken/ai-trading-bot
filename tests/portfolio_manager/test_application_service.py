@@ -46,6 +46,11 @@ from trading_bot.portfolio_manager.synthetic_demo import (
     SyntheticPortfolioPipeline,
     synthetic_account_binding,
 )
+from trading_bot.portfolio_manager.trading_window import (
+    TradingWindowError,
+    TradingWindowEvaluator,
+    TradingWindowState,
+)
 
 
 def _wait_for(condition, timeout: float = 4.0) -> bool:
@@ -1468,3 +1473,86 @@ def test_same_holdings_refresh_revision_retries_stale_research(tmp_path):
         release_first.set()
         service.stop()
         assert _wait_for(service.shutdown_complete)
+
+
+@pytest.mark.parametrize(
+    ("clock_utc", "expected_state", "expected_open"),
+    [
+        (
+            datetime(2026, 6, 10, 15, 0, tzinfo=UTC),
+            TradingWindowState.OPEN_TRADING_WINDOW,
+            True,
+        ),
+        (
+            datetime(2026, 6, 10, 12, 0, tzinfo=UTC),
+            TradingWindowState.PRE_MARKET,
+            False,
+        ),
+        (
+            datetime(2026, 6, 10, 21, 0, tzinfo=UTC),
+            TradingWindowState.AFTER_HOURS,
+            False,
+        ),
+        (
+            datetime(2026, 6, 13, 15, 0, tzinfo=UTC),
+            TradingWindowState.CLOSED_WEEKEND_OR_HOLIDAY,
+            False,
+        ),
+        (
+            datetime(2026, 11, 26, 15, 0, tzinfo=UTC),
+            TradingWindowState.CLOSED_WEEKEND_OR_HOLIDAY,
+            False,
+        ),
+    ],
+)
+def test_trading_window_evaluation_and_snapshot_states(
+    tmp_path, clock_utc, expected_state, expected_open
+):
+    clock = _ControlledClock(clock_utc)
+    service = _service(tmp_path, clock=clock)
+
+    assessment = service.evaluate_trading_window()
+    snapshot = service.snapshot()
+
+    assert assessment.state is expected_state
+    assert assessment.is_within_trading_window is expected_open
+    assert snapshot.trading_window == assessment
+
+
+def test_trading_window_evaluator_injection_and_type_validation(tmp_path):
+    # 09:35 EDT (13:35 UTC) is open without buffer, but PRE_MARKET with 15m open buffer.
+    clock = _ControlledClock(datetime(2026, 6, 10, 13, 35, tzinfo=UTC))
+    evaluator = TradingWindowEvaluator(open_buffer_minutes=15)
+    service = PortfolioManagerApplicationService(
+        account_binding=synthetic_account_binding(),
+        state_root=tmp_path,
+        observation_source=SyntheticDemoObservationSource(clock=clock),
+        pipeline=SyntheticPortfolioPipeline(),
+        clock=clock,
+        trading_window_evaluator=evaluator,
+    )
+
+    assert service.evaluate_trading_window().state is TradingWindowState.PRE_MARKET
+    assert service.snapshot().trading_window is not None
+    assert service.snapshot().trading_window.state is TradingWindowState.PRE_MARKET
+
+    with pytest.raises(TypeError, match="trading_window_evaluator"):
+        PortfolioManagerApplicationService(
+            account_binding=synthetic_account_binding(),
+            state_root=tmp_path,
+            observation_source=SyntheticDemoObservationSource(clock=clock),
+            pipeline=SyntheticPortfolioPipeline(),
+            clock=clock,
+            trading_window_evaluator="invalid",  # type: ignore[arg-type]
+        )
+
+
+def test_trading_window_out_of_range_synthetic_clock_falls_back_on_snapshot(tmp_path):
+    clock = _ControlledClock(datetime(1990, 1, 2, 15, 0, tzinfo=UTC))
+    service = _service(tmp_path, clock=clock)
+
+    with pytest.raises(TradingWindowError):
+        service.evaluate_trading_window()
+
+    snapshot = service.snapshot()
+    assert snapshot.trading_window is None

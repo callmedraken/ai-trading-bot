@@ -42,6 +42,11 @@ from trading_bot.portfolio_manager.models import (
 from trading_bot.portfolio_manager.supervised_execution import (
     SupervisedExecutionCoordinator,
 )
+from trading_bot.portfolio_manager.trading_window import (
+    TradingWindowAssessment,
+    TradingWindowEvaluator,
+    TradingWindowState,
+)
 
 _NEW_YORK: Final[ZoneInfo] = ZoneInfo("America/New_York")
 _AUTONOMOUS_NAMESPACE: Final[UUID] = UUID("3b9f5b1e-9a4e-5d7c-b32a-8c2d6e4f1a09")
@@ -788,6 +793,7 @@ class AutonomousDesktopScheduler:
         benchmark_close_fn: Callable[[date], tuple[str, Decimal] | None] | None = None,
         warning_threshold: timedelta = timedelta(hours=24),
         calendar: NYSEMarketCalendar | None = None,
+        trading_window_evaluator: TradingWindowEvaluator | None = None,
     ) -> None:
         if not isinstance(account_binding, AccountBinding):
             raise TypeError("account_binding must be an AccountBinding")
@@ -816,6 +822,14 @@ class AutonomousDesktopScheduler:
         cal = NYSEMarketCalendar() if calendar is None else calendar
         if not isinstance(cal, NYSEMarketCalendar):
             raise TypeError("calendar must be an NYSEMarketCalendar or None")
+        if trading_window_evaluator is None:
+            evaluator = TradingWindowEvaluator(calendar=cal)
+        elif isinstance(trading_window_evaluator, TradingWindowEvaluator):
+            evaluator = trading_window_evaluator
+        else:
+            raise TypeError(
+                "trading_window_evaluator must be a TradingWindowEvaluator or None"
+            )
 
         self._account_binding = account_binding
         self._equity_store = equity_store
@@ -826,8 +840,13 @@ class AutonomousDesktopScheduler:
         self._benchmark_close_fn = benchmark_close_fn
         self._warning_threshold = warning_threshold
         self._calendar = cal
+        self._trading_window_evaluator = evaluator
         self._cycle_lock = Lock()
         self._last_completed_session: date | None = equity_store.latest_session_date()
+
+    def evaluate_trading_window(self, now_utc: datetime) -> TradingWindowAssessment:
+        """Evaluate whether ``now_utc`` falls inside an active NYSE trading window."""
+        return self._trading_window_evaluator.evaluate(now_utc)
 
     def latest_closed_session(self, now_utc: datetime) -> tuple[date, bool]:
         """Resolve latest closed NYSE session and month-end flag as of now_utc."""
@@ -1144,6 +1163,9 @@ __all__ = [
     "EquityCurveStore",
     "OAuthTokenExpiryStatus",
     "ScheduledCycleAction",
+    "TradingWindowAssessment",
+    "TradingWindowEvaluator",
+    "TradingWindowState",
     "evaluate_oauth_token_expiry",
     "verify_state_backup_integrity",
 ]

@@ -47,6 +47,11 @@ from trading_bot.portfolio_manager.supervised_execution import (
     KillSwitchState,
     SupervisedExecutionCoordinator,
 )
+from trading_bot.portfolio_manager.trading_window import (
+    TradingWindowAssessment,
+    TradingWindowError,
+    TradingWindowEvaluator,
+)
 
 if TYPE_CHECKING:
     from trading_bot.portfolio_manager.execution_simulation import (
@@ -651,6 +656,7 @@ class PortfolioManagerSnapshot:
     oauth_expiry_status: str | None = None
     oauth_expiry_detail: str | None = None
     equity_curve_points: tuple[tuple[str, float, float | None], ...] = ()
+    trading_window: TradingWindowAssessment | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.lifecycle, ServiceLifecycle):
@@ -724,6 +730,10 @@ class PortfolioManagerSnapshot:
         ):
             raise ValueError("oauth_expiry_detail must be nonblank or None")
         equity_curve_points = tuple(self.equity_curve_points)
+        if self.trading_window is not None and not isinstance(
+            self.trading_window, TradingWindowAssessment
+        ):
+            raise TypeError("trading_window must be TradingWindowAssessment or None")
         unavailable = tuple(self.unavailable)
         if any(not isinstance(item, UnavailabilityDisplay) for item in unavailable):
             raise TypeError("unavailable must contain UnavailabilityDisplay values")
@@ -793,6 +803,7 @@ class PortfolioManagerApplicationService:
         shadow_market_inputs_admitted: bool = False,
         supervised_coordinator: SupervisedExecutionCoordinator | None = None,
         oauth_expires_at_utc: datetime | None = None,
+        trading_window_evaluator: TradingWindowEvaluator | None = None,
     ) -> None:
         if not isinstance(account_binding, AccountBinding):
             raise TypeError("an explicit AccountBinding is required")
@@ -868,6 +879,12 @@ class PortfolioManagerApplicationService:
             oauth_expires_at_utc = normalize_utc(
                 oauth_expires_at_utc, "oauth_expires_at_utc"
             )
+        if trading_window_evaluator is not None and not isinstance(
+            trading_window_evaluator, TradingWindowEvaluator
+        ):
+            raise TypeError(
+                "trading_window_evaluator must be TradingWindowEvaluator or None"
+            )
         self._binding = account_binding
         self._source = observation_source
         self._pipeline = pipeline
@@ -883,6 +900,11 @@ class PortfolioManagerApplicationService:
         self._synthetic_pilot_controller = synthetic_pilot_controller
         self._supervised_coordinator = supervised_coordinator
         self._oauth_expires_at_utc = oauth_expires_at_utc
+        self._trading_window_evaluator = (
+            trading_window_evaluator
+            if trading_window_evaluator is not None
+            else TradingWindowEvaluator()
+        )
         self._operating_mode = operating_mode
         self._shadow_observation_attested = shadow_observation_attested
         self._shadow_market_inputs_admitted = shadow_market_inputs_admitted
@@ -1456,18 +1478,36 @@ class PortfolioManagerApplicationService:
             self.stop()
         return state
 
+    def evaluate_trading_window(self) -> TradingWindowAssessment:
+        """Evaluate the current service clock against the NYSE trading window."""
+        return self._trading_window_evaluator.evaluate(
+            normalize_utc(self._clock(), "now_utc")
+        )
+
+    def _safe_trading_window(self, now_utc: datetime) -> TradingWindowAssessment | None:
+        try:
+            return self._trading_window_evaluator.evaluate(
+                normalize_utc(now_utc, "now_utc")
+            )
+        except TradingWindowError:
+            return None
+
     def snapshot(self) -> PortfolioManagerSnapshot:
         with self._condition:
             self._refresh_lifecycle_locked()
             self._publish_synthetic_pilot_snapshot_locked()
+            now = self._clock()
             freshness = _freshness(
-                self._snapshot.observation, self._clock(), self._freshness_limit
+                self._snapshot.observation, now, self._freshness_limit
             )
+            trading_window = self._safe_trading_window(now)
             oauth_expiry_status, oauth_expiry_detail = self._oauth_expiry_fields()
             kill_switch = self._cached_kill_switch_state
             updates: dict[str, object] = {}
             if self._snapshot.freshness != freshness:
                 updates["freshness"] = freshness
+            if self._snapshot.trading_window != trading_window:
+                updates["trading_window"] = trading_window
             if self._snapshot.oauth_expiry_status != oauth_expiry_status:
                 updates["oauth_expiry_status"] = oauth_expiry_status
             if self._snapshot.oauth_expiry_detail != oauth_expiry_detail:

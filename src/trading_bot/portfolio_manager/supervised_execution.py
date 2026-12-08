@@ -27,6 +27,11 @@ from trading_bot.portfolio_manager.models import (
     decimal_subtract,
     decimal_sum,
 )
+from trading_bot.portfolio_manager.trading_window import (
+    TradingWindowAssessment,
+    TradingWindowError,
+    TradingWindowEvaluator,
+)
 
 _ZERO = Decimal("0")
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
@@ -1261,6 +1266,8 @@ class SupervisedExecutionCoordinator:
         policy: SupervisedExecutionPolicy,
         store: SupervisedExecutionStore,
         transport: BrokerExecutionTransport,
+        enforce_trading_window: bool = False,
+        trading_window_evaluator: TradingWindowEvaluator | None = None,
     ) -> None:
         if not isinstance(account_binding, AccountBinding):
             raise TypeError("account_binding must be an AccountBinding")
@@ -1277,10 +1284,23 @@ class SupervisedExecutionCoordinator:
         ):
             if not callable(getattr(transport, method_name, None)):
                 raise TypeError(f"transport must implement callable {method_name}")
+        _require_bool(enforce_trading_window, "enforce_trading_window")
+        if trading_window_evaluator is not None and not isinstance(
+            trading_window_evaluator, TradingWindowEvaluator
+        ):
+            raise TypeError(
+                "trading_window_evaluator must be a TradingWindowEvaluator or None"
+            )
         self._account_binding = account_binding
         self._policy = policy
         self._store = store
         self._transport = transport
+        self._enforce_trading_window = enforce_trading_window
+        self._trading_window_evaluator = (
+            TradingWindowEvaluator()
+            if trading_window_evaluator is None
+            else trading_window_evaluator
+        )
 
     @property
     def account_binding(self) -> AccountBinding:
@@ -1293,6 +1313,9 @@ class SupervisedExecutionCoordinator:
     @property
     def store(self) -> SupervisedExecutionStore:
         return self._store
+
+    def evaluate_trading_window(self, now_utc: datetime) -> TradingWindowAssessment:
+        return self._trading_window_evaluator.evaluate(now_utc)
 
     def engage_kill_switch(
         self, reason: str, *, actor: str, at: datetime
@@ -1483,6 +1506,14 @@ class SupervisedExecutionCoordinator:
         effective_ttl_ns = min(approval.ttl_ns, self._policy.approval_ttl_ns)
         if elapsed_ns < 0 or elapsed_ns > effective_ttl_ns:
             return _rejected("APPROVAL_EXPIRED")
+
+        if self._enforce_trading_window:
+            try:
+                window_assessment = self.evaluate_trading_window(now)
+            except TradingWindowError:
+                return _rejected("OUTSIDE_TRADING_WINDOW")
+            if not window_assessment.is_within_trading_window:
+                return _rejected("OUTSIDE_TRADING_WINDOW")
 
         report = self.reconcile_broker_state(observation, as_of=now)
         if not report.clean:

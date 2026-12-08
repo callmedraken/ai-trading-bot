@@ -1,6 +1,43 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-INCOME-RECONCILE-Q1 Bot 1 income strategies and pre-live reconciliation fixes
+## Current milestone — PM-LIVE-SCHEMA-FIX-Q1 live Robinhood MCP schema verification and Portfolio Manager limit-order live transport
+
+Building on accepted `PM-INCOME-RECONCILE-Q1`
+(`d3c8e882aec44330e3ced5717a86379b1b8c325a` / tree
+`07e4d3248f4470600155ee5f22f443cd018b62a2`, feature FULL `48049684285`, develop
+`48050866197` SUCCESS with exact reuse), the owner-executed **read-only live
+Robinhood MCP `tools/list` schema check** (`orders_placed=0`,
+`read_only_tools_list_only=true`, `session_close_error=null`,
+`validate_limit_order_schemas_pass=true`, SHA-256
+`ac747fc32df481fd24684c7a600ed10c4746df44abd2223a22663452e857ba84`) confirmed:
+
+- `supervised_robinhood_adapter.py` (`validate_limit_order_schemas`,
+  `limit_price` input) passed 100% against the live Robinhood MCP server.
+- On the live server, `"account_number"` is advertised in `properties` (not in
+  `required`, which is `["side", "symbol", "type"]` for `review_equity_order` /
+  `place_equity_order` and `["order_id"]` for `cancel_equity_order`).
+
+This source-only milestone (`PM-LIVE-SCHEMA-FIX-Q1`, 2-worker Gemini 4 Neon Low
+swarm; `30 passed` across `test_supervised_robinhood_adapter.py` +
+`test_supervised_execution.py`, zero changes to historical P6
+`robinhood_mcp/current_live_transport.py`):
+- Adds `RobinhoodLimitOrderLiveTransport` in `supervised_robinhood_adapter.py`
+  (wrapping `open_robinhood_client`, validating live schemas via
+  `validate_limit_order_schemas`, preserving active exceptions in `__exit__`,
+  and exposing `for_test(session_factory)` for offline tests).
+- Updates `RobinhoodLimitOrderExecutionAdapter` to accept both
+  `RobinhoodCurrentLiveTransport` and `RobinhoodLimitOrderLiveTransport`.
+
+All 79 immutable protected custody files, 4 account-scope transcripts, and 22
+retained registered worktrees remain untouched.
+
+Next: after hosted FULL certification and exact-SHA `develop` fast-forward (no
+recursive docs closeout), run one read-only `RobinhoodLimitOrderLiveTransport`
+`discover_required_capabilities()` check (`orders_placed=0`) to confirm
+`EXIT_CODE=0` end-to-end before any small-money supervised pilot is authorized.
+Live trading remains NO-GO until separately reviewed.
+
+## Historical milestone — PM-INCOME-RECONCILE-Q1 Bot 1 income strategies and pre-live reconciliation fixes
 
 Building on accepted `PM-EXECUTION-HARDEN-Q1`
 (`5a3a748c0663d877c238965041919f43ca9e5c78` / tree

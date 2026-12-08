@@ -1,6 +1,38 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-INCOME-RECONCILE-Q1 Bot 1 income strategies and pre-live reconciliation fixes
+## Current transition — PM-LIVE-SCHEMA-FIX-Q1 live Robinhood MCP schema verification and Portfolio Manager limit-order live transport
+
+Prior milestone `PM-INCOME-RECONCILE-Q1`
+(`d3c8e882aec44330e3ced5717a86379b1b8c325a` / tree
+`07e4d3248f4470600155ee5f22f443cd018b62a2`) passed feature FULL `48049684285`
+and develop `48050866197` (`DEVELOP_CERTIFICATION_REUSE=True`).
+
+Owner-executed read-only live Robinhood MCP `tools/list` check
+(`ac747fc32df481fd24684c7a600ed10c4746df44abd2223a22663452e857ba84`,
+`orders_placed=0`, `validate_limit_order_schemas_pass=true`) confirmed
+`supervised_robinhood_adapter.py` matches live schemas (`account_number` in
+`properties`, `required=["side", "symbol", "type"]` / `["order_id"]`). Leaving
+historical P6 `robinhood_mcp/current_live_transport.py` untouched, this
+2-worker Gemini 4 Neon Low milestone (`30 passed`):
+- Adds `RobinhoodLimitOrderLiveTransport` in `supervised_robinhood_adapter.py`
+  wrapping `open_robinhood_client` + `validate_limit_order_schemas` with clean
+  `__exit__` exception preservation and `for_test(session_factory)`.
+- Wires `RobinhoodLimitOrderExecutionAdapter` to accept both transports.
+
+### Custody & worktree status
+
+All **79 immutable protected custody files**, 4 account-scope transcripts,
+17 canonical untracked artifacts, and **22 retained registered worktrees**
+remain untouched.
+
+### Next boundary
+
+After hosted FULL certification and exact-SHA `develop` fast-forward (no
+recursive docs closeout), verify `RobinhoodLimitOrderLiveTransport` read-only
+(`orders_placed=0`) before any small-money supervised pilot is authorized. Live
+trading remains NO-GO until separately reviewed.
+
+## Historical transition — PM-INCOME-RECONCILE-Q1 Bot 1 income strategies and pre-live reconciliation fixes
 
 Prior milestone `PM-EXECUTION-HARDEN-Q1`
 (`5a3a748c0663d877c238965041919f43ca9e5c78` / tree

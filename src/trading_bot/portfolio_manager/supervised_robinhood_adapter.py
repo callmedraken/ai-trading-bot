@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+import asyncio
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from decimal import Decimal
 from hashlib import sha256
-from typing import Final
+from types import TracebackType
+from typing import Final, Self, cast
 
 from trading_bot.portfolio_manager.models import AccountBinding
 from trading_bot.portfolio_manager.supervised_execution import (
@@ -16,6 +19,7 @@ from trading_bot.robinhood_mcp.current_live_transport import (
     AdvertisedTool,
     CurrentLiveTransportError,
     RobinhoodCurrentLiveTransport,
+    open_robinhood_client,
 )
 
 LIMIT_ORDER_REQUIRED_PROPERTIES: Final[frozenset[str]] = frozenset(
@@ -36,6 +40,12 @@ _CANCEL_REQUIRED_PROPERTIES: Final[frozenset[str]] = frozenset(
 _SENSITIVE_ACCOUNT_KEYS: Final[frozenset[str]] = frozenset(
     {"account_number", "account", "account_id"}
 )
+_LIMIT_ORDER_TRANSPORT_TOOLS: Final[tuple[str, ...]] = (
+    "review_equity_order",
+    "place_equity_order",
+    "cancel_equity_order",
+)
+_MAX_DISCOVERY_PAGES: Final[int] = 20
 
 
 def validate_limit_order_schemas(advertised_tools: Sequence[AdvertisedTool]) -> None:
@@ -181,6 +191,243 @@ def _normalize_place_response(
     return {"order_id": order_id, "status": status}
 
 
+def _advertised_tool(entry: object) -> AdvertisedTool:
+    name = getattr(entry, "name", None)
+    schema = getattr(entry, "inputSchema", None)
+    if schema is None:
+        schema = getattr(entry, "input_schema", None)
+    if not isinstance(name, str) or not name or not isinstance(schema, Mapping):
+        raise CurrentLiveTransportError("LIVE_DISCOVERY_INVALID")
+    properties = schema.get("properties", {})
+    required = schema.get("required", [])
+    if not isinstance(properties, Mapping) or not isinstance(required, list):
+        raise CurrentLiveTransportError("LIVE_SCHEMA_INVALID")
+    if any(not isinstance(value, str) for value in required) or any(
+        not isinstance(value, str) for value in properties
+    ):
+        raise CurrentLiveTransportError("LIVE_SCHEMA_INVALID")
+    return AdvertisedTool(name, frozenset(properties), frozenset(required))
+
+
+class RobinhoodLimitOrderLiveTransport:
+    """Current-product Robinhood MCP transport for whole-share limit orders."""
+
+    __slots__ = (
+        "_oauth_factory",
+        "_session_factory",
+        "_runner",
+        "_session_cm",
+        "_client",
+        "_session_discovered",
+        "_schemas",
+        "_counts",
+    )
+
+    def __init__(self, oauth_factory: Callable[[], object]) -> None:
+        if not callable(oauth_factory):
+            raise TypeError("OAuth factory must be callable")
+        self._oauth_factory = oauth_factory
+        self._session_factory: Callable[[], object] | None = None
+        self._runner: asyncio.Runner | None = None
+        self._session_cm: AbstractAsyncContextManager[object] | None = None
+        self._client: object | None = None
+        self._session_discovered = False
+        self._schemas: tuple[AdvertisedTool, ...] = ()
+        self._counts: dict[str, int] = dict.fromkeys(_LIMIT_ORDER_TRANSPORT_TOOLS, 0)
+
+    @classmethod
+    def for_test(
+        cls, session_factory: Callable[[], object]
+    ) -> RobinhoodLimitOrderLiveTransport:
+        if not callable(session_factory):
+            raise TypeError("session_factory must be callable")
+        instance = cls(lambda: None)
+        instance._session_factory = session_factory
+        return instance
+
+    def call_counts(self) -> tuple[tuple[str, int], ...]:
+        """Return tool invocation attempt counts, including failed calls."""
+        return tuple(self._counts.items())
+
+    def _new_session(self) -> AbstractAsyncContextManager[object]:
+        if self._session_factory is not None:
+            return cast(AbstractAsyncContextManager[object], self._session_factory())
+        return open_robinhood_client(self._oauth_factory)
+
+    def __enter__(self) -> Self:
+        if self._runner is not None:
+            raise CurrentLiveTransportError("LIVE_SESSION_REENTRY_REJECTED")
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise CurrentLiveTransportError("LIVE_EVENT_LOOP_REJECTED")
+
+        runner = asyncio.Runner()
+        runner.__enter__()
+        try:
+            session_cm = self._new_session()
+            client = runner.run(session_cm.__aenter__())
+        except Exception:
+            try:
+                runner.__exit__(None, None, None)
+            except Exception:
+                pass
+            raise CurrentLiveTransportError("LIVE_SESSION_FAILED") from None
+
+        self._runner = runner
+        self._session_cm = session_cm
+        self._client = client
+        self._session_discovered = False
+        self._schemas = ()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> bool:
+        runner = self._runner
+        session_cm = self._session_cm
+        self._runner = None
+        self._session_cm = None
+        self._client = None
+        self._session_discovered = False
+        self._schemas = ()
+
+        if runner is None:
+            return False
+
+        cleanup_failed = False
+        try:
+            if session_cm is not None:
+                try:
+                    runner.run(session_cm.__aexit__(exc_type, exc, traceback))
+                except Exception:
+                    cleanup_failed = True
+        finally:
+            try:
+                runner.__exit__(exc_type, exc, traceback)
+            except Exception:
+                cleanup_failed = True
+
+        if exc_type is None and cleanup_failed:
+            raise CurrentLiveTransportError("LIVE_SESSION_CLEANUP_FAILED") from None
+        return False
+
+    def discover_required_capabilities(self) -> tuple[AdvertisedTool, ...]:
+        """Discover and validate limit-order tool schemas for this session."""
+        result = self._run_operation(self._discover_client, "LIVE_DISCOVERY_FAILED")
+        if not isinstance(result, tuple) or any(
+            not isinstance(item, AdvertisedTool) for item in result
+        ):
+            raise CurrentLiveTransportError("LIVE_DISCOVERY_FAILED")
+        return result
+
+    def review_equity_order(
+        self, arguments: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        return self._invoke("review_equity_order", arguments)
+
+    def place_equity_order(
+        self, arguments: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        return self._invoke("place_equity_order", arguments)
+
+    def cancel_equity_order(
+        self, arguments: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        return self._invoke("cancel_equity_order", arguments)
+
+    def _invoke(
+        self, name: str, arguments: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        if name not in _LIMIT_ORDER_TRANSPORT_TOOLS or not isinstance(
+            arguments, Mapping
+        ):
+            raise CurrentLiveTransportError("LIVE_METHOD_REJECTED")
+        result = self._run_operation(
+            lambda client: self._call(client, name, dict(arguments)),
+            "LIVE_REQUEST_FAILED",
+        )
+        if not isinstance(result, Mapping):
+            raise CurrentLiveTransportError("LIVE_REQUEST_FAILED")
+        return result
+
+    def _run_operation(
+        self,
+        operation: Callable[[object], Awaitable[object]],
+        failure_code: str,
+    ) -> object:
+        if self._runner is not None and self._client is not None:
+            return self._run_in_session(operation, failure_code)
+        with self:
+            return self._run_in_session(operation, failure_code)
+
+    def _run_in_session(
+        self,
+        operation: Callable[[object], Awaitable[object]],
+        failure_code: str,
+    ) -> object:
+        assert self._runner is not None
+        assert self._client is not None
+        try:
+            return self._runner.run(operation(self._client))
+        except (CurrentLiveTransportError, SupervisedExecutionError):
+            raise
+        except Exception:
+            raise CurrentLiveTransportError(failure_code) from None
+
+    async def _discover_client(self, client: object) -> tuple[AdvertisedTool, ...]:
+        await self._ensure_discovered(client)
+        return self._schemas
+
+    async def _ensure_discovered(self, client: object) -> None:
+        if self._session_discovered:
+            return
+        tools = await self._discover_from_client(client)
+        validate_limit_order_schemas(tools)
+        self._schemas = tools
+        self._session_discovered = True
+
+    async def _discover_from_client(self, client: object) -> tuple[AdvertisedTool, ...]:
+        cursor: object = None
+        seen: set[str] = set()
+        found: dict[str, AdvertisedTool] = {}
+        for _ in range(_MAX_DISCOVERY_PAGES):
+            listing = await client.list_tools(cursor=cursor)  # type: ignore[attr-defined]
+            entries = getattr(listing, "tools", None)
+            if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes)):
+                raise CurrentLiveTransportError("LIVE_DISCOVERY_INVALID")
+            for entry in entries:
+                tool = _advertised_tool(entry)
+                found[tool.name] = tool
+            cursor = getattr(listing, "next_cursor", None)
+            if cursor is None:
+                break
+            if not isinstance(cursor, str) or not cursor or cursor in seen:
+                raise CurrentLiveTransportError("LIVE_DISCOVERY_CURSOR_INVALID")
+            seen.add(cursor)
+        else:
+            raise CurrentLiveTransportError("LIVE_DISCOVERY_BOUND_EXCEEDED")
+        return tuple(found.values())
+
+    async def _call(
+        self, client: object, name: str, arguments: dict[str, object]
+    ) -> Mapping[str, object]:
+        await self._ensure_discovered(client)
+        self._counts[name] += 1
+        result = await client.call_tool(name, arguments)  # type: ignore[attr-defined]
+        payload = getattr(result, "structured_content", None)
+        if getattr(result, "is_error", None) is not False or not isinstance(
+            payload, Mapping
+        ):
+            raise CurrentLiveTransportError("LIVE_RESULT_INVALID")
+        return dict(payload)
+
+
 class RobinhoodLimitOrderExecutionAdapter(BrokerExecutionTransport):
     """Whole-share regular-hours GFD limit-order adapter over Robinhood MCP."""
 
@@ -189,12 +436,18 @@ class RobinhoodLimitOrderExecutionAdapter(BrokerExecutionTransport):
     def __init__(
         self,
         *,
-        transport: RobinhoodCurrentLiveTransport,
+        transport: RobinhoodCurrentLiveTransport | RobinhoodLimitOrderLiveTransport,
         account_binding: AccountBinding,
         account_number_resolver: Callable[[str], str],
     ) -> None:
-        if not isinstance(transport, RobinhoodCurrentLiveTransport):
-            raise TypeError("transport must be a RobinhoodCurrentLiveTransport")
+        if not isinstance(
+            transport,
+            (RobinhoodCurrentLiveTransport, RobinhoodLimitOrderLiveTransport),
+        ):
+            raise TypeError(
+                "transport must be a RobinhoodCurrentLiveTransport "
+                "or RobinhoodLimitOrderLiveTransport"
+            )
         if not isinstance(account_binding, AccountBinding):
             raise TypeError("account_binding must be an AccountBinding")
         if not callable(account_number_resolver):
@@ -355,5 +608,6 @@ class RobinhoodLimitOrderExecutionAdapter(BrokerExecutionTransport):
 __all__ = [
     "LIMIT_ORDER_REQUIRED_PROPERTIES",
     "RobinhoodLimitOrderExecutionAdapter",
+    "RobinhoodLimitOrderLiveTransport",
     "validate_limit_order_schemas",
 ]

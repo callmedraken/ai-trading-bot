@@ -31,6 +31,7 @@ from trading_bot.portfolio_manager.supervised_execution import (
 from trading_bot.portfolio_manager.supervised_robinhood_adapter import (
     LIMIT_ORDER_REQUIRED_PROPERTIES,
     RobinhoodLimitOrderExecutionAdapter,
+    RobinhoodLimitOrderLiveTransport,
     validate_limit_order_schemas,
 )
 from trading_bot.robinhood_mcp.current_live_transport import (
@@ -867,3 +868,323 @@ def test_discovery_and_missing_order_id_and_transport_error_wrappers(
         )
     assert _RAW_ACCOUNT_NUMBER not in str(exc_cancel.value)
     assert isinstance(CurrentLiveTransportError("x"), CurrentLiveTransportError)
+
+
+def _live_style_robinhood_tool_schemas(
+    *,
+    omit_place_props: frozenset[str] = frozenset(),
+    extra_required: Mapping[str, Sequence[str]] | None = None,
+) -> list[SimpleNamespace]:
+    """Exact live Robinhood MCP schemas: account_number in properties, not required."""
+    review_props: dict[str, dict[str, object]] = {
+        "account_number": {},
+        "symbol": {},
+        "side": {},
+        "type": {},
+        "market_hours": {},
+        "time_in_force": {},
+        "quantity": {},
+        "limit_price": {},
+        "dollar_amount": {},
+    }
+    place_props: dict[str, dict[str, object]] = {
+        **review_props,
+        "ref_id": {},
+    }
+    for prop in omit_place_props:
+        place_props.pop(prop, None)
+
+    cancel_props: dict[str, dict[str, object]] = {
+        "account_number": {},
+        "order_id": {},
+    }
+    review_req = ["side", "symbol", "type"]
+    place_req = ["side", "symbol", "type"]
+    cancel_req = ["order_id"]
+    if extra_required:
+        review_req = [*review_req, *extra_required.get("review_equity_order", ())]
+        place_req = [*place_req, *extra_required.get("place_equity_order", ())]
+        cancel_req = [*cancel_req, *extra_required.get("cancel_equity_order", ())]
+
+    return [
+        SimpleNamespace(
+            name="review_equity_order",
+            inputSchema={"properties": review_props, "required": review_req},
+        ),
+        SimpleNamespace(
+            name="place_equity_order",
+            inputSchema={"properties": place_props, "required": place_req},
+        ),
+        SimpleNamespace(
+            name="cancel_equity_order",
+            inputSchema={"properties": cancel_props, "required": cancel_req},
+        ),
+    ]
+
+
+class _PaginatedLiveSession(_FakeMcpSession):
+    def __init__(
+        self,
+        pages: Sequence[tuple[list[SimpleNamespace], str | None]],
+        *,
+        tool_responses: Mapping[str, list[Mapping[str, object]]] | None = None,
+        tool_errors: Mapping[str, BaseException] | None = None,
+        enter_error: BaseException | None = None,
+        exit_error: BaseException | None = None,
+    ) -> None:
+        super().__init__(
+            schemas=[],
+            tool_responses=tool_responses,
+            tool_errors=tool_errors,
+        )
+        self._pages = list(pages)
+        self._page_idx = 0
+        self._enter_error = enter_error
+        self._exit_error = exit_error
+        self.exit_count = 0
+
+    async def __aenter__(self) -> SimpleNamespace:
+        self.enter_count += 1
+        if self._enter_error is not None:
+            raise self._enter_error
+        return self.client
+
+    async def __aexit__(self, *args: object) -> None:
+        self.exit_count += 1
+        if self._exit_error is not None:
+            raise self._exit_error
+        return None
+
+    async def _list_tools(self, cursor: object = None) -> SimpleNamespace:
+        del cursor
+        self.list_calls += 1
+        tools, next_cursor = self._pages[self._page_idx]
+        if self._page_idx + 1 < len(self._pages):
+            self._page_idx += 1
+        return SimpleNamespace(tools=tools, next_cursor=next_cursor)
+
+
+def test_limit_order_live_transport_accepts_exact_live_schemas_and_paginates() -> None:
+    live_schemas = _live_style_robinhood_tool_schemas()
+    session = _PaginatedLiveSession(
+        pages=[
+            ([live_schemas[0]], "cursor-page-2"),
+            ([live_schemas[1], live_schemas[2]], None),
+        ],
+        tool_responses={
+            "review_equity_order": [{"ok": True, "estimated_cost": "100.00"}],
+            "place_equity_order": [{"order_id": "rh-live-001", "status": "queued"}],
+            "cancel_equity_order": [{"cancelled": True, "order_id": "rh-live-001"}],
+        },
+    )
+    transport = RobinhoodLimitOrderLiveTransport.for_test(lambda: session)
+
+    with transport:
+        discovered = transport.discover_required_capabilities()
+        assert len(discovered) == 3
+        by_name = {tool.name: tool for tool in discovered}
+        assert "account_number" in by_name["review_equity_order"].properties
+        assert by_name["review_equity_order"].required == frozenset(
+            {"side", "symbol", "type"}
+        )
+        assert by_name["cancel_equity_order"].required == frozenset({"order_id"})
+
+        # Second discovery in the same session reuses cached schemas.
+        discovered_again = transport.discover_required_capabilities()
+        assert discovered_again == discovered
+        assert session.list_calls == 2
+
+        review = transport.review_equity_order({"symbol": "SPY"})
+        place = transport.place_equity_order({"symbol": "SPY", "ref_id": "r1"})
+        cancel = transport.cancel_equity_order({"order_id": "rh-live-001"})
+
+    assert review == {"ok": True, "estimated_cost": "100.00"}
+    assert place == {"order_id": "rh-live-001", "status": "queued"}
+    assert cancel == {"cancelled": True, "order_id": "rh-live-001"}
+    assert transport.call_counts() == (
+        ("review_equity_order", 1),
+        ("place_equity_order", 1),
+        ("cancel_equity_order", 1),
+    )
+    assert session.enter_count == 1
+    assert session.exit_count == 1
+
+
+def test_limit_order_live_transport_end_to_end_through_adapter_and_coordinator(
+    tmp_path: Path,
+) -> None:
+    live_schemas = _live_style_robinhood_tool_schemas()
+    session = _PaginatedLiveSession(
+        pages=[(live_schemas, None)],
+        tool_responses={
+            "review_equity_order": [
+                {
+                    "ok": True,
+                    "account_number": _RAW_ACCOUNT_NUMBER,
+                    "estimated_cost": "39.75",
+                }
+            ],
+            "place_equity_order": [
+                {"data": {"order": {"id": "rh-live-pdbc-1", "state": "queued"}}}
+            ],
+            "cancel_equity_order": [
+                {
+                    "cancelled": True,
+                    "order_id": "rh-live-pdbc-1",
+                    "account_number": _RAW_ACCOUNT_NUMBER,
+                }
+            ],
+        },
+    )
+    transport = RobinhoodLimitOrderLiveTransport.for_test(lambda: session)
+    adapter = RobinhoodLimitOrderExecutionAdapter(
+        transport=transport,
+        account_binding=AccountBinding(_ACCOUNT_FINGERPRINT),
+        account_number_resolver=lambda _fp: _RAW_ACCOUNT_NUMBER,
+    )
+    store = SupervisedExecutionStore(
+        tmp_path / "exec-live-transport", _ACCOUNT_FINGERPRINT
+    )
+    coordinator = SupervisedExecutionCoordinator(
+        account_binding=AccountBinding(_ACCOUNT_FINGERPRINT),
+        policy=SupervisedExecutionPolicy(
+            live_order_dispatch_enabled=True,
+            max_order_notional_usd=Decimal("600"),
+            approved_symbols=_APPROVED_SYMBOLS,
+        ),
+        store=store,
+        transport=adapter,
+    )
+
+    intent = _intent(
+        label="live-transport-pdbc",
+        symbol="PDBC",
+        quantity=3,
+        limit_price=Decimal("13.25"),
+    )
+    approval = coordinator.authorize_order(
+        intent,
+        approved_by="operator",
+        approved_at=_NOW,
+        approved_monotonic_ns=1_000,
+    )
+    dispatch = coordinator.dispatch_order(
+        approval,
+        _observation(),
+        now_utc=_NOW,
+        now_monotonic_ns=2_000,
+    )
+    assert dispatch.status == "SUBMITTED"
+    assert dispatch.provider_order_id == "rh-live-pdbc-1"
+
+    cancelled = adapter.cancel_equity_order(
+        account_fingerprint=_ACCOUNT_FINGERPRINT,
+        provider_order_id="rh-live-pdbc-1",
+    )
+    assert cancelled == {"cancelled": True, "order_id": "rh-live-pdbc-1"}
+    assert _RAW_ACCOUNT_NUMBER not in repr(cancelled)
+    assert transport.call_counts() == (
+        ("review_equity_order", 1),
+        ("place_equity_order", 1),
+        ("cancel_equity_order", 1),
+    )
+
+
+def test_limit_order_live_transport_pagination_guards_and_schema_validation() -> None:
+    live_schemas = _live_style_robinhood_tool_schemas()
+
+    # Cycle guard rejects repeated cursor.
+    cycle_session = _PaginatedLiveSession(
+        pages=[
+            ([live_schemas[0]], "dup-cursor"),
+            ([live_schemas[1]], "dup-cursor"),
+        ]
+    )
+    cycle_transport = RobinhoodLimitOrderLiveTransport.for_test(lambda: cycle_session)
+    with pytest.raises(
+        CurrentLiveTransportError, match="LIVE_DISCOVERY_CURSOR_INVALID"
+    ):
+        cycle_transport.discover_required_capabilities()
+
+    # Max 20 pages guard rejects unbounded pagination.
+    many_pages = [([live_schemas[0]], f"page-{idx}") for idx in range(25)]
+    bounded_session = _PaginatedLiveSession(pages=many_pages)
+    bounded_transport = RobinhoodLimitOrderLiveTransport.for_test(
+        lambda: bounded_session
+    )
+    with pytest.raises(
+        CurrentLiveTransportError, match="LIVE_DISCOVERY_BOUND_EXCEEDED"
+    ):
+        bounded_transport.discover_required_capabilities()
+
+    # Missing limit_price raises SupervisedExecutionError (not P6 dollar-order error).
+    missing_prop_session = _PaginatedLiveSession(
+        pages=[
+            (
+                _live_style_robinhood_tool_schemas(
+                    omit_place_props=frozenset({"limit_price"})
+                ),
+                None,
+            )
+        ]
+    )
+    missing_prop_transport = RobinhoodLimitOrderLiveTransport.for_test(
+        lambda: missing_prop_session
+    )
+    with pytest.raises(SupervisedExecutionError, match="LIMIT_ORDER_SCHEMA_MISSING"):
+        missing_prop_transport.discover_required_capabilities()
+
+
+def test_limit_order_live_transport_preserves_errors_and_sanitizes() -> None:
+    live_schemas = _live_style_robinhood_tool_schemas()
+    secret_token = "rh-secret-bearer-token-12345"
+
+    # 1) Active exception inside with-block is preserved even if __aexit__ fails.
+    failing_exit_session = _PaginatedLiveSession(
+        pages=[(live_schemas, None)],
+        exit_error=RuntimeError(f"cleanup leaked {_RAW_ACCOUNT_NUMBER} {secret_token}"),
+    )
+    transport = RobinhoodLimitOrderLiveTransport.for_test(lambda: failing_exit_session)
+    with pytest.raises(ValueError, match="caller_active_error"):
+        with transport:
+            transport.discover_required_capabilities()
+            raise ValueError("caller_active_error")
+    assert failing_exit_session.exit_count == 1
+
+    # 2) Clean exit with __aexit__ failure raises sanitized LIVE_SESSION_CLEANUP_FAILED.
+    clean_fail_exit = _PaginatedLiveSession(
+        pages=[(live_schemas, None)],
+        exit_error=RuntimeError(f"cleanup leaked {_RAW_ACCOUNT_NUMBER} {secret_token}"),
+    )
+    transport_cleanup = RobinhoodLimitOrderLiveTransport.for_test(
+        lambda: clean_fail_exit
+    )
+    with pytest.raises(
+        CurrentLiveTransportError, match="LIVE_SESSION_CLEANUP_FAILED"
+    ) as exc_cleanup:
+        with transport_cleanup:
+            transport_cleanup.discover_required_capabilities()
+    assert _RAW_ACCOUNT_NUMBER not in str(exc_cleanup.value)
+    assert secret_token not in str(exc_cleanup.value)
+
+    # 3) Tool call error is sanitized and never leaks raw account/token.
+    tool_err_session = _PaginatedLiveSession(
+        pages=[(live_schemas, None)],
+        tool_errors={
+            "place_equity_order": RuntimeError(
+                f"upstream failed for {_RAW_ACCOUNT_NUMBER} token={secret_token}"
+            )
+        },
+    )
+    transport_err = RobinhoodLimitOrderLiveTransport.for_test(lambda: tool_err_session)
+    with pytest.raises(
+        CurrentLiveTransportError, match="LIVE_REQUEST_FAILED"
+    ) as exc_req:
+        transport_err.place_equity_order({"symbol": "SPY"})
+    assert _RAW_ACCOUNT_NUMBER not in str(exc_req.value)
+    assert secret_token not in str(exc_req.value)
+    assert transport_err.call_counts() == (
+        ("review_equity_order", 0),
+        ("place_equity_order", 1),
+        ("cancel_equity_order", 0),
+    )

@@ -1,5 +1,26 @@
 # Portfolio Manager operating strategy and market inputs
 
+## PM-SHADOW-DESKTOP-Q1 exploratory balanced top-3 cross-asset shadow sleeve
+
+To support a balanced multi-ETF shadow portfolio under unchanged default PM1
+`RiskPolicy()` constraints (`maximum_position_weight=0.25`,
+`maximum_total_exposure_weight=0.75`, `minimum_cash_reserve_weight=0.10`),
+`pm_shadow_strategy.py` adds `BALANCED_TOP3_CROSS_ASSET_ROTATION_V1` strictly
+separate from frozen `A149` (`MONTHLY_CROSS_ASSET_DEFENSIVE_ROTATION_V1`):
+
+- Uses the same deterministic 12-1 month momentum ranking on admitted
+  `adjustment=all` daily bars and selects up to `max_positions=3` ETFs with
+  strictly positive momentum (`score > 0`), allocating `25%` per selected ETF
+  (max `75%` invested, `>= 25%` cash reserve; scaling down automatically to
+  `50%` / `25%` / `0%` invested when fewer than 3 ETFs have positive momentum).
+- Explicitly classified `EXPLORATORY_UNCONFIRMED_SHADOW_ONLY`
+  (`confirmation_report_id=None`, `confirmation_classification=UNCONFIRMED_EXPLORATORY`,
+  `order_authority=False`, `live_trading_approved=False`): it never borrows
+  frozen A149's `2024–2025` confirmation evidence and does not alter or retune
+  any frozen A149 evaluator.
+- Selectable in disarmed desktop `--mode shadow` via
+  `--shadow-strategy balanced_top3` alongside `--shadow-strategy a149`.
+
 ## Actual PM-OPERATIONAL-STRATEGY-Q1 offline 2026-12-07 A149 shadow signal
 
 Offline `compute_a149_shadow_signal()` on admitted `2026-12-07` dual-basis

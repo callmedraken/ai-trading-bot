@@ -1,6 +1,44 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-SHADOW-PREVIEW-Q1 operational market inputs admitted, offline A149 shadow signal computed, and worktrees retired (31 -> 22)
+## Current transition — PM-SHADOW-DESKTOP-Q1 end-to-end disarmed shadow desktop and exploratory balanced top-3 sleeve
+
+Prior docs closeout `49292d3c975f13d74a3d96f6fef9bd35a987d739` / tree
+`937cbbfaedd285a44300a4d09c749ba7789ac7a4` passed feature docs `47993798811`
+and develop docs `47993920648` (`WORKTREES=22`, 79 immutable custody files).
+
+This milestone wires end-to-end `--mode shadow` desktop execution across
+`state_maintenance.py`, `shadow_preview.py`, `pm_shadow_strategy.py`,
+`application.py`, and `operational_window.py` (implemented via three parallel
+`flash` workers with disjoint file ownership and full coordinator review):
+- `ShadowObservationSource` & `load_shadow_observation_from_json` (strict JSON,
+  Q6-attested, zero credentials/network at construction) +
+  `OPERATIONAL_SHADOW_STATE_ROOT`.
+- `A149ShadowEvaluationPipeline` (frozen A149 top-1) and exploratory
+  `BalancedTop3ShadowStrategyPipeline` / `BalancedTop3ShadowEvaluationPipeline`
+  (`BALANCED_TOP3_CROSS_ASSET_ROTATION_V1`, `EXPLORATORY_UNCONFIRMED_SHADOW_ONLY`,
+  up to 3 positive-momentum ETFs at `25%` each, `<= 75%` exposure, `>= 25%`
+  cash reserve, never claiming Q2 A149 confirmation or live authority).
+- CLI `--mode shadow --market-inputs-dir <dir> --shadow-observation-json <path>
+  --shadow-strategy a149|balanced_top3 --theme light|dark`, preserving bare
+  `--mode shadow` and partial-flag invocations as `GATED` and keeping
+  `QUALIFIED_SUPERVISED_EXECUTION` permanently `GATED`.
+
+### Custody & worktree status
+
+All **79 immutable protected custody files**, 4 account-scope transcripts,
+17 canonical untracked artifacts in `F:\AI\ai-trading-bot`, and **22 retained
+registered worktrees** remain untouched.
+
+### Next boundary
+
+After hosted FULL certification and exact-SHA `develop` fast-forward (no
+recursive docs closeout; no duplicate local FULL), the owner can launch the
+PySide6 desktop in disarmed `--mode shadow` against the admitted `2026-12-07`
+packet (`PDBC` for `a149`; `PDBC 25% / EEM 25% / QQQ 25% / Cash 25%` for
+`balanced_top3`) and proceed to `PM-EXECUTION-QUAL-Q1` (broker execution &
+order-reconciliation qualification review). Live trading remains NO-GO.
+
+## Historical transition — PM-SHADOW-PREVIEW-Q1 operational market inputs admitted, offline A149 shadow signal computed, and worktrees retired (31 -> 22)
 
 `PM-SHADOW-PREVIEW-Q1` executable `ad29140f2589687bab497fb405a9b0187177d1ef` /
 tree `133ffe9cf8311ac5165bab89eacb3513c8495828` passed feature FULL

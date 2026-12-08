@@ -7,11 +7,13 @@ PM1/PM2A strict defaults or authorizing dispatch.
 
 from __future__ import annotations
 
+import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from uuid import UUID, uuid5
 
 from trading_bot.domain import Symbol
@@ -54,6 +56,14 @@ _ZERO = Decimal("0")
 _HEX32 = re.compile(r"[0-9a-f]{32}\Z")
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _SHADOW_NAMESPACE = UUID("6c2e483d-27d9-5b42-9c7b-3f56e8c7f192")
+_SHADOW_JSON_SCHEMA = "arch152-pm-shadow-account-scope-observation/v1"
+_REQUIRED_SHADOW_JSON_KEYS: tuple[str, ...] = (
+    "account_payload",
+    "portfolio_payload",
+    "position_pages",
+    "order_pages",
+    "observed_at",
+)
 _ATTESTED_BASE_RISK_CODES = frozenset(
     {RiskCode.ORDER_SCOPE_INCOMPLETE, RiskCode.INCOMPLETE_OBSERVATION}
 )
@@ -92,6 +102,54 @@ def _require_sequence_of_mappings(
     if any(not isinstance(item, Mapping) for item in items):
         raise ShadowPreviewError(reason)
     return items
+
+
+def _reject_duplicate_json_keys(
+    pairs: list[tuple[str, object]],
+) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ShadowPreviewError("OBSERVATION_JSON_DUPLICATE_KEY")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value: str) -> object:
+    raise ShadowPreviewError(f"OBSERVATION_JSON_CONSTANT_INVALID:{value}")
+
+
+def _load_strict_json_object(path: Path) -> dict[str, object]:
+    """Read a UTF-8 JSON object strictly, rejecting duplicate keys and NaN/Infinity."""
+    if not isinstance(path, Path):
+        raise ShadowPreviewError("OBSERVATION_JSON_PATH_INVALID")
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        raise ShadowPreviewError("OBSERVATION_JSON_UNREADABLE") from None
+    try:
+        parsed = json.loads(
+            raw_text,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except ShadowPreviewError:
+        raise
+    except (json.JSONDecodeError, TypeError, ValueError, RecursionError):
+        raise ShadowPreviewError("OBSERVATION_JSON_INVALID") from None
+    if not isinstance(parsed, dict):
+        raise ShadowPreviewError("OBSERVATION_JSON_OBJECT_REQUIRED")
+    return parsed
+
+
+def _parse_iso_utc(value: object, *, reason: str) -> datetime:
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ShadowPreviewError(reason)
+    try:
+        parsed = datetime.fromisoformat(value)
+        return normalize_utc(parsed, "observed_at")
+    except (TypeError, ValueError):
+        raise ShadowPreviewError(reason) from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -703,6 +761,186 @@ def adopt_shadow_observation(
     )
 
 
+def load_shadow_observation_from_json(
+    path: str | Path,
+    *,
+    account_binding: AccountBinding,
+    attestation: ShadowObservationAttestation,
+) -> PortfolioObservation:
+    """Load and strictly validate a shadow observation from a JSON file."""
+    if not isinstance(account_binding, AccountBinding):
+        raise ShadowPreviewError("ACCOUNT_BINDING_INVALID")
+    if not isinstance(attestation, ShadowObservationAttestation):
+        raise ShadowPreviewError("ATTESTATION_INVALID")
+    if account_binding.fingerprint != attestation.account_fingerprint:
+        raise ShadowPreviewError("ACCOUNT_BINDING_MISMATCH")
+    if not isinstance(path, (str, Path)) or not str(path).strip():
+        raise ShadowPreviewError("OBSERVATION_JSON_PATH_INVALID")
+
+    payload = _load_strict_json_object(Path(path))
+    if payload.get("schema") != _SHADOW_JSON_SCHEMA:
+        raise ShadowPreviewError("OBSERVATION_JSON_SCHEMA_INVALID")
+    for required_key in _REQUIRED_SHADOW_JSON_KEYS:
+        if required_key not in payload:
+            raise ShadowPreviewError(f"OBSERVATION_JSON_FIELD_MISSING:{required_key}")
+
+    for fp_key in ("account_fingerprint", "selected_account_fingerprint"):
+        if fp_key in payload:
+            raw_fp = payload[fp_key]
+            if not isinstance(raw_fp, str) or raw_fp != account_binding.fingerprint:
+                raise ShadowPreviewError("OBSERVATION_JSON_ACCOUNT_MISMATCH")
+
+    observed_at = _parse_iso_utc(
+        payload["observed_at"],
+        reason="OBSERVED_AT_INVALID",
+    )
+    quote_payloads = payload.get("quote_payloads", ())
+    allow_missing_position_cursor = payload.get(
+        "allow_missing_position_cursor",
+        True,
+    )
+    allow_missing_order_cursor = payload.get(
+        "allow_missing_order_cursor",
+        True,
+    )
+
+    return build_shadow_observation_from_account_scope_payloads(
+        account_payload=payload["account_payload"],  # type: ignore[arg-type]
+        portfolio_payload=payload["portfolio_payload"],  # type: ignore[arg-type]
+        position_pages=payload["position_pages"],  # type: ignore[arg-type]
+        order_pages=payload["order_pages"],  # type: ignore[arg-type]
+        quote_payloads=quote_payloads,  # type: ignore[arg-type]
+        selected_account_fingerprint=account_binding.fingerprint,
+        observed_at=observed_at,
+        attestation=attestation,
+        allow_missing_position_cursor=allow_missing_position_cursor,  # type: ignore[arg-type]
+        allow_missing_order_cursor=allow_missing_order_cursor,  # type: ignore[arg-type]
+    )
+
+
+class ShadowObservationSource:
+    """Single-source shadow observation adapter (snapshot, JSON, or callback)."""
+
+    def __init__(
+        self,
+        *,
+        account_binding: AccountBinding,
+        attestation: ShadowObservationAttestation | None = None,
+        snapshot: ShadowPortfolioSnapshot | None = None,
+        observation_json_path: str | Path | None = None,
+        provider_callback: (
+            Callable[[], PortfolioObservation | ShadowPortfolioSnapshot] | None
+        ) = None,
+        clock: Callable[[], datetime] | None = None,
+        maximum_observation_age: timedelta = timedelta(minutes=5),
+    ) -> None:
+        if not isinstance(account_binding, AccountBinding):
+            raise ShadowPreviewError("ACCOUNT_BINDING_INVALID")
+        resolved_attestation = (
+            q6_accepted_account_scope_attestation()
+            if attestation is None
+            else attestation
+        )
+        if not isinstance(resolved_attestation, ShadowObservationAttestation):
+            raise ShadowPreviewError("ATTESTATION_INVALID")
+        if account_binding.fingerprint != resolved_attestation.account_fingerprint:
+            raise ShadowPreviewError("ACCOUNT_BINDING_MISMATCH")
+        if clock is not None and not callable(clock):
+            raise ShadowPreviewError("CLOCK_INVALID")
+        if not isinstance(
+            maximum_observation_age, timedelta
+        ) or maximum_observation_age <= timedelta(0):
+            raise ShadowPreviewError("MAX_OBSERVATION_AGE_INVALID")
+
+        provided_count = sum(
+            item is not None
+            for item in (snapshot, observation_json_path, provider_callback)
+        )
+        if provided_count != 1:
+            raise ShadowPreviewError("SHADOW_OBSERVATION_SOURCE_INVALID")
+
+        self._account_binding = account_binding
+        self._attestation = resolved_attestation
+        self._clock = clock
+        self._maximum_observation_age = maximum_observation_age
+        self._static_observation: PortfolioObservation | None = None
+        self._provider_callback: (
+            Callable[[], PortfolioObservation | ShadowPortfolioSnapshot] | None
+        ) = None
+
+        if snapshot is not None:
+            if not isinstance(snapshot, ShadowPortfolioSnapshot):
+                raise ShadowPreviewError("SHADOW_SNAPSHOT_INVALID")
+            if snapshot.account_binding != account_binding:
+                raise ShadowPreviewError("ACCOUNT_BINDING_MISMATCH")
+            if snapshot.attestation != resolved_attestation:
+                raise ShadowPreviewError("ATTESTATION_INVALID")
+            _validate_shadow_observation_contract(
+                snapshot.observation,
+                account_binding,
+                resolved_attestation,
+            )
+            self._static_observation = snapshot.observation
+        elif observation_json_path is not None:
+            self._static_observation = load_shadow_observation_from_json(
+                observation_json_path,
+                account_binding=account_binding,
+                attestation=resolved_attestation,
+            )
+        else:
+            if not callable(provider_callback):
+                raise ShadowPreviewError("SHADOW_OBSERVATION_CALLBACK_INVALID")
+            self._provider_callback = provider_callback
+
+    @property
+    def account_binding(self) -> AccountBinding:
+        return self._account_binding
+
+    @property
+    def attestation(self) -> ShadowObservationAttestation:
+        return self._attestation
+
+    def observe(self) -> PortfolioObservation:
+        """Return a contract-validated shadow observation from the configured source."""
+        if self._provider_callback is not None:
+            result = self._provider_callback()
+            if isinstance(result, ShadowPortfolioSnapshot):
+                if result.account_binding != self._account_binding:
+                    raise ShadowPreviewError("ACCOUNT_BINDING_MISMATCH")
+                if result.attestation != self._attestation:
+                    raise ShadowPreviewError("ATTESTATION_INVALID")
+                _validate_shadow_observation_contract(
+                    result.observation,
+                    self._account_binding,
+                    self._attestation,
+                )
+                return result.observation
+            if isinstance(result, PortfolioObservation):
+                _validate_shadow_observation_contract(
+                    result,
+                    self._account_binding,
+                    self._attestation,
+                )
+                as_of = self._clock() if self._clock is not None else datetime.now(UTC)
+                adopted = adopt_shadow_observation(
+                    result,
+                    self._account_binding,
+                    attestation=self._attestation,
+                    as_of=as_of,
+                    maximum_observation_age=self._maximum_observation_age,
+                )
+                return adopted.observation
+            raise ShadowPreviewError("OBSERVATION_INVALID")
+
+        assert self._static_observation is not None
+        _validate_shadow_observation_contract(
+            self._static_observation,
+            self._account_binding,
+            self._attestation,
+        )
+        return self._static_observation
+
+
 def _shadow_base_codes(
     observation: PortfolioObservation,
     research: MarketResearchInput,
@@ -1084,11 +1322,13 @@ def evaluate_shadow_recommendations(
 __all__ = [
     "SHADOW_ATTESTED_CAVEATS",
     "ShadowObservationAttestation",
+    "ShadowObservationSource",
     "ShadowPortfolioSnapshot",
     "ShadowPreviewError",
     "ShadowRiskPreview",
     "adopt_shadow_observation",
     "build_shadow_observation_from_account_scope_payloads",
     "evaluate_shadow_recommendations",
+    "load_shadow_observation_from_json",
     "q6_accepted_account_scope_attestation",
 ]

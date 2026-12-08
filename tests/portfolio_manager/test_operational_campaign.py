@@ -3,10 +3,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
-from datetime import timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from time import monotonic, sleep
+from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -25,6 +30,9 @@ from PySide6.QtWidgets import (
     QTableWidget,
 )
 
+from trading_bot.market_data.alpaca_http import AlpacaHttpResponse
+from trading_bot.portfolio_manager import operational_market_inputs as omi
+from trading_bot.portfolio_manager import shadow_preview
 from trading_bot.portfolio_manager.application import (
     _parser,
     build_application_service,
@@ -53,12 +61,14 @@ from trading_bot.portfolio_manager.planning import PreviewSide
 from trading_bot.portfolio_manager.pm_operational_strategy import (
     build_synthetic_a149_operational_fixture,
 )
+from trading_bot.portfolio_manager.shadow_preview import ShadowObservationAttestation
 from trading_bot.portfolio_manager.simulated_pilot import (
     OperationalSyntheticPilotController,
     SyntheticPilotPreviewStatus,
 )
 from trading_bot.portfolio_manager.store import PortfolioManagerStore
 from trading_bot.portfolio_manager.synthetic_demo import synthetic_account_binding
+from trading_bot.review_paper.alpaca_windows_credentials import ScopedAlpacaSecrets
 
 
 def _button(window, name: str) -> QPushButton:
@@ -1599,3 +1609,337 @@ def test_cli_theme_argument_and_operational_window_initial_theme(tmp_path):
         _wait(application, service.shutdown_complete)
         light_window.close()
         dark_window.close()
+
+
+def _create_shadow_market_inputs_dir(
+    out_dir: Path,
+    *,
+    valuation_session: date,
+    as_of_utc: datetime,
+) -> None:
+    """Write a complete offline dual-basis packet using local fake transport."""
+    scope = omi.resolve_operational_market_input_scope(
+        valuation_session=valuation_session,
+        as_of_utc=as_of_utc,
+    )
+    ny_tz = ZoneInfo("America/New_York")
+    slopes = {
+        "SPY": Decimal("0.80"),
+        "QQQ": Decimal("0.60"),
+        "IWM": Decimal("0.45"),
+        "EFA": Decimal("0.20"),
+        "EEM": Decimal("0.10"),
+        "TLT": Decimal("-0.05"),
+        "GLD": Decimal("-0.10"),
+        "PDBC": Decimal("-0.15"),
+    }
+
+    class _FakeBarsTransport:
+        def __init__(self) -> None:
+            self._call_num = 0
+
+        def execute(
+            self,
+            request,
+            *,
+            api_key_id: str,
+            api_secret_key: str,
+        ) -> AlpacaHttpResponse:
+            assert api_key_id and api_secret_key
+            self._call_num += 1
+            qs = parse_qs(urlsplit(request.target).query)
+            symbol = qs["symbols"][0]
+            adjustment = qs["adjustment"][0]
+            sessions = (
+                scope.expected_signal_sessions
+                if adjustment == "all"
+                else scope.expected_execution_sessions
+            )
+            slope = slopes[symbol]
+            bars = []
+            for idx, session in enumerate(sessions):
+                ts_utc = datetime(
+                    session.year, session.month, session.day, 0, 0, tzinfo=ny_tz
+                ).astimezone(UTC)
+                if adjustment == "all":
+                    close_p = (Decimal("100.00") + Decimal(idx) * slope).quantize(
+                        Decimal("0.01")
+                    )
+                else:
+                    close_p = Decimal("100.00")
+                bars.append(
+                    {
+                        "t": ts_utc.isoformat().replace("+00:00", "Z"),
+                        "o": float(close_p),
+                        "h": float(close_p + Decimal("0.50")),
+                        "l": float(close_p - Decimal("0.50")),
+                        "c": float(close_p),
+                        "v": 1_000_000 + idx,
+                    }
+                )
+            body = json.dumps(
+                {
+                    "bars": {symbol: bars},
+                    "next_page_token": None,
+                    "currency": "USD",
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+            return AlpacaHttpResponse(
+                status=200,
+                headers=(("Content-Type", "application/json; charset=utf-8"),),
+                body=body,
+                body_sha256=hashlib.sha256(body).hexdigest(),
+                body_byte_length=len(body),
+                request_id=f"shadow-test-{adjustment}-{symbol}-{self._call_num}",
+                media_type="application/json",
+            )
+
+    omi.acquire_operational_dual_basis_market_inputs(
+        output_dir=out_dir,
+        valuation_session=valuation_session,
+        as_of_utc=as_of_utc,
+        owner_consent=True,
+        agreement_acknowledged=True,
+        secrets_factory=lambda: ScopedAlpacaSecrets(
+            "PKTESTSHADOWKEY00001", "SECRETTESTSHADOWKEY00000000000000001"
+        ),
+        transport_factory=_FakeBarsTransport,
+    )
+
+
+def _create_shadow_observation_json(
+    path: Path,
+    *,
+    raw_account: str,
+    observed_at: datetime,
+) -> ShadowObservationAttestation:
+    """Write a Q6-shaped read-only shadow observation JSON for synthetic tests."""
+    fingerprint = hashlib.sha256(raw_account.encode("utf-8")).hexdigest()
+    payload = {
+        "schema": "arch152-pm-shadow-account-scope-observation/v1",
+        "account_fingerprint": fingerprint,
+        "account_payload": {
+            "data": {
+                "accounts": [
+                    {"account_number": raw_account, "agentic_allowed": True},
+                ]
+            }
+        },
+        "portfolio_payload": {
+            "data": {
+                "total_value": "10000.00",
+                "cash": "10000.00",
+                "equity_value": "0.00",
+                "currency": "USD",
+                "buying_power": {
+                    "buying_power": "10000.00",
+                    "unleveraged_buying_power": "10000.00",
+                    "display_currency": "USD",
+                },
+            }
+        },
+        "position_pages": [{"data": {"positions": []}}],
+        "order_pages": [{"data": {"orders": []}}],
+        "observed_at": observed_at.isoformat(),
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return ShadowObservationAttestation(
+        account_fingerprint=fingerprint,
+        schema_baseline_attempt_id="41396c3bfff9422ab9a31de38172396e",
+        account_scope_attempt_id="14caf747bc4c4c94a6c6122b3bf19fc6",
+        account_scope_evidence_sha256=(
+            "ffc42e6cebf9b6063e59f4d2bc805f90b2fc6e7e6be829de2e9dfbf98971bb1d"
+        ),
+        account_scope_receipt_sha256=(
+            "57900e82953253e9f871aa4d76f437892947a1dbc0e5e20a0ba40aa595f5aaa5"
+        ),
+    )
+
+
+@pytest.mark.parametrize("strategy", ["a149", "balanced_top3"])
+def test_shadow_mode_end_to_end_cli_flags_and_desktop_window(
+    tmp_path, monkeypatch, strategy
+):
+    valuation_session = date(2026, 12, 7)
+    as_of_utc = datetime(2026, 12, 7, 22, 0, 0, tzinfo=UTC)
+    packet_dir = tmp_path / f"packet_{strategy}"
+    _create_shadow_market_inputs_dir(
+        packet_dir,
+        valuation_session=valuation_session,
+        as_of_utc=as_of_utc,
+    )
+    obs_json = tmp_path / f"shadow_obs_{strategy}.json"
+    attestation = _create_shadow_observation_json(
+        obs_json,
+        raw_account="SYNTHETIC-SHADOW-ACCOUNT-0001",
+        observed_at=as_of_utc - timedelta(seconds=30),
+    )
+    monkeypatch.setattr(
+        shadow_preview,
+        "q6_accepted_account_scope_attestation",
+        lambda: attestation,
+    )
+
+    arguments = _parser().parse_args(
+        [
+            "--mode",
+            "shadow",
+            "--market-inputs-dir",
+            str(packet_dir),
+            "--shadow-observation-json",
+            str(obs_json),
+            "--shadow-strategy",
+            strategy,
+            "--theme",
+            "dark",
+        ]
+    )
+    assert arguments.market_inputs_dir == packet_dir
+    assert arguments.shadow_observation_json == obs_json
+    assert arguments.shadow_strategy == strategy
+    assert arguments.theme == "dark"
+
+    application = QApplication.instance() or QApplication([])
+    service = build_application_service(
+        arguments,
+        state_root_override=tmp_path / f"state_{strategy}",
+        shadow_clock=lambda: as_of_utc,
+    )
+    window = build_application_window(service, theme=arguments.theme)
+    window.show()
+    application.processEvents()
+    try:
+        assert window._theme == "dark"
+        assert "#111820" in window.styleSheet()
+
+        before = service.snapshot()
+        assert before.operating_mode is OperatingMode.READ_ONLY_SHADOW
+        before_qual = {item.mode: item for item in before.qualification}
+        assert before_qual[OperatingMode.READ_ONLY_SHADOW].status is (
+            CompositionStatus.ACTIVE
+        )
+        assert before_qual[OperatingMode.QUALIFIED_SUPERVISED_EXECUTION].status is (
+            CompositionStatus.GATED
+        )
+        assert before.execution_authorization.authorized is False
+        assert before.execution_authorization.status == "READ-ONLY SHADOW — DISARMED"
+        assert _button(window, "pmStart").isEnabled()
+        assert not _button(window, "pmDispatchSimulation").isEnabled()
+
+        _button(window, "pmStart").click()
+        _wait(application, lambda: service.snapshot().latest is not None)
+        window._refresh()
+        application.processEvents()
+
+        running = service.snapshot()
+        assert running.lifecycle is ServiceLifecycle.RUNNING
+        assert running.observation is not None
+        assert (
+            running.observation.provenance is ObservationProvenance.ROBINHOOD_READ_ONLY
+        )
+        assert running.execution_authorization.authorized is False
+        assert running.execution_authorization.status == "READ-ONLY SHADOW — DISARMED"
+        running_qual = {item.mode: item for item in running.qualification}
+        assert running_qual[OperatingMode.QUALIFIED_SUPERVISED_EXECUTION].status is (
+            CompositionStatus.GATED
+        )
+        assert running.research is not None
+        assert running.research.lineage is not None
+        assert running.latest is not None
+        assert running.latest.preview_legs
+
+        account_label = window.findChild(QLabel, "portfolioManagerAccount").text()
+        assert "ROBINHOOD_READ_ONLY" in account_label
+        assert f"account {running.account_fingerprint[:12]}…" in account_label
+        assert "demo account" not in account_label
+
+        safety_text = window.findChild(QLabel, "portfolioManagerSafetyBanner").text()
+        assert "READ-ONLY SHADOW — DISARMED" in safety_text
+        assert "SYNTHETIC" not in safety_text
+
+        auth_text = window.findChild(QLabel, "pmAuthorizationStatus").text()
+        assert "READ-ONLY SHADOW — DISARMED" in auth_text
+
+        value_prov = window.findChild(QLabel, "pmPortfolioValueSource").text()
+        assert value_prov.startswith("Read-only shadow observed equity at ")
+        assert "Synthetic observed equity" not in value_prov
+
+        lineage_table = window.findChild(QTableWidget, "pmResearchLineageTable")
+        rec_table = window.findChild(QTableWidget, "portfolioManagerRecommendations")
+        plan_table = window.findChild(QTableWidget, "portfolioManagerPlanPreview")
+        assert lineage_table is not None and lineage_table.rowCount() >= 10
+        assert rec_table is not None and rec_table.rowCount() >= 1
+        assert rec_table.item(0, 1).text() == "read-only shadow"
+        assert plan_table is not None and plan_table.rowCount() >= 1
+    finally:
+        service.stop()
+        _wait(application, service.shutdown_complete)
+        window.close()
+
+
+def test_shadow_mode_partial_flags_stay_gated_and_non_shadow_rejects_flags(
+    tmp_path, monkeypatch
+):
+    valuation_session = date(2026, 12, 7)
+    as_of_utc = datetime(2026, 12, 7, 22, 0, 0, tzinfo=UTC)
+    packet_dir = tmp_path / "packet_partial"
+    _create_shadow_market_inputs_dir(
+        packet_dir,
+        valuation_session=valuation_session,
+        as_of_utc=as_of_utc,
+    )
+    obs_json = tmp_path / "obs_partial.json"
+    attestation = _create_shadow_observation_json(
+        obs_json,
+        raw_account="SYNTHETIC-SHADOW-ACCOUNT-0001",
+        observed_at=as_of_utc - timedelta(seconds=30),
+    )
+    monkeypatch.setattr(
+        shadow_preview,
+        "q6_accepted_account_scope_attestation",
+        lambda: attestation,
+    )
+
+    # 1. --market-inputs-dir without --shadow-observation-json stays GATED.
+    market_only_args = _parser().parse_args(
+        ["--mode", "shadow", "--market-inputs-dir", str(packet_dir)]
+    )
+    market_only_service = build_application_service(
+        market_only_args,
+        state_root_override=tmp_path / "state_market_only",
+        shadow_clock=lambda: as_of_utc,
+    )
+    assert market_only_service.start() is False
+    market_qual = {
+        item.mode: item for item in market_only_service.snapshot().qualification
+    }
+    assert market_qual[OperatingMode.READ_ONLY_SHADOW].status is CompositionStatus.GATED
+    assert market_only_service.snapshot().execution_authorization.authorized is False
+
+    # 2. --shadow-observation-json without --market-inputs-dir stays GATED.
+    obs_only_args = _parser().parse_args(
+        ["--mode", "shadow", "--shadow-observation-json", str(obs_json)]
+    )
+    obs_only_service = build_application_service(
+        obs_only_args,
+        state_root_override=tmp_path / "state_obs_only",
+        shadow_clock=lambda: as_of_utc,
+    )
+    assert obs_only_service.start() is False
+    obs_qual = {item.mode: item for item in obs_only_service.snapshot().qualification}
+    assert obs_qual[OperatingMode.READ_ONLY_SHADOW].status is CompositionStatus.GATED
+    assert obs_only_service.snapshot().execution_authorization.authorized is False
+
+    # 3. --market-inputs-dir with --mode research raises ValueError.
+    research_args = _parser().parse_args(
+        ["--mode", "research", "--market-inputs-dir", str(packet_dir)]
+    )
+    with pytest.raises(
+        ValueError,
+        match="--market-inputs-dir and --shadow-observation-json require --mode shadow",
+    ):
+        build_application_service(
+            research_args,
+            state_root_override=tmp_path / "state_research_reject",
+        )

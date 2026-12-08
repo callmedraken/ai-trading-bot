@@ -35,6 +35,9 @@ OPERATIONAL_SIMULATION_STATE_ROOT = Path(
 OPERATIONAL_RESEARCH_STATE_ROOT = Path(
     r"F:\AI\portfolio-manager-state\operational-research"
 )
+OPERATIONAL_SHADOW_STATE_ROOT = Path(
+    r"F:\AI\portfolio-manager-state\operational-shadow"
+)
 PM1_BACKUP_ROOT = Path(r"F:\AI\portfolio-manager-backups\pm1")
 SIMULATION_BACKUP_ROOT = Path(r"F:\AI\portfolio-manager-backups\synthetic-simulation")
 OPERATIONAL_SIMULATION_BACKUP_ROOT = Path(
@@ -518,6 +521,25 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     return 0
 
+
+__all__ = [
+    "MaintenanceResult",
+    "OPERATIONAL_RESEARCH_BACKUP_ROOT",
+    "OPERATIONAL_RESEARCH_STATE_ROOT",
+    "OPERATIONAL_SHADOW_STATE_ROOT",
+    "OPERATIONAL_SIMULATION_BACKUP_ROOT",
+    "OPERATIONAL_SIMULATION_STATE_ROOT",
+    "PM1_BACKUP_ROOT",
+    "PM1_STATE_ROOT",
+    "PortfolioManagerStateLock",
+    "SIMULATION_BACKUP_ROOT",
+    "SIMULATION_STATE_ROOT",
+    "StateMaintenanceBusy",
+    "StateMaintenanceError",
+    "backup_state",
+    "main",
+    "restore_state",
+]
 
 if __name__ == "__main__":
     raise SystemExit(main())

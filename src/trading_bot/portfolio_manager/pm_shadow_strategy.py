@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from decimal import ROUND_FLOOR, Decimal, localcontext
+from decimal import ROUND_DOWN, ROUND_FLOOR, Context, Decimal, localcontext
 from typing import Final
 from uuid import UUID, uuid5
 from zoneinfo import ZoneInfo
@@ -30,6 +30,12 @@ from trading_bot.experiments.arch149_monthly_defensive_rotation import (
     STRATEGY_ID,
 )
 from trading_bot.experiments.filtered_trend_campaign import ALLOCATION
+from trading_bot.portfolio_manager.application_service import (
+    DecisionDisplay,
+    OutcomePresentation,
+    PipelineEvaluation,
+    PreviewLegDisplay,
+)
 from trading_bot.portfolio_manager.decision import (
     Action,
     DecisionBatch,
@@ -43,6 +49,7 @@ from trading_bot.portfolio_manager.decision import (
 )
 from trading_bot.portfolio_manager.market_data import XNYS_REGULAR_CLOSE_LOCAL
 from trading_bot.portfolio_manager.models import (
+    AccountBinding,
     ObservationProvenance,
     PortfolioObservation,
     canonical_decimal,
@@ -57,12 +64,19 @@ from trading_bot.portfolio_manager.operational_market_inputs import (
     OperationalDualBasisPacket,
     OperationalMarketInputAdmission,
 )
-from trading_bot.portfolio_manager.risk import RiskPolicy
+from trading_bot.portfolio_manager.risk import (
+    RiskDisposition,
+    RiskEvaluation,
+    RiskPolicy,
+)
 from trading_bot.portfolio_manager.shadow_preview import (
+    ShadowObservationAttestation,
     ShadowPortfolioSnapshot,
     ShadowPreviewError,
     ShadowRiskPreview,
+    adopt_shadow_observation,
     evaluate_shadow_recommendations,
+    q6_accepted_account_scope_attestation,
 )
 
 SHADOW_STRATEGY_VERSION: Final[str] = "PM_SHADOW_A149_OPERATIONAL_V1"
@@ -78,13 +92,31 @@ SHADOW_SIZING_POLICY: Final[str] = (
     "unleveraged cash-reserve constraints; shadow preview only."
 )
 
+BALANCED_TOP3_STRATEGY_ID: Final[str] = "BALANCED_TOP3_CROSS_ASSET_ROTATION_V1"
+BALANCED_TOP3_STRATEGY_VERSION: Final[str] = "PM_SHADOW_BALANCED_TOP3_EXPLORATORY_V1"
+BALANCED_TOP3_EVIDENCE_STATUS: Final[str] = "EXPLORATORY_UNCONFIRMED_SHADOW_ONLY"
+BALANCED_TOP3_CONFIRMATION_CLASSIFICATION: Final[str] = "UNCONFIRMED_EXPLORATORY"
+BALANCED_TOP3_SIZING_POLICY: Final[str] = (
+    "Exploratory balanced top-N whole-share target capped by "
+    "min(maximum_position_weight, maximum_total_exposure_weight / max_positions), "
+    "total exposure, cash-reserve, and notional limits; "
+    "unconfirmed shadow preview only."
+)
+
 _ZERO: Final[Decimal] = Decimal("0")
 _ONE: Final[Decimal] = Decimal("1")
+_MAX_BALANCED_TARGET_WEIGHT: Final[Decimal] = Decimal("0.25")
+_MAX_BALANCED_EXPOSURE_WEIGHT: Final[Decimal] = Decimal("0.75")
+_MIN_BALANCED_CASH_WEIGHT: Final[Decimal] = Decimal("0.25")
+_FIXED_DECIMAL_CONTEXT: Final[Context] = Context(prec=50, rounding=ROUND_DOWN)
 _NEW_YORK: Final[ZoneInfo] = ZoneInfo("America/New_York")
 _HEX64: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
 _NAMESPACE: Final[UUID] = UUID("1f9c2a40-6e8b-5d71-9034-8b2d5a7c3e91")
 _SHADOW_HORIZON: Final[InvestmentHorizon] = InvestmentHorizon(
     "A149_MONTHLY_ROTATION_21D", 21
+)
+_BALANCED_SHADOW_HORIZON: Final[InvestmentHorizon] = InvestmentHorizon(
+    "BALANCED_TOP3_MONTHLY_ROTATION_21D", 21
 )
 
 
@@ -390,7 +422,7 @@ class ShadowStrategyLineage:
     market_input_session: str
     sizing_policy: str
     ranked_scores: tuple[tuple[str, str], ...]
-    confirmation_report_id: str
+    confirmation_report_id: str | None
     confirmation_classification: str
     research_snapshot_id: str
     decision_batch_id: str
@@ -413,7 +445,6 @@ class ShadowStrategyLineage:
             "market_input_binding_id",
             "market_input_session",
             "sizing_policy",
-            "confirmation_report_id",
             "confirmation_classification",
             "research_snapshot_id",
             "decision_batch_id",
@@ -423,6 +454,13 @@ class ShadowStrategyLineage:
             value = getattr(self, name)
             if type(value) is not str or not value.strip():
                 raise ShadowStrategyError(f"{name} must be nonblank text")
+        if self.confirmation_report_id is not None and (
+            type(self.confirmation_report_id) is not str
+            or not self.confirmation_report_id.strip()
+        ):
+            raise ShadowStrategyError(
+                "confirmation_report_id must be nonblank text or None"
+            )
         if self.status != SHADOW_LINEAGE_STATUS:
             raise ShadowStrategyError(f"status must be {SHADOW_LINEAGE_STATUS}")
         if self.source_kind != SHADOW_SOURCE_KIND:
@@ -475,6 +513,60 @@ class ShadowStrategyLineage:
         }
 
 
+def _bounded_whole_share_buy_qty(
+    *,
+    equity: Decimal,
+    price: Decimal,
+    policy: RiskPolicy,
+    max_pos_weight: Decimal,
+    remaining_buy_budget: Decimal,
+    running_exposure: Decimal,
+) -> tuple[Decimal, Decimal, Decimal]:
+    if equity <= _ZERO or remaining_buy_budget <= policy.estimated_commission:
+        return _ZERO, _ZERO, _ZERO
+
+    max_pos_value = decimal_multiply(equity, max_pos_weight)
+    max_exposure_value = decimal_multiply(equity, policy.maximum_total_exposure_weight)
+    exposure_headroom = max(
+        _ZERO, decimal_sum([max_exposure_value, decimal_negate(running_exposure)])
+    )
+    net_cash_for_notional = decimal_sum(
+        [remaining_buy_budget, decimal_negate(policy.estimated_commission)]
+    )
+    unit_cost = decimal_multiply(price, decimal_sum([_ONE, policy.slippage_rate]))
+
+    with localcontext(_FIXED_DECIMAL_CONTEXT):
+        qty_pos = (max_pos_value / price).to_integral_value(rounding=ROUND_FLOOR)
+        qty_exp = (exposure_headroom / price).to_integral_value(rounding=ROUND_FLOOR)
+        qty_cash = (net_cash_for_notional / unit_cost).to_integral_value(
+            rounding=ROUND_FLOOR
+        )
+        candidates = [qty_pos, qty_exp, qty_cash]
+        if policy.maximum_order_notional is not None:
+            qty_notional = (policy.maximum_order_notional / price).to_integral_value(
+                rounding=ROUND_FLOOR
+            )
+            candidates.append(qty_notional)
+        qty = max(_ZERO, min(candidates))
+
+    while qty > _ZERO:
+        gross = decimal_multiply(qty, price)
+        slippage = decimal_multiply(gross, policy.slippage_rate)
+        outflow = decimal_sum([gross, slippage, policy.estimated_commission])
+        if (
+            outflow <= remaining_buy_budget
+            and gross <= max_pos_value
+            and decimal_sum([running_exposure, gross]) <= max_exposure_value
+            and (
+                policy.maximum_order_notional is None
+                or gross <= policy.maximum_order_notional
+            )
+        ):
+            return qty, gross, outflow
+        qty -= _ONE
+    return _ZERO, _ZERO, _ZERO
+
+
 def _whole_share_buy_target(
     *,
     observation: PortfolioObservation,
@@ -500,9 +592,6 @@ def _whole_share_buy_target(
     available_cash = min(cash, bp, unlev_bp)
     reserve = decimal_multiply(equity, policy.minimum_cash_reserve_weight)
     buy_budget = max(_ZERO, decimal_sum([available_cash, decimal_negate(reserve)]))
-    if buy_budget <= policy.estimated_commission:
-        return _ZERO
-
     current_exposure = decimal_sum(
         [
             item.market_value
@@ -510,81 +599,40 @@ def _whole_share_buy_target(
             if item.market_value is not None and item.quantity > _ZERO
         ]
     )
-    max_pos_weight = min(ALLOCATION, policy.maximum_position_weight)
-    max_pos_value = decimal_multiply(equity, max_pos_weight)
-    max_exposure_value = decimal_multiply(equity, policy.maximum_total_exposure_weight)
-    exposure_headroom = max(
-        _ZERO, decimal_sum([max_exposure_value, decimal_negate(current_exposure)])
+    qty, _, _ = _bounded_whole_share_buy_qty(
+        equity=equity,
+        price=price,
+        policy=policy,
+        max_pos_weight=min(ALLOCATION, policy.maximum_position_weight),
+        remaining_buy_budget=buy_budget,
+        running_exposure=current_exposure,
     )
-    net_cash_for_notional = decimal_sum(
-        [buy_budget, decimal_negate(policy.estimated_commission)]
-    )
-    unit_cost = decimal_multiply(price, decimal_sum([_ONE, policy.slippage_rate]))
-
-    with localcontext(DECIMAL_CONTEXT):
-        qty_pos = (max_pos_value / price).to_integral_value(rounding=ROUND_FLOOR)
-        qty_exp = (exposure_headroom / price).to_integral_value(rounding=ROUND_FLOOR)
-        qty_cash = (net_cash_for_notional / unit_cost).to_integral_value(
-            rounding=ROUND_FLOOR
-        )
-        candidates = [qty_pos, qty_exp, qty_cash]
-        if policy.maximum_order_notional is not None:
-            qty_notional = (policy.maximum_order_notional / price).to_integral_value(
-                rounding=ROUND_FLOOR
-            )
-            candidates.append(qty_notional)
-        qty = max(_ZERO, min(candidates))
-
-    while qty > _ZERO:
-        gross = decimal_multiply(qty, price)
-        slippage = decimal_multiply(gross, policy.slippage_rate)
-        outflow = decimal_sum([gross, slippage, policy.estimated_commission])
-        if (
-            outflow <= buy_budget
-            and gross <= max_pos_value
-            and decimal_sum([current_exposure, gross]) <= max_exposure_value
-            and (
-                policy.maximum_order_notional is None
-                or gross <= policy.maximum_order_notional
-            )
-        ):
-            break
-        qty -= _ONE
     return qty
 
 
-def build_a149_shadow_preview(
+def _validate_shadow_preview_inputs(
     *,
     shadow_snapshot: ShadowPortfolioSnapshot,
     packet: OperationalDualBasisPacket,
     admission: OperationalMarketInputAdmission,
-    confirmed_candidate: ConfirmedCandidateReference,
     decision_at: datetime,
-    policy: RiskPolicy | None = None,
-) -> tuple[ShadowRiskPreview, ShadowStrategyLineage]:
-    """Evaluate A149 on an admitted operational packet and shadow account snapshot."""
+    policy: RiskPolicy | None,
+) -> tuple[RiskPolicy, PortfolioObservation, datetime, datetime]:
     if type(shadow_snapshot) is not ShadowPortfolioSnapshot:
         raise ShadowStrategyError("shadow_snapshot must be ShadowPortfolioSnapshot")
     if type(packet) is not OperationalDualBasisPacket:
         raise ShadowStrategyError("packet must be OperationalDualBasisPacket")
     if type(admission) is not OperationalMarketInputAdmission:
         raise ShadowStrategyError("admission must be OperationalMarketInputAdmission")
-    if type(confirmed_candidate) is not ConfirmedCandidateReference:
-        raise ShadowStrategyError(
-            "confirmed_candidate must be ConfirmedCandidateReference"
-        )
 
     active_policy = RiskPolicy() if policy is None else policy
     if type(active_policy) is not RiskPolicy:
         raise ShadowStrategyError("policy must be RiskPolicy or None")
 
-    # Enforce explicit eligibility & exact packet/admission binding.
-    _ = A149ShadowStrategyEligibility(
-        confirmed_candidate=confirmed_candidate,
-        market_input_admission=admission,
-        shadow_preview_eligible=True,
-        live_order_eligible=False,
-    )
+    if admission.shadow_market_inputs_admitted is not True:
+        raise ShadowStrategyError("market inputs are not shadow-admitted")
+    if admission.live_trading_approved is not False:
+        raise ShadowStrategyError("market admission cannot approve live trading")
     if (
         admission.packet_identity != packet.packet_identity
         or admission.manifest_identity != packet.manifest_identity
@@ -600,7 +648,6 @@ def build_a149_shadow_preview(
             "market_input_admission does not match packet identities or digests"
         )
 
-    # Verify disarmed shadow snapshot invariants and provenance.
     if shadow_snapshot.shadow_only is not True:
         raise ShadowStrategyError("shadow_snapshot must be shadow_only=True")
     if shadow_snapshot.dispatch_authorized is not False:
@@ -615,7 +662,6 @@ def build_a149_shadow_preview(
     if observation.locally_computed_equity is None:
         raise ShadowStrategyError("shadow observation requires locally_computed_equity")
 
-    # Verify decision_at UTC & freshness bounds.
     stamp = _require_utc(decision_at, "decision_at")
     close_utc = _session_close_utc(packet.scope.valuation_session)
     if stamp < close_utc:
@@ -632,11 +678,14 @@ def build_a149_shadow_preview(
         raise ShadowStrategyError(
             "portfolio observation is stale relative to decision_at"
         )
+    return active_policy, observation, stamp, close_utc
 
-    # 1. Compute exact A149 momentum signal from adjustment=all signal_bars.
-    signal = compute_a149_shadow_signal(packet)
 
-    # 2. Extract raw execution closes from adjustment=raw execution_bars.
+def _extract_raw_quotes(
+    packet: OperationalDualBasisPacket,
+    admission: OperationalMarketInputAdmission,
+    close_utc: datetime,
+) -> tuple[dict[str, Decimal], tuple[MarketQuote, ...]]:
     raw_closes: dict[str, Decimal] = {}
     quotes: list[MarketQuote] = []
     for symbol in OPERATIONAL_UNIVERSE:
@@ -668,6 +717,44 @@ def build_a149_shadow_preview(
                 source_id=f"{OPERATIONAL_EXECUTION_PRICE_BASIS}:{admission.manifest_identity}",
             )
         )
+    return raw_closes, tuple(quotes)
+
+
+def _prepare_a149_inputs(
+    *,
+    shadow_snapshot: ShadowPortfolioSnapshot,
+    packet: OperationalDualBasisPacket,
+    admission: OperationalMarketInputAdmission,
+    confirmed_candidate: ConfirmedCandidateReference,
+    decision_at: datetime,
+    policy: RiskPolicy | None = None,
+) -> tuple[
+    RiskPolicy,
+    datetime,
+    A149ShadowSignal,
+    MarketResearchInput,
+    DecisionBatch,
+]:
+    if type(confirmed_candidate) is not ConfirmedCandidateReference:
+        raise ShadowStrategyError(
+            "confirmed_candidate must be ConfirmedCandidateReference"
+        )
+    active_policy, observation, stamp, close_utc = _validate_shadow_preview_inputs(
+        shadow_snapshot=shadow_snapshot,
+        packet=packet,
+        admission=admission,
+        decision_at=decision_at,
+        policy=policy,
+    )
+    _ = A149ShadowStrategyEligibility(
+        confirmed_candidate=confirmed_candidate,
+        market_input_admission=admission,
+        shadow_preview_eligible=True,
+        live_order_eligible=False,
+    )
+
+    signal = compute_a149_shadow_signal(packet)
+    raw_closes, quotes = _extract_raw_quotes(packet, admission, close_utc)
 
     score_by_symbol = dict(signal.ranked_scores)
     market_signals = tuple(
@@ -685,14 +772,13 @@ def build_a149_shadow_preview(
     research = MarketResearchInput(
         portfolio_snapshot_id=observation.snapshot_id,
         observed_at=admission.as_of_utc,
-        quotes=tuple(quotes),
+        quotes=quotes,
         signals=market_signals,
         provider_id=SHADOW_SOURCE_KIND,
         provider_version=SHADOW_STRATEGY_VERSION,
         evidence_available=True,
     )
 
-    # 3. Translate A149 target vs current observed holdings into DecisionBatch.
     held_qty = {pos.symbol.value: pos.quantity for pos in observation.positions}
     non_target_held = any(
         held_qty.get(sym, _ZERO) > _ZERO
@@ -747,7 +833,6 @@ def build_a149_shadow_preview(
                     f"{signal.target_symbol}; hold flat on {symbol}."
                 )
         else:
-            # symbol == signal.target_symbol
             if current > _ZERO:
                 action = Action.HOLD
                 target_qty = None
@@ -815,6 +900,27 @@ def build_a149_shadow_preview(
         decision_at=stamp,
         recommendations=tuple(recommendations),
         unavailable=(),
+    )
+    return active_policy, stamp, signal, research, batch
+
+
+def build_a149_shadow_preview(
+    *,
+    shadow_snapshot: ShadowPortfolioSnapshot,
+    packet: OperationalDualBasisPacket,
+    admission: OperationalMarketInputAdmission,
+    confirmed_candidate: ConfirmedCandidateReference,
+    decision_at: datetime,
+    policy: RiskPolicy | None = None,
+) -> tuple[ShadowRiskPreview, ShadowStrategyLineage]:
+    """Evaluate A149 on an admitted operational packet and shadow account snapshot."""
+    active_policy, stamp, signal, research, batch = _prepare_a149_inputs(
+        shadow_snapshot=shadow_snapshot,
+        packet=packet,
+        admission=admission,
+        confirmed_candidate=confirmed_candidate,
+        decision_at=decision_at,
+        policy=policy,
     )
 
     try:
@@ -956,7 +1062,981 @@ class A149ShadowStrategyPipeline:
         return self.preview(shadow_snapshot, decision_at=decision_at)
 
 
+def _risk_status_text(evaluation: RiskEvaluation) -> str:
+    if evaluation.disposition is RiskDisposition.PREVIEW_APPROVED:
+        return "PREVIEW_ONLY"
+    if evaluation.disposition is RiskDisposition.BLOCKED:
+        return "BLOCKED"
+    return "NO_ORDER"
+
+
+def _shadow_preview_to_pipeline_evaluation(
+    *,
+    observation: PortfolioObservation,
+    preview: ShadowRiskPreview,
+    lineage: ShadowStrategyLineage,
+    research: MarketResearchInput,
+    batch: DecisionBatch,
+    policy: RiskPolicy,
+    decision_at: datetime,
+    strategy_version: str,
+    packet: OperationalDualBasisPacket | None = None,
+) -> PipelineEvaluation:
+    stamp = _require_utc(decision_at, "decision_at")
+    eval_by_id = {item.recommendation_id: item for item in preview.evaluations}
+    rec_by_id = {item.recommendation_id: item for item in batch.recommendations}
+    caveats = tuple(preview.attested_scope_caveats)
+
+    decisions: list[DecisionDisplay] = []
+    for evaluation in preview.evaluations:
+        rec = rec_by_id[evaluation.recommendation_id]
+        rec_diags = [
+            f"{diag.kind.value}:{diag.code}:{diag.message}" for diag in rec.diagnostics
+        ]
+        for caveat in caveats:
+            if caveat not in rec_diags:
+                rec_diags.append(caveat)
+        decisions.append(
+            DecisionDisplay(
+                symbol=str(evaluation.symbol),
+                action=rec.action.value,
+                target_quantity=(
+                    None
+                    if rec.target_quantity is None
+                    else canonical_decimal(rec.target_quantity)
+                ),
+                rationale=rec.rationale,
+                evidence_available=rec.evidence_available,
+                provider_diagnostics=tuple(rec_diags),
+                risk_status=_risk_status_text(evaluation),
+                risk_reasons=tuple(code.value for code in evaluation.codes),
+                recommendation_id=str(evaluation.recommendation_id),
+            )
+        )
+
+    preview_legs: list[PreviewLegDisplay] = []
+    for leg in preview.order_plan.legs:
+        evaluation = eval_by_id[leg.recommendation_id]
+        preview_legs.append(
+            PreviewLegDisplay(
+                symbol=str(leg.symbol),
+                side=leg.side.value,
+                quantity=canonical_decimal(leg.quantity),
+                reference_price=canonical_decimal(leg.reference_price),
+                status="PREVIEW_ONLY",
+                reasons=tuple(code.value for code in evaluation.codes),
+            )
+        )
+    for evaluation in preview.order_plan.blocked:
+        rec = rec_by_id[evaluation.recommendation_id]
+        preview_legs.append(
+            PreviewLegDisplay(
+                symbol=str(evaluation.symbol),
+                side=rec.action.value,
+                quantity=canonical_decimal(evaluation.order_quantity),
+                reference_price=(
+                    None
+                    if evaluation.price is None
+                    else canonical_decimal(evaluation.price)
+                ),
+                status="BLOCKED",
+                reasons=tuple(code.value for code in evaluation.codes),
+            )
+        )
+
+    presentation = OutcomePresentation(
+        portfolio_snapshot_id=observation.snapshot_id,
+        research_input_id=UUID(lineage.research_snapshot_id),
+        decision_batch_id=UUID(lineage.decision_batch_id),
+        strategy_id=lineage.strategy_id,
+        strategy_version=strategy_version,
+        decision_at=stamp,
+        decisions=tuple(decisions),
+        preview_legs=tuple(preview_legs),
+        diagnostics=(
+            "SHADOW_PREVIEW_ONLY: no live or paper order authority.",
+            *caveats,
+        ),
+        arch149_preview=None,
+    )
+
+    semantic_inputs: dict[str, object] = {
+        "pipeline": strategy_version,
+        "strategy_id": lineage.strategy_id,
+        "strategy_version": strategy_version,
+        "evidence_status": lineage.evidence_status,
+        "source_replay_id": lineage.source_replay_id,
+        "confirmation_report_id": lineage.confirmation_report_id,
+        "confirmation_classification": lineage.confirmation_classification,
+        "signal_date": lineage.signal_date,
+        "effective_session": lineage.effective_session,
+        "target_symbol": lineage.target_symbol,
+        "market_input_binding_id": lineage.market_input_binding_id,
+        "ranked_scores": [
+            {"symbol": symbol, "score": score}
+            for symbol, score in lineage.ranked_scores
+        ],
+        "attested_scope_caveats": list(caveats),
+        "research": {
+            "provider_id": research.provider_id,
+            "provider_version": research.provider_version,
+            "evidence_available": research.evidence_available,
+            "quotes": [
+                {
+                    "symbol": str(quote.symbol),
+                    "price": canonical_decimal(quote.price),
+                    "source_id": quote.source_id,
+                }
+                for quote in research.quotes
+            ],
+            "signals": [
+                {
+                    "symbol": str(sig.symbol),
+                    "score": (
+                        None if sig.score is None else canonical_decimal(sig.score)
+                    ),
+                    "rationale": sig.rationale,
+                    "evidence_available": sig.evidence_available,
+                }
+                for sig in research.signals
+            ],
+        },
+        "risk_policy": {
+            "maximum_observation_age_seconds": (
+                policy.maximum_observation_age.total_seconds()
+            ),
+            "maximum_quote_age_seconds": policy.maximum_quote_age.total_seconds(),
+            "maximum_position_weight": canonical_decimal(
+                policy.maximum_position_weight
+            ),
+            "maximum_total_exposure_weight": canonical_decimal(
+                policy.maximum_total_exposure_weight
+            ),
+            "minimum_cash_reserve_weight": canonical_decimal(
+                policy.minimum_cash_reserve_weight
+            ),
+            "estimated_commission": canonical_decimal(policy.estimated_commission),
+            "slippage_bps": canonical_decimal(policy.slippage_bps),
+            "maximum_order_notional": (
+                None
+                if policy.maximum_order_notional is None
+                else canonical_decimal(policy.maximum_order_notional)
+            ),
+        },
+        "decisions": [
+            {
+                "symbol": str(rec.symbol),
+                "action": rec.action.value,
+                "target_quantity": (
+                    None
+                    if rec.target_quantity is None
+                    else canonical_decimal(rec.target_quantity)
+                ),
+                "disposition": evaluation.disposition.value,
+                "codes": [code.value for code in evaluation.codes],
+                "order_side": evaluation.order_side,
+                "order_quantity": canonical_decimal(evaluation.order_quantity),
+                "estimated_gross_notional": canonical_decimal(
+                    evaluation.estimated_gross_notional
+                ),
+                "estimated_slippage": canonical_decimal(evaluation.estimated_slippage),
+                "estimated_commission": canonical_decimal(
+                    evaluation.estimated_commission
+                ),
+            }
+            for rec, evaluation in zip(
+                batch.recommendations, preview.evaluations, strict=True
+            )
+        ],
+        "preview_legs": [
+            {
+                "symbol": str(leg.symbol),
+                "side": leg.side.value,
+                "quantity": canonical_decimal(leg.quantity),
+                "reference_price": canonical_decimal(leg.reference_price),
+            }
+            for leg in preview.order_plan.legs
+        ],
+    }
+    if packet is not None:
+        semantic_inputs["signal_dataset_sha256"] = packet.signal_dataset_sha256
+        semantic_inputs["execution_dataset_sha256"] = packet.execution_dataset_sha256
+
+    audit_payload: dict[str, object] = {
+        "research": {
+            "provider_id": research.provider_id,
+            "provider_version": research.provider_version,
+            "evidence_available": research.evidence_available,
+            "input_id": str(research.research_input_id),
+            "snapshot_id": str(research.research_input_id),
+            "quotes": [
+                {
+                    "symbol": str(quote.symbol),
+                    "price": canonical_decimal(quote.price),
+                    "observed_at": quote.observed_at.isoformat(),
+                    "source_id": quote.source_id,
+                }
+                for quote in research.quotes
+            ],
+            "signals": [
+                {
+                    "symbol": str(sig.symbol),
+                    "score": (
+                        None if sig.score is None else canonical_decimal(sig.score)
+                    ),
+                    "rationale": sig.rationale,
+                    "evidence_available": sig.evidence_available,
+                }
+                for sig in research.signals
+            ],
+        },
+        "research_lineage": lineage.to_dict(),
+        "shadow_preview": {
+            "shadow_only": True,
+            "preview_only": True,
+            "dispatch_authorized": False,
+            "preview_id": preview.preview_id,
+            "attested_scope_caveats": list(caveats),
+        },
+    }
+    return PipelineEvaluation(
+        presentation=presentation,
+        semantic_inputs=semantic_inputs,
+        audit_payload=audit_payload,
+        reconciliation_request=None,
+    )
+
+
+class A149ShadowEvaluationPipeline:
+    """Adapter exposing A149ShadowStrategyPipeline as PM EvaluationPipeline."""
+
+    __slots__ = ("_shadow_pipeline", "_account_binding", "_attestation")
+
+    def __init__(
+        self,
+        shadow_pipeline: A149ShadowStrategyPipeline,
+        *,
+        account_binding: AccountBinding,
+        attestation: ShadowObservationAttestation | None = None,
+    ) -> None:
+        if type(shadow_pipeline) is not A149ShadowStrategyPipeline:
+            raise ShadowStrategyError(
+                "shadow_pipeline must be A149ShadowStrategyPipeline"
+            )
+        if not isinstance(account_binding, AccountBinding):
+            raise ShadowStrategyError("account_binding must be AccountBinding")
+        active_attestation = (
+            q6_accepted_account_scope_attestation()
+            if attestation is None
+            else attestation
+        )
+        if type(active_attestation) is not ShadowObservationAttestation:
+            raise ShadowStrategyError(
+                "attestation must be ShadowObservationAttestation or None"
+            )
+        if account_binding.fingerprint != active_attestation.account_fingerprint:
+            raise ShadowStrategyError(
+                "account_binding does not match attestation account_fingerprint"
+            )
+        self._shadow_pipeline = shadow_pipeline
+        self._account_binding = account_binding
+        self._attestation = active_attestation
+
+    @property
+    def shadow_pipeline(self) -> A149ShadowStrategyPipeline:
+        return self._shadow_pipeline
+
+    @property
+    def account_binding(self) -> AccountBinding:
+        return self._account_binding
+
+    @property
+    def attestation(self) -> ShadowObservationAttestation:
+        return self._attestation
+
+    def __call__(
+        self, observation: PortfolioObservation, *, decision_at: datetime
+    ) -> PipelineEvaluation:
+        shadow_snapshot = adopt_shadow_observation(
+            observation,
+            self._account_binding,
+            attestation=self._attestation,
+            as_of=decision_at,
+            maximum_observation_age=self._shadow_pipeline.policy.maximum_observation_age,
+        )
+        preview, lineage = self._shadow_pipeline.preview(
+            shadow_snapshot,
+            decision_at=decision_at,
+        )
+        _, _, _, research, batch = _prepare_a149_inputs(
+            shadow_snapshot=shadow_snapshot,
+            packet=self._shadow_pipeline.packet,
+            admission=self._shadow_pipeline.admission,
+            confirmed_candidate=self._shadow_pipeline.confirmed_candidate,
+            decision_at=decision_at,
+            policy=self._shadow_pipeline.policy,
+        )
+        return _shadow_preview_to_pipeline_evaluation(
+            observation=observation,
+            preview=preview,
+            lineage=lineage,
+            research=research,
+            batch=batch,
+            policy=self._shadow_pipeline.policy,
+            decision_at=decision_at,
+            strategy_version=SHADOW_STRATEGY_VERSION,
+            packet=self._shadow_pipeline.packet,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class BalancedShadowAllocation:
+    """Exploratory, unconfirmed balanced top-N cross-asset shadow allocation."""
+
+    allocation_identity: str
+    strategy_id: str
+    evidence_status: str
+    signal_date: date
+    valuation_session: date
+    selected_targets: tuple[tuple[str, Decimal], ...]
+    cash_weight: Decimal
+    ranked_scores: tuple[tuple[str, Decimal], ...]
+    signal_dataset_sha256: str
+    live_trading_approved: bool = False
+
+    def __post_init__(self) -> None:
+        try:
+            UUID(self.allocation_identity)
+        except (TypeError, ValueError):
+            raise ShadowStrategyError(
+                "allocation_identity must be a valid UUID"
+            ) from None
+        if self.strategy_id != BALANCED_TOP3_STRATEGY_ID:
+            raise ShadowStrategyError(
+                f"strategy_id must be {BALANCED_TOP3_STRATEGY_ID}"
+            )
+        if self.evidence_status != BALANCED_TOP3_EVIDENCE_STATUS:
+            raise ShadowStrategyError(
+                f"evidence_status must be {BALANCED_TOP3_EVIDENCE_STATUS}"
+            )
+        if (
+            type(self.signal_date) is not date
+            or type(self.valuation_session) is not date
+        ):
+            raise ShadowStrategyError("signal_date and valuation_session must be dates")
+        if self.signal_date > self.valuation_session:
+            raise ShadowStrategyError("signal_date cannot follow valuation_session")
+
+        ranked = tuple(self.ranked_scores)
+        if (
+            len(ranked) != len(OPERATIONAL_UNIVERSE)
+            or len({sym for sym, _ in ranked}) != len(OPERATIONAL_UNIVERSE)
+            or any(
+                sym not in OPERATIONAL_UNIVERSE
+                or type(score) is not Decimal
+                or not score.is_finite()
+                for sym, score in ranked
+            )
+        ):
+            raise ShadowStrategyError(
+                "ranked_scores must contain finite scores for all 8 frozen ETFs"
+            )
+        expected_order = tuple(
+            sorted(
+                ranked,
+                key=lambda item: (-item[1], OPERATIONAL_UNIVERSE.index(item[0])),
+            )
+        )
+        if ranked != expected_order:
+            raise ShadowStrategyError("ranked_scores must use A149 deterministic order")
+
+        targets = tuple(self.selected_targets)
+        if len(targets) > len(OPERATIONAL_UNIVERSE) or len(
+            {sym for sym, _ in targets}
+        ) != len(targets):
+            raise ShadowStrategyError("selected_targets must contain unique symbols")
+        score_by_sym = dict(ranked)
+        for item in targets:
+            if (
+                type(item) is not tuple
+                or len(item) != 2
+                or type(item[0]) is not str
+                or item[0] not in OPERATIONAL_UNIVERSE
+                or type(item[1]) is not Decimal
+                or not item[1].is_finite()
+                or item[1] <= _ZERO
+                or item[1] > _MAX_BALANCED_TARGET_WEIGHT
+            ):
+                raise ShadowStrategyError(
+                    "selected_targets weights must be finite Decimals in (0, 0.25]"
+                )
+            if score_by_sym[item[0]] <= _ZERO:
+                raise ShadowStrategyError(
+                    "selected_targets can only include positive-momentum symbols"
+                )
+        ranked_selected_prefix = tuple(sym for sym, score in ranked if score > _ZERO)[
+            : len(targets)
+        ]
+        if tuple(sym for sym, _ in targets) != ranked_selected_prefix:
+            raise ShadowStrategyError(
+                "selected_targets must match the top positive-score ranked prefix"
+            )
+
+        with localcontext(_FIXED_DECIMAL_CONTEXT):
+            total_weight = sum((w for _, w in targets), _ZERO)
+            expected_cash = _ONE - total_weight
+        if total_weight > _MAX_BALANCED_EXPOSURE_WEIGHT:
+            raise ShadowStrategyError(
+                "selected_targets total weight cannot exceed 0.75"
+            )
+        if type(self.cash_weight) is not Decimal or not self.cash_weight.is_finite():
+            raise ShadowStrategyError("cash_weight must be a finite Decimal")
+        if (
+            self.cash_weight != expected_cash
+            or self.cash_weight < _MIN_BALANCED_CASH_WEIGHT
+        ):
+            raise ShadowStrategyError(
+                "cash_weight must equal (1 - sum(weights)) and be at least 0.25"
+            )
+
+        if (
+            type(self.signal_dataset_sha256) is not str
+            or _HEX64.fullmatch(self.signal_dataset_sha256) is None
+        ):
+            raise ShadowStrategyError("signal_dataset_sha256 must be 64 lowercase hex")
+        if self.live_trading_approved is not False:
+            raise ShadowStrategyError(
+                "exploratory balanced allocation never grants live trading approval"
+            )
+        object.__setattr__(self, "selected_targets", targets)
+        object.__setattr__(self, "ranked_scores", ranked)
+
+
+def compute_balanced_top3_shadow_allocation(
+    packet: OperationalDualBasisPacket,
+    *,
+    max_positions: int = 3,
+    policy: RiskPolicy | None = None,
+) -> BalancedShadowAllocation:
+    """Compute exploratory balanced top-N shadow weights from A149 momentum."""
+    if (
+        type(max_positions) is not int
+        or max_positions < 1
+        or max_positions > len(OPERATIONAL_UNIVERSE)
+    ):
+        raise ShadowStrategyError(
+            f"max_positions must be an int from 1 to {len(OPERATIONAL_UNIVERSE)}"
+        )
+    active_policy = RiskPolicy() if policy is None else policy
+    if type(active_policy) is not RiskPolicy:
+        raise ShadowStrategyError("policy must be RiskPolicy or None")
+
+    signal = compute_a149_shadow_signal(packet)
+    positive_symbols = [sym for sym, score in signal.ranked_scores if score > _ZERO][
+        :max_positions
+    ]
+
+    with localcontext(_FIXED_DECIMAL_CONTEXT):
+        per_target_weight = min(
+            active_policy.maximum_position_weight,
+            active_policy.maximum_total_exposure_weight / Decimal(max_positions),
+        )
+        selected_targets = tuple((sym, per_target_weight) for sym in positive_symbols)
+        total_weight = sum((w for _, w in selected_targets), _ZERO)
+        cash_weight = _ONE - total_weight
+
+    allocation_identity = _shadow_uuid5(
+        "balanced-top3-shadow-allocation",
+        (
+            BALANCED_TOP3_STRATEGY_ID,
+            BALANCED_TOP3_EVIDENCE_STATUS,
+            packet.signal_dataset_identity,
+            signal.signal_date.isoformat(),
+            signal.valuation_session.isoformat(),
+            max_positions,
+            canonical_decimal(active_policy.maximum_position_weight),
+            canonical_decimal(active_policy.maximum_total_exposure_weight),
+            tuple((sym, canonical_decimal(w)) for sym, w in selected_targets),
+            canonical_decimal(cash_weight),
+            tuple((sym, canonical_decimal(val)) for sym, val in signal.ranked_scores),
+        ),
+    )
+    return BalancedShadowAllocation(
+        allocation_identity=allocation_identity,
+        strategy_id=BALANCED_TOP3_STRATEGY_ID,
+        evidence_status=BALANCED_TOP3_EVIDENCE_STATUS,
+        signal_date=signal.signal_date,
+        valuation_session=signal.valuation_session,
+        selected_targets=selected_targets,
+        cash_weight=cash_weight,
+        ranked_scores=signal.ranked_scores,
+        signal_dataset_sha256=signal.signal_dataset_sha256,
+        live_trading_approved=False,
+    )
+
+
+def _prepare_balanced_top3_inputs(
+    *,
+    shadow_snapshot: ShadowPortfolioSnapshot,
+    packet: OperationalDualBasisPacket,
+    admission: OperationalMarketInputAdmission,
+    decision_at: datetime,
+    policy: RiskPolicy | None = None,
+    max_positions: int = 3,
+) -> tuple[
+    RiskPolicy,
+    datetime,
+    BalancedShadowAllocation,
+    MarketResearchInput,
+    DecisionBatch,
+]:
+    active_policy, observation, stamp, close_utc = _validate_shadow_preview_inputs(
+        shadow_snapshot=shadow_snapshot,
+        packet=packet,
+        admission=admission,
+        decision_at=decision_at,
+        policy=policy,
+    )
+    allocation = compute_balanced_top3_shadow_allocation(
+        packet,
+        max_positions=max_positions,
+        policy=active_policy,
+    )
+    raw_closes, quotes = _extract_raw_quotes(packet, admission, close_utc)
+
+    selected_weight_by_symbol = dict(allocation.selected_targets)
+    selected_label = ",".join(sym for sym, _ in allocation.selected_targets) or CASH
+    score_by_symbol = dict(allocation.ranked_scores)
+    market_signals = tuple(
+        MarketSignal(
+            symbol=Symbol(symbol),
+            score=score_by_symbol[symbol],
+            rationale=(
+                f"Exploratory Balanced Top-{max_positions} 12-1m momentum score as of "
+                f"{allocation.signal_date.isoformat()} (selected={selected_label}); "
+                "unconfirmed shadow preview only."
+            ),
+            evidence_available=True,
+        )
+        for symbol in OPERATIONAL_UNIVERSE
+    )
+    research = MarketResearchInput(
+        portfolio_snapshot_id=observation.snapshot_id,
+        observed_at=admission.as_of_utc,
+        quotes=quotes,
+        signals=market_signals,
+        provider_id=SHADOW_SOURCE_KIND,
+        provider_version=BALANCED_TOP3_STRATEGY_VERSION,
+        evidence_available=True,
+    )
+
+    held_qty = {pos.symbol.value: pos.quantity for pos in observation.positions}
+    non_target_held = any(
+        held_qty.get(sym, _ZERO) > _ZERO
+        for sym in OPERATIONAL_UNIVERSE
+        if sym not in selected_weight_by_symbol
+    )
+
+    equity = observation.locally_computed_equity
+    cash = observation.cash
+    bp = observation.buying_power
+    unlev_bp = observation.unleveraged_buying_power
+    if (
+        equity is not None
+        and equity > _ZERO
+        and cash is not None
+        and cash > _ZERO
+        and bp is not None
+        and bp > _ZERO
+        and unlev_bp is not None
+        and unlev_bp > _ZERO
+    ):
+        available_cash = min(cash, bp, unlev_bp)
+        reserve = decimal_multiply(equity, active_policy.minimum_cash_reserve_weight)
+        remaining_buy_budget = max(
+            _ZERO, decimal_sum([available_cash, decimal_negate(reserve)])
+        )
+    else:
+        remaining_buy_budget = _ZERO
+
+    running_exposure = decimal_sum(
+        [
+            item.market_value
+            for item in observation.positions
+            if item.market_value is not None and item.quantity > _ZERO
+        ]
+    )
+
+    # Size unheld selected targets in ranked score order so cumulative cash and
+    # exposure headroom respect sell_proceeds_assumed_available == 0.
+    planned_buys: dict[str, Decimal] = {}
+    for sym, target_weight in allocation.selected_targets:
+        if held_qty.get(sym, _ZERO) > _ZERO or equity is None:
+            continue
+        buy_qty, gross, outflow = _bounded_whole_share_buy_qty(
+            equity=equity,
+            price=raw_closes[sym],
+            policy=active_policy,
+            max_pos_weight=min(target_weight, active_policy.maximum_position_weight),
+            remaining_buy_budget=remaining_buy_budget,
+            running_exposure=running_exposure,
+        )
+        planned_buys[sym] = buy_qty
+        if buy_qty > _ZERO:
+            remaining_buy_budget = max(
+                _ZERO, decimal_sum([remaining_buy_budget, decimal_negate(outflow)])
+            )
+            running_exposure = decimal_sum([running_exposure, gross])
+
+    base_diag = RecommendationDiagnostic(
+        code="EXPLORATORY_UNCONFIRMED_SHADOW_ONLY",
+        message=(
+            "Exploratory Balanced Top-3 shadow preview without confirmation "
+            "evidence; no order dispatch authority."
+        ),
+        kind=RecommendationDiagnosticKind.PROVIDER_LIMITATION,
+    )
+
+    sig_date_iso = allocation.signal_date.isoformat()
+    recommendations: list[Recommendation] = []
+    for symbol in OPERATIONAL_UNIVERSE:
+        current = held_qty.get(symbol, _ZERO)
+        diagnostics: list[RecommendationDiagnostic] = [base_diag]
+        action: Action
+        target_qty: Decimal | None
+
+        if symbol not in selected_weight_by_symbol:
+            if current > _ZERO:
+                action = Action.SELL
+                target_qty = _ZERO
+                rationale = (
+                    f"Exploratory Balanced Top-{max_positions} ({sig_date_iso}) "
+                    f"selected {selected_label}; shadow exit preview for "
+                    f"non-target {symbol}."
+                )
+            else:
+                action = Action.HOLD
+                target_qty = None
+                rationale = (
+                    f"Exploratory Balanced Top-{max_positions} ({sig_date_iso}) "
+                    f"selected {selected_label}; hold flat on {symbol}."
+                )
+        elif current > _ZERO:
+            action = Action.HOLD
+            target_qty = None
+            rationale = (
+                f"Exploratory Balanced Top-{max_positions} ({sig_date_iso}) "
+                f"retains {symbol}; already holding "
+                f"{canonical_decimal(current)} share(s)."
+            )
+        else:
+            computed_qty = planned_buys.get(symbol, _ZERO)
+            if computed_qty > _ZERO:
+                action = Action.REBALANCE if non_target_held else Action.BUY
+                target_qty = computed_qty
+                target_weight = selected_weight_by_symbol[symbol]
+                rationale = (
+                    f"Exploratory Balanced Top-{max_positions} ({sig_date_iso}) "
+                    f"selected {symbol} at target weight "
+                    f"{canonical_decimal(target_weight)}; shadow preview for "
+                    f"{canonical_decimal(computed_qty)} whole share(s) within "
+                    "cumulative budget and exposure limits."
+                )
+            else:
+                action = Action.HOLD
+                target_qty = None
+                diagnostics.append(
+                    RecommendationDiagnostic(
+                        code="INSUFFICIENT_WHOLE_SHARE_BUDGET",
+                        message=(
+                            "Whole-share allocation capped by cumulative budget, "
+                            "exposure headroom, and RiskPolicy yielded zero shares."
+                        ),
+                        kind=RecommendationDiagnosticKind.RISK_CONTEXT,
+                    )
+                )
+                rationale = (
+                    f"Exploratory Balanced Top-{max_positions} ({sig_date_iso}) "
+                    f"selected {symbol}, but zero whole shares fit active "
+                    "budget/exposure caps."
+                )
+
+        recommendations.append(
+            Recommendation(
+                symbol=Symbol(symbol),
+                action=action,
+                portfolio_snapshot_id=observation.snapshot_id,
+                account_fingerprint=observation.account_fingerprint,
+                research_input_id=research.research_input_id,
+                strategy_id=BALANCED_TOP3_STRATEGY_ID,
+                strategy_version=BALANCED_TOP3_STRATEGY_VERSION,
+                decision_at=stamp,
+                investment_horizon=_BALANCED_SHADOW_HORIZON,
+                target_quantity=target_qty,
+                rationale=rationale,
+                evidence_available=True,
+                diagnostics=tuple(diagnostics),
+            )
+        )
+
+    batch = DecisionBatch(
+        portfolio_snapshot_id=observation.snapshot_id,
+        account_fingerprint=observation.account_fingerprint,
+        research_input_id=research.research_input_id,
+        strategy_id=BALANCED_TOP3_STRATEGY_ID,
+        strategy_version=BALANCED_TOP3_STRATEGY_VERSION,
+        decision_at=stamp,
+        recommendations=tuple(recommendations),
+        unavailable=(),
+    )
+    return active_policy, stamp, allocation, research, batch
+
+
+def build_balanced_top3_shadow_preview(
+    *,
+    shadow_snapshot: ShadowPortfolioSnapshot,
+    packet: OperationalDualBasisPacket,
+    admission: OperationalMarketInputAdmission,
+    decision_at: datetime,
+    policy: RiskPolicy | None = None,
+    max_positions: int = 3,
+) -> tuple[ShadowRiskPreview, ShadowStrategyLineage]:
+    """Evaluate exploratory Balanced Top-3 on an admitted packet and shadow snapshot."""
+    active_policy, stamp, allocation, research, batch = _prepare_balanced_top3_inputs(
+        shadow_snapshot=shadow_snapshot,
+        packet=packet,
+        admission=admission,
+        decision_at=decision_at,
+        policy=policy,
+        max_positions=max_positions,
+    )
+
+    try:
+        preview = evaluate_shadow_recommendations(
+            shadow_snapshot,
+            research,
+            batch,
+            active_policy,
+            decision_at=stamp,
+        )
+    except ShadowPreviewError as exc:
+        raise ShadowStrategyError(f"shadow risk preview failed: {exc}") from exc
+
+    if (
+        preview.dispatch_authorized is not False
+        or preview.order_plan.dispatch_authorized is not False
+        or preview.shadow_only is not True
+        or preview.preview_only is not True
+    ):
+        raise ShadowStrategyError("shadow risk preview violated disarmed invariants")
+
+    target_symbol = ",".join(sym for sym, _ in allocation.selected_targets) or CASH
+    lineage = ShadowStrategyLineage(
+        status=SHADOW_LINEAGE_STATUS,
+        evidence_status=BALANCED_TOP3_EVIDENCE_STATUS,
+        source_kind=SHADOW_SOURCE_KIND,
+        strategy_id=BALANCED_TOP3_STRATEGY_ID,
+        source_replay_id="UNCONFIRMED_EXPLORATORY",
+        target_symbol=target_symbol,
+        signal_date=allocation.signal_date.isoformat(),
+        effective_session=allocation.valuation_session.isoformat(),
+        market_input_binding_id=admission.manifest_identity,
+        market_input_session=allocation.valuation_session.isoformat(),
+        sizing_policy=BALANCED_TOP3_SIZING_POLICY,
+        order_authority=False,
+        production_status=SHADOW_PRODUCTION_STATUS,
+        ranked_scores=tuple(
+            (sym, canonical_decimal(val)) for sym, val in allocation.ranked_scores
+        ),
+        confirmation_report_id=None,
+        confirmation_classification=BALANCED_TOP3_CONFIRMATION_CLASSIFICATION,
+        research_snapshot_id=str(research.research_input_id),
+        decision_batch_id=str(batch.decision_batch_id),
+        shadow_preview_id=preview.preview_id,
+    )
+    return preview, lineage
+
+
+class BalancedTop3ShadowStrategyPipeline:
+    """Thin callable wrapper holding exploratory Balanced Top-3 shadow inputs."""
+
+    __slots__ = ("_packet", "_admission", "_policy", "_max_positions")
+
+    def __init__(
+        self,
+        packet: OperationalDualBasisPacket,
+        admission: OperationalMarketInputAdmission,
+        policy: RiskPolicy | None = None,
+        max_positions: int = 3,
+    ) -> None:
+        if type(packet) is not OperationalDualBasisPacket:
+            raise ShadowStrategyError("packet must be OperationalDualBasisPacket")
+        if type(admission) is not OperationalMarketInputAdmission:
+            raise ShadowStrategyError(
+                "admission must be OperationalMarketInputAdmission"
+            )
+        if admission.shadow_market_inputs_admitted is not True:
+            raise ShadowStrategyError("market inputs are not shadow-admitted")
+        if admission.live_trading_approved is not False:
+            raise ShadowStrategyError("market admission cannot approve live trading")
+        if (
+            admission.packet_identity != packet.packet_identity
+            or admission.manifest_identity != packet.manifest_identity
+            or admission.manifest_sha256 != packet.manifest_sha256
+            or admission.signal_dataset_identity != packet.signal_dataset_identity
+            or admission.signal_dataset_sha256 != packet.signal_dataset_sha256
+            or admission.execution_dataset_identity != packet.execution_dataset_identity
+            or admission.execution_dataset_sha256 != packet.execution_dataset_sha256
+            or admission.valuation_session != packet.scope.valuation_session
+            or admission.signal_date != packet.scope.signal_date
+        ):
+            raise ShadowStrategyError(
+                "admission does not match packet identities or digests"
+            )
+        active_policy = RiskPolicy() if policy is None else policy
+        if type(active_policy) is not RiskPolicy:
+            raise ShadowStrategyError("policy must be RiskPolicy or None")
+        if (
+            type(max_positions) is not int
+            or max_positions < 1
+            or max_positions > len(OPERATIONAL_UNIVERSE)
+        ):
+            raise ShadowStrategyError(
+                f"max_positions must be an int from 1 to {len(OPERATIONAL_UNIVERSE)}"
+            )
+        self._packet = packet
+        self._admission = admission
+        self._policy = active_policy
+        self._max_positions = max_positions
+
+    @property
+    def packet(self) -> OperationalDualBasisPacket:
+        return self._packet
+
+    @property
+    def admission(self) -> OperationalMarketInputAdmission:
+        return self._admission
+
+    @property
+    def policy(self) -> RiskPolicy:
+        return self._policy
+
+    @property
+    def max_positions(self) -> int:
+        return self._max_positions
+
+    def preview(
+        self,
+        shadow_snapshot: ShadowPortfolioSnapshot,
+        *,
+        decision_at: datetime,
+    ) -> tuple[ShadowRiskPreview, ShadowStrategyLineage]:
+        return build_balanced_top3_shadow_preview(
+            shadow_snapshot=shadow_snapshot,
+            packet=self._packet,
+            admission=self._admission,
+            decision_at=decision_at,
+            policy=self._policy,
+            max_positions=self._max_positions,
+        )
+
+    def __call__(
+        self,
+        shadow_snapshot: ShadowPortfolioSnapshot,
+        *,
+        decision_at: datetime,
+    ) -> tuple[ShadowRiskPreview, ShadowStrategyLineage]:
+        return self.preview(shadow_snapshot, decision_at=decision_at)
+
+
+class BalancedTop3ShadowEvaluationPipeline:
+    """Adapter exposing BalancedTop3ShadowStrategyPipeline as PM EvaluationPipeline."""
+
+    __slots__ = ("_shadow_pipeline", "_account_binding", "_attestation")
+
+    def __init__(
+        self,
+        shadow_pipeline: BalancedTop3ShadowStrategyPipeline,
+        *,
+        account_binding: AccountBinding,
+        attestation: ShadowObservationAttestation | None = None,
+    ) -> None:
+        if type(shadow_pipeline) is not BalancedTop3ShadowStrategyPipeline:
+            raise ShadowStrategyError(
+                "shadow_pipeline must be BalancedTop3ShadowStrategyPipeline"
+            )
+        if not isinstance(account_binding, AccountBinding):
+            raise ShadowStrategyError("account_binding must be AccountBinding")
+        active_attestation = (
+            q6_accepted_account_scope_attestation()
+            if attestation is None
+            else attestation
+        )
+        if type(active_attestation) is not ShadowObservationAttestation:
+            raise ShadowStrategyError(
+                "attestation must be ShadowObservationAttestation or None"
+            )
+        if account_binding.fingerprint != active_attestation.account_fingerprint:
+            raise ShadowStrategyError(
+                "account_binding does not match attestation account_fingerprint"
+            )
+        self._shadow_pipeline = shadow_pipeline
+        self._account_binding = account_binding
+        self._attestation = active_attestation
+
+    @property
+    def shadow_pipeline(self) -> BalancedTop3ShadowStrategyPipeline:
+        return self._shadow_pipeline
+
+    @property
+    def account_binding(self) -> AccountBinding:
+        return self._account_binding
+
+    @property
+    def attestation(self) -> ShadowObservationAttestation:
+        return self._attestation
+
+    def __call__(
+        self, observation: PortfolioObservation, *, decision_at: datetime
+    ) -> PipelineEvaluation:
+        shadow_snapshot = adopt_shadow_observation(
+            observation,
+            self._account_binding,
+            attestation=self._attestation,
+            as_of=decision_at,
+            maximum_observation_age=self._shadow_pipeline.policy.maximum_observation_age,
+        )
+        preview, lineage = self._shadow_pipeline.preview(
+            shadow_snapshot,
+            decision_at=decision_at,
+        )
+        _, _, _, research, batch = _prepare_balanced_top3_inputs(
+            shadow_snapshot=shadow_snapshot,
+            packet=self._shadow_pipeline.packet,
+            admission=self._shadow_pipeline.admission,
+            decision_at=decision_at,
+            policy=self._shadow_pipeline.policy,
+            max_positions=self._shadow_pipeline.max_positions,
+        )
+        return _shadow_preview_to_pipeline_evaluation(
+            observation=observation,
+            preview=preview,
+            lineage=lineage,
+            research=research,
+            batch=batch,
+            policy=self._shadow_pipeline.policy,
+            decision_at=decision_at,
+            strategy_version=BALANCED_TOP3_STRATEGY_VERSION,
+            packet=self._shadow_pipeline.packet,
+        )
+
+
 __all__ = [
+    "BALANCED_TOP3_CONFIRMATION_CLASSIFICATION",
+    "BALANCED_TOP3_EVIDENCE_STATUS",
+    "BALANCED_TOP3_SIZING_POLICY",
+    "BALANCED_TOP3_STRATEGY_ID",
+    "BALANCED_TOP3_STRATEGY_VERSION",
     "CONFIRMATION_CLASSIFICATION_REQUIRED",
     "SHADOW_EVIDENCE_STATUS",
     "SHADOW_LINEAGE_SCHEMA",
@@ -965,13 +2045,19 @@ __all__ = [
     "SHADOW_SIZING_POLICY",
     "SHADOW_SOURCE_KIND",
     "SHADOW_STRATEGY_VERSION",
+    "A149ShadowEvaluationPipeline",
     "A149ShadowSignal",
     "A149ShadowStrategyEligibility",
     "A149ShadowStrategyPipeline",
+    "BalancedShadowAllocation",
+    "BalancedTop3ShadowEvaluationPipeline",
+    "BalancedTop3ShadowStrategyPipeline",
     "ConfirmedCandidateReference",
     "ShadowStrategyError",
     "ShadowStrategyLineage",
     "build_a149_shadow_preview",
+    "build_balanced_top3_shadow_preview",
     "compute_a149_shadow_signal",
+    "compute_balanced_top3_shadow_allocation",
     "q2_confirmed_a149_reference",
 ]

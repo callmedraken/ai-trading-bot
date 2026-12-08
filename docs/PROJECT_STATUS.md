@@ -1,6 +1,48 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-SHADOW-PREVIEW-Q1 live operational market inputs admitted, offline A149 shadow signal computed, and worktrees retired (31 -> 22)
+## Current milestone — PM-SHADOW-DESKTOP-Q1 end-to-end disarmed shadow desktop and exploratory balanced top-3 cross-asset sleeve
+
+Building on admitted `2026-12-07` dual-basis operational market inputs
+(`4af21475-9386-5fca-a866-deee12a57323`, closeout
+`49292d3c975f13d74a3d96f6fef9bd35a987d739`, feature docs `47993798811`, develop
+docs `47993920648`), this source milestone completes end-to-end disarmed
+`READ_ONLY_SHADOW` desktop execution (`--mode shadow`) and adds a strictly
+separate exploratory balanced multi-ETF shadow sleeve:
+
+- **Shadow Observation Source & State Namespace (`shadow_preview.py`,
+  `state_maintenance.py`):** Adds `OPERATIONAL_SHADOW_STATE_ROOT`, strict JSON
+  loader `load_shadow_observation_from_json` (rejecting duplicate keys and
+  NaN/Infinity), and fail-closed `ShadowObservationSource` (supporting
+  in-memory `ShadowPortfolioSnapshot`, `--shadow-observation-json`, or a
+  deferred read-only `provider_callback`, with zero credentials or network
+  access at construction).
+- **Desktop Evaluation Pipelines & Exploratory Balanced Top-3 Sleeve
+  (`pm_shadow_strategy.py`):** Adds `A149ShadowEvaluationPipeline` (adapting
+  frozen A149 top-1 `A149ShadowStrategyPipeline` to `EvaluationPipeline`) and
+  a strictly separate exploratory balanced allocator
+  (`BALANCED_TOP3_CROSS_ASSET_ROTATION_V1`, `EXPLORATORY_UNCONFIRMED_SHADOW_ONLY`,
+  `live_trading_approved=False`, `confirmation_report_id=None`): selects up to
+  top-3 positive 12-1m momentum ETFs at `25%` each (max `75%` invested, `>= 25%`
+  cash reserve), aligning naturally with unchanged default `RiskPolicy()`
+  (`25%` max position / `75%` max exposure / `10%` min cash reserve) without
+  relaxing risk caps or claiming frozen A149's `2024–2025` confirmation.
+- **Desktop CLI & Window Wiring (`application.py`, `operational_window.py`):**
+  Adds `--market-inputs-dir`, `--shadow-observation-json`, and
+  `--shadow-strategy a149|balanced_top3` for `--mode shadow` (preserving bare
+  `--mode shadow` as `GATED` and rejecting shadow flags on non-shadow modes)
+  plus truthful `READ-ONLY SHADOW — DISARMED` / read-only provenance display
+  while keeping `QUALIFIED_SUPERVISED_EXECUTION` permanently `GATED`.
+
+All 79 immutable protected custody files, 4 account-scope transcripts, and 22
+retained registered worktrees remain untouched.
+
+Next: after hosted FULL certification and exact-SHA `develop` fast-forward of
+this milestone (no recursive docs closeout), enter **Milestone 2/3**: live
+shadow burn-in on your real `2026-12-07` packet + broker execution/reconciliation
+schema qualification (`PM-EXECUTION-QUAL-Q1`) before any supervised small-money
+pilot. Live trading remains NO-GO.
+
+## Historical milestone — PM-SHADOW-PREVIEW-Q1 live operational market inputs admitted, offline A149 shadow signal computed, and worktrees retired (31 -> 22)
 
 `PM-SHADOW-PREVIEW-Q1` executable HEAD `ad29140f2589687bab497fb405a9b0187177d1ef`
 / tree `133ffe9cf8311ac5165bab89eacb3513c8495828` was accepted and fast-forward

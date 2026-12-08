@@ -5,6 +5,7 @@ import json
 from dataclasses import replace
 from datetime import datetime, timedelta
 from decimal import Decimal, localcontext
+from pathlib import Path
 from uuid import UUID, uuid5
 
 import pytest
@@ -52,11 +53,16 @@ from trading_bot.portfolio_manager.risk import (
 from trading_bot.portfolio_manager.shadow_preview import (
     SHADOW_ATTESTED_CAVEATS,
     ShadowObservationAttestation,
+    ShadowObservationSource,
     ShadowPreviewError,
     adopt_shadow_observation,
     build_shadow_observation_from_account_scope_payloads,
     evaluate_shadow_recommendations,
+    load_shadow_observation_from_json,
     q6_accepted_account_scope_attestation,
+)
+from trading_bot.portfolio_manager.state_maintenance import (
+    OPERATIONAL_SHADOW_STATE_ROOT,
 )
 from trading_bot.portfolio_manager.store import PortfolioManagerStore
 
@@ -1256,3 +1262,271 @@ def test_pm1_pm2a_and_simulation_boundaries_still_reject_unqualified_observation
             stop_gate=SimulationStopGate(),
         )
     assert called is False
+
+
+def _shadow_json_bundle(
+    *,
+    account_number: str = RAW_ACCOUNT,
+    observed_at: datetime = NOW,
+    schema: str = "arch152-pm-shadow-account-scope-observation/v1",
+) -> dict[str, object]:
+    return {
+        "schema": schema,
+        "account_payload": {
+            "data": {
+                "accounts": [
+                    {"account_number": account_number, "agentic_allowed": True}
+                ]
+            }
+        },
+        "portfolio_payload": _portfolio_payload(
+            total_value="10000.00",
+            cash="10000.00",
+            equity_value="0.00",
+            buying_power="10000.00",
+            unleveraged_buying_power="10000.00",
+        ),
+        "position_pages": [{"data": {"positions": []}}],
+        "order_pages": [{"data": {"orders": []}}],
+        "observed_at": observed_at.isoformat(),
+    }
+
+
+def test_operational_shadow_state_root_export():
+    from trading_bot.portfolio_manager import state_maintenance
+
+    assert "OPERATIONAL_SHADOW_STATE_ROOT" in state_maintenance.__all__
+    assert OPERATIONAL_SHADOW_STATE_ROOT == Path(
+        r"F:\AI\portfolio-manager-state\operational-shadow"
+    )
+
+
+def test_load_shadow_observation_from_json_happy_path_and_fail_closed(tmp_path):
+    attestation = _attestation()
+    binding = AccountBinding(ACCOUNT_FINGERPRINT)
+    json_path = tmp_path / "shadow_observation.json"
+    json_path.write_text(json.dumps(_shadow_json_bundle()), encoding="utf-8")
+
+    loaded = load_shadow_observation_from_json(
+        json_path,
+        account_binding=binding,
+        attestation=attestation,
+    )
+    assert loaded.provenance is ObservationProvenance.ROBINHOOD_READ_ONLY
+    assert loaded.account_fingerprint == ACCOUNT_FINGERPRINT
+    assert loaded.cash == Decimal("10000.00")
+    assert loaded.conditions == (ObservationCondition.ORDER_SCOPE_INCOMPLETE,)
+    assert RAW_ACCOUNT not in repr(loaded)
+
+    # Unknown schema fails closed.
+    bad_schema_path = tmp_path / "bad_schema.json"
+    bad_schema_path.write_text(
+        json.dumps(_shadow_json_bundle(schema="arch152-unknown/v0")),
+        encoding="utf-8",
+    )
+    with pytest.raises(ShadowPreviewError, match="OBSERVATION_JSON_SCHEMA_INVALID"):
+        load_shadow_observation_from_json(
+            bad_schema_path,
+            account_binding=binding,
+            attestation=attestation,
+        )
+
+    # Duplicate JSON keys fail closed.
+    dup_path = tmp_path / "duplicate_keys.json"
+    dup_path.write_text(
+        '{"schema": "arch152-pm-shadow-account-scope-observation/v1", '
+        '"schema": "arch152-pm-shadow-account-scope-observation/v1"}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ShadowPreviewError, match="OBSERVATION_JSON_DUPLICATE_KEY"):
+        load_shadow_observation_from_json(
+            dup_path,
+            account_binding=binding,
+            attestation=attestation,
+        )
+
+    # NaN / Infinity constants fail closed.
+    nan_path = tmp_path / "nan_constant.json"
+    raw_with_nan = json.dumps(_shadow_json_bundle()).replace('"10000.00"', "NaN", 1)
+    nan_path.write_text(raw_with_nan, encoding="utf-8")
+    with pytest.raises(ShadowPreviewError, match="OBSERVATION_JSON_CONSTANT_INVALID"):
+        load_shadow_observation_from_json(
+            nan_path,
+            account_binding=binding,
+            attestation=attestation,
+        )
+
+    # Non-object JSON fails closed.
+    array_path = tmp_path / "array.json"
+    array_path.write_text("[]", encoding="utf-8")
+    with pytest.raises(ShadowPreviewError, match="OBSERVATION_JSON_OBJECT_REQUIRED"):
+        load_shadow_observation_from_json(
+            array_path,
+            account_binding=binding,
+            attestation=attestation,
+        )
+
+    # Missing required field fails closed.
+    missing_field = _shadow_json_bundle()
+    del missing_field["observed_at"]
+    missing_path = tmp_path / "missing_observed_at.json"
+    missing_path.write_text(json.dumps(missing_field), encoding="utf-8")
+    with pytest.raises(
+        ShadowPreviewError, match="OBSERVATION_JSON_FIELD_MISSING:observed_at"
+    ):
+        load_shadow_observation_from_json(
+            missing_path,
+            account_binding=binding,
+            attestation=attestation,
+        )
+
+    # Mismatched account binding vs attestation fails closed.
+    with pytest.raises(ShadowPreviewError, match="ACCOUNT_BINDING_MISMATCH"):
+        load_shadow_observation_from_json(
+            json_path,
+            account_binding=AccountBinding(OTHER_FINGERPRINT),
+            attestation=attestation,
+        )
+
+    # Mismatched account in JSON payload fails closed without leaking raw account.
+    other_acct_path = tmp_path / "other_account.json"
+    other_acct_path.write_text(
+        json.dumps(_shadow_json_bundle(account_number=OTHER_RAW_ACCOUNT)),
+        encoding="utf-8",
+    )
+    with pytest.raises(ShadowPreviewError) as caught:
+        load_shadow_observation_from_json(
+            other_acct_path,
+            account_binding=binding,
+            attestation=attestation,
+        )
+    assert RAW_ACCOUNT not in str(caught.value)
+    assert OTHER_RAW_ACCOUNT not in str(caught.value)
+
+
+def test_shadow_observation_source_modes_and_fail_closed_guards(tmp_path):
+    attestation = _attestation()
+    binding = AccountBinding(ACCOUNT_FINGERPRINT)
+    obs = build_shadow_observation_from_account_scope_payloads(
+        account_payload=_accounts_payload(),
+        portfolio_payload=_portfolio_payload(),
+        position_pages=[{"data": {"positions": []}}],
+        order_pages=[{"data": {"orders": []}}],
+        selected_account_fingerprint=ACCOUNT_FINGERPRINT,
+        observed_at=NOW,
+        attestation=attestation,
+    )
+    snapshot = adopt_shadow_observation(
+        obs, binding, attestation=attestation, as_of=NOW
+    )
+
+    # 1. Snapshot mode + read-only properties.
+    snap_source = ShadowObservationSource(
+        account_binding=binding,
+        attestation=attestation,
+        snapshot=snapshot,
+    )
+    assert snap_source.account_binding == binding
+    assert snap_source.attestation == attestation
+    assert snap_source.observe() == obs
+    with pytest.raises(AttributeError):
+        snap_source.account_binding = binding  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        snap_source.attestation = attestation  # type: ignore[misc]
+
+    # 2. JSON path mode.
+    json_path = tmp_path / "source_observation.json"
+    json_path.write_text(json.dumps(_shadow_json_bundle()), encoding="utf-8")
+    json_source = ShadowObservationSource(
+        account_binding=binding,
+        attestation=attestation,
+        observation_json_path=json_path,
+    )
+    assert json_source.observe().account_fingerprint == ACCOUNT_FINGERPRINT
+
+    # 3. Default Q6 attestation when attestation=None.
+    q6 = q6_accepted_account_scope_attestation()
+    q6_binding = AccountBinding(q6.account_fingerprint)
+    q6_obs = make_observation(
+        cash="10000",
+        account_fingerprint=q6.account_fingerprint,
+        order_scope=OrderCoverage.ROBINHOOD_ACCOUNT_SCOPE_UNQUALIFIED,
+        provenance=ObservationProvenance.ROBINHOOD_READ_ONLY,
+    )
+    q6_snap = adopt_shadow_observation(q6_obs, q6_binding, attestation=q6, as_of=NOW)
+    q6_source = ShadowObservationSource(account_binding=q6_binding, snapshot=q6_snap)
+    assert q6_source.attestation == q6
+    assert q6_source.observe() == q6_obs
+
+    # 4. Provider callback mode: NOT invoked in __init__, validated in observe().
+    call_count = 0
+
+    def obs_callback():
+        nonlocal call_count
+        call_count += 1
+        return obs
+
+    cb_source = ShadowObservationSource(
+        account_binding=binding,
+        attestation=attestation,
+        provider_callback=obs_callback,
+        clock=lambda: NOW + timedelta(seconds=30),
+    )
+    assert call_count == 0
+    observed = cb_source.observe()
+    assert call_count == 1
+    assert observed == obs
+
+    # Provider callback returning ShadowPortfolioSnapshot also works and validates.
+    snap_cb_source = ShadowObservationSource(
+        account_binding=binding,
+        attestation=attestation,
+        provider_callback=lambda: snapshot,
+    )
+    assert snap_cb_source.observe() == obs
+
+    # Stale callback observation fails closed against clock.
+    stale_cb_source = ShadowObservationSource(
+        account_binding=binding,
+        attestation=attestation,
+        provider_callback=lambda: obs,
+        clock=lambda: NOW + timedelta(minutes=6),
+        maximum_observation_age=timedelta(minutes=5),
+    )
+    with pytest.raises(ShadowPreviewError, match="STALE_OBSERVATION"):
+        stale_cb_source.observe()
+
+    # 5. Fail-closed: 0 or 2 sources rejected.
+    with pytest.raises(ShadowPreviewError, match="SHADOW_OBSERVATION_SOURCE_INVALID"):
+        ShadowObservationSource(account_binding=binding, attestation=attestation)
+    with pytest.raises(ShadowPreviewError, match="SHADOW_OBSERVATION_SOURCE_INVALID"):
+        ShadowObservationSource(
+            account_binding=binding,
+            attestation=attestation,
+            snapshot=snapshot,
+            observation_json_path=json_path,
+        )
+
+    # 6. Fail-closed: callback returning SYNTHETIC observation is rejected.
+    synthetic_obs = make_observation(
+        cash="10000",
+        account_fingerprint=ACCOUNT_FINGERPRINT,
+        order_scope=OrderCoverage.ROBINHOOD_ACCOUNT_SCOPE_UNQUALIFIED,
+        provenance=ObservationProvenance.SYNTHETIC,
+    )
+    bad_prov_source = ShadowObservationSource(
+        account_binding=binding,
+        attestation=attestation,
+        provider_callback=lambda: synthetic_obs,
+        clock=lambda: NOW,
+    )
+    with pytest.raises(ShadowPreviewError, match="SHADOW_PROVENANCE_INVALID"):
+        bad_prov_source.observe()
+
+    # 7. Fail-closed: attestation mismatch with account_binding is rejected.
+    with pytest.raises(ShadowPreviewError, match="ACCOUNT_BINDING_MISMATCH"):
+        ShadowObservationSource(
+            account_binding=AccountBinding(OTHER_FINGERPRINT),
+            attestation=attestation,
+            snapshot=snapshot,
+        )

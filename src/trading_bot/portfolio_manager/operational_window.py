@@ -51,6 +51,7 @@ from trading_bot.portfolio_manager.application_service import (
     ServiceLifecycle,
 )
 from trading_bot.portfolio_manager.models import (
+    ObservationProvenance,
     OrderCoverage,
     OrderObservation,
     PortfolioObservation,
@@ -1318,9 +1319,14 @@ class PortfolioManagerWindow(QMainWindow):
             if snapshot.observation is not None
             else "SYNTHETIC"
         )
+        account_label = (
+            f"account {snapshot.account_fingerprint[:12]}…"
+            if snapshot.operating_mode is OperatingMode.READ_ONLY_SHADOW
+            else "demo account"
+        )
         _set_label_text(
             self._account,
-            f"{provenance} · demo account · freshness {snapshot.freshness.status}",
+            f"{provenance} · {account_label} · freshness {snapshot.freshness.status}",
         )
         hold = (
             " · unresolved simulation"
@@ -1380,6 +1386,17 @@ class PortfolioManagerWindow(QMainWindow):
         _set_visible(self._simulation_card, show_sim)
 
     def _safety_text(self, snapshot: PortfolioManagerSnapshot) -> str:
+        if snapshot.operating_mode is OperatingMode.READ_ONLY_SHADOW:
+            if snapshot.execution_authorization.status == "READ-ONLY SHADOW — DISARMED":
+                return (
+                    "READ-ONLY SHADOW — DISARMED · attested read-only observation "
+                    "and admitted dual-basis market inputs; live and paper order "
+                    "dispatch remain disabled."
+                )
+            return (
+                "READ-ONLY SHADOW — GATED · attested read-only observation and "
+                "admitted dual-basis market inputs required; dispatch disabled."
+            )
         if snapshot.operating_mode is OperatingMode.SYNTHETIC_SIMULATION:
             return (
                 "SYNTHETIC / DISARMED · simulation actions require a fresh preview "
@@ -1427,9 +1444,13 @@ class PortfolioManagerWindow(QMainWindow):
         else:
             equity = observation.broker_reported_equity
             self._portfolio_summary.setText(_money(equity))
+            equity_prefix = (
+                "Read-only shadow observed equity at "
+                if observation.provenance is ObservationProvenance.ROBINHOOD_READ_ONLY
+                else "Synthetic observed equity at "
+            )
             self._portfolio_value_provenance.setText(
-                f"Synthetic observed equity at "
-                f"{_format_timestamp(observation.observed_at)}"
+                f"{equity_prefix}{_format_timestamp(observation.observed_at)}"
             )
             observed_account = observation.observed_account_fingerprint
             account_status = (
@@ -1598,10 +1619,15 @@ class PortfolioManagerWindow(QMainWindow):
                 "to generate decisions."
             ),
         )
+        decision_scope = (
+            "read-only shadow"
+            if snapshot.operating_mode is OperatingMode.READ_ONLY_SHADOW
+            else "synthetic research"
+        )
         decision_rows = [
             (
                 item.symbol,
-                "synthetic research",
+                decision_scope,
                 item.action,
                 "—"
                 if item.target_quantity is None

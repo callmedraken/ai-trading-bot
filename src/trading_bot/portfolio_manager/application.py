@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from time import sleep
 from typing import TYPE_CHECKING
@@ -18,8 +19,13 @@ if str(_SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(_SOURCE_ROOT))
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from trading_bot.portfolio_manager.risk import RiskPolicy
+    from trading_bot.portfolio_manager.shadow_preview import ShadowObservationSource
     from trading_bot.portfolio_manager.window import PortfolioManagerWindow
 
+from trading_bot.domain._validation import normalize_utc
 from trading_bot.portfolio_manager.application_service import (
     PortfolioManagerApplicationService,
 )
@@ -27,8 +33,10 @@ from trading_bot.portfolio_manager.campaign_simulation import (
     CampaignObservationSource,
     CampaignPipeline,
 )
+from trading_bot.portfolio_manager.models import AccountBinding
 from trading_bot.portfolio_manager.state_maintenance import (
     OPERATIONAL_RESEARCH_STATE_ROOT,
+    OPERATIONAL_SHADOW_STATE_ROOT,
     OPERATIONAL_SIMULATION_STATE_ROOT,
     PM1_STATE_ROOT,
     SIMULATION_STATE_ROOT,
@@ -124,6 +132,27 @@ def _parser() -> argparse.ArgumentParser:
         default="light",
         help="Initial desktop UI theme for operational modes (default: light).",
     )
+    parser.add_argument(
+        "--market-inputs-dir",
+        type=Path,
+        default=None,
+        help="Admitted dual-basis Alpaca packet directory for --mode shadow.",
+    )
+    parser.add_argument(
+        "--shadow-observation-json",
+        type=Path,
+        default=None,
+        help="Q6-attested read-only shadow observation JSON file for --mode shadow.",
+    )
+    parser.add_argument(
+        "--shadow-strategy",
+        choices=("a149", "balanced_top3"),
+        default="a149",
+        help=(
+            "Shadow strategy for --mode shadow: frozen a149 or exploratory "
+            "balanced_top3."
+        ),
+    )
     return parser
 
 
@@ -133,9 +162,24 @@ def build_application_service(
     state_root_override: str | Path | None = None,
     synthetic_pilot_controller=None,  # noqa: ANN001
     synthetic_pilot_fake_response=None,  # noqa: ANN001
+    shadow_observation_source: ShadowObservationSource | None = None,
+    shadow_clock: Callable[[], datetime] | None = None,
+    shadow_max_age_sessions: int = 1,
+    shadow_policy: RiskPolicy | None = None,
 ) -> PortfolioManagerApplicationService:
     """Build the selected CLI composition without starting workers or Qt."""
     mode = getattr(arguments, "mode", None)
+    market_inputs_dir = getattr(arguments, "market_inputs_dir", None)
+    shadow_observation_json = getattr(arguments, "shadow_observation_json", None)
+    shadow_strategy = getattr(arguments, "shadow_strategy", "a149")
+    if mode != "shadow" and (
+        market_inputs_dir is not None
+        or shadow_observation_json is not None
+        or shadow_observation_source is not None
+    ):
+        raise ValueError(
+            "--market-inputs-dir and --shadow-observation-json require --mode shadow"
+        )
     state_root = state_root_override or arguments.state_root
     if mode is not None:
         if arguments.demo != "pm1":
@@ -150,6 +194,28 @@ def build_application_service(
                 research_interval=arguments.research_interval,
                 synthetic_pilot_controller=synthetic_pilot_controller,
                 fake_response=synthetic_pilot_fake_response,
+            )
+        if mode == "shadow":
+            if (
+                market_inputs_dir is None
+                and shadow_observation_json is None
+                and shadow_observation_source is None
+            ):
+                return _build_operational_research_service(
+                    state_root=state_root or OPERATIONAL_SHADOW_STATE_ROOT,
+                    research_interval=arguments.research_interval,
+                    mode=mode,
+                )
+            return _build_operational_shadow_service(
+                state_root=state_root or OPERATIONAL_SHADOW_STATE_ROOT,
+                research_interval=arguments.research_interval,
+                market_inputs_dir=market_inputs_dir,
+                shadow_observation_json=shadow_observation_json,
+                shadow_observation_source=shadow_observation_source,
+                shadow_strategy=shadow_strategy,
+                shadow_clock=shadow_clock,
+                shadow_max_age_sessions=shadow_max_age_sessions,
+                shadow_policy=shadow_policy,
             )
         return _build_operational_research_service(
             state_root=state_root or OPERATIONAL_RESEARCH_STATE_ROOT,
@@ -222,6 +288,135 @@ def _build_operational_research_service(
     )
 
 
+def _build_operational_shadow_service(
+    *,
+    state_root: str | Path,
+    research_interval: float,
+    market_inputs_dir: Path | None,
+    shadow_observation_json: Path | None,
+    shadow_observation_source: ShadowObservationSource | None,
+    shadow_strategy: str,
+    shadow_clock: Callable[[], datetime] | None,
+    shadow_max_age_sessions: int,
+    shadow_policy: RiskPolicy | None,
+) -> PortfolioManagerApplicationService:
+    """Build the disarmed READ_ONLY_SHADOW composition from admitted inputs."""
+    from trading_bot.portfolio_manager.operational_composition import OperatingMode
+    from trading_bot.portfolio_manager.operational_market_inputs import (
+        admit_operational_market_input_packet,
+    )
+    from trading_bot.portfolio_manager.pm_shadow_strategy import (
+        A149ShadowEvaluationPipeline,
+        A149ShadowStrategyPipeline,
+        BalancedTop3ShadowEvaluationPipeline,
+        BalancedTop3ShadowStrategyPipeline,
+        ShadowStrategyError,
+        q2_confirmed_a149_reference,
+    )
+    from trading_bot.portfolio_manager.shadow_preview import (
+        ShadowObservationSource,
+        ShadowPreviewError,
+        q6_accepted_account_scope_attestation,
+    )
+
+    if shadow_observation_json is not None and shadow_observation_source is not None:
+        raise ValueError(
+            "Specify either --shadow-observation-json or shadow_observation_source, "
+            "not both"
+        )
+    if shadow_strategy not in ("a149", "balanced_top3"):
+        raise ValueError("shadow_strategy must be 'a149' or 'balanced_top3'")
+
+    effective_clock = shadow_clock or (lambda: datetime.now(UTC))
+    as_of_utc = normalize_utc(effective_clock(), "as_of_utc")
+
+    packet = None
+    admission = None
+    if market_inputs_dir is not None:
+        admission, packet = admit_operational_market_input_packet(
+            Path(market_inputs_dir)
+            if isinstance(market_inputs_dir, str)
+            else market_inputs_dir,
+            as_of_utc=as_of_utc,
+            max_age_sessions=shadow_max_age_sessions,
+        )
+        market_inputs_admitted = True
+    else:
+        market_inputs_admitted = False
+
+    attestation = q6_accepted_account_scope_attestation()
+    binding = AccountBinding(attestation.account_fingerprint)
+
+    if shadow_observation_source is not None:
+        if not isinstance(shadow_observation_source, ShadowObservationSource):
+            raise ShadowPreviewError("SHADOW_OBSERVATION_SOURCE_INVALID")
+        if shadow_observation_source.account_binding != binding:
+            raise ShadowPreviewError("ACCOUNT_BINDING_MISMATCH")
+        if shadow_observation_source.attestation != attestation:
+            raise ShadowPreviewError("ATTESTATION_INVALID")
+        obs_source = shadow_observation_source
+        obs_attested = True
+    elif shadow_observation_json is not None:
+        obs_source = ShadowObservationSource(
+            account_binding=binding,
+            attestation=attestation,
+            observation_json_path=shadow_observation_json,
+            clock=effective_clock,
+        )
+        obs_attested = True
+    else:
+
+        class _MissingShadowObservationSource:
+            def observe(self):  # noqa: ANN202
+                raise ShadowPreviewError("SHADOW_OBSERVATION_REQUIRED")
+
+        obs_source = _MissingShadowObservationSource()
+        obs_attested = False
+
+    if market_inputs_admitted and obs_attested:
+        assert packet is not None and admission is not None
+        if shadow_strategy == "balanced_top3":
+            eval_pipeline = BalancedTop3ShadowEvaluationPipeline(
+                BalancedTop3ShadowStrategyPipeline(
+                    packet, admission, policy=shadow_policy
+                ),
+                account_binding=binding,
+                attestation=attestation,
+            )
+        else:
+            eval_pipeline = A149ShadowEvaluationPipeline(
+                A149ShadowStrategyPipeline(
+                    packet,
+                    admission,
+                    q2_confirmed_a149_reference(),
+                    policy=shadow_policy,
+                ),
+                account_binding=binding,
+                attestation=attestation,
+            )
+    else:
+
+        class _IncompleteShadowPipeline:
+            def __call__(self, observation, *, decision_at):  # noqa: ANN001, ANN202
+                raise ShadowStrategyError("SHADOW_GATES_INCOMPLETE")
+
+        eval_pipeline = _IncompleteShadowPipeline()
+
+    return PortfolioManagerApplicationService(
+        account_binding=binding,
+        state_root=state_root,
+        observation_source=obs_source,
+        pipeline=eval_pipeline,
+        research_interval=research_interval,
+        state_store=PortfolioManagerStore(state_root, binding.fingerprint),
+        clock=effective_clock,
+        operating_mode=OperatingMode.READ_ONLY_SHADOW,
+        synthetic_pilot_controller=None,
+        shadow_observation_attested=obs_attested,
+        shadow_market_inputs_admitted=market_inputs_admitted,
+    )
+
+
 def build_application_window(
     service: PortfolioManagerApplicationService,
     *,
@@ -248,11 +443,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if arguments.demo == "a149" and arguments.state_root is None:
         parser.error("--state-root is required when --demo a149 is selected")
     if arguments.mode is not None:
-        default_state_root = (
-            OPERATIONAL_SIMULATION_STATE_ROOT
-            if arguments.mode == "simulation"
-            else OPERATIONAL_RESEARCH_STATE_ROOT
-        )
+        if arguments.mode == "simulation":
+            default_state_root = OPERATIONAL_SIMULATION_STATE_ROOT
+        elif arguments.mode == "shadow":
+            default_state_root = OPERATIONAL_SHADOW_STATE_ROOT
+        else:
+            default_state_root = OPERATIONAL_RESEARCH_STATE_ROOT
         state_root = arguments.state_root or default_state_root
         if arguments.demo != "pm1":
             parser.error("--mode cannot be combined with a diagnostic --demo")
@@ -320,9 +516,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
 
+    from trading_bot.portfolio_manager.operational_market_inputs import (
+        OperationalMarketInputError,
+    )
+    from trading_bot.portfolio_manager.pm_shadow_strategy import ShadowStrategyError
+    from trading_bot.portfolio_manager.shadow_preview import ShadowPreviewError
+
     try:
         service = build_application_service(arguments, state_root_override=state_root)
-    except ValueError as error:
+    except (
+        ValueError,
+        OperationalMarketInputError,
+        ShadowPreviewError,
+        ShadowStrategyError,
+    ) as error:
         print(str(error), file=sys.stderr)
         return 2
     application = QApplication.instance() or QApplication([])

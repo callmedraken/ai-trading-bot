@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
-from decimal import Decimal, localcontext
+from decimal import Context, Decimal, localcontext
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -12,8 +12,14 @@ from trading_bot.domain import Bar, Symbol
 from trading_bot.experiments import arch149_monthly_defensive_rotation as a149
 from trading_bot.portfolio_manager import operational_market_inputs as omi
 from trading_bot.portfolio_manager import pm_shadow_strategy as pss
+from trading_bot.portfolio_manager.application_service import (
+    PipelineEvaluation,
+    _research_view_from_payload,
+    _risk_summary,
+)
 from trading_bot.portfolio_manager.models import (
     AccountBinding,
+    ObservationCondition,
     ObservationCoverage,
     ObservationProvenance,
     OrderCoverage,
@@ -27,7 +33,9 @@ from trading_bot.portfolio_manager.operational_composition import (
 from trading_bot.portfolio_manager.planning import PreviewSide
 from trading_bot.portfolio_manager.risk import RiskDisposition, RiskPolicy
 from trading_bot.portfolio_manager.shadow_preview import (
+    SHADOW_ATTESTED_CAVEATS,
     ShadowPortfolioSnapshot,
+    ShadowPreviewError,
     adopt_shadow_observation,
     q6_accepted_account_scope_attestation,
 )
@@ -583,3 +591,431 @@ def test_fail_closed_rejections_mismatch_stale_and_non_shadow() -> None:
             confirmed_candidate=ref,
             decision_at=decision_at,
         )
+
+
+def test_a149_shadow_evaluation_pipeline_presentation_and_determinism() -> None:
+    valuation = date(2026, 12, 7)
+    observed_at = datetime(2026, 12, 7, 21, 1, 0, tzinfo=UTC)
+    decision_at = datetime(2026, 12, 7, 21, 2, 0, tzinfo=UTC)
+
+    slopes = {sym: Decimal("0.01") for sym in omi.OPERATIONAL_UNIVERSE}
+    slopes["GLD"] = Decimal("0.40")
+    raw_closes = {sym: Decimal("250.00") for sym in omi.OPERATIONAL_UNIVERSE}
+    raw_closes["GLD"] = Decimal("240.00")
+
+    admission, packet = _make_dual_basis_packet_and_admission(
+        valuation_session=valuation,
+        as_of_utc=observed_at,
+        slopes_by_symbol=slopes,
+        raw_close_by_symbol=raw_closes,
+    )
+    snapshot = _make_q6_shadow_snapshot(
+        observed_at=observed_at,
+        cash=Decimal("10000.00"),
+    )
+    att = q6_accepted_account_scope_attestation()
+    binding = AccountBinding(att.account_fingerprint)
+    strategy_pipeline = pss.A149ShadowStrategyPipeline(packet, admission)
+    eval_pipeline = pss.A149ShadowEvaluationPipeline(
+        strategy_pipeline,
+        account_binding=binding,
+    )
+    assert eval_pipeline.shadow_pipeline is strategy_pipeline
+    assert eval_pipeline.account_binding == binding
+    assert eval_pipeline.attestation == att
+
+    evaluation = eval_pipeline(snapshot.observation, decision_at=decision_at)
+    assert isinstance(evaluation, PipelineEvaluation)
+    assert evaluation.reconciliation_request is None
+
+    presentation = evaluation.presentation
+    assert presentation.portfolio_snapshot_id == snapshot.observation.snapshot_id
+    assert presentation.strategy_id == a149.STRATEGY_ID
+    assert presentation.strategy_version == pss.SHADOW_STRATEGY_VERSION
+    assert presentation.decision_at == decision_at
+    assert presentation.arch149_preview is None
+    assert "SHADOW_PREVIEW_ONLY: no live or paper order authority." in (
+        presentation.diagnostics
+    )
+    for caveat in SHADOW_ATTESTED_CAVEATS:
+        assert caveat in presentation.diagnostics
+
+    assert len(presentation.decisions) == len(omi.OPERATIONAL_UNIVERSE)
+    by_symbol = {item.symbol: item for item in presentation.decisions}
+    assert by_symbol["GLD"].action == "BUY"
+    assert by_symbol["GLD"].target_quantity is not None
+    assert Decimal(by_symbol["GLD"].target_quantity) == Decimal("10")
+    assert by_symbol["GLD"].risk_status == "PREVIEW_ONLY"
+    for caveat in SHADOW_ATTESTED_CAVEATS:
+        assert caveat in by_symbol["GLD"].provider_diagnostics
+    for sym in omi.OPERATIONAL_UNIVERSE:
+        assert by_symbol[sym].risk_status in {"PREVIEW_ONLY", "BLOCKED", "NO_ORDER"}
+        if sym != "GLD":
+            assert by_symbol[sym].action == "HOLD"
+            assert by_symbol[sym].target_quantity is None
+            assert by_symbol[sym].risk_status == "NO_ORDER"
+
+    assert len(presentation.preview_legs) == 1
+    leg_display = presentation.preview_legs[0]
+    assert leg_display.symbol == "GLD"
+    assert leg_display.side == "BUY"
+    assert Decimal(leg_display.quantity) == Decimal("10")
+    assert leg_display.reference_price is not None
+    assert Decimal(leg_display.reference_price) == Decimal("240")
+    assert leg_display.status == "PREVIEW_ONLY"
+
+    risk_summary = _risk_summary(presentation)
+    assert risk_summary.approved == 1
+    assert risk_summary.blocked == 0
+    assert risk_summary.unavailable == 0
+
+    research_view = _research_view_from_payload(evaluation.audit_payload, presentation)
+    assert research_view is not None
+    assert research_view.provider_id == pss.SHADOW_SOURCE_KIND
+    assert research_view.provider_version == pss.SHADOW_STRATEGY_VERSION
+    assert research_view.evidence_available is True
+    assert len(research_view.symbols) == 8
+    assert research_view.snapshot_id == str(presentation.research_input_id)
+    assert research_view.lineage is not None
+    assert research_view.lineage.strategy_id == a149.STRATEGY_ID
+    assert research_view.lineage.target_symbol == "GLD"
+    assert (
+        research_view.lineage.confirmation_classification
+        == pss.CONFIRMATION_CLASSIFICATION_REQUIRED
+    )
+    assert research_view.lineage.order_authority is False
+    assert research_lineage_display(evaluation) == research_view.lineage
+
+    shadow_meta = evaluation.audit_payload["shadow_preview"]
+    assert isinstance(shadow_meta, dict)
+    assert shadow_meta["shadow_only"] is True
+    assert shadow_meta["preview_only"] is True
+    assert shadow_meta["dispatch_authorized"] is False
+    assert shadow_meta["attested_scope_caveats"] == list(SHADOW_ATTESTED_CAVEATS)
+
+    # Repeated call at a slightly later decision_at yields identical semantic_inputs.
+    evaluation2 = eval_pipeline(
+        snapshot.observation, decision_at=decision_at + timedelta(seconds=45)
+    )
+    assert evaluation2.semantic_inputs == evaluation.semantic_inputs
+    assert "decision_at" not in evaluation.semantic_inputs
+
+    # Blocked leg coverage: held non-target with available_to_sell=0 triggers BLOCKED.
+    close_utc = datetime(2026, 12, 7, 21, 0, 0, tzinfo=UTC)
+    blocked_snap = _make_q6_shadow_snapshot(
+        observed_at=observed_at,
+        cash=Decimal("8000.00"),
+        positions=(
+            PositionObservation(
+                symbol=Symbol("QQQ"),
+                quantity=Decimal("10"),
+                available_to_sell=Decimal("0"),
+                average_cost=Decimal("200.00"),
+                current_price=Decimal("250.00"),
+                price_observed_at=close_utc,
+                supported=True,
+                position_type=PositionType.LONG,
+            ),
+        ),
+    )
+    blocked_eval = eval_pipeline(blocked_snap.observation, decision_at=decision_at)
+    blocked_summary = _risk_summary(blocked_eval.presentation)
+    assert blocked_summary.blocked == 2
+    assert blocked_summary.approved == 0
+    assert {leg.status for leg in blocked_eval.presentation.preview_legs} == {"BLOCKED"}
+
+
+def test_compute_balanced_top3_shadow_allocation_counts_and_context() -> None:
+    valuation = date(2026, 12, 7)
+    as_of = datetime(2026, 12, 7, 21, 1, 0, tzinfo=UTC)
+
+    cases: list[tuple[int, int, Decimal]] = [
+        (0, 0, Decimal("1")),
+        (1, 1, Decimal("0.75")),
+        (2, 2, Decimal("0.50")),
+        (3, 3, Decimal("0.25")),
+        (6, 3, Decimal("0.25")),
+    ]
+    ranked_positive_order = ("QQQ", "GLD", "SPY", "IWM", "EFA", "TLT", "EEM", "PDBC")
+
+    for positive_count, expected_count, expected_cash in cases:
+        slopes = {sym: Decimal("-0.05") for sym in omi.OPERATIONAL_UNIVERSE}
+        for rank_idx, sym in enumerate(ranked_positive_order[:positive_count]):
+            slopes[sym] = Decimal("0.80") - Decimal(rank_idx) * Decimal("0.10")
+        _, packet = _make_dual_basis_packet_and_admission(
+            valuation_session=valuation,
+            as_of_utc=as_of,
+            slopes_by_symbol=slopes,
+        )
+        # Verify ambient Decimal context independence.
+        with localcontext(Context(prec=4)):
+            alloc = pss.compute_balanced_top3_shadow_allocation(packet)
+        expected_syms = tuple(
+            sym for sym, score in alloc.ranked_scores if score > Decimal("0")
+        )[:expected_count]
+        assert alloc.strategy_id == pss.BALANCED_TOP3_STRATEGY_ID
+        assert alloc.evidence_status == pss.BALANCED_TOP3_EVIDENCE_STATUS
+        assert alloc.live_trading_approved is False
+        assert len(alloc.selected_targets) == expected_count
+        assert tuple(sym for sym, _ in alloc.selected_targets) == expected_syms
+        assert all(w == Decimal("0.25") for _, w in alloc.selected_targets)
+        assert alloc.cash_weight == expected_cash
+        assert sum((w for _, w in alloc.selected_targets), Decimal("0")) <= Decimal(
+            "0.75"
+        )
+        assert alloc.cash_weight >= Decimal("0.25")
+
+    # Fail-closed bounds on max_positions and allocation invariants.
+    _, pkt = _make_dual_basis_packet_and_admission(
+        valuation_session=valuation,
+        as_of_utc=as_of,
+        slopes_by_symbol={sym: Decimal("0.10") for sym in omi.OPERATIONAL_UNIVERSE},
+    )
+    with pytest.raises(pss.ShadowStrategyError, match="max_positions"):
+        pss.compute_balanced_top3_shadow_allocation(pkt, max_positions=0)
+    with pytest.raises(pss.ShadowStrategyError, match="max_positions"):
+        pss.compute_balanced_top3_shadow_allocation(pkt, max_positions=9)
+    with pytest.raises(pss.ShadowStrategyError, match="max_positions"):
+        pss.compute_balanced_top3_shadow_allocation(pkt, max_positions=True)  # type: ignore[arg-type]
+
+    sample = pss.compute_balanced_top3_shadow_allocation(pkt)
+    with pytest.raises(pss.ShadowStrategyError, match="live trading"):
+        pss.BalancedShadowAllocation(
+            allocation_identity=sample.allocation_identity,
+            strategy_id=sample.strategy_id,
+            evidence_status=sample.evidence_status,
+            signal_date=sample.signal_date,
+            valuation_session=sample.valuation_session,
+            selected_targets=sample.selected_targets,
+            cash_weight=sample.cash_weight,
+            ranked_scores=sample.ranked_scores,
+            signal_dataset_sha256=sample.signal_dataset_sha256,
+            live_trading_approved=True,
+        )
+    with pytest.raises(pss.ShadowStrategyError, match="0.25"):
+        pss.BalancedShadowAllocation(
+            allocation_identity=sample.allocation_identity,
+            strategy_id=sample.strategy_id,
+            evidence_status=sample.evidence_status,
+            signal_date=sample.signal_date,
+            valuation_session=sample.valuation_session,
+            selected_targets=(("SPY", Decimal("0.30")),),
+            cash_weight=Decimal("0.70"),
+            ranked_scores=sample.ranked_scores,
+            signal_dataset_sha256=sample.signal_dataset_sha256,
+        )
+
+
+def test_build_balanced_top3_shadow_preview_q6_and_rebalance() -> None:
+    valuation = date(2026, 12, 7)
+    close_utc = datetime(2026, 12, 7, 21, 0, 0, tzinfo=UTC)
+    observed_at = datetime(2026, 12, 7, 21, 1, 0, tzinfo=UTC)
+    decision_at = datetime(2026, 12, 7, 21, 2, 0, tzinfo=UTC)
+
+    # 6 positive ETFs -> top 3 (QQQ, GLD, SPY) selected at 25% each.
+    slopes = {
+        "SPY": Decimal("0.20"),
+        "QQQ": Decimal("0.40"),
+        "IWM": Decimal("0.10"),
+        "EFA": Decimal("0.05"),
+        "EEM": Decimal("-0.02"),
+        "TLT": Decimal("0.02"),
+        "GLD": Decimal("0.30"),
+        "PDBC": Decimal("-0.04"),
+    }
+    raw_closes = {sym: Decimal("200.00") for sym in omi.OPERATIONAL_UNIVERSE}
+    admission, packet = _make_dual_basis_packet_and_admission(
+        valuation_session=valuation,
+        as_of_utc=observed_at,
+        slopes_by_symbol=slopes,
+        raw_close_by_symbol=raw_closes,
+    )
+    cash_snap = _make_q6_shadow_snapshot(
+        observed_at=observed_at,
+        cash=Decimal("10000.00"),
+    )
+    preview, lineage = pss.build_balanced_top3_shadow_preview(
+        shadow_snapshot=cash_snap,
+        packet=packet,
+        admission=admission,
+        decision_at=decision_at,
+    )
+
+    assert preview.shadow_only is True
+    assert preview.preview_only is True
+    assert preview.dispatch_authorized is False
+    assert preview.order_plan.preview_only is True
+    assert preview.order_plan.dispatch_authorized is False
+    assert not preview.order_plan.blocked
+    assert len(preview.order_plan.legs) == 3
+
+    equity = Decimal("10000.00")
+    total_gross = Decimal("0")
+    for leg in preview.order_plan.legs:
+        assert leg.side is PreviewSide.BUY
+        assert leg.dispatch_authorized is False
+        assert leg.gross_notional <= equity * Decimal("0.25")
+        total_gross += leg.gross_notional
+    assert {str(leg.symbol) for leg in preview.order_plan.legs} == {"QQQ", "GLD", "SPY"}
+    assert total_gross <= equity * Decimal("0.75")
+    assert equity - total_gross >= equity * Decimal("0.25")
+    assert (
+        sum(
+            e.disposition is RiskDisposition.PREVIEW_APPROVED
+            for e in preview.evaluations
+        )
+        == 3
+    )
+    assert (
+        sum(e.disposition is RiskDisposition.NO_ORDER for e in preview.evaluations) == 5
+    )
+
+    # Lineage must explicitly mark exploratory unconfirmed status (never Q2 A149).
+    assert lineage.strategy_id == pss.BALANCED_TOP3_STRATEGY_ID
+    assert lineage.evidence_status == pss.BALANCED_TOP3_EVIDENCE_STATUS
+    assert lineage.target_symbol == "QQQ,GLD,SPY"
+    assert lineage.source_replay_id == "UNCONFIRMED_EXPLORATORY"
+    assert lineage.confirmation_report_id is None
+    assert (
+        lineage.confirmation_classification
+        == pss.BALANCED_TOP3_CONFIRMATION_CLASSIFICATION
+    )
+    assert lineage.order_authority is False
+    assert lineage.production_status == pss.SHADOW_PRODUCTION_STATUS
+    display = research_lineage_display(lineage.to_dict())
+    assert display is not None
+    assert display.confirmation_report_id is None
+    assert display.confirmation_classification == "UNCONFIRMED_EXPLORATORY"
+    assert display.strategy_id == pss.BALANCED_TOP3_STRATEGY_ID
+
+    # Rebalance case: holding non-target EEM ($2000) + $8000 cash -> SELL EEM + BUY
+    # within remaining cash/exposure headroom (sell_proceeds_assumed_available == 0).
+    rebalance_snap = _make_q6_shadow_snapshot(
+        observed_at=observed_at,
+        cash=Decimal("8000.00"),
+        positions=(
+            PositionObservation(
+                symbol=Symbol("EEM"),
+                quantity=Decimal("10"),
+                available_to_sell=Decimal("10"),
+                average_cost=Decimal("195.00"),
+                current_price=Decimal("200.00"),
+                price_observed_at=close_utc,
+                supported=True,
+                position_type=PositionType.LONG,
+            ),
+        ),
+    )
+    reb_preview, _ = pss.build_balanced_top3_shadow_preview(
+        shadow_snapshot=rebalance_snap,
+        packet=packet,
+        admission=admission,
+        decision_at=decision_at,
+    )
+    assert reb_preview.dispatch_authorized is False
+    assert not reb_preview.order_plan.blocked
+    assert reb_preview.order_plan.sell_before_buy_dependency is True
+    assert reb_preview.order_plan.sell_proceeds_assumed_available == Decimal("0")
+    sell_legs = [
+        leg for leg in reb_preview.order_plan.legs if leg.side is PreviewSide.SELL
+    ]
+    buy_legs = [
+        leg for leg in reb_preview.order_plan.legs if leg.side is PreviewSide.BUY
+    ]
+    assert len(sell_legs) == 1 and sell_legs[0].symbol == Symbol("EEM")
+    assert len(buy_legs) == 3
+    for leg in buy_legs:
+        assert leg.depends_on == (sell_legs[0].leg_id,)
+    # Total new buys cannot exceed remaining exposure headroom ($7500 - $2000 = $5500).
+    assert sum(leg.gross_notional for leg in buy_legs) <= Decimal("5500.00")
+
+
+def test_balanced_top3_shadow_evaluation_pipeline() -> None:
+    valuation = date(2026, 12, 7)
+    observed_at = datetime(2026, 12, 7, 21, 1, 0, tzinfo=UTC)
+    decision_at = datetime(2026, 12, 7, 21, 2, 0, tzinfo=UTC)
+
+    slopes = {sym: Decimal("-0.05") for sym in omi.OPERATIONAL_UNIVERSE}
+    slopes["QQQ"] = Decimal("0.35")
+    slopes["GLD"] = Decimal("0.25")
+    slopes["SPY"] = Decimal("0.15")
+    slopes["IWM"] = Decimal("0.05")
+    raw_closes = {sym: Decimal("200.00") for sym in omi.OPERATIONAL_UNIVERSE}
+
+    admission, packet = _make_dual_basis_packet_and_admission(
+        valuation_session=valuation,
+        as_of_utc=observed_at,
+        slopes_by_symbol=slopes,
+        raw_close_by_symbol=raw_closes,
+    )
+    snapshot = _make_q6_shadow_snapshot(
+        observed_at=observed_at,
+        cash=Decimal("10000.00"),
+    )
+    att = q6_accepted_account_scope_attestation()
+    binding = AccountBinding(att.account_fingerprint)
+    strategy_pipeline = pss.BalancedTop3ShadowStrategyPipeline(packet, admission)
+    eval_pipeline = pss.BalancedTop3ShadowEvaluationPipeline(
+        strategy_pipeline,
+        account_binding=binding,
+    )
+    assert eval_pipeline.shadow_pipeline is strategy_pipeline
+    assert eval_pipeline.account_binding == binding
+    assert eval_pipeline.attestation == att
+
+    evaluation = eval_pipeline(snapshot.observation, decision_at=decision_at)
+    assert isinstance(evaluation, PipelineEvaluation)
+    assert evaluation.reconciliation_request is None
+
+    presentation = evaluation.presentation
+    assert presentation.strategy_id == pss.BALANCED_TOP3_STRATEGY_ID
+    assert presentation.strategy_version == pss.BALANCED_TOP3_STRATEGY_VERSION
+    assert presentation.arch149_preview is None
+    assert len(presentation.preview_legs) == 3
+    assert all(leg.status == "PREVIEW_ONLY" for leg in presentation.preview_legs)
+    assert _risk_summary(presentation).approved == 3
+    assert _risk_summary(presentation).blocked == 0
+
+    research_view = _research_view_from_payload(evaluation.audit_payload, presentation)
+    assert research_view is not None
+    assert research_view.provider_version == pss.BALANCED_TOP3_STRATEGY_VERSION
+    assert research_view.lineage is not None
+    assert research_view.lineage.strategy_id == pss.BALANCED_TOP3_STRATEGY_ID
+    assert research_view.lineage.confirmation_report_id is None
+    assert (
+        research_view.lineage.confirmation_classification == "UNCONFIRMED_EXPLORATORY"
+    )
+    assert research_view.lineage.target_symbol == "QQQ,GLD,SPY"
+    assert evaluation.audit_payload["shadow_preview"]["dispatch_authorized"] is False
+
+    # Semantic inputs remain stable across decision_at advances.
+    evaluation2 = eval_pipeline(
+        snapshot.observation, decision_at=decision_at + timedelta(seconds=30)
+    )
+    assert evaluation2.semantic_inputs == evaluation.semantic_inputs
+
+    # Non-shadow provenance observation fails closed.
+    bad_obs = PortfolioObservation(
+        observed_at=observed_at,
+        account_fingerprint=att.account_fingerprint,
+        observed_account_fingerprint=att.account_fingerprint,
+        broker_reported_equity=Decimal("10000.00"),
+        broker_reported_position_value=Decimal("0"),
+        cash=Decimal("10000.00"),
+        buying_power=Decimal("10000.00"),
+        unleveraged_buying_power=Decimal("10000.00"),
+        positions=(),
+        orders=(),
+        coverage=ObservationCoverage(
+            account_bound=True,
+            portfolio_complete=True,
+            positions_complete=True,
+            quotes_complete=True,
+            pagination_complete=True,
+            order_scope=OrderCoverage.ROBINHOOD_ACCOUNT_SCOPE_UNQUALIFIED,
+        ),
+        provenance=ObservationProvenance.SYNTHETIC,
+        conditions=(ObservationCondition.ORDER_SCOPE_INCOMPLETE,),
+    )
+    with pytest.raises(ShadowPreviewError, match="SHADOW_PROVENANCE_INVALID"):
+        eval_pipeline(bad_obs, decision_at=decision_at)

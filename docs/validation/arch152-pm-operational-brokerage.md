@@ -1,5 +1,43 @@
 # Portfolio Manager brokerage operating boundary
 
+## PM-BROKERAGE-ADOPTION-Q1 disarmed shadow adoption and risk-preview boundary (source-only)
+
+Building on accepted Q6 live observation `14caf747bc4c4c94a6c6122b3bf19fc6`
+(which verified live `get_accounts`, `get_portfolio`, `get_equity_positions`,
+and `get_equity_orders` over POST SSE while truthfully recording absent
+provider account echoes, `adoptable=false`, and
+`orders.provider_scope=ALL_SOURCE_AND_AGE_COMPLETENESS_UNQUALIFIED`),
+`src/trading_bot/portfolio_manager/shadow_preview.py` and
+`OrderCoverage.ROBINHOOD_ACCOUNT_SCOPE_UNQUALIFIED` add an isolated, explicitly
+attested **disarmed read-only shadow preview** track without weakening any
+PM1, PM2A, synthetic simulation, or live-execution gate:
+
+- Unmodified `evaluate_recommendations`, `to_portfolio_state`,
+  `adopt_observation`, `PortfolioObservation.preview_eligible`, and
+  `simulate_leg(SimulatedExecutionRequest(...))` continue to reject
+  `OrderCoverage.ROBINHOOD_ACCOUNT_SCOPE_UNQUALIFIED`.
+- `ShadowObservationAttestation` (with pinned Q6 helper
+  `q6_accepted_account_scope_attestation()`) enforces `shadow_only=True` and
+  `dispatch_authorized=False` and binds exact account fingerprint, schema
+  baseline, Q6 attempt ID, evidence SHA-256, and receipt SHA-256.
+- `build_shadow_observation_from_account_scope_payloads` parses unfiltered
+  ordinary-equity account-scope payloads in memory without persisting raw
+  account numbers, fails closed on any present mismatched `account_number`
+  (`ACCOUNT_ECHO_MISMATCH`), marks unambiguous manual orders as
+  `OrderOwnership.EXTERNAL` (triggering `PENDING_ORDER_CONFLICT`), and marks
+  ambiguous/agentic attribution as `OrderOwnership.UNKNOWN` (failing closed at
+  adoption).
+- `adopt_shadow_observation` accepts cash-only (Q6 shape) and positive-holding
+  observations ONLY when `observation.conditions == (ORDER_SCOPE_INCOMPLETE,)`
+  and zero other defects exist; `evaluate_shadow_recommendations` waives only
+  the two attested scope codes while preserving every real `RiskCode` check and
+  enforcing `shadow_only=True`, `preview_only=True`, `dispatch_authorized=False`.
+- Desktop `OperatingMode.READ_ONLY_SHADOW` remains `GATED` by default and
+  activates only when both `shadow_observation_attested=True` and
+  `shadow_market_inputs_admitted=True`, displaying `READ-ONLY SHADOW — DISARMED`
+  (`authorized=False`), while `QUALIFIED_SUPERVISED_EXECUTION` stays permanently
+  `GATED`.
+
 ## Actual PM-BROKERAGE-ACCOUNT-SCOPE-Q6 acceptance
 
 Q5-C1 (`b749743262a9b90c219bbd86c3acbd14c61eca20` / tree

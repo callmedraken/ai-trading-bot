@@ -369,6 +369,15 @@ effect bounds. The user's execution authorizes only those bounds under the
 standing rule; never present a protected effect as ordinary verification.
 
 
+### Active orchestrator and subagent delegation policy — current normative rule
+
+For active development sessions, the owner's current orchestration and subagent delegation policy is:
+
+- **Lead Orchestrator & Reviewer (Antigravity / Neon High):** owns architecture, milestone planning, bounded scope and interface contracts, exact-diff review, prepublication admission, hosted CI verification, exact-SHA fast-forward `develop` integration, and protected-boundary gating.
+- **Delegated Coding & Implementation (Neon Medium subagents):** as the Lead Orchestrator sees fit, bounded coding and implementation slices with disjoint file ownership are delegated to Neon Medium implementation subagents, which implement code and tests and run focused checks within their assigned paths without committing, pushing, merging, or crossing protected boundaries. The Lead Orchestrator independently reviews every exact diff before admission, publication, and integration.
+
+For active Antigravity sessions, this policy supersedes the earlier ChatGPT/Codex/Luna/Astra/Sol model-routing bullets below while preserving all safety, exact-diff review, prepublication admission, hosted CI, exact-SHA fast-forward integration, and protected-boundary invariants.
+
 - ChatGPT is the default architecture, milestone-planning, debugging-strategy, GitHub/diff/pull-request review, broad-audit, test-gate, merge-readiness, certification, and transition-planning agent.
 - ChatGPT milestone, review, verification, merge, and post-merge responses must automatically include the concrete next recommended step. When the next action is known, include ready-to-run operator commands or a ready-to-paste Codex prompt rather than only naming the milestone.
 - After every accepted checkpoint, ChatGPT must automatically review `docs/PROJECT_STATUS.md` and `docs/AI_TRADING_BOT_HANDOFF.md`. Publish required updates before closing; only the bounded same-session read-only observation deferral below may batch publication. If no material wording change is needed in one, explicitly report that it was reviewed and remains current.

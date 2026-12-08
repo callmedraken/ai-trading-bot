@@ -1,6 +1,64 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-BROKERAGE-ACCOUNT-SCOPE-Q6 actual account-scope observation accepted
+## Current milestone — PM-SHADOW-PREVIEW-Q1 combined disarmed shadow adoption, operational dual-basis market inputs, desktop shadow wiring, and delegation workflow
+
+Building on accepted live Q6 account-scope observation
+(`14caf747bc4c4c94a6c6122b3bf19fc6`, docs closeout
+`e992394357d739e60e4c18e526306acdfea0636d`, feature docs `47956413217`, develop
+docs `47956587877`), this combined source milestone adds the disarmed,
+read-only shadow preview stack and updates the active orchestration workflow
+without weakening any historical, synthetic, PM1, PM2A, or live-execution gate:
+
+- **Active workflow delegation (`AGENTS.md`, `docs/AI_DEVELOPMENT_WORKFLOW.md`):**
+  Establishes Antigravity (Neon High) as Lead Orchestrator & Reviewer delegating
+  disjoint coding/implementation slices to Neon Medium subagents while retaining
+  exact-diff review, prepublication admission, hosted CI, exact-SHA fast-forward
+  `develop` integration, and protected-boundary gating.
+- **Track A (`PM-BROKERAGE-ADOPTION-Q1` — `models.py`, `shadow_preview.py`):**
+  Adds `OrderCoverage.ROBINHOOD_ACCOUNT_SCOPE_UNQUALIFIED` (still blocked by
+  unmodified PM1/PM2A `evaluate_recommendations`, `to_portfolio_state`,
+  `adopt_observation`, and `simulate_leg`), `ShadowObservationAttestation`
+  (pinned Q6 helper `q6_accepted_account_scope_attestation()`), pure in-memory
+  `build_shadow_observation_from_account_scope_payloads()` (unfiltered ordinary
+  orders, strict `ACCOUNT_ECHO_MISMATCH` rejection when present, zero raw
+  account numbers persisted), `adopt_shadow_observation()` (supports cash-only
+  Q6 shape and positive holdings under strict fail-closed checks), and
+  `evaluate_shadow_recommendations()` (`shadow_only=True`, `preview_only=True`,
+  `dispatch_authorized=False`).
+- **Track B (`PM-OPERATIONAL-MARKET-INPUTS-Q1` & A149 Shadow Strategy —
+  `operational_market_inputs.py`, `pm_shadow_strategy.py`):**
+  Adds `NYSEMarketCalendar`-backed dual-basis Alpaca daily market-input
+  acquisition and offline admission (`adjustment=all` >= 253-session signal
+  lookback through `valuation_session` + `adjustment=raw` single-session
+  execution quotes, create-once reservation before secrets, `ScopedAlpacaSecrets`
+  cleanup in `finally`, zero retries, strict `as_of_utc >= 16:00 ET` close
+  cutoff, post-`2026-10-24` support) plus `A149ShadowStrategyPipeline` binding
+  accepted Q2 confirmation evidence (`e415b7ad-16e1-5e13-a58c-3cef6ee0ca80`,
+  `CONFIRMATION_CANDIDATE_ONLY`), exact 12-1 month momentum parity with
+  `arch149_monthly_defensive_rotation.py`, `ShadowStrategyLineage`, and disarmed
+  `ShadowRiskPreview` output (`dispatch_authorized=False`).
+- **Track C (Desktop shadow mode & `--theme` — `operational_composition.py`,
+  `application_service.py`, `application.py`, `operational_window.py`):**
+  Wires explicit dual-gate `READ_ONLY_SHADOW` readiness
+  (`shadow_observation_attested` AND `shadow_market_inputs_admitted`), preserving
+  `GATED` defaults, `READ-ONLY SHADOW — DISARMED` (`authorized=False`) when
+  active, permanently `GATED` `QUALIFIED_SUPERVISED_EXECUTION`, and additive
+  `--theme light|dark` CLI selection.
+
+All 74 immutable protected custody files, 4 account-scope transcripts, and 31
+registered worktrees remain untouched (a reviewed 9-worktree clean/merged
+zero-unmerged-reflog retirement manifest is prepared for separate explicit
+owner authorization; zero removals performed).
+
+Next: after hosted FULL certification and exact-SHA fast-forward `develop`
+integration of this milestone (no recursive docs closeout), owner may
+separately authorize (1) one guarded current dual-basis Alpaca operational
+market-input acquisition (`operational_market_inputs`), and/or (2) ordinary
+non-force retirement of the 9 exact reviewed clean/merged temporary worktrees.
+No live broker execution, paper/live order dispatch, scheduler activation, or
+`FINAL_HOLDOUT` is authorized.
+
+## Historical milestone — PM-BROKERAGE-ACCOUNT-SCOPE-Q6 actual account-scope observation accepted
 
 Q5-C1 executable HEAD `b749743262a9b90c219bbd86c3acbd14c61eca20` / tree
 `76b8453b0b29eaeaceb94792c62b0864a0d64221` was accepted and fast-forward

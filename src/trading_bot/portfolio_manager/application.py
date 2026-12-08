@@ -118,6 +118,12 @@ def _parser() -> argparse.ArgumentParser:
         default=0.0,
         help="process-local research cadence in seconds; zero means immediate",
     )
+    parser.add_argument(
+        "--theme",
+        choices=("light", "dark"),
+        default="light",
+        help="Initial desktop UI theme for operational modes (default: light).",
+    )
     return parser
 
 
@@ -223,6 +229,8 @@ def build_application_window(
     theme: str = "light",
 ) -> PortfolioManagerWindow:
     """Choose the operating desktop or an explicit compatibility diagnostic."""
+    if theme not in {"light", "dark"}:
+        raise ValueError("theme must be 'light' or 'dark'")
     if demo_mode is None:
         from trading_bot.portfolio_manager.operational_window import (
             PortfolioManagerWindow as OperationalWindow,
@@ -324,6 +332,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             window = build_application_window(
                 service,
                 demo_mode=arguments.demo if arguments.mode is None else None,
+                theme=arguments.theme,
             )
             window.show()
             try:

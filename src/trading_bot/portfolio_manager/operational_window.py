@@ -1344,8 +1344,12 @@ class PortfolioManagerWindow(QMainWindow):
         can_start = snapshot.operating_mode in {
             OperatingMode.RESEARCH,
             OperatingMode.SYNTHETIC_SIMULATION,
+            OperatingMode.READ_ONLY_SHADOW,
         }
-        if snapshot.operating_mode is OperatingMode.SYNTHETIC_SIMULATION:
+        if snapshot.operating_mode in {
+            OperatingMode.SYNTHETIC_SIMULATION,
+            OperatingMode.READ_ONLY_SHADOW,
+        }:
             can_start = any(
                 item.mode is snapshot.operating_mode
                 and item.status is not CompositionStatus.GATED

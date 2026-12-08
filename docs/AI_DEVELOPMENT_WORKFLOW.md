@@ -818,6 +818,28 @@ merely to classify it as retired.
 
 ## Roles
 
+### Active orchestrator and subagent delegation policy — current normative rule
+
+For active Antigravity-orchestrated development sessions, the owner's current
+workflow policy is:
+
+- **Lead Orchestrator & Reviewer (Antigravity / Neon High):** owns architecture,
+  milestone planning, bounded scope and interface contracts, exact-diff review,
+  prepublication admission, hosted CI verification, exact-SHA fast-forward
+  `develop` integration, and protected-boundary gating.
+- **Delegated Coding & Implementation (Neon Medium subagents):** as the Lead
+  Orchestrator sees fit, bounded coding and implementation slices with disjoint
+  file ownership are delegated to Neon Medium implementation subagents, which
+  implement code and tests and run focused checks within their assigned paths
+  without committing, pushing, merging, or crossing protected boundaries. The
+  Lead Orchestrator independently reviews every exact diff before admission,
+  publication, and integration.
+
+For active sessions, this policy supersedes the historical ChatGPT / Codex /
+Luna / Astra / Sol role and model-routing descriptions below while retaining
+all safety, exact-diff review, prepublication admission, hosted CI, exact-SHA
+fast-forward integration, and protected-boundary invariants.
+
 ### ChatGPT / Sol
 
 ChatGPT owns:
@@ -975,7 +997,25 @@ Git operations and reports the local changes.
 Use the smallest model class that fits the *uncertainty and safety profile* of
 the task, not simply the number of files changed.
 
-### Current coordinated prototype-completion mission — delegation overlay
+### Active Antigravity / Neon orchestration overlay
+
+For active Antigravity-orchestrated sessions, this overlay supersedes the
+historical prototype-completion and ChatGPT/Codex/Luna/Astra/Sol routing
+sections below:
+
+- **Lead Orchestrator & Reviewer (Antigravity / Neon High):** owns architecture,
+  milestone planning, bounded scope and interface contracts, exact-diff review,
+  prepublication admission, hosted CI verification, exact-SHA fast-forward
+  `develop` integration, and protected-boundary gating.
+- **Delegated Coding & Implementation (Neon Medium subagents):** as the Lead
+  Orchestrator sees fit, bounded coding and implementation slices with disjoint
+  file ownership are delegated to Neon Medium implementation subagents, which
+  implement code and tests and run focused checks within their assigned paths
+  without committing, pushing, merging, or crossing protected boundaries. The
+  Lead Orchestrator independently reviews every exact diff before admission,
+  publication, and integration.
+
+### Historical coordinated prototype-completion mission — delegation overlay
 
 For the current coordinated prototype-completion mission, this overlay
 supersedes the generic implementation-model routing below where they differ.
@@ -1063,11 +1103,15 @@ Do not escalate to Astra merely because a mechanical change touches several
 files. Conversely, do not use Luna to brute-force a task whose root cause or
 cross-module impact is still uncertain.
 
-Model choice never transfers architecture or acceptance authority. ChatGPT
-still owns architecture, exact GitHub diff review, certification, merge or
-deployment decisions, production-effect authorization, and the next milestone.
+Model choice never transfers architecture or acceptance authority. The Lead
+Orchestrator & Reviewer (Antigravity / Neon High) still owns architecture,
+exact diff review, prepublication admission, hosted CI verification, exact-SHA
+fast-forward integration, protected-boundary gating, and the next milestone.
 
-Do not use subagents unless explicitly requested.
+Under the active orchestration policy above, the Lead Orchestrator may delegate
+bounded coding/implementation slices with disjoint file ownership to Neon
+Medium subagents as it sees fit; unreviewed or overlapping subagent delegation
+and subagent commit/push/merge/protected actions remain prohibited.
 
 ## Standard bounded implementation cycle
 

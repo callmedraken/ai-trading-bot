@@ -758,6 +758,8 @@ class PortfolioManagerApplicationService:
         simulation_status_exporter: SimulationStatusExporter | None = None,
         operating_mode: OperatingMode = OperatingMode.RESEARCH,
         synthetic_pilot_controller: SyntheticPilotController | None = None,
+        shadow_observation_attested: bool = False,
+        shadow_market_inputs_admitted: bool = False,
     ) -> None:
         if not isinstance(account_binding, AccountBinding):
             raise TypeError("an explicit AccountBinding is required")
@@ -801,6 +803,10 @@ class PortfolioManagerApplicationService:
             raise TypeError("simulation_status_exporter must be callable or None")
         if not isinstance(operating_mode, OperatingMode):
             raise TypeError("operating_mode must be OperatingMode")
+        if not isinstance(shadow_observation_attested, bool):
+            raise TypeError("shadow_observation_attested must be bool")
+        if not isinstance(shadow_market_inputs_admitted, bool):
+            raise TypeError("shadow_market_inputs_admitted must be bool")
         if synthetic_pilot_controller is not None and any(
             not callable(getattr(synthetic_pilot_controller, name, None))
             for name in ("preview", "authorize", "dispatch")
@@ -825,6 +831,13 @@ class PortfolioManagerApplicationService:
         self._simulation_status_exporter = simulation_status_exporter
         self._synthetic_pilot_controller = synthetic_pilot_controller
         self._operating_mode = operating_mode
+        self._shadow_observation_attested = shadow_observation_attested
+        self._shadow_market_inputs_admitted = shadow_market_inputs_admitted
+        self._shadow_ready = (
+            shadow_observation_attested
+            and shadow_market_inputs_admitted
+            and synthetic_pilot_controller is None
+        )
         self._synthetic_pilot_authorized = False
         self._synthetic_pilot_preview: SyntheticPilotPreview | None = None
         self._synthetic_pilot_authorization: SyntheticPilotAuthorization | None = None
@@ -861,11 +874,14 @@ class PortfolioManagerApplicationService:
             qualification=operating_composition(
                 operating_mode,
                 synthetic_pilot_available=synthetic_pilot_controller is not None,
+                shadow_observation_attested=self._shadow_observation_attested,
+                shadow_market_inputs_admitted=self._shadow_market_inputs_admitted,
             ),
             execution_authorization=execution_authorization_display(
                 mode=operating_mode,
                 synthetic_pilot_available=synthetic_pilot_controller is not None,
                 synthetic_pilot_authorized=False,
+                shadow_ready=self._shadow_ready,
             ),
         )
 
@@ -1234,12 +1250,15 @@ class PortfolioManagerApplicationService:
             self._operating_mode,
             synthetic_pilot_available=(self._synthetic_pilot_controller is not None),
             synthetic_pilot_authorized=state.effective_authorized,
+            shadow_observation_attested=self._shadow_observation_attested,
+            shadow_market_inputs_admitted=self._shadow_market_inputs_admitted,
         )
         execution_authorization = execution_authorization_display(
             mode=self._operating_mode,
             synthetic_pilot_available=(self._synthetic_pilot_controller is not None),
             synthetic_pilot_authorized=state.effective_authorized,
             synthetic_pilot_expired=auth_expired_display,
+            shadow_ready=self._shadow_ready,
         )
         if (
             self._snapshot.qualification != qualification
@@ -1312,19 +1331,31 @@ class PortfolioManagerApplicationService:
                 or self._workers_alive_locked()
             ):
                 return False
-            if self._operating_mode in {
-                OperatingMode.READ_ONLY_SHADOW,
-                OperatingMode.QUALIFIED_SUPERVISED_EXECUTION,
-            }:
+            if self._operating_mode is OperatingMode.QUALIFIED_SUPERVISED_EXECUTION:
                 self._snapshot = replace(
                     self._snapshot,
-                    diagnostic=(
-                        "READ_ONLY_BROKERAGE_OBSERVATION_NOT_QUALIFIED"
-                        if self._operating_mode is OperatingMode.READ_ONLY_SHADOW
-                        else "BROKERAGE_EXECUTION_QUALIFICATION_MISSING"
-                    ),
+                    diagnostic="BROKERAGE_EXECUTION_QUALIFICATION_MISSING",
                 )
                 return False
+            if self._operating_mode is OperatingMode.READ_ONLY_SHADOW:
+                if not self._shadow_observation_attested:
+                    self._snapshot = replace(
+                        self._snapshot,
+                        diagnostic="READ_ONLY_BROKERAGE_OBSERVATION_NOT_QUALIFIED",
+                    )
+                    return False
+                if not self._shadow_market_inputs_admitted:
+                    self._snapshot = replace(
+                        self._snapshot,
+                        diagnostic="SHADOW_MARKET_INPUTS_NOT_ADMITTED",
+                    )
+                    return False
+                if self._synthetic_pilot_controller is not None:
+                    self._snapshot = replace(
+                        self._snapshot,
+                        diagnostic="SYNTHETIC_PILOT_FORBIDDEN_IN_SHADOW_MODE",
+                    )
+                    return False
             if (
                 self._operating_mode is OperatingMode.SYNTHETIC_SIMULATION
                 and self._synthetic_pilot_controller is None

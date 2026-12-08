@@ -1,5 +1,29 @@
 # Portfolio Manager operating strategy and market inputs
 
+## PM-OPERATIONAL-STRATEGY-Q1 disarmed A149 shadow strategy admission (source-only)
+
+`src/trading_bot/portfolio_manager/pm_shadow_strategy.py` adds a dedicated,
+fail-closed disarmed shadow strategy admission and preview pipeline without
+modifying `pm_operational_strategy.py` synthetic defaults or frozen A149
+historical evaluators:
+
+- `ConfirmedCandidateReference` (`q2_confirmed_a149_reference()`) binds exact
+  accepted Q2 confirmation evidence (`e415b7ad-16e1-5e13-a58c-3cef6ee0ca80`,
+  `CONFIRMATION_CANDIDATE_ONLY`, warmup & confirmation dataset/manifest
+  SHA-256s, `live_trading_approved=False`).
+- `compute_a149_shadow_signal()` reproduces the exact frozen 12-1 month
+  momentum formula from `experiments/arch149_monthly_defensive_rotation.py`
+  (`DECIMAL_CONTEXT`, `RANK_LOOKBACK=252`, `SIGNAL_LOOKBACK=21`,
+  `bars[signal_idx - 21].close / bars[signal_idx - 252].close - 1`,
+  deterministic `OPERATIONAL_UNIVERSE` tie-break, positive-score gate -> top
+  ETF or `CASH`) on admitted `adjustment=all` signal bars.
+- `build_a149_shadow_preview()` and `A149ShadowStrategyPipeline` pair the
+  signal with `adjustment=raw` execution-valuation closes and Track A's
+  `ShadowPortfolioSnapshot`, producing a `ShadowRiskPreview` and
+  `ShadowStrategyLineage` compatible with `research_lineage_display(...)` with
+  `order_authority=False` and `dispatch_authorized=False` enforced
+  unconditionally. No live execution or broker authority is granted.
+
 ## Current research disposition — PM-HISTORICAL-Q2
 
 The practical research route in practical_alpaca_acquisition now has actual

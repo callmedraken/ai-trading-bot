@@ -218,6 +218,8 @@ def operating_composition(
     *,
     synthetic_pilot_available: bool,
     synthetic_pilot_authorized: bool = False,
+    shadow_observation_attested: bool = False,
+    shadow_market_inputs_admitted: bool = False,
 ) -> tuple[OperatingCompositionEntry, ...]:
     """Describe supported modes without inferring qualification from source."""
 
@@ -227,6 +229,10 @@ def operating_composition(
         raise TypeError("synthetic_pilot_available must be bool")
     if not isinstance(synthetic_pilot_authorized, bool):
         raise TypeError("synthetic_pilot_authorized must be bool")
+    if not isinstance(shadow_observation_attested, bool):
+        raise TypeError("shadow_observation_attested must be bool")
+    if not isinstance(shadow_market_inputs_admitted, bool):
+        raise TypeError("shadow_market_inputs_admitted must be bool")
 
     simulation_status = (
         CompositionStatus.ACTIVE
@@ -246,7 +252,33 @@ def operating_composition(
         else CompositionStatus.AVAILABLE
     )
     stages = brokerage_qualification_path()
-    shadow_reasons = tuple(step.blocker for step in stages[:-1])
+    if shadow_observation_attested and shadow_market_inputs_admitted:
+        shadow_status = (
+            CompositionStatus.ACTIVE
+            if selected is OperatingMode.READ_ONLY_SHADOW
+            else CompositionStatus.AVAILABLE
+        )
+        shadow_summary = (
+            "Attested read-only shadow preview with admitted dual-basis market "
+            "inputs; disarmed."
+        )
+        shadow_reasons: tuple[str, ...] = ()
+    elif shadow_observation_attested or shadow_market_inputs_admitted:
+        shadow_status = CompositionStatus.GATED
+        shadow_summary = (
+            "Read-only shadow preview requires attested account observation and "
+            "admitted dual-basis market inputs."
+        )
+        missing_shadow_gates: list[str] = []
+        if not shadow_observation_attested:
+            missing_shadow_gates.append("SHADOW_ACCOUNT_OBSERVATION_NOT_ATTESTED")
+        if not shadow_market_inputs_admitted:
+            missing_shadow_gates.append("SHADOW_MARKET_INPUTS_NOT_ADMITTED")
+        shadow_reasons = tuple(missing_shadow_gates)
+    else:
+        shadow_status = CompositionStatus.GATED
+        shadow_summary = "No real-account observation source is connected."
+        shadow_reasons = tuple(step.blocker for step in stages[:-1])
     supervised_reasons = (
         *(step.blocker for step in stages),
         "OPERATOR_AUTHORITY_NOT_QUALIFIED",
@@ -272,9 +304,9 @@ def operating_composition(
         OperatingCompositionEntry(
             OperatingMode.READ_ONLY_SHADOW,
             "Read-only / shadow",
-            CompositionStatus.GATED,
+            shadow_status,
             selected is OperatingMode.READ_ONLY_SHADOW,
-            "No real-account observation source is connected.",
+            shadow_summary,
             shadow_reasons,
         ),
         OperatingCompositionEntry(
@@ -295,9 +327,21 @@ def execution_authorization_display(
     synthetic_pilot_available: bool,
     synthetic_pilot_authorized: bool,
     synthetic_pilot_expired: bool = False,
+    shadow_ready: bool = False,
 ) -> ExecutionAuthorizationDisplay:
     """Return a status that cannot imply real order authority."""
 
+    if not isinstance(shadow_ready, bool):
+        raise TypeError("shadow_ready must be bool")
+    if mode is OperatingMode.READ_ONLY_SHADOW and shadow_ready:
+        return ExecutionAuthorizationDisplay(
+            status="READ-ONLY SHADOW — DISARMED",
+            authorized=False,
+            reason=(
+                "Read-only shadow preview is active; live and paper order "
+                "dispatch remain permanently disabled."
+            ),
+        )
     if (
         mode is OperatingMode.SYNTHETIC_SIMULATION
         and synthetic_pilot_available

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+from datetime import timedelta
 from decimal import Decimal
 from time import monotonic, sleep
 
@@ -31,7 +32,11 @@ from trading_bot.portfolio_manager.application import (
 )
 from trading_bot.portfolio_manager.application_service import (
     OperatingMode,
+    PortfolioManagerApplicationService,
     ServiceLifecycle,
+)
+from trading_bot.portfolio_manager.brokerage_readiness import (
+    brokerage_qualification_path,
 )
 from trading_bot.portfolio_manager.execution_simulation import (
     SimulatedResponseLost,
@@ -39,6 +44,11 @@ from trading_bot.portfolio_manager.execution_simulation import (
     SimulationStatus,
 )
 from trading_bot.portfolio_manager.models import ObservationProvenance
+from trading_bot.portfolio_manager.operational_composition import (
+    CompositionStatus,
+    execution_authorization_display,
+    operating_composition,
+)
 from trading_bot.portfolio_manager.planning import PreviewSide
 from trading_bot.portfolio_manager.pm_operational_strategy import (
     build_synthetic_a149_operational_fixture,
@@ -1296,3 +1306,296 @@ def test_gui_readability_table_wrapping_empty_portfolio_and_diagnostic_codes(
         service.stop()
         _wait(application, service.shutdown_complete)
         window.close()
+
+
+def test_shadow_mode_operating_composition_and_authorization_gates():
+    stages = brokerage_qualification_path()
+    expected_default_shadow_blockers = tuple(step.blocker for step in stages[:-1])
+
+    # 1. Default composition keeps READ_ONLY_SHADOW GATED with original blockers.
+    default_entries = {
+        entry.mode: entry
+        for entry in operating_composition(
+            OperatingMode.READ_ONLY_SHADOW,
+            synthetic_pilot_available=False,
+        )
+    }
+    default_shadow = default_entries[OperatingMode.READ_ONLY_SHADOW]
+    assert default_shadow.status is CompositionStatus.GATED
+    assert default_shadow.reasons == expected_default_shadow_blockers
+    assert default_shadow.summary == "No real-account observation source is connected."
+
+    default_auth = execution_authorization_display(
+        mode=OperatingMode.READ_ONLY_SHADOW,
+        synthetic_pilot_available=False,
+        synthetic_pilot_authorized=False,
+    )
+    assert default_auth.authorized is False
+    assert default_auth.status == "DISARMED"
+
+    # 2. Partial admission (only one flag True) stays GATED with explicit gate reason.
+    only_obs = {
+        entry.mode: entry
+        for entry in operating_composition(
+            OperatingMode.READ_ONLY_SHADOW,
+            synthetic_pilot_available=False,
+            shadow_observation_attested=True,
+            shadow_market_inputs_admitted=False,
+        )
+    }
+    assert only_obs[OperatingMode.READ_ONLY_SHADOW].status is CompositionStatus.GATED
+    assert only_obs[OperatingMode.READ_ONLY_SHADOW].reasons == (
+        "SHADOW_MARKET_INPUTS_NOT_ADMITTED",
+    )
+
+    only_market = {
+        entry.mode: entry
+        for entry in operating_composition(
+            OperatingMode.READ_ONLY_SHADOW,
+            synthetic_pilot_available=False,
+            shadow_observation_attested=False,
+            shadow_market_inputs_admitted=True,
+        )
+    }
+    assert only_market[OperatingMode.READ_ONLY_SHADOW].status is CompositionStatus.GATED
+    assert only_market[OperatingMode.READ_ONLY_SHADOW].reasons == (
+        "SHADOW_ACCOUNT_OBSERVATION_NOT_ATTESTED",
+    )
+
+    # 3. Full shadow admission activates/exposes READ_ONLY_SHADOW while staying disarmed
+    # and leaving QUALIFIED_SUPERVISED_EXECUTION permanently GATED.
+    active_shadow_entries = {
+        entry.mode: entry
+        for entry in operating_composition(
+            OperatingMode.READ_ONLY_SHADOW,
+            synthetic_pilot_available=False,
+            shadow_observation_attested=True,
+            shadow_market_inputs_admitted=True,
+        )
+    }
+    active_shadow = active_shadow_entries[OperatingMode.READ_ONLY_SHADOW]
+    assert active_shadow.status is CompositionStatus.ACTIVE
+    assert active_shadow.reasons == ()
+    assert (
+        active_shadow.summary
+        == "Attested read-only shadow preview with admitted dual-basis market inputs; "
+        "disarmed."
+    )
+    assert (
+        active_shadow_entries[OperatingMode.QUALIFIED_SUPERVISED_EXECUTION].status
+        is CompositionStatus.GATED
+    )
+
+    available_shadow_entries = {
+        entry.mode: entry
+        for entry in operating_composition(
+            OperatingMode.RESEARCH,
+            synthetic_pilot_available=False,
+            shadow_observation_attested=True,
+            shadow_market_inputs_admitted=True,
+        )
+    }
+    assert (
+        available_shadow_entries[OperatingMode.READ_ONLY_SHADOW].status
+        is CompositionStatus.AVAILABLE
+    )
+    assert available_shadow_entries[OperatingMode.READ_ONLY_SHADOW].reasons == ()
+
+    shadow_auth = execution_authorization_display(
+        mode=OperatingMode.READ_ONLY_SHADOW,
+        synthetic_pilot_available=False,
+        synthetic_pilot_authorized=False,
+        shadow_ready=True,
+    )
+    assert shadow_auth.authorized is False
+    assert shadow_auth.status == "READ-ONLY SHADOW — DISARMED"
+    assert (
+        shadow_auth.reason
+        == "Read-only shadow preview is active; live and paper order dispatch remain "
+        "permanently disabled."
+    )
+
+    supervised_auth = execution_authorization_display(
+        mode=OperatingMode.QUALIFIED_SUPERVISED_EXECUTION,
+        synthetic_pilot_available=False,
+        synthetic_pilot_authorized=False,
+        shadow_ready=True,
+    )
+    assert supervised_auth.authorized is False
+    assert supervised_auth.status == "DISARMED"
+
+    # 4. Non-bool flags fail closed with TypeError.
+    with pytest.raises(TypeError):
+        operating_composition(
+            OperatingMode.READ_ONLY_SHADOW,
+            synthetic_pilot_available=False,
+            shadow_observation_attested=1,  # type: ignore[arg-type]
+        )
+    with pytest.raises(TypeError):
+        operating_composition(
+            OperatingMode.READ_ONLY_SHADOW,
+            synthetic_pilot_available=False,
+            shadow_market_inputs_admitted="yes",  # type: ignore[arg-type]
+        )
+    with pytest.raises(TypeError):
+        execution_authorization_display(
+            mode=OperatingMode.READ_ONLY_SHADOW,
+            synthetic_pilot_available=False,
+            synthetic_pilot_authorized=False,
+            shadow_ready=1,  # type: ignore[arg-type]
+        )
+
+
+def test_shadow_mode_service_start_gating_and_supervised_fail_closed(tmp_path):
+    fixture = build_synthetic_a149_operational_fixture()
+    binding = synthetic_account_binding()
+
+    class _FixtureObservationSource:
+        def observe(self):
+            return fixture.observation
+
+    def _build_service(
+        subpath: str,
+        *,
+        mode: OperatingMode,
+        attested: bool,
+        admitted: bool,
+        controller=None,
+    ) -> PortfolioManagerApplicationService:
+        root = tmp_path / subpath
+        return PortfolioManagerApplicationService(
+            account_binding=binding,
+            state_root=root,
+            observation_source=_FixtureObservationSource(),
+            pipeline=fixture.pipeline,
+            state_store=PortfolioManagerStore(root, binding.fingerprint),
+            clock=lambda: fixture.session_close + timedelta(seconds=1),
+            operating_mode=mode,
+            synthetic_pilot_controller=controller,
+            shadow_observation_attested=attested,
+            shadow_market_inputs_admitted=admitted,
+        )
+
+    application = QApplication.instance() or QApplication([])
+
+    # Partial shadow gates fail closed with exact diagnostic codes.
+    no_attest = _build_service(
+        "no_attest",
+        mode=OperatingMode.READ_ONLY_SHADOW,
+        attested=False,
+        admitted=True,
+    )
+    assert no_attest.start() is False
+    assert (
+        no_attest.snapshot().diagnostic
+        == "READ_ONLY_BROKERAGE_OBSERVATION_NOT_QUALIFIED"
+    )
+
+    no_market = _build_service(
+        "no_market",
+        mode=OperatingMode.READ_ONLY_SHADOW,
+        attested=True,
+        admitted=False,
+    )
+    assert no_market.start() is False
+    assert no_market.snapshot().diagnostic == "SHADOW_MARKET_INPUTS_NOT_ADMITTED"
+
+    # Injecting a synthetic pilot controller is forbidden in READ_ONLY_SHADOW.
+    pilot_root = tmp_path / "pilot_forbidden"
+    controller = OperationalSyntheticPilotController(
+        PortfolioManagerStore(pilot_root, binding.fingerprint),
+        fixture,
+    )
+    with_pilot = _build_service(
+        "pilot_forbidden",
+        mode=OperatingMode.READ_ONLY_SHADOW,
+        attested=True,
+        admitted=True,
+        controller=controller,
+    )
+    assert with_pilot.start() is False
+    assert (
+        with_pilot.snapshot().diagnostic == "SYNTHETIC_PILOT_FORBIDDEN_IN_SHADOW_MODE"
+    )
+    assert with_pilot.snapshot().execution_authorization.authorized is False
+
+    # QUALIFIED_SUPERVISED_EXECUTION stays permanently GATED and refuses start().
+    supervised = _build_service(
+        "supervised",
+        mode=OperatingMode.QUALIFIED_SUPERVISED_EXECUTION,
+        attested=True,
+        admitted=True,
+    )
+    supervised_qual = {
+        entry.mode: entry for entry in supervised.snapshot().qualification
+    }
+    assert (
+        supervised_qual[OperatingMode.QUALIFIED_SUPERVISED_EXECUTION].status
+        is CompositionStatus.GATED
+    )
+    assert supervised.snapshot().execution_authorization.authorized is False
+    assert supervised.start() is False
+    assert (
+        supervised.snapshot().diagnostic == "BROKERAGE_EXECUTION_QUALIFICATION_MISSING"
+    )
+
+    # Full shadow admission without synthetic pilot starts and stays disarmed.
+    shadow = _build_service(
+        "shadow_active",
+        mode=OperatingMode.READ_ONLY_SHADOW,
+        attested=True,
+        admitted=True,
+    )
+    try:
+        before = shadow.snapshot()
+        shadow_qual = {entry.mode: entry for entry in before.qualification}
+        assert (
+            shadow_qual[OperatingMode.READ_ONLY_SHADOW].status
+            is CompositionStatus.ACTIVE
+        )
+        assert before.execution_authorization.authorized is False
+        assert before.execution_authorization.status == "READ-ONLY SHADOW — DISARMED"
+        assert shadow.start() is True
+        _wait(application, lambda: shadow.snapshot().latest is not None)
+        running = shadow.snapshot()
+        assert running.lifecycle is ServiceLifecycle.RUNNING
+        assert running.execution_authorization.authorized is False
+        assert running.execution_authorization.status == "READ-ONLY SHADOW — DISARMED"
+        with pytest.raises(RuntimeError):
+            shadow.preview_synthetic_pilot()
+    finally:
+        shadow.stop()
+        _wait(application, shadow.shutdown_complete)
+
+
+def test_cli_theme_argument_and_operational_window_initial_theme(tmp_path):
+    default_args = _parser().parse_args(["--mode", "research"])
+    assert default_args.theme == "light"
+    assert default_args.demo == "pm1"
+
+    dark_args = _parser().parse_args(["--mode", "research", "--theme", "dark"])
+    assert dark_args.theme == "dark"
+
+    application = QApplication.instance() or QApplication([])
+    service = build_application_service(
+        dark_args, state_root_override=tmp_path / "theme"
+    )
+
+    light_window = build_application_window(service)
+    dark_window = build_application_window(service, theme=dark_args.theme)
+    try:
+        assert light_window._theme == "light"
+        assert "#F4F7F8" in light_window.styleSheet()
+        assert "dark theme" in _button(light_window, "pmThemeToggle").text().casefold()
+
+        assert dark_window._theme == "dark"
+        assert "#111820" in dark_window.styleSheet()
+        assert "light theme" in _button(dark_window, "pmThemeToggle").text().casefold()
+
+        with pytest.raises(ValueError, match="theme must be 'light' or 'dark'"):
+            build_application_window(service, theme="neon")
+    finally:
+        service.stop()
+        _wait(application, service.shutdown_complete)
+        light_window.close()
+        dark_window.close()

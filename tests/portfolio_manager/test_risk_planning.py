@@ -379,3 +379,21 @@ def test_fake_ai_buy_still_fails_independent_concentration_risk():
     result = _risk(observation, research, batch)[0]
     assert result.disposition is RiskDisposition.BLOCKED
     assert RiskCode.MAX_POSITION_WEIGHT in result.codes
+
+
+def test_unqualified_account_scope_still_blocks_unmodified_evaluate_recommendations():
+    position = make_position("SPY", "1")
+    observation = make_observation(
+        (position,),
+        cash="9900",
+        order_scope=OrderCoverage.ROBINHOOD_ACCOUNT_SCOPE_UNQUALIFIED,
+        provenance=ObservationProvenance.ROBINHOOD_READ_ONLY,
+    )
+    assert observation.coverage.order_visibility_complete is False
+    assert observation.preview_eligible is False
+    research = make_research(observation, opportunity_quotes=(("GLD", "100"),))
+    batch = _batch(observation, research, ("GLD", Action.BUY, Decimal("1")))
+    result = _risk(observation, research, batch)[0]
+    assert result.disposition is RiskDisposition.BLOCKED
+    assert RiskCode.ORDER_SCOPE_INCOMPLETE in result.codes
+    assert RiskCode.INCOMPLETE_OBSERVATION in result.codes

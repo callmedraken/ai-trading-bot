@@ -1,5 +1,33 @@
 # PM-COMPLETION B — A149 market-input source contract
 
+## PM-OPERATIONAL-MARKET-INPUTS-Q1 dual-basis operational shadow acquisition (source-only)
+
+`src/trading_bot/portfolio_manager/operational_market_inputs.py` adds a
+bounded current dual-basis Alpaca daily market-input acquisition and offline
+admission route for disarmed read-only shadow previews, leaving frozen
+`practical_alpaca_acquisition.py` warmup/confirmation packets untouched:
+
+- Resolves current 2026+ sessions via `NYSEMarketCalendar` (avoiding the
+  `2026-10-24` ceiling of `published_historical_session_authority()`), requiring
+  `as_of_utc` at or after the exact NYSE close of `valuation_session` and
+  computing the latest completed month-end `signal_date` with at least 253
+  completed NYSE sessions through `signal_date`.
+- Acquires two strictly separated price bases in exact frozen eight-ETF order
+  (`SPY, QQQ, IWM, EFA, EEM, TLT, GLD, PDBC`): `ALPACA_ALL_ADJUSTED_PRICE_V1`
+  (`adjustment=all`) for `[signal_start_session .. valuation_session]` and
+  `ALPACA_RAW_PRICE_V1` (`adjustment=raw`) for `(valuation_session,)` under
+  `feed=sip`, `currency=USD`, `asof=-`, `sort=asc`, `limit=10000`, max 16
+  pages/symbol, cycle detection, 4 MiB/response cap, zero automatic retry,
+  create-once `output_dir` + `acquisition-request.json` before secrets, and
+  guaranteed `ScopedAlpacaSecrets` closure in `finally`.
+- Offline `admit_operational_market_input_packet()` strictly verifies
+  `acquisition-outcome.json` `status == "COMPLETED"`, deterministic UUID5
+  identities, SHA-256 digests, page receipts, 1-to-1 NYSE session completeness,
+  and freshness, emitting `OperationalMarketInputAdmission` with
+  `shadow_market_inputs_admitted=True`, `live_trading_approved=False`, and
+  `provider_signature_claimed=False`. Source-only; no live operational
+  acquisition has been executed yet.
+
 ## Actual PM-HISTORICAL-Q2 confirmation result
 
 The accepted replacement warmup and separately acquired confirmation are

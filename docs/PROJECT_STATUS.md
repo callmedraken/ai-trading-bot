@@ -1,6 +1,45 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-SUPERVISED-PILOT-Q1 Robinhood limit-order adapter, desktop kill switch, and 8-major-ETF supervised rehearsal
+## Current milestone — PM-AUTONOMOUS-DESKTOP-Q1 Architecture 147 desktop scheduler, OAuth expiry diagnostics, equity curve store, and SQLite backup verification
+
+Building on accepted `PM-SUPERVISED-PILOT-Q1`
+(`ec3b40eae1f947220c71b77581e8c22ea9086427` / tree
+`18a3a3e6572341f0c85695596d51e015134e897f`, feature FULL `48011192532`, develop
+`48012297693` SUCCESS with exact reuse), this source-only milestone completes
+the Architecture 147 manual-Start -> unattended-loop -> manual-Stop desktop
+operational foundation (zero self-update/hot-reload, `dispatch_authorized=False`
+enforced, zero live broker orders):
+
+- **Autonomous Desktop Runtime (`autonomous_runtime.py`):** Adds
+  `evaluate_oauth_token_expiry()` (`FRESH` / `EXPIRING_SOON` / `EXPIRED`),
+  account-namespaced SQLite `EquityCurveStore` (`BEGIN IMMEDIATE`,
+  `PRAGMA synchronous=FULL`, strictly monotonic timestamps, context-independent
+  cumulative portfolio vs benchmark return series), `AutonomousDesktopScheduler`
+  (`NYSEMarketCalendar` latest-closed-session & month-end detection,
+  per-session deduplication, fail-closed kill-switch -> OAuth-expiry ->
+  reconciliation-hold gating, unconditional `dispatch_authorized=False`), and
+  `verify_state_backup_integrity()` (read-only SQLite online backup +
+  `PRAGMA integrity_check` + SHA-256 manifest without mutating source DBs).
+- **Desktop OAuth Expiry Diagnostics (`application_service.py`,
+  `operational_window.py`):** Adds optional `oauth_expires_at_utc` monitoring
+  and `equity_curve_points` snapshot fields to
+  `PortfolioManagerApplicationService` / `PortfolioManagerSnapshot`, and adds
+  `pmOAuthExpiryStatus` on the Diagnostics page (`FRESH`, `EXPIRING_SOON`,
+  `EXPIRED`, or offline/synthetic default).
+
+All 79 immutable protected custody files, 4 account-scope transcripts, and 22
+retained registered worktrees remain untouched.
+
+Next: after hosted FULL certification and exact-SHA `develop` fast-forward (no
+recursive docs closeout), all five Architecture 147/152 desktop source
+milestones are complete! Remaining live-broker qualification before any
+real-money supervised order: one separately reviewed **read-only live mutation
+schema check** confirming Robinhood MCP's actual `review_equity_order` /
+`place_equity_order` limit-order properties (`quantity`, `price`, `ref_id`),
+plus explicit owner live-mode authorization under a small-money cap. Live
+trading remains NO-GO until separately reviewed and accepted.
+
+## Historical milestone — PM-SUPERVISED-PILOT-Q1 Robinhood limit-order adapter, desktop kill switch, and 8-major-ETF supervised rehearsal
 
 Building on accepted `PM-EXECUTION-QUAL-Q1`
 (`da7955110cc89bbfe3278b260da48e9c7f115368` / tree

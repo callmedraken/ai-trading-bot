@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QTableWidget,
+    QWidget,
 )
 
 from trading_bot.domain import Symbol
@@ -2164,3 +2165,100 @@ def test_desktop_kill_switch_risk_safety_controls_and_durable_persistence(tmp_pa
         service.stop()
         _wait(application, service.shutdown_complete)
         window.close()
+
+
+def test_desktop_oauth_token_expiry_diagnostics_states(tmp_path):
+    application = QApplication.instance() or QApplication([])
+
+    # 1. Default service without oauth_expires_at_utc
+    default_service = build_application_service(
+        _parser().parse_args(["--mode", "research"]),
+        state_root_override=tmp_path / "default_oauth_state",
+    )
+    default_window = build_application_window(default_service)
+    default_window.show()
+    application.processEvents()
+    try:
+        default_snap = default_service.snapshot()
+        assert default_snap.oauth_expiry_status is None
+        assert default_snap.oauth_expiry_detail is None
+        assert default_snap.equity_curve_points == ()
+        diag_page = default_window.findChild(QWidget, "pmPageDiagnostics")
+        assert diag_page is not None
+        oauth_label = diag_page.findChild(QLabel, "pmOAuthExpiryStatus")
+        assert oauth_label is not None
+        assert oauth_label.wordWrap() is True
+        assert (
+            oauth_label.text()
+            == "OAuth token expiry: not configured (offline/synthetic mode)"
+        )
+    finally:
+        default_service.stop()
+        _wait(application, default_service.shutdown_complete)
+        default_window.close()
+
+    # 2. FRESH (5 days ahead), EXPIRING_SOON (6 hours ahead), EXPIRED (10 min past)
+    fixture = build_synthetic_a149_operational_fixture()
+    binding: AccountBinding = synthetic_account_binding()
+
+    class _FixtureSource:
+        def observe(self):
+            return fixture.observation
+
+    now = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+    cases = [
+        (
+            "fresh",
+            now + timedelta(days=5),
+            "FRESH",
+            "OAuth token fresh (5d 0h remaining;",
+        ),
+        (
+            "expiring_soon",
+            now + timedelta(hours=6),
+            "EXPIRING_SOON",
+            "OAuth token expires soon (6h remaining;",
+        ),
+        (
+            "expired",
+            now - timedelta(minutes=10),
+            "EXPIRED",
+            "OAuth token EXPIRED at",
+        ),
+    ]
+
+    for slug, expires_at, expected_status, expected_fragment in cases:
+        state_root = tmp_path / f"oauth_state_{slug}"
+        service = PortfolioManagerApplicationService(
+            account_binding=binding,
+            state_root=state_root,
+            observation_source=_FixtureSource(),
+            pipeline=fixture.pipeline,
+            research_interval=0.0,
+            state_store=PortfolioManagerStore(state_root, binding.fingerprint),
+            clock=lambda: now,
+            operating_mode=OperatingMode.RESEARCH,
+            oauth_expires_at_utc=expires_at,
+        )
+        window = build_application_window(service)
+        window.show()
+        application.processEvents()
+        try:
+            snap = service.snapshot()
+            assert snap.oauth_expiry_status == expected_status
+            assert snap.oauth_expiry_detail is not None
+            assert expected_fragment in snap.oauth_expiry_detail
+            assert expires_at.isoformat() in snap.oauth_expiry_detail
+            diag_page = window.findChild(QWidget, "pmPageDiagnostics")
+            assert diag_page is not None
+            oauth_label = diag_page.findChild(QLabel, "pmOAuthExpiryStatus")
+            assert oauth_label is not None
+            assert oauth_label.wordWrap() is True
+            assert (
+                oauth_label.text()
+                == f"OAuth token ({expected_status}): {snap.oauth_expiry_detail}"
+            )
+        finally:
+            service.stop()
+            _wait(application, service.shutdown_complete)
+            window.close()

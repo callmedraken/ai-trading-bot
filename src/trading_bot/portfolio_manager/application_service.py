@@ -648,6 +648,9 @@ class PortfolioManagerSnapshot:
     synthetic_pilot_state: SyntheticPilotState = SyntheticPilotState()
     kill_switch_engaged: bool = False
     kill_switch_reason: str | None = None
+    oauth_expiry_status: str | None = None
+    oauth_expiry_detail: str | None = None
+    equity_curve_points: tuple[tuple[str, float, float | None], ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.lifecycle, ServiceLifecycle):
@@ -707,6 +710,20 @@ class PortfolioManagerSnapshot:
             or not self.kill_switch_reason.strip()
         ):
             raise ValueError("kill_switch_reason must be nonblank or None")
+        if self.oauth_expiry_status is not None and self.oauth_expiry_status not in {
+            "FRESH",
+            "EXPIRING_SOON",
+            "EXPIRED",
+        }:
+            raise ValueError(
+                "oauth_expiry_status must be FRESH, EXPIRING_SOON, EXPIRED, or None"
+            )
+        if self.oauth_expiry_detail is not None and (
+            not isinstance(self.oauth_expiry_detail, str)
+            or not self.oauth_expiry_detail.strip()
+        ):
+            raise ValueError("oauth_expiry_detail must be nonblank or None")
+        equity_curve_points = tuple(self.equity_curve_points)
         unavailable = tuple(self.unavailable)
         if any(not isinstance(item, UnavailabilityDisplay) for item in unavailable):
             raise TypeError("unavailable must contain UnavailabilityDisplay values")
@@ -714,6 +731,7 @@ class PortfolioManagerSnapshot:
         object.__setattr__(self, "allocation", allocation)
         object.__setattr__(self, "unavailable", unavailable)
         object.__setattr__(self, "qualification", qualification)
+        object.__setattr__(self, "equity_curve_points", equity_curve_points)
 
     @property
     def research_progress(self) -> ResearchProgress:
@@ -774,6 +792,7 @@ class PortfolioManagerApplicationService:
         shadow_observation_attested: bool = False,
         shadow_market_inputs_admitted: bool = False,
         supervised_coordinator: SupervisedExecutionCoordinator | None = None,
+        oauth_expires_at_utc: datetime | None = None,
     ) -> None:
         if not isinstance(account_binding, AccountBinding):
             raise TypeError("an explicit AccountBinding is required")
@@ -845,6 +864,10 @@ class PortfolioManagerApplicationService:
             raise ValueError(
                 "supervised_coordinator account does not match AccountBinding"
             )
+        if oauth_expires_at_utc is not None:
+            oauth_expires_at_utc = normalize_utc(
+                oauth_expires_at_utc, "oauth_expires_at_utc"
+            )
         self._binding = account_binding
         self._source = observation_source
         self._pipeline = pipeline
@@ -859,6 +882,7 @@ class PortfolioManagerApplicationService:
         self._simulation_status_exporter = simulation_status_exporter
         self._synthetic_pilot_controller = synthetic_pilot_controller
         self._supervised_coordinator = supervised_coordinator
+        self._oauth_expires_at_utc = oauth_expires_at_utc
         self._operating_mode = operating_mode
         self._shadow_observation_attested = shadow_observation_attested
         self._shadow_market_inputs_admitted = shadow_market_inputs_admitted
@@ -891,6 +915,7 @@ class PortfolioManagerApplicationService:
         self._manual_research_ready_seq = 0
         self._manual_research_consumed_seq = 0
         initial_kill_switch = self.kill_switch_state()
+        oauth_expiry_status, oauth_expiry_detail = self._oauth_expiry_fields()
         self._snapshot = PortfolioManagerSnapshot(
             lifecycle=ServiceLifecycle.STOPPED,
             account_fingerprint=account_binding.fingerprint,
@@ -919,6 +944,8 @@ class PortfolioManagerApplicationService:
             kill_switch_reason=(
                 None if initial_kill_switch is None else initial_kill_switch.reason
             ),
+            oauth_expiry_status=oauth_expiry_status,
+            oauth_expiry_detail=oauth_expiry_detail,
         )
 
     @property
@@ -1345,6 +1372,31 @@ class PortfolioManagerApplicationService:
     def _now(self) -> datetime:
         return normalize_utc(self._clock(), "now")
 
+    def _oauth_expiry_fields(self) -> tuple[str | None, str | None]:
+        if self._oauth_expires_at_utc is None:
+            return (None, None)
+        remaining_seconds = int(
+            (self._oauth_expires_at_utc - self._now()).total_seconds()
+        )
+        cutoff = self._oauth_expires_at_utc.isoformat()
+        if remaining_seconds <= 0:
+            return (
+                "EXPIRED",
+                f"OAuth token EXPIRED at {cutoff} — re-run Stage 1 OAuth.",
+            )
+        if remaining_seconds <= 86400:
+            hours = remaining_seconds // 3600
+            return (
+                "EXPIRING_SOON",
+                f"OAuth token expires soon ({hours}h remaining; cutoff {cutoff}).",
+            )
+        days = remaining_seconds // 86400
+        hours = (remaining_seconds % 86400) // 3600
+        return (
+            "FRESH",
+            f"OAuth token fresh ({days}d {hours}h remaining; cutoff {cutoff}).",
+        )
+
     def kill_switch_state(self) -> KillSwitchState | None:
         """Read current durable kill-switch state if a coordinator is attached."""
         coordinator = self._supervised_coordinator
@@ -1388,9 +1440,14 @@ class PortfolioManagerApplicationService:
             freshness = _freshness(
                 self._snapshot.observation, self._clock(), self._freshness_limit
             )
+            oauth_expiry_status, oauth_expiry_detail = self._oauth_expiry_fields()
             updates: dict[str, object] = {}
             if self._snapshot.freshness != freshness:
                 updates["freshness"] = freshness
+            if self._snapshot.oauth_expiry_status != oauth_expiry_status:
+                updates["oauth_expiry_status"] = oauth_expiry_status
+            if self._snapshot.oauth_expiry_detail != oauth_expiry_detail:
+                updates["oauth_expiry_detail"] = oauth_expiry_detail
             if kill_switch is not None and (
                 self._snapshot.kill_switch_engaged != kill_switch.engaged
                 or self._snapshot.kill_switch_reason != kill_switch.reason

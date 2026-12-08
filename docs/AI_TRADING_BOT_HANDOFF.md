@@ -1,6 +1,44 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-SUPERVISED-PILOT-Q1 Robinhood limit-order adapter, desktop kill switch, and 8-major-ETF supervised rehearsal
+## Current transition — PM-AUTONOMOUS-DESKTOP-Q1 Architecture 147 desktop scheduler, OAuth expiry diagnostics, equity curve store, and backup verification
+
+Prior milestone `PM-SUPERVISED-PILOT-Q1`
+(`ec3b40eae1f947220c71b77581e8c22ea9086427` / tree
+`18a3a3e6572341f0c85695596d51e015134e897f`) passed feature FULL `48011192532`
+and develop `48012297693` (`DEVELOP_CERTIFICATION_REUSE=True`).
+
+This source-only milestone (implemented via two parallel `flash` workers with
+disjoint file ownership and coordinator review) completes Milestone 5:
+- **Worker 1 (`autonomous_runtime.py`, `test_autonomous_runtime.py`):**
+  `evaluate_oauth_token_expiry`, account-namespaced SQLite `EquityCurveStore`
+  (monotonic snapshots + context-independent cumulative returns),
+  `AutonomousDesktopScheduler` (NYSE session/month-end resolution, session
+  deduplication, kill-switch/OAuth/reconciliation halts, unconditional
+  `dispatch_authorized=False`), and `verify_state_backup_integrity` (read-only
+  SQLite online backup + `PRAGMA integrity_check` + SHA-256 manifest).
+- **Worker 2 (`application_service.py`, `operational_window.py`,
+  `test_operational_campaign.py`):** Optional `oauth_expires_at_utc` tracking
+  and `equity_curve_points` on `PortfolioManagerSnapshot` plus
+  `pmOAuthExpiryStatus` on `pmPageDiagnostics`.
+
+### Custody & worktree status
+
+All **79 immutable protected custody files**, 4 account-scope transcripts,
+17 canonical untracked artifacts, and **22 retained registered worktrees**
+remain untouched.
+
+### Next boundary
+
+After hosted FULL certification and exact-SHA `develop` fast-forward (no
+recursive docs closeout; no duplicate local FULL), all five source milestones
+on the roadmap to the Architecture 147 desktop Portfolio Manager are complete.
+The only remaining gate before a real small-money supervised pilot is a
+separately reviewed read-only live check of Robinhood MCP's `review_equity_order`
+/ `place_equity_order` limit-order schema (`quantity`, `price`, `ref_id`) and
+explicit owner authorization. Live trading remains NO-GO until separately
+reviewed and accepted.
+
+## Historical transition — PM-SUPERVISED-PILOT-Q1 Robinhood limit-order adapter, desktop kill switch, and 8-major-ETF supervised rehearsal
 
 Prior milestone `PM-EXECUTION-QUAL-Q1`
 (`da7955110cc89bbfe3278b260da48e9c7f115368` / tree

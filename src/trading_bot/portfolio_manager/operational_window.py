@@ -1142,6 +1142,8 @@ class PortfolioManagerWindow(QMainWindow):
         )
         self._diagnostics_summary = self._label("pmDiagnosticsSummary", sources_card)
         sources_layout.addWidget(self._diagnostics_summary)
+        self._oauth_expiry_label = self._label("pmOAuthExpiryStatus", sources_card)
+        sources_layout.addWidget(self._oauth_expiry_label)
         layout.addWidget(sources_card)
         layout.addStretch(1)
 
@@ -1849,6 +1851,13 @@ class PortfolioManagerWindow(QMainWindow):
             f"state {self._service.state_path.name}",
             tooltip=True,
         )
+        oauth_text = (
+            f"OAuth token ({snapshot.oauth_expiry_status}): "
+            f"{snapshot.oauth_expiry_detail}"
+            if snapshot.oauth_expiry_status is not None
+            else "OAuth token expiry: not configured (offline/synthetic mode)"
+        )
+        _set_label_text(self._oauth_expiry_label, oauth_text, tooltip=True)
 
     def _render_simulation_actions(self, snapshot: PortfolioManagerSnapshot) -> None:
         is_simulation = snapshot.operating_mode is OperatingMode.SYNTHETIC_SIMULATION

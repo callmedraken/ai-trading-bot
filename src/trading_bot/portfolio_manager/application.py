@@ -153,6 +153,15 @@ def _parser() -> argparse.ArgumentParser:
             "balanced_top3."
         ),
     )
+    parser.add_argument(
+        "--universe",
+        type=str,
+        default=None,
+        help=(
+            "Optional comma-separated equity/ETF universe for --mode shadow "
+            "(default: 8 major ETFs)."
+        ),
+    )
     return parser
 
 
@@ -172,6 +181,9 @@ def build_application_service(
     market_inputs_dir = getattr(arguments, "market_inputs_dir", None)
     shadow_observation_json = getattr(arguments, "shadow_observation_json", None)
     shadow_strategy = getattr(arguments, "shadow_strategy", "a149")
+    universe = getattr(arguments, "universe", None)
+    if mode != "shadow" and universe is not None:
+        raise ValueError("--universe requires --mode shadow")
     if mode != "shadow" and (
         market_inputs_dir is not None
         or shadow_observation_json is not None
@@ -213,6 +225,7 @@ def build_application_service(
                 shadow_observation_json=shadow_observation_json,
                 shadow_observation_source=shadow_observation_source,
                 shadow_strategy=shadow_strategy,
+                universe=universe,
                 shadow_clock=shadow_clock,
                 shadow_max_age_sessions=shadow_max_age_sessions,
                 shadow_policy=shadow_policy,
@@ -296,6 +309,7 @@ def _build_operational_shadow_service(
     shadow_observation_json: Path | None,
     shadow_observation_source: ShadowObservationSource | None,
     shadow_strategy: str,
+    universe: str | None = None,
     shadow_clock: Callable[[], datetime] | None,
     shadow_max_age_sessions: int,
     shadow_policy: RiskPolicy | None,
@@ -304,6 +318,7 @@ def _build_operational_shadow_service(
     from trading_bot.portfolio_manager.operational_composition import OperatingMode
     from trading_bot.portfolio_manager.operational_market_inputs import (
         admit_operational_market_input_packet,
+        validate_operational_universe,
     )
     from trading_bot.portfolio_manager.pm_shadow_strategy import (
         A149ShadowEvaluationPipeline,
@@ -330,6 +345,14 @@ def _build_operational_shadow_service(
     effective_clock = shadow_clock or (lambda: datetime.now(UTC))
     as_of_utc = normalize_utc(effective_clock(), "as_of_utc")
 
+    parsed_universe = (
+        None
+        if universe is None
+        else validate_operational_universe(
+            [part.strip() for part in universe.split(",")]
+        )
+    )
+
     packet = None
     admission = None
     if market_inputs_dir is not None:
@@ -339,6 +362,7 @@ def _build_operational_shadow_service(
             else market_inputs_dir,
             as_of_utc=as_of_utc,
             max_age_sessions=shadow_max_age_sessions,
+            expected_universe=parsed_universe,
         )
         market_inputs_admitted = True
     else:

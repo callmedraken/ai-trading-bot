@@ -1,5 +1,28 @@
 # Portfolio Manager brokerage operating boundary
 
+## PM-SUPERVISED-PILOT-Q1 Robinhood limit-order adapter and desktop kill switch (source-only)
+
+`src/trading_bot/portfolio_manager/supervised_robinhood_adapter.py` adds a
+non-breaking whole-share limit-order `BrokerExecutionTransport` adapter over
+`RobinhoodCurrentLiveTransport` without modifying `current_live_transport.py`:
+
+- `validate_limit_order_schemas()` enforces that discovered `review_equity_order`
+  and `place_equity_order` schemas advertise `quantity`, `price`, `type`,
+  `market_hours`, `time_in_force`, `symbol`, `side`, `account_number`, and
+  `ref_id` (and `order_id` on `cancel_equity_order`), failing closed with
+  `LIMIT_ORDER_SCHEMA_MISSING` otherwise.
+- `RobinhoodLimitOrderExecutionAdapter` verifies resolved account numbers by
+  SHA-256 against `AccountBinding.fingerprint`, redacts account identifiers
+  from errors and return payloads, and restricts dispatch to whole-share GFD
+  regular-hours limit orders (`live_order_dispatch_enabled=False` default in
+  `SupervisedExecutionPolicy`).
+- `PortfolioManagerApplicationService` and `operational_window.py` expose the
+  durable Risk & Safety Kill Switch (`pmKillSwitchStatus`, `pmKillSwitchButton`
+  with `QMessageBox.warning` confirmation) persisting across restarts. Tested
+  strictly offline against all 8 major ETFs (`SPY, QQQ, IWM, EFA, EEM, TLT,
+  GLD, PDBC`) including end-to-end rehearsal on admitted `2026-12-07` packet
+  `4af21475-9386-5fca-a866-deee12a57323`; zero live broker calls.
+
 ## PM-EXECUTION-QUAL-Q1 supervised execution safety, durable kill switch, and reconciliation gate (source-only)
 
 `src/trading_bot/portfolio_manager/supervised_execution.py` and

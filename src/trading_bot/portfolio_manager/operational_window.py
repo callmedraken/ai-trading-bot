@@ -1050,6 +1050,20 @@ class PortfolioManagerWindow(QMainWindow):
         )
         risk_layout.addWidget(self._risk_summary)
         risk_layout.addWidget(self._execution_authorization)
+        kill_switch_row = QHBoxLayout()
+        kill_switch_row.setSpacing(10)
+        self._kill_switch_status = self._label("pmKillSwitchStatus", risk_card)
+        self._kill_switch_status.setAccessibleName("Supervised kill switch status")
+        self._kill_switch_button = QPushButton("Engage kill switch", risk_card)
+        self._kill_switch_button.setObjectName("pmKillSwitchButton")
+        self._kill_switch_button.setAccessibleName(
+            "Engage durable supervised execution kill switch"
+        )
+        self._kill_switch_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._kill_switch_button.clicked.connect(self._engage_kill_switch)
+        kill_switch_row.addWidget(self._kill_switch_status, 1)
+        kill_switch_row.addWidget(self._kill_switch_button)
+        risk_layout.addLayout(kill_switch_row)
         layout.addWidget(risk_card)
         qualification_card, qualification_layout = self._card(
             "Operating composition and qualification", self._pages[4]
@@ -1737,6 +1751,29 @@ class PortfolioManagerWindow(QMainWindow):
             f"Authorization {auth.status} · authorized "
             f"{'yes' if auth.authorized else 'no'} · {auth.reason}"
         )
+        kill_state = self._service.kill_switch_state()
+        if snapshot.kill_switch_engaged:
+            reason_text = snapshot.kill_switch_reason or "unspecified"
+            _set_label_text(
+                self._kill_switch_status,
+                f"KILL SWITCH ENGAGED — ALL DISPATCH HALTED ({reason_text})",
+                tooltip=True,
+            )
+            _set_enabled(self._kill_switch_button, False)
+        elif kill_state is not None:
+            _set_label_text(
+                self._kill_switch_status,
+                "Kill switch: READY (standby)",
+                tooltip=True,
+            )
+            _set_enabled(self._kill_switch_button, not self._closing)
+        else:
+            _set_label_text(
+                self._kill_switch_status,
+                "Kill switch: not attached (disarmed mode)",
+                tooltip=True,
+            )
+            _set_enabled(self._kill_switch_button, False)
         _set_rows(
             self._qualification_table,
             [
@@ -2192,6 +2229,30 @@ class PortfolioManagerWindow(QMainWindow):
                 )
             )
         _set_rows(self._arch149_table, rows)
+
+    def _engage_kill_switch(self) -> None:
+        if self._closing:
+            return
+        if self._service.kill_switch_state() is None:
+            self._refresh()
+            return
+        answer = QMessageBox.warning(
+            self,
+            "Engage kill switch",
+            "Engage the durable supervised execution kill switch and halt all "
+            "order dispatch?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes or self._closing:
+            return
+        try:
+            self._service.engage_kill_switch("OWNER_DESKTOP_KILL_SWITCH")
+        except Exception as error:
+            self._set_action_message(f"Kill switch action failed: {error}")
+        else:
+            self._set_action_message("Kill switch engaged: OWNER_DESKTOP_KILL_SWITCH.")
+        self._refresh()
 
     def _preview_synthetic_simulation(self) -> None:
         self._submit_background(

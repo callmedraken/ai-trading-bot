@@ -1,6 +1,49 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-EXECUTION-QUAL-Q1 supervised execution safety layer and configurable balanced equity/ETF universe
+## Current transition — PM-SUPERVISED-PILOT-Q1 Robinhood limit-order adapter, desktop kill switch, and 8-major-ETF supervised rehearsal
+
+Prior milestone `PM-EXECUTION-QUAL-Q1`
+(`da7955110cc89bbfe3278b260da48e9c7f115368` / tree
+`dda118ac779e46dcdab719d4cb1182cab13014ba`) passed feature FULL `48004580999`
+and develop `48005712388` (`DEVELOP_CERTIFICATION_REUSE=True`).
+
+This source-only milestone (implemented via two parallel `flash` workers with
+disjoint file ownership and coordinator review) delivers:
+- **Worker 1 (`supervised_robinhood_adapter.py`,
+  `test_supervised_robinhood_adapter.py`):** `validate_limit_order_schemas()`
+  and `RobinhoodLimitOrderExecutionAdapter` over `RobinhoodCurrentLiveTransport`
+  (whole-share GFD regular-hours limit orders, SHA-256 account-fingerprint
+  verification, raw-account redaction, offline tests across all 8 major ETFs).
+- **Worker 2 (`application.py`, `application_service.py`,
+  `operational_window.py`, `test_operational_campaign.py`):** `--universe` CLI
+  support for `--mode shadow`, durable `SupervisedExecutionCoordinator` kill
+  switch integration in `PortfolioManagerApplicationService`, and Risk & Safety
+  `pmKillSwitchStatus` / `pmKillSwitchButton` controls.
+- **Offline `2026-12-07` 8-Major-ETF Rehearsal:** Verified full chain from
+  admitted `2026-12-07` packet `4af21475-9386-5fca-a866-deee12a57323` ->
+  `BalancedTop3ShadowStrategyPipeline` (`PDBC / EEM / QQQ`, `+15.11%` vs `SPY`)
+  -> `SupervisedExecutionCoordinator` + `RobinhoodLimitOrderExecutionAdapter`
+  (fake transport, zero live orders) -> durable Kill Switch halt.
+
+### Custody & worktree status
+
+All **79 immutable protected custody files**, 4 account-scope transcripts,
+17 canonical untracked artifacts, and **22 retained registered worktrees**
+remain untouched.
+
+### Next boundary
+
+After hosted FULL certification and exact-SHA `develop` fast-forward (no
+recursive docs closeout; no duplicate local FULL), proceed to either:
+1. **Milestone 5 (`PM-AUTONOMOUS-DESKTOP-Q1`)**: bounded Start -> unattended
+   daily/month-end shadow/reconciliation scheduler loop + OAuth expiry alerts
+   -> manual Stop (Architecture 147), or
+2. A separately reviewed **live read-only mutation-schema qualification**
+   verifying Robinhood MCP's actual `review_equity_order` / `place_equity_order`
+   limit-order properties before any supervised small-money live order. Live
+   trading remains NO-GO until separately reviewed and accepted.
+
+## Historical transition — PM-EXECUTION-QUAL-Q1 supervised execution safety layer and configurable balanced equity/ETF universe
 
 Prior milestone `PM-SHADOW-DESKTOP-Q1`
 (`b9b86af149bfccfcef09bc9767b1af56a2884af2` / tree

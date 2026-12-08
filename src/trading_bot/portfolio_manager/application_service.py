@@ -43,6 +43,10 @@ from trading_bot.portfolio_manager.store import (
     PortfolioManagerStoreError,
     StoredOutcome,
 )
+from trading_bot.portfolio_manager.supervised_execution import (
+    KillSwitchState,
+    SupervisedExecutionCoordinator,
+)
 
 if TYPE_CHECKING:
     from trading_bot.portfolio_manager.execution_simulation import (
@@ -642,6 +646,8 @@ class PortfolioManagerSnapshot:
     synthetic_pilot_authorization: SyntheticPilotAuthorization | None = None
     synthetic_pilot_result: SyntheticPilotDispatchResult | None = None
     synthetic_pilot_state: SyntheticPilotState = SyntheticPilotState()
+    kill_switch_engaged: bool = False
+    kill_switch_reason: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.lifecycle, ServiceLifecycle):
@@ -694,6 +700,13 @@ class PortfolioManagerSnapshot:
             )
         if not isinstance(self.synthetic_pilot_state, SyntheticPilotState):
             raise TypeError("synthetic_pilot_state must be SyntheticPilotState")
+        if type(self.kill_switch_engaged) is not bool:
+            raise TypeError("kill_switch_engaged must be a bool")
+        if self.kill_switch_reason is not None and (
+            not isinstance(self.kill_switch_reason, str)
+            or not self.kill_switch_reason.strip()
+        ):
+            raise ValueError("kill_switch_reason must be nonblank or None")
         unavailable = tuple(self.unavailable)
         if any(not isinstance(item, UnavailabilityDisplay) for item in unavailable):
             raise TypeError("unavailable must contain UnavailabilityDisplay values")
@@ -760,6 +773,7 @@ class PortfolioManagerApplicationService:
         synthetic_pilot_controller: SyntheticPilotController | None = None,
         shadow_observation_attested: bool = False,
         shadow_market_inputs_admitted: bool = False,
+        supervised_coordinator: SupervisedExecutionCoordinator | None = None,
     ) -> None:
         if not isinstance(account_binding, AccountBinding):
             raise TypeError("an explicit AccountBinding is required")
@@ -817,6 +831,20 @@ class PortfolioManagerApplicationService:
             and state_store.account_fingerprint != account_binding.fingerprint
         ):
             raise ValueError("state_store account does not match AccountBinding")
+        if supervised_coordinator is not None and not isinstance(
+            supervised_coordinator, SupervisedExecutionCoordinator
+        ):
+            raise TypeError(
+                "supervised_coordinator must be SupervisedExecutionCoordinator or None"
+            )
+        if (
+            supervised_coordinator is not None
+            and supervised_coordinator.account_binding.fingerprint
+            != account_binding.fingerprint
+        ):
+            raise ValueError(
+                "supervised_coordinator account does not match AccountBinding"
+            )
         self._binding = account_binding
         self._source = observation_source
         self._pipeline = pipeline
@@ -830,6 +858,7 @@ class PortfolioManagerApplicationService:
         self._simulation_status_reader = simulation_status_reader
         self._simulation_status_exporter = simulation_status_exporter
         self._synthetic_pilot_controller = synthetic_pilot_controller
+        self._supervised_coordinator = supervised_coordinator
         self._operating_mode = operating_mode
         self._shadow_observation_attested = shadow_observation_attested
         self._shadow_market_inputs_admitted = shadow_market_inputs_admitted
@@ -861,6 +890,7 @@ class PortfolioManagerApplicationService:
         self._manual_observed_seq = 0
         self._manual_research_ready_seq = 0
         self._manual_research_consumed_seq = 0
+        initial_kill_switch = self.kill_switch_state()
         self._snapshot = PortfolioManagerSnapshot(
             lifecycle=ServiceLifecycle.STOPPED,
             account_fingerprint=account_binding.fingerprint,
@@ -882,6 +912,12 @@ class PortfolioManagerApplicationService:
                 synthetic_pilot_available=synthetic_pilot_controller is not None,
                 synthetic_pilot_authorized=False,
                 shadow_ready=self._shadow_ready,
+            ),
+            kill_switch_engaged=(
+                False if initial_kill_switch is None else initial_kill_switch.engaged
+            ),
+            kill_switch_reason=(
+                None if initial_kill_switch is None else initial_kill_switch.reason
             ),
         )
 
@@ -1306,15 +1342,63 @@ class PortfolioManagerApplicationService:
         """Named alias for callers that treat refresh as a queued request."""
         return self.refresh()
 
+    def _now(self) -> datetime:
+        return normalize_utc(self._clock(), "now")
+
+    def kill_switch_state(self) -> KillSwitchState | None:
+        """Read current durable kill-switch state if a coordinator is attached."""
+        coordinator = self._supervised_coordinator
+        if coordinator is None:
+            return None
+        return coordinator.store.kill_switch_state()
+
+    def engage_kill_switch(
+        self, reason: str, *, actor: str = "owner"
+    ) -> KillSwitchState:
+        """Engage the durable supervised kill switch and stop running workers."""
+        coordinator = self._supervised_coordinator
+        if coordinator is None:
+            raise RuntimeError("SUPERVISED_COORDINATOR_NOT_ATTACHED")
+        state = coordinator.engage_kill_switch(reason, actor=actor, at=self._now())
+        with self._condition:
+            self._refresh_lifecycle_locked()
+            should_stop = (
+                self._snapshot.lifecycle
+                in {
+                    ServiceLifecycle.STARTING,
+                    ServiceLifecycle.RUNNING,
+                }
+                or self._workers_alive_locked()
+            )
+            self._snapshot = replace(
+                self._snapshot,
+                kill_switch_engaged=state.engaged,
+                kill_switch_reason=state.reason,
+            )
+            self._condition.notify_all()
+        if should_stop:
+            self.stop()
+        return state
+
     def snapshot(self) -> PortfolioManagerSnapshot:
+        kill_switch = self.kill_switch_state()
         with self._condition:
             self._refresh_lifecycle_locked()
             self._publish_synthetic_pilot_snapshot_locked()
             freshness = _freshness(
                 self._snapshot.observation, self._clock(), self._freshness_limit
             )
+            updates: dict[str, object] = {}
             if self._snapshot.freshness != freshness:
-                self._snapshot = replace(self._snapshot, freshness=freshness)
+                updates["freshness"] = freshness
+            if kill_switch is not None and (
+                self._snapshot.kill_switch_engaged != kill_switch.engaged
+                or self._snapshot.kill_switch_reason != kill_switch.reason
+            ):
+                updates["kill_switch_engaged"] = kill_switch.engaged
+                updates["kill_switch_reason"] = kill_switch.reason
+            if updates:
+                self._snapshot = replace(self._snapshot, **updates)
             return self._snapshot
 
     def start(self) -> bool:

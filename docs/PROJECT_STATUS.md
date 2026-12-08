@@ -1,6 +1,50 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-EXECUTION-QUAL-Q1 supervised execution safety layer and configurable balanced equity/ETF universe
+## Current milestone — PM-SUPERVISED-PILOT-Q1 Robinhood limit-order adapter, desktop kill switch, and 8-major-ETF supervised rehearsal
+
+Building on accepted `PM-EXECUTION-QUAL-Q1`
+(`da7955110cc89bbfe3278b260da48e9c7f115368` / tree
+`dda118ac779e46dcdab719d4cb1182cab13014ba`, feature FULL `48004580999`, develop
+`48005712388` SUCCESS with exact reuse), this source-only milestone delivers
+the concrete whole-share limit-order adapter over `RobinhoodCurrentLiveTransport`
+and wires the durable Kill Switch and configurable `--universe` into the
+PySide6 desktop (zero live broker calls, `live_order_dispatch_enabled=False`
+default):
+
+- **Robinhood Limit-Order Execution Adapter (`supervised_robinhood_adapter.py`):**
+  Adds `validate_limit_order_schemas()` (requiring `quantity`, `price`, `type`,
+  `market_hours`, `time_in_force`, `ref_id` on `review_equity_order` /
+  `place_equity_order` and `order_id` on `cancel_equity_order`) and
+  `RobinhoodLimitOrderExecutionAdapter` implementing `BrokerExecutionTransport`
+  over `RobinhoodCurrentLiveTransport` with SHA-256 fingerprint-bound account
+  resolution, raw-account redaction, and offline integration tests across all 8
+  major ETFs (`SPY, QQQ, IWM, EFA, EEM, TLT, GLD, PDBC`).
+- **Desktop Kill Switch & `--universe` CLI (`application.py`,
+  `application_service.py`, `operational_window.py`):** Adds `--universe` for
+  `--mode shadow` (defaulting to the 8 major ETFs, rejecting non-shadow use),
+  optional `supervised_coordinator` attachment on
+  `PortfolioManagerApplicationService` (`kill_switch_state()`,
+  `engage_kill_switch()`), and Risk & Safety Kill Switch controls
+  (`pmKillSwitchStatus`, `pmKillSwitchButton` with `QMessageBox.warning`
+  confirmation, persisting durably across restarts).
+- **Real `2026-12-07` 8-Major-ETF Offline Rehearsal:** Verified end-to-end
+  offline from admitted `2026-12-07` packet `4af21475-9386-5fca-a866-deee12a57323`
+  -> `BalancedTop3ShadowStrategyPipeline` (`PDBC 25%`, `EEM 25%`, `QQQ 25%`,
+  `Cash 25%`, `+15.11%` vs `SPY`) -> `SupervisedExecutionCoordinator` +
+  `RobinhoodLimitOrderExecutionAdapter` (over fake `RobinhoodCurrentLiveTransport.for_test`,
+  zero live orders) -> durable Kill Switch halt.
+
+All 79 immutable protected custody files, 4 account-scope transcripts, and 22
+retained registered worktrees remain untouched.
+
+Next: after hosted FULL certification and exact-SHA `develop` fast-forward (no
+recursive docs closeout), Milestone 5 (**`PM-AUTONOMOUS-DESKTOP-Q1`**) or a
+separately reviewed **live Stage 2 mutation-schema check** (`tools/list` check
+of live `review_equity_order` / `place_equity_order` `quantity` + `price`
+properties) before any real small-money supervised order can ever be authorized.
+Live trading remains NO-GO until separately reviewed and accepted.
+
+## Historical milestone — PM-EXECUTION-QUAL-Q1 supervised execution safety layer and configurable balanced equity/ETF universe
 
 Building on accepted `PM-SHADOW-DESKTOP-Q1`
 (`b9b86af149bfccfcef09bc9767b1af56a2884af2` / tree

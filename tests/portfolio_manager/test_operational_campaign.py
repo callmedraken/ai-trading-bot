@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QTableWidget,
 )
 
+from trading_bot.domain import Symbol
 from trading_bot.market_data.alpaca_http import AlpacaHttpResponse
 from trading_bot.portfolio_manager import operational_market_inputs as omi
 from trading_bot.portfolio_manager import shadow_preview
@@ -51,7 +52,7 @@ from trading_bot.portfolio_manager.execution_simulation import (
     SimulationRecoveryState,
     SimulationStatus,
 )
-from trading_bot.portfolio_manager.models import ObservationProvenance
+from trading_bot.portfolio_manager.models import AccountBinding, ObservationProvenance
 from trading_bot.portfolio_manager.operational_composition import (
     CompositionStatus,
     execution_authorization_display,
@@ -67,6 +68,11 @@ from trading_bot.portfolio_manager.simulated_pilot import (
     SyntheticPilotPreviewStatus,
 )
 from trading_bot.portfolio_manager.store import PortfolioManagerStore
+from trading_bot.portfolio_manager.supervised_execution import (
+    SupervisedExecutionCoordinator,
+    SupervisedExecutionPolicy,
+    SupervisedExecutionStore,
+)
 from trading_bot.portfolio_manager.synthetic_demo import synthetic_account_binding
 from trading_bot.review_paper.alpaca_windows_credentials import ScopedAlpacaSecrets
 
@@ -1943,3 +1949,218 @@ def test_shadow_mode_partial_flags_stay_gated_and_non_shadow_rejects_flags(
             research_args,
             state_root_override=tmp_path / "state_research_reject",
         )
+
+
+def test_shadow_mode_balanced_top3_with_8_etf_universe_and_research_rejects_universe(
+    tmp_path, monkeypatch
+):
+    valuation_session = date(2026, 12, 7)
+    as_of_utc = datetime(2026, 12, 7, 22, 0, 0, tzinfo=UTC)
+    packet_dir = tmp_path / "packet_universe"
+    _create_shadow_market_inputs_dir(
+        packet_dir,
+        valuation_session=valuation_session,
+        as_of_utc=as_of_utc,
+    )
+    obs_json = tmp_path / "obs_universe.json"
+    attestation = _create_shadow_observation_json(
+        obs_json,
+        raw_account="SYNTHETIC-SHADOW-ACCOUNT-0001",
+        observed_at=as_of_utc - timedelta(seconds=30),
+    )
+    monkeypatch.setattr(
+        shadow_preview,
+        "q6_accepted_account_scope_attestation",
+        lambda: attestation,
+    )
+
+    universe_csv = "SPY,QQQ,IWM,EFA,EEM,TLT,GLD,PDBC"
+    research_args = _parser().parse_args(
+        ["--mode", "research", "--universe", universe_csv]
+    )
+    with pytest.raises(ValueError, match="--universe requires --mode shadow"):
+        build_application_service(
+            research_args,
+            state_root_override=tmp_path / "state_research_universe_reject",
+        )
+
+    arguments = _parser().parse_args(
+        [
+            "--mode",
+            "shadow",
+            "--market-inputs-dir",
+            str(packet_dir),
+            "--shadow-observation-json",
+            str(obs_json),
+            "--shadow-strategy",
+            "balanced_top3",
+            "--universe",
+            universe_csv,
+        ]
+    )
+    assert arguments.universe == universe_csv
+
+    application = QApplication.instance() or QApplication([])
+    service = build_application_service(
+        arguments,
+        state_root_override=tmp_path / "state_shadow_universe",
+        shadow_clock=lambda: as_of_utc,
+    )
+    window = build_application_window(service)
+    window.show()
+    application.processEvents()
+    try:
+        _button(window, "pmStart").click()
+        _wait(application, lambda: service.snapshot().latest is not None)
+        window._refresh()
+        application.processEvents()
+
+        running = service.snapshot()
+        assert running.lifecycle is ServiceLifecycle.RUNNING
+        assert running.execution_authorization.authorized is False
+        assert running.research is not None
+        assert tuple(running.research.symbols) == (
+            "SPY",
+            "QQQ",
+            "IWM",
+            "EFA",
+            "EEM",
+            "TLT",
+            "GLD",
+            "PDBC",
+        )
+        assert running.research.lineage is not None
+        assert len(running.research.lineage.ranked_scores) == 8
+        assert running.latest is not None
+        assert running.latest.preview_legs
+
+        ks_label = window.findChild(QLabel, "pmKillSwitchStatus")
+        ks_button = _button(window, "pmKillSwitchButton")
+        assert ks_label is not None
+        assert ks_label.text() == "Kill switch: not attached (disarmed mode)"
+        assert not ks_button.isEnabled()
+    finally:
+        service.stop()
+        _wait(application, service.shutdown_complete)
+        window.close()
+
+
+def test_desktop_kill_switch_risk_safety_controls_and_durable_persistence(tmp_path):
+    class _NoopTransport:
+        def review_equity_order(self, **_kwargs):
+            raise AssertionError("transport must not be called")
+
+        def place_equity_order(self, **_kwargs):
+            raise AssertionError("transport must not be called")
+
+        def cancel_equity_order(self, **_kwargs):
+            raise AssertionError("transport must not be called")
+
+    application = QApplication.instance() or QApplication([])
+
+    # 1. Without supervised coordinator attached, control is disabled and fails closed.
+    disarmed = build_application_service(
+        _parser().parse_args(["--mode", "research"]),
+        state_root_override=tmp_path / "disarmed_state",
+    )
+    disarmed_window = build_application_window(disarmed)
+    disarmed_window.show()
+    application.processEvents()
+    try:
+        assert disarmed.kill_switch_state() is None
+        with pytest.raises(RuntimeError, match="SUPERVISED_COORDINATOR_NOT_ATTACHED"):
+            disarmed.engage_kill_switch("TEST_REASON")
+        assert (
+            disarmed_window.findChild(QLabel, "pmKillSwitchStatus").text()
+            == "Kill switch: not attached (disarmed mode)"
+        )
+        assert not _button(disarmed_window, "pmKillSwitchButton").isEnabled()
+    finally:
+        disarmed.stop()
+        _wait(application, disarmed.shutdown_complete)
+        disarmed_window.close()
+
+    # 2. With SupervisedExecutionCoordinator attached, confirmation engages SQLite.
+    fixture = build_synthetic_a149_operational_fixture()
+    binding: AccountBinding = synthetic_account_binding()
+
+    class _FixtureSource:
+        def observe(self):
+            return fixture.observation
+
+    ks_root = tmp_path / "supervised_ks_root"
+    ks_store = SupervisedExecutionStore(ks_root, binding.fingerprint)
+    coordinator = SupervisedExecutionCoordinator(
+        account_binding=binding,
+        policy=SupervisedExecutionPolicy(
+            max_order_notional_usd=Decimal("1000"),
+            approved_symbols=frozenset({Symbol("SPY")}),
+        ),
+        store=ks_store,
+        transport=_NoopTransport(),
+    )
+    service_root = tmp_path / "supervised_service_state"
+    service = PortfolioManagerApplicationService(
+        account_binding=binding,
+        state_root=service_root,
+        observation_source=_FixtureSource(),
+        pipeline=fixture.pipeline,
+        research_interval=0.0,
+        state_store=PortfolioManagerStore(service_root, binding.fingerprint),
+        clock=lambda: fixture.session_close + timedelta(seconds=1),
+        operating_mode=OperatingMode.RESEARCH,
+        supervised_coordinator=coordinator,
+    )
+    window = build_application_window(service)
+    window.show()
+    application.processEvents()
+    try:
+        ks_label = window.findChild(QLabel, "pmKillSwitchStatus")
+        ks_button = _button(window, "pmKillSwitchButton")
+        assert ks_label is not None
+        assert ks_label.text() == "Kill switch: READY (standby)"
+        assert ks_button.isEnabled()
+        assert service.snapshot().kill_switch_engaged is False
+
+        assert service.start() is True
+        _wait(
+            application,
+            lambda: service.snapshot().lifecycle is ServiceLifecycle.RUNNING,
+        )
+
+        # Answering No leaves the kill switch disengaged.
+        seen_no = _schedule_messagebox_response(
+            application, button=QMessageBox.StandardButton.No
+        )
+        ks_button.click()
+        application.processEvents()
+        assert seen_no == ["Engage kill switch"]
+        assert service.kill_switch_state().engaged is False
+        assert ks_button.isEnabled()
+        assert ks_label.text() == "Kill switch: READY (standby)"
+
+        # Answering Yes engages durable SQLite kill switch, stops workers, updates UI.
+        seen_yes = _schedule_messagebox_response(
+            application, button=QMessageBox.StandardButton.Yes
+        )
+        ks_button.click()
+        _wait(application, service.shutdown_complete)
+        application.processEvents()
+
+        assert seen_yes == ["Engage kill switch"]
+        snapshot = service.snapshot()
+        assert snapshot.kill_switch_engaged is True
+        assert snapshot.kill_switch_reason == "OWNER_DESKTOP_KILL_SWITCH"
+        assert ks_label.text().startswith("KILL SWITCH ENGAGED")
+        assert "OWNER_DESKTOP_KILL_SWITCH" in ks_label.text()
+        assert not ks_button.isEnabled()
+
+        reopened_store = SupervisedExecutionStore(ks_root, binding.fingerprint)
+        persisted = reopened_store.kill_switch_state()
+        assert persisted.engaged is True
+        assert persisted.reason == "OWNER_DESKTOP_KILL_SWITCH"
+        assert persisted.updated_by == "owner"
+    finally:
+        service.stop()
+        _wait(application, service.shutdown_complete)
+        window.close()

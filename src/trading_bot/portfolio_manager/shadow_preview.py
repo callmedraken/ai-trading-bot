@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -456,10 +456,17 @@ class ShadowRiskPreview:
             raise ShadowPreviewError("SHADOW_PREVIEW_ID_MISMATCH")
 
 
-def _order_ownership(placed_agent: str, agent_initiated: bool | None) -> OrderOwnership:
-    """Classify unambiguous manual external orders; never fabricate BOT ownership."""
+def _order_ownership(
+    placed_agent: str,
+    agent_initiated: bool | None,
+    *,
+    is_known_bot_order: bool = False,
+) -> OrderOwnership:
+    """Classify unambiguous manual external orders and locally verified bot orders."""
     if placed_agent.casefold() == "manual" and agent_initiated in (None, False):
         return OrderOwnership.EXTERNAL
+    if is_known_bot_order:
+        return OrderOwnership.BOT
     return OrderOwnership.UNKNOWN
 
 
@@ -475,6 +482,7 @@ def build_shadow_observation_from_account_scope_payloads(
     attestation: ShadowObservationAttestation,
     allow_missing_position_cursor: bool = True,
     allow_missing_order_cursor: bool = True,
+    known_bot_broker_order_ids: Collection[str] | None = None,
 ) -> PortfolioObservation:
     """Build a pure in-memory shadow PortfolioObservation from read-only payloads."""
     if not isinstance(attestation, ShadowObservationAttestation):
@@ -680,6 +688,11 @@ def build_shadow_observation_from_account_scope_payloads(
             )
         )
 
+    known_ids = (
+        frozenset(known_bot_broker_order_ids)
+        if known_bot_broker_order_ids is not None
+        else frozenset()
+    )
     orders_tuple = tuple(
         OrderObservation(
             order_id=fact.order.order_id,
@@ -689,7 +702,11 @@ def build_shadow_observation_from_account_scope_payloads(
             quantity=fact.order.quantity,
             filled_quantity=fact.order.cumulative_quantity,
             created_at=fact.order.created_at,
-            ownership=_order_ownership(fact.order.placed_agent, fact.agent_initiated),
+            ownership=_order_ownership(
+                fact.order.placed_agent,
+                fact.agent_initiated,
+                is_known_bot_order=(fact.order.order_id in known_ids),
+            ),
         )
         for fact in sorted(
             parsed_order_facts,
@@ -1002,7 +1019,7 @@ def _evaluate_shadow_one(
     ):
         codes.append(RiskCode.PENDING_ORDER_CONFLICT)
     price, quote_at, price_error = _risk._price_for(
-        observation, research, recommendation.symbol
+        observation, research, recommendation.symbol, policy
     )
     if price_error is not None:
         codes.append(price_error)

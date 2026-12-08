@@ -8,6 +8,7 @@ import argparse
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from time import sleep
 from typing import TYPE_CHECKING
@@ -146,11 +147,20 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--shadow-strategy",
-        choices=("a149", "balanced_top3"),
+        choices=("a149", "balanced_top3", "low_turn_dual_trend", "strategy_k"),
         default="a149",
         help=(
             "Shadow strategy for --mode shadow: frozen a149 or exploratory "
-            "balanced_top3."
+            "balanced_top3, low_turn_dual_trend, or strategy_k."
+        ),
+    )
+    parser.add_argument(
+        "--withdrawal-reserve-pct",
+        type=Decimal,
+        default=Decimal("0"),
+        help=(
+            "Optional cash withdrawal reserve percentage (0..50, default: 0) "
+            "for --mode shadow with low_turn_dual_trend or strategy_k."
         ),
     )
     parser.add_argument(
@@ -182,6 +192,29 @@ def build_application_service(
     shadow_observation_json = getattr(arguments, "shadow_observation_json", None)
     shadow_strategy = getattr(arguments, "shadow_strategy", "a149")
     universe = getattr(arguments, "universe", None)
+    raw_reserve_pct = getattr(arguments, "withdrawal_reserve_pct", Decimal("0"))
+    if raw_reserve_pct is None:
+        raw_reserve_pct = Decimal("0")
+    try:
+        withdrawal_reserve_pct = Decimal(str(raw_reserve_pct))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise ValueError(
+            "--withdrawal-reserve-pct must be a finite percentage in 0..50"
+        ) from exc
+    if (
+        not withdrawal_reserve_pct.is_finite()
+        or withdrawal_reserve_pct < Decimal("0")
+        or withdrawal_reserve_pct > Decimal("50")
+    ):
+        raise ValueError("--withdrawal-reserve-pct must be between 0 and 50")
+    if withdrawal_reserve_pct > Decimal("0"):
+        if mode != "shadow":
+            raise ValueError("--withdrawal-reserve-pct requires --mode shadow")
+        if shadow_strategy not in ("low_turn_dual_trend", "strategy_k"):
+            raise ValueError(
+                "--withdrawal-reserve-pct requires --shadow-strategy "
+                "low_turn_dual_trend or strategy_k"
+            )
     if mode != "shadow" and universe is not None:
         raise ValueError("--universe requires --mode shadow")
     if mode != "shadow" and (
@@ -226,6 +259,7 @@ def build_application_service(
                 shadow_observation_source=shadow_observation_source,
                 shadow_strategy=shadow_strategy,
                 universe=universe,
+                withdrawal_reserve_pct=withdrawal_reserve_pct,
                 shadow_clock=shadow_clock,
                 shadow_max_age_sessions=shadow_max_age_sessions,
                 shadow_policy=shadow_policy,
@@ -310,6 +344,7 @@ def _build_operational_shadow_service(
     shadow_observation_source: ShadowObservationSource | None,
     shadow_strategy: str,
     universe: str | None = None,
+    withdrawal_reserve_pct: Decimal = Decimal("0"),
     shadow_clock: Callable[[], datetime] | None,
     shadow_max_age_sessions: int,
     shadow_policy: RiskPolicy | None,
@@ -325,8 +360,14 @@ def _build_operational_shadow_service(
         A149ShadowStrategyPipeline,
         BalancedTop3ShadowEvaluationPipeline,
         BalancedTop3ShadowStrategyPipeline,
+        LowTurnDualTrendShadowEvaluationPipeline,
+        LowTurnDualTrendShadowStrategyPipeline,
         ShadowStrategyError,
+        StrategyKShadowEvaluationPipeline,
+        StrategyKShadowStrategyPipeline,
+        low_turn_dual_trend_risk_policy,
         q2_confirmed_a149_reference,
+        strategy_k_risk_policy,
     )
     from trading_bot.portfolio_manager.shadow_preview import (
         ShadowObservationSource,
@@ -339,8 +380,25 @@ def _build_operational_shadow_service(
             "Specify either --shadow-observation-json or shadow_observation_source, "
             "not both"
         )
-    if shadow_strategy not in ("a149", "balanced_top3"):
-        raise ValueError("shadow_strategy must be 'a149' or 'balanced_top3'")
+    if shadow_strategy not in (
+        "a149",
+        "balanced_top3",
+        "low_turn_dual_trend",
+        "strategy_k",
+    ):
+        raise ValueError(
+            "shadow_strategy must be 'a149', 'balanced_top3', "
+            "'low_turn_dual_trend', or 'strategy_k'"
+        )
+    if (
+        not withdrawal_reserve_pct.is_finite()
+        or withdrawal_reserve_pct < Decimal("0")
+        or withdrawal_reserve_pct > Decimal("50")
+    ):
+        raise ValueError("--withdrawal-reserve-pct must be between 0 and 50")
+    with localcontext() as ctx:
+        ctx.prec = 28
+        withdrawal_reserve_fraction = withdrawal_reserve_pct / Decimal("100")
 
     effective_clock = shadow_clock or (lambda: datetime.now(UTC))
     as_of_utc = normalize_utc(effective_clock(), "as_of_utc")
@@ -403,6 +461,42 @@ def _build_operational_shadow_service(
             eval_pipeline = BalancedTop3ShadowEvaluationPipeline(
                 BalancedTop3ShadowStrategyPipeline(
                     packet, admission, policy=shadow_policy
+                ),
+                account_binding=binding,
+                attestation=attestation,
+            )
+        elif shadow_strategy == "low_turn_dual_trend":
+            effective_policy = (
+                shadow_policy
+                if shadow_policy is not None
+                else low_turn_dual_trend_risk_policy(
+                    withdrawal_reserve_fraction=withdrawal_reserve_fraction
+                )
+            )
+            eval_pipeline = LowTurnDualTrendShadowEvaluationPipeline(
+                LowTurnDualTrendShadowStrategyPipeline(
+                    packet,
+                    admission,
+                    policy=effective_policy,
+                    withdrawal_reserve_fraction=withdrawal_reserve_fraction,
+                ),
+                account_binding=binding,
+                attestation=attestation,
+            )
+        elif shadow_strategy == "strategy_k":
+            effective_policy = (
+                shadow_policy
+                if shadow_policy is not None
+                else strategy_k_risk_policy(
+                    withdrawal_reserve_fraction=withdrawal_reserve_fraction
+                )
+            )
+            eval_pipeline = StrategyKShadowEvaluationPipeline(
+                StrategyKShadowStrategyPipeline(
+                    packet,
+                    admission,
+                    policy=effective_policy,
+                    withdrawal_reserve_fraction=withdrawal_reserve_fraction,
                 ),
                 account_binding=binding,
                 attestation=attestation,

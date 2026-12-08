@@ -1623,6 +1623,7 @@ def _create_shadow_market_inputs_dir(
     *,
     valuation_session: date,
     as_of_utc: datetime,
+    universe: tuple[str, ...] | None = None,
 ) -> None:
     """Write a complete offline dual-basis packet using local fake transport."""
     scope = omi.resolve_operational_market_input_scope(
@@ -1662,7 +1663,7 @@ def _create_shadow_market_inputs_dir(
                 if adjustment == "all"
                 else scope.expected_execution_sessions
             )
-            slope = slopes[symbol]
+            slope = slopes.get(symbol, Decimal("0.25"))
             bars = []
             for idx, session in enumerate(sessions):
                 ts_utc = datetime(
@@ -1708,6 +1709,7 @@ def _create_shadow_market_inputs_dir(
         as_of_utc=as_of_utc,
         owner_consent=True,
         agreement_acknowledged=True,
+        universe=universe,
         secrets_factory=lambda: ScopedAlpacaSecrets(
             "PKTESTSHADOWKEY00001", "SECRETTESTSHADOWKEY00000000000000001"
         ),
@@ -2358,3 +2360,164 @@ def test_snapshot_cached_kill_switch_and_start_blocks_on_kill_switch_or_expired_
     assert blocked_oauth.lifecycle is ServiceLifecycle.STOPPED
     assert blocked_oauth.oauth_expiry_status == "EXPIRED"
     assert blocked_oauth.diagnostic == "OAUTH_TOKEN_EXPIRED"
+
+
+@pytest.mark.parametrize(
+    ("strategy", "universe_attr", "expected_pipeline_name", "expected_strategy_id"),
+    [
+        (
+            "low_turn_dual_trend",
+            "LOW_TURN_DUAL_TREND_UNIVERSE",
+            "LowTurnDualTrendShadowEvaluationPipeline",
+            "LOW_TURN_DUAL_TREND_INCOME_V1",
+        ),
+        (
+            "strategy_k",
+            "STRATEGY_K_UNIVERSE",
+            "StrategyKShadowEvaluationPipeline",
+            "DUAL_SLEEVE_TREND_SECTOR_MOMENTUM_V1",
+        ),
+    ],
+)
+def test_shadow_mode_income_strategies_cli_wiring_and_withdrawal_reserve(
+    tmp_path,
+    monkeypatch,
+    strategy,
+    universe_attr,
+    expected_pipeline_name,
+    expected_strategy_id,
+):
+    from trading_bot.portfolio_manager import pm_shadow_strategy as pms
+
+    universe = getattr(pms, universe_attr)
+    expected_pipeline_cls = getattr(pms, expected_pipeline_name)
+    valuation_session = date(2026, 12, 7)
+    as_of_utc = datetime(2026, 12, 7, 22, 0, 0, tzinfo=UTC)
+    packet_dir = tmp_path / f"packet_{strategy}"
+    _create_shadow_market_inputs_dir(
+        packet_dir,
+        valuation_session=valuation_session,
+        as_of_utc=as_of_utc,
+        universe=universe,
+    )
+    obs_json = tmp_path / f"obs_{strategy}.json"
+    attestation = _create_shadow_observation_json(
+        obs_json,
+        raw_account="SYNTHETIC-SHADOW-ACCOUNT-0001",
+        observed_at=as_of_utc - timedelta(seconds=30),
+    )
+    monkeypatch.setattr(
+        shadow_preview,
+        "q6_accepted_account_scope_attestation",
+        lambda: attestation,
+    )
+
+    arguments = _parser().parse_args(
+        [
+            "--mode",
+            "shadow",
+            "--market-inputs-dir",
+            str(packet_dir),
+            "--shadow-observation-json",
+            str(obs_json),
+            "--shadow-strategy",
+            strategy,
+            "--universe",
+            ",".join(universe),
+            "--withdrawal-reserve-pct",
+            "10",
+        ]
+    )
+    assert arguments.shadow_strategy == strategy
+    assert arguments.withdrawal_reserve_pct == Decimal("10")
+
+    application = QApplication.instance() or QApplication([])
+    service = build_application_service(
+        arguments,
+        state_root_override=tmp_path / f"state_{strategy}",
+        shadow_clock=lambda: as_of_utc,
+    )
+    try:
+        assert isinstance(service._pipeline, expected_pipeline_cls)
+        assert service.snapshot().operating_mode is OperatingMode.READ_ONLY_SHADOW
+        assert service.snapshot().execution_authorization.authorized is False
+        qual = {item.mode: item for item in service.snapshot().qualification}
+        assert qual[OperatingMode.READ_ONLY_SHADOW].status is CompositionStatus.ACTIVE
+        assert (
+            qual[OperatingMode.QUALIFIED_SUPERVISED_EXECUTION].status
+            is CompositionStatus.GATED
+        )
+
+        assert service.start() is True
+        _wait(application, lambda: service.snapshot().latest is not None)
+        running = service.snapshot()
+        assert running.lifecycle is ServiceLifecycle.RUNNING
+        assert running.execution_authorization.authorized is False
+        assert running.research is not None
+        assert running.research.lineage is not None
+        assert running.research.lineage.strategy_id == expected_strategy_id
+    finally:
+        service.stop()
+        _wait(application, service.shutdown_complete)
+
+
+def test_withdrawal_reserve_pct_validation_and_mode_gating(tmp_path):
+    default_args = _parser().parse_args(["--mode", "shadow"])
+    assert default_args.withdrawal_reserve_pct == Decimal("0")
+
+    for bad_value in ("-1", "50.1", "NaN"):
+        bad_args = _parser().parse_args(
+            [
+                "--mode",
+                "shadow",
+                "--shadow-strategy",
+                "low_turn_dual_trend",
+                "--withdrawal-reserve-pct",
+                bad_value,
+            ]
+        )
+        with pytest.raises(
+            ValueError, match="--withdrawal-reserve-pct must be between 0 and 50"
+        ):
+            build_application_service(
+                bad_args,
+                state_root_override=tmp_path / f"bad_{bad_value}",
+            )
+
+    for non_shadow_mode in ("research", "simulation"):
+        non_shadow_args = _parser().parse_args(
+            [
+                "--mode",
+                non_shadow_mode,
+                "--withdrawal-reserve-pct",
+                "10",
+            ]
+        )
+        with pytest.raises(
+            ValueError, match="--withdrawal-reserve-pct requires --mode shadow"
+        ):
+            build_application_service(
+                non_shadow_args,
+                state_root_override=tmp_path / f"non_shadow_{non_shadow_mode}",
+            )
+
+    for unsupported_strategy in ("a149", "balanced_top3"):
+        unsupported_args = _parser().parse_args(
+            [
+                "--mode",
+                "shadow",
+                "--shadow-strategy",
+                unsupported_strategy,
+                "--withdrawal-reserve-pct",
+                "10",
+            ]
+        )
+        with pytest.raises(
+            ValueError,
+            match="--withdrawal-reserve-pct requires --shadow-strategy "
+            "low_turn_dual_trend or strategy_k",
+        ):
+            build_application_service(
+                unsupported_args,
+                state_root_override=tmp_path / f"unsupported_{unsupported_strategy}",
+            )

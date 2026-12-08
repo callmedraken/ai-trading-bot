@@ -1702,3 +1702,281 @@ def test_balanced_limit_price_collar_bps_and_pipeline_benchmark_forwarding() -> 
     evaluation = eval_pipeline(snap.observation, decision_at=decision_at)
     assert len(evaluation.presentation.preview_legs) == 1
     assert Decimal(evaluation.presentation.preview_legs[0].quantity) == Decimal("9")
+
+
+def test_low_turn_dual_trend_regimes_safe_haven_reserve_and_determinism() -> None:
+    valuation = date(2026, 12, 7)
+    as_of = datetime(2026, 12, 7, 21, 1, 0, tzinfo=UTC)
+
+    # 1. Bull regime: SPY & QQQ rising above SMA200 -> 50% SPY, 50% QQQ.
+    _, pkt_bull = _make_dual_basis_packet_and_admission(
+        valuation_session=valuation,
+        as_of_utc=as_of,
+        slopes_by_symbol={
+            "SPY": Decimal("0.20"),
+            "QQQ": Decimal("0.30"),
+            "SHY": Decimal("0.01"),
+            "IEF": Decimal("0.05"),
+        },
+        universe=pss.LOW_TURN_DUAL_TREND_UNIVERSE,
+    )
+    with localcontext(Context(prec=4)):
+        alloc_bull = pss.compute_low_turn_dual_trend_allocation(pkt_bull)
+    alloc_bull_2 = pss.compute_low_turn_dual_trend_allocation(pkt_bull)
+    assert alloc_bull == alloc_bull_2
+    assert alloc_bull.allocation_identity == alloc_bull_2.allocation_identity
+    assert alloc_bull.strategy_id == pss.LOW_TURN_DUAL_TREND_STRATEGY_ID
+    assert alloc_bull.evidence_status == "EXPLORATORY_UNCONFIRMED_SHADOW_ONLY"
+    assert alloc_bull.live_trading_approved is False
+    assert alloc_bull.spy_above_sma200 is True
+    assert alloc_bull.qqq_above_sma200 is True
+    assert alloc_bull.selected_targets == (
+        ("SPY", Decimal("0.5")),
+        ("QQQ", Decimal("0.5")),
+    )
+    assert alloc_bull.cash_weight == Decimal("0")
+
+    # 2. Bear regime with bonds UP (IEF > SHY > 0) -> 100% IEF.
+    _, pkt_bear_ief = _make_dual_basis_packet_and_admission(
+        valuation_session=valuation,
+        as_of_utc=as_of,
+        slopes_by_symbol={
+            "SPY": Decimal("-0.20"),
+            "QQQ": Decimal("-0.25"),
+            "SHY": Decimal("0.01"),
+            "IEF": Decimal("0.15"),
+        },
+        universe=pss.LOW_TURN_DUAL_TREND_UNIVERSE,
+    )
+    alloc_ief = pss.compute_low_turn_dual_trend_allocation(pkt_bear_ief)
+    assert alloc_ief.spy_above_sma200 is False
+    assert alloc_ief.qqq_above_sma200 is False
+    assert alloc_ief.safe_haven_symbol == "IEF"
+    assert alloc_ief.selected_targets == (("IEF", Decimal("1")),)
+    assert alloc_ief.cash_weight == Decimal("0")
+
+    # 3. 2022-style bear regime with bonds DOWN (both SHY & IEF negative) -> 100% SHY.
+    _, pkt_bear_shy = _make_dual_basis_packet_and_admission(
+        valuation_session=valuation,
+        as_of_utc=as_of,
+        slopes_by_symbol={
+            "SPY": Decimal("-0.20"),
+            "QQQ": Decimal("-0.25"),
+            "SHY": Decimal("-0.01"),
+            "IEF": Decimal("-0.10"),
+        },
+        universe=pss.LOW_TURN_DUAL_TREND_UNIVERSE,
+    )
+    alloc_shy = pss.compute_low_turn_dual_trend_allocation(pkt_bear_shy)
+    assert alloc_shy.safe_haven_symbol == "SHY"
+    assert alloc_shy.selected_targets == (("SHY", Decimal("1")),)
+
+    # 4. Withdrawal reserve fraction scales target weights and leaves cash reserve.
+    alloc_res = pss.compute_low_turn_dual_trend_allocation(
+        pkt_bull, withdrawal_reserve_fraction=Decimal("0.10")
+    )
+    assert alloc_res.selected_targets == (
+        ("SPY", Decimal("0.45")),
+        ("QQQ", Decimal("0.45")),
+    )
+    assert alloc_res.cash_weight == Decimal("0.10")
+    assert alloc_res.allocation_identity != alloc_bull.allocation_identity
+
+    # 5. Fail-closed bounds on withdrawal_reserve_fraction.
+    with pytest.raises(pss.ShadowStrategyError, match="withdrawal_reserve_fraction"):
+        pss.compute_low_turn_dual_trend_allocation(
+            pkt_bull, withdrawal_reserve_fraction=Decimal("0.51")
+        )
+    with pytest.raises(pss.ShadowStrategyError, match="withdrawal_reserve_fraction"):
+        pss.low_turn_dual_trend_risk_policy(Decimal("-0.01"))
+
+
+def test_low_turn_dual_trend_evaluation_pipeline_end_to_end() -> None:
+    valuation = date(2026, 12, 7)
+    observed_at = datetime(2026, 12, 7, 21, 1, 0, tzinfo=UTC)
+    decision_at = datetime(2026, 12, 7, 21, 2, 0, tzinfo=UTC)
+
+    admission, packet = _make_dual_basis_packet_and_admission(
+        valuation_session=valuation,
+        as_of_utc=observed_at,
+        slopes_by_symbol={
+            "SPY": Decimal("0.20"),
+            "QQQ": Decimal("0.30"),
+            "SHY": Decimal("0.01"),
+            "IEF": Decimal("0.05"),
+        },
+        raw_close_by_symbol={
+            "SPY": Decimal("500.00"),
+            "QQQ": Decimal("400.00"),
+            "SHY": Decimal("82.00"),
+            "IEF": Decimal("95.00"),
+        },
+        universe=pss.LOW_TURN_DUAL_TREND_UNIVERSE,
+    )
+    snap = _make_q6_shadow_snapshot(observed_at=observed_at, cash=Decimal("10000.00"))
+    att = q6_accepted_account_scope_attestation()
+    binding = AccountBinding(att.account_fingerprint)
+
+    policy = pss.low_turn_dual_trend_risk_policy(Decimal("0.10"))
+    assert policy.maximum_position_weight == Decimal("1.00")
+    assert policy.maximum_total_exposure_weight == Decimal("1.00")
+    assert policy.minimum_cash_reserve_weight == Decimal("0.10")
+
+    strategy_pipeline = pss.LowTurnDualTrendShadowStrategyPipeline(
+        packet,
+        admission,
+        policy=policy,
+        withdrawal_reserve_fraction=Decimal("0.10"),
+    )
+    preview, lineage = strategy_pipeline.preview(snap, decision_at=decision_at)
+    assert preview.shadow_only is True
+    assert preview.dispatch_authorized is False
+    assert lineage.strategy_id == pss.LOW_TURN_DUAL_TREND_STRATEGY_ID
+    assert lineage.evidence_status == "EXPLORATORY_UNCONFIRMED_SHADOW_ONLY"
+    assert lineage.confirmation_report_id is None
+    assert lineage.order_authority is False
+    assert {leg.symbol.value for leg in preview.order_plan.legs} == {"SPY", "QQQ"}
+
+    eval_pipeline = pss.LowTurnDualTrendShadowEvaluationPipeline(
+        strategy_pipeline,
+        account_binding=binding,
+    )
+    evaluation = eval_pipeline(snap.observation, decision_at=decision_at)
+    assert isinstance(evaluation, PipelineEvaluation)
+    assert evaluation.presentation.strategy_id == pss.LOW_TURN_DUAL_TREND_STRATEGY_ID
+    assert len(evaluation.presentation.preview_legs) == 2
+
+
+def test_strategy_k_bull_bear_guard_rank_buffer_reserve_and_pipeline() -> None:
+    valuation = date(2026, 12, 7)
+    observed_at = datetime(2026, 12, 7, 21, 1, 0, tzinfo=UTC)
+    decision_at = datetime(2026, 12, 7, 21, 2, 0, tzinfo=UTC)
+
+    # 1. Bull regime: QQQ > SMA200, SPY > SMA200 -> 50% QQQ + top 3 sectors (1/6 each).
+    bull_slopes: dict[str, Decimal] = {
+        "SPY": Decimal("0.15"),
+        "QQQ": Decimal("0.25"),
+        "SHY": Decimal("0.01"),
+        "IEF": Decimal("0.05"),
+    }
+    for idx, sec in enumerate(pss.STRATEGY_K_SECTORS):
+        bull_slopes[sec] = Decimal("0.50") - Decimal(idx) * Decimal("0.04")
+    admission_bull, pkt_bull = _make_dual_basis_packet_and_admission(
+        valuation_session=valuation,
+        as_of_utc=observed_at,
+        slopes_by_symbol=bull_slopes,
+        universe=pss.STRATEGY_K_UNIVERSE,
+    )
+    with localcontext(Context(prec=4)):
+        alloc_bull = pss.compute_strategy_k_allocation(pkt_bull)
+    assert alloc_bull.strategy_id == pss.STRATEGY_K_STRATEGY_ID
+    assert alloc_bull.evidence_status == "EXPLORATORY_UNCONFIRMED_SHADOW_ONLY"
+    assert alloc_bull.live_trading_approved is False
+    assert alloc_bull.qqq_above_sma200 is True
+    assert alloc_bull.spy_below_sma200 is False
+    assert alloc_bull.sleeve_a_symbol == "QQQ"
+    assert alloc_bull.sleeve_b_sectors == ("XLK", "XLF", "XLE")
+    assert alloc_bull.sleeve_b_assignments == ("XLK", "XLF", "XLE")
+    assert alloc_bull.bear_guard_triggered_count == 0
+    weights_bull = dict(alloc_bull.selected_targets)
+    assert weights_bull["QQQ"] == Decimal("0.5")
+    for sec in ("XLK", "XLF", "XLE"):
+        assert weights_bull[sec] > Decimal("0.1666")
+        assert weights_bull[sec] < Decimal("0.1667")
+
+    # 2. Rank buffer hysteresis (rank_buffer=2 keeps rank #4/#5 held sectors, drops #6).
+    ranked_order = [sym for sym, _ in alloc_bull.ranked_sector_scores]
+    rank_4 = ranked_order[3]
+    rank_5 = ranked_order[4]
+    rank_6 = ranked_order[5]
+    alloc_buf = pss.compute_strategy_k_allocation(
+        pkt_bull,
+        current_holdings=(rank_4, rank_5, rank_6),
+        rank_buffer=2,
+    )
+    assert rank_4 in alloc_buf.sleeve_b_sectors
+    assert rank_5 in alloc_buf.sleeve_b_sectors
+    assert rank_6 not in alloc_buf.sleeve_b_sectors
+    assert ranked_order[0] in alloc_buf.sleeve_b_sectors
+
+    # 3. Bear Guard: SPY < SMA200 + negative 12-1m sectors route to safe_haven.
+    bear_slopes: dict[str, Decimal] = {
+        "SPY": Decimal("-0.20"),
+        "QQQ": Decimal("-0.25"),
+        "SHY": Decimal("0.01"),
+        "IEF": Decimal("0.12"),
+    }
+    for idx, sec in enumerate(pss.STRATEGY_K_SECTORS):
+        # Top sector positive, all other sectors negative.
+        bear_slopes[sec] = (
+            Decimal("0.20")
+            if idx == 0
+            else Decimal("-0.10") - Decimal(idx) * Decimal("0.01")
+        )
+    _, pkt_bear = _make_dual_basis_packet_and_admission(
+        valuation_session=valuation,
+        as_of_utc=observed_at,
+        slopes_by_symbol=bear_slopes,
+        universe=pss.STRATEGY_K_UNIVERSE,
+    )
+    alloc_bear = pss.compute_strategy_k_allocation(pkt_bear)
+    assert alloc_bear.spy_below_sma200 is True
+    assert alloc_bear.qqq_above_sma200 is False
+    assert alloc_bear.safe_haven_symbol == "IEF"
+    assert alloc_bear.bear_guard_triggered_count == 2
+    assert alloc_bear.sleeve_b_assignments == ("XLK", "IEF", "IEF")
+    weights_bear = dict(alloc_bear.selected_targets)
+    # 3/6 (Sleeve A) + 2/6 (2 bear-guarded slots) = 5/6 IEF, 1/6 XLK.
+    assert weights_bear["IEF"] > Decimal("0.8333")
+    assert weights_bear["XLK"] > Decimal("0.1666")
+
+    # 4. All-defensive bear (QQQ/SPY < SMA200, sectors negative) -> 100% safe_haven.
+    all_bear_slopes = {sym: Decimal("-0.15") for sym in pss.STRATEGY_K_UNIVERSE}
+    all_bear_slopes["SHY"] = Decimal("-0.01")
+    _, pkt_all_bear = _make_dual_basis_packet_and_admission(
+        valuation_session=valuation,
+        as_of_utc=observed_at,
+        slopes_by_symbol=all_bear_slopes,
+        universe=pss.STRATEGY_K_UNIVERSE,
+    )
+    alloc_all_bear = pss.compute_strategy_k_allocation(
+        pkt_all_bear, withdrawal_reserve_fraction=Decimal("0.20")
+    )
+    assert alloc_all_bear.bear_guard_triggered_count == 3
+    assert alloc_all_bear.safe_haven_symbol == "SHY"
+    assert alloc_all_bear.selected_targets == (("SHY", Decimal("0.8")),)
+    assert alloc_all_bear.cash_weight == Decimal("0.2")
+
+    # 5. End-to-end StrategyKShadowStrategyPipeline + StrategyKShadowEvaluationPipeline.
+    snap = _make_q6_shadow_snapshot(observed_at=observed_at, cash=Decimal("20000.00"))
+    att = q6_accepted_account_scope_attestation()
+    binding = AccountBinding(att.account_fingerprint)
+    strategy_pipeline = pss.StrategyKShadowStrategyPipeline(
+        pkt_bull,
+        admission_bull,
+        policy=pss.strategy_k_risk_policy(Decimal("0.05")),
+        rank_buffer=2,
+        withdrawal_reserve_fraction=Decimal("0.05"),
+    )
+    preview, lineage = strategy_pipeline.preview(snap, decision_at=decision_at)
+    assert preview.shadow_only is True
+    assert preview.dispatch_authorized is False
+    assert lineage.strategy_id == pss.STRATEGY_K_STRATEGY_ID
+    assert lineage.evidence_status == "EXPLORATORY_UNCONFIRMED_SHADOW_ONLY"
+    assert lineage.confirmation_report_id is None
+    assert lineage.order_authority is False
+    assert {leg.symbol.value for leg in preview.order_plan.legs} == {
+        "QQQ",
+        "XLK",
+        "XLF",
+        "XLE",
+    }
+
+    eval_pipeline = pss.StrategyKShadowEvaluationPipeline(
+        strategy_pipeline,
+        account_binding=binding,
+    )
+    evaluation = eval_pipeline(snap.observation, decision_at=decision_at)
+    assert isinstance(evaluation, PipelineEvaluation)
+    assert evaluation.presentation.strategy_id == pss.STRATEGY_K_STRATEGY_ID
+    assert len(evaluation.presentation.preview_legs) == 4

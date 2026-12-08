@@ -1530,3 +1530,72 @@ def test_shadow_observation_source_modes_and_fail_closed_guards(tmp_path):
             attestation=attestation,
             snapshot=snapshot,
         )
+
+
+def test_known_bot_broker_order_ids_ownership_classification() -> None:
+    bot_order_id = _test_uuid("known-bot-order-1")
+    manual_order_id = _test_uuid("manual-order-1")
+    unknown_order_id = _test_uuid("unknown-agent-order-1")
+
+    order_page = {
+        "data": {
+            "orders": [
+                _order_row(
+                    "known-bot-order-1",
+                    symbol="AAPL",
+                    placed_agent="agentic",
+                    agent_initiated=True,
+                ),
+                _order_row(
+                    "manual-order-1",
+                    symbol="MSFT",
+                    placed_agent="manual",
+                    agent_initiated=False,
+                ),
+                _order_row(
+                    "unknown-agent-order-1",
+                    symbol="NVDA",
+                    placed_agent="agentic",
+                    agent_initiated=True,
+                ),
+            ]
+        }
+    }
+
+    # Without known_bot_broker_order_ids: manual -> EXTERNAL, others -> UNKNOWN.
+    obs_default = build_shadow_observation_from_account_scope_payloads(
+        account_payload=_accounts_payload(),
+        portfolio_payload=_portfolio_payload(),
+        position_pages=({"data": {"positions": []}},),
+        order_pages=(order_page,),
+        selected_account_fingerprint=ACCOUNT_FINGERPRINT,
+        observed_at=NOW,
+        attestation=_attestation(),
+    )
+    default_ownership = {item.order_id: item.ownership for item in obs_default.orders}
+    assert default_ownership == {
+        bot_order_id: OrderOwnership.UNKNOWN,
+        manual_order_id: OrderOwnership.EXTERNAL,
+        unknown_order_id: OrderOwnership.UNKNOWN,
+    }
+
+    # With known_bot_broker_order_ids including bot_order_id and manual_order_id:
+    # - non-manual matching order -> BOT
+    # - manual order -> still EXTERNAL (never BOT)
+    # - unmatched non-manual order -> still UNKNOWN
+    obs_verified = build_shadow_observation_from_account_scope_payloads(
+        account_payload=_accounts_payload(),
+        portfolio_payload=_portfolio_payload(),
+        position_pages=({"data": {"positions": []}},),
+        order_pages=(order_page,),
+        selected_account_fingerprint=ACCOUNT_FINGERPRINT,
+        observed_at=NOW,
+        attestation=_attestation(),
+        known_bot_broker_order_ids={bot_order_id, manual_order_id},
+    )
+    verified_ownership = {item.order_id: item.ownership for item in obs_verified.orders}
+    assert verified_ownership == {
+        bot_order_id: OrderOwnership.BOT,
+        manual_order_id: OrderOwnership.EXTERNAL,
+        unknown_order_id: OrderOwnership.UNKNOWN,
+    }

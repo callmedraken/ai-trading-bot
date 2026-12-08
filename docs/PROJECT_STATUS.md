@@ -1,6 +1,47 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-EXECUTION-HARDEN-Q1 live-safety hardening, official Robinhood MCP schema alignment, and balanced strategy upgrade
+## Current milestone — PM-INCOME-RECONCILE-Q1 Bot 1 income strategies and pre-live reconciliation fixes
+
+Building on accepted `PM-EXECUTION-HARDEN-Q1`
+(`5a3a748c0663d877c238965041919f43ca9e5c78` / tree
+`1df1e925d02e2537ef74525f2ed4fec3968703ed`, feature FULL `48027642342`, develop
+`48028882019` SUCCESS with exact reuse), this source-only milestone (executed
+via a 4-worker Gemini 4 Neon Low swarm + independent verifier + coordinator
+review; `962 passed` in `tests/portfolio_manager`) completes Bot 1's selectable
+income/growth strategies and closes the last two pre-live reconciliation gaps
+while keeping frozen A149 untouched and live trading gated
+(`live_order_dispatch_enabled=False` default, zero live broker calls):
+
+- **Pre-Live Reconciliation Fixes (`risk.py`, `shadow_preview.py`):**
+  - Added opt-in `RiskPolicy.max_price_source_divergence_bps` (default `None`
+    preserving exact equality for all existing callers) so live cross-provider
+    position mark prices (Robinhood) vs `16:00 ET` close (Alpaca) can reconcile
+    within an explicit bps tolerance without false `PRICE_SOURCE_CONFLICT`.
+  - Added optional `known_bot_broker_order_ids` to
+    `build_shadow_observation_from_account_scope_payloads` so locally verified
+    non-manual bot orders map to `OrderOwnership.BOT` while manual orders stay
+    `EXTERNAL` and unverified orders remain fail-closed `UNKNOWN`.
+- **Bot 1 Income & Growth Strategies (`pm_shadow_strategy.py`, `application.py`):**
+  - Added `LOW_TURN_DUAL_TREND_INCOME_V1` (`low_turn_dual_trend`: `50% SPY` +
+    `50% QQQ` 200-day SMA trend -> `max_63d(SHY, IEF)`) and
+    `DUAL_SLEEVE_TREND_SECTOR_MOMENTUM_V1` (`strategy_k`: `50% QQQ` 200-day SMA
+    -> `max_63d(SHY, IEF)` + `50%` Top-3 `12-1m` sector+`SMH` momentum with
+    default `rank_buffer=2` and `SPY < SMA(200)` bear guard), both with
+    optional `withdrawal_reserve_fraction` (`--withdrawal-reserve-pct 0..50`)
+    for monthly cash-withdrawal reserves. Frozen A149 and `balanced_top3`
+    remain unchanged.
+
+All 79 immutable protected custody files, 4 account-scope transcripts, and 22
+retained registered worktrees remain untouched.
+
+Next: after hosted FULL certification and exact-SHA `develop` fast-forward (no
+recursive docs closeout), run one separately reviewed **owner-executed read-only
+live mutation-schema check** (`tools/list` confirmation of `review_equity_order`
+/ `place_equity_order` / `cancel_equity_order` on your live Robinhood MCP
+server, zero orders placed) before any small-money supervised live order is
+ever authorized. Live trading remains NO-GO until separately reviewed.
+
+## Historical milestone — PM-EXECUTION-HARDEN-Q1 live-safety hardening, official Robinhood MCP schema alignment, and balanced strategy upgrade
 
 Building on accepted `PM-AUTONOMOUS-DESKTOP-Q1`
 (`0237d29363de2c7556a686bd8b3f142508619e00` / tree

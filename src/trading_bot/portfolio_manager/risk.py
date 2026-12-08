@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from enum import StrEnum
 from uuid import UUID
 
@@ -91,6 +91,7 @@ class RiskPolicy:
     estimated_commission: Decimal = Decimal("1")
     slippage_bps: Decimal = Decimal("5")
     maximum_order_notional: Decimal | None = None
+    max_price_source_divergence_bps: Decimal | None = None
 
     def __post_init__(self) -> None:
         for name in ("maximum_observation_age", "maximum_quote_age"):
@@ -124,6 +125,15 @@ class RiskPolicy:
             or self.maximum_order_notional <= _ZERO
         ):
             raise ValueError("maximum_order_notional must be positive or None")
+        if self.max_price_source_divergence_bps is not None and (
+            not isinstance(self.max_price_source_divergence_bps, Decimal)
+            or not self.max_price_source_divergence_bps.is_finite()
+            or self.max_price_source_divergence_bps < _ZERO
+        ):
+            raise ValueError(
+                "max_price_source_divergence_bps must be a finite "
+                "nonnegative Decimal or None"
+            )
         # Reuse the established limits contract for the overlapping allocation,
         # reserve, notional, and commission configuration. PM adds quote age and
         # slippage policy around incomplete broker observations.
@@ -304,6 +314,7 @@ def _price_for(
     observation: PortfolioObservation,
     research: MarketResearchInput,
     symbol: Symbol,
+    policy: RiskPolicy | None = None,
 ) -> tuple[Decimal | None, datetime | None, RiskCode | None]:
     position = next(
         (item for item in observation.positions if item.symbol == symbol), None
@@ -312,11 +323,28 @@ def _price_for(
     if position is not None:
         if position.current_price is None or position.price_observed_at is None:
             return None, None, RiskCode.PRICE_UNAVAILABLE
-        if research_quote is not None and (
-            research_quote.price != position.current_price
-            or research_quote.observed_at != position.price_observed_at
-        ):
-            return None, None, RiskCode.PRICE_SOURCE_CONFLICT
+        if research_quote is not None:
+            max_divergence_bps = (
+                None if policy is None else policy.max_price_source_divergence_bps
+            )
+            if max_divergence_bps is None:
+                if (
+                    research_quote.price != position.current_price
+                    or research_quote.observed_at != position.price_observed_at
+                ):
+                    return None, None, RiskCode.PRICE_SOURCE_CONFLICT
+            else:
+                if position.current_price <= _ZERO:
+                    return None, None, RiskCode.PRICE_UNAVAILABLE
+                with localcontext() as ctx:
+                    ctx.prec = 28
+                    divergence_bps = (
+                        abs(research_quote.price - position.current_price)
+                        * _BPS
+                        / position.current_price
+                    )
+                if divergence_bps > max_divergence_bps:
+                    return None, None, RiskCode.PRICE_SOURCE_CONFLICT
         return position.current_price, position.price_observed_at, None
     if research_quote is None:
         return None, None, RiskCode.PRICE_UNAVAILABLE
@@ -368,7 +396,7 @@ def _evaluate_one(
     ):
         codes.append(RiskCode.PENDING_ORDER_CONFLICT)
     price, quote_at, price_error = _price_for(
-        observation, research, recommendation.symbol
+        observation, research, recommendation.symbol, policy
     )
     if price_error is not None:
         codes.append(price_error)

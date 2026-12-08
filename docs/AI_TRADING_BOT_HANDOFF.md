@@ -1,6 +1,41 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-EXECUTION-HARDEN-Q1 live-safety hardening, official Robinhood MCP schema alignment, and balanced strategy upgrade
+## Current transition — PM-INCOME-RECONCILE-Q1 Bot 1 income strategies and pre-live reconciliation fixes
+
+Prior milestone `PM-EXECUTION-HARDEN-Q1`
+(`5a3a748c0663d877c238965041919f43ca9e5c78` / tree
+`1df1e925d02e2537ef74525f2ed4fec3968703ed`) passed feature FULL `48027642342`
+and develop `48028882019` (`DEVELOP_CERTIFICATION_REUSE=True`).
+
+This source-only milestone (executed via a 4-worker Gemini 4 Neon Low swarm +
+independent verifier + coordinator review; `962 passed` in
+`tests/portfolio_manager`) delivers:
+- **Reconciliation fixes (`risk.py`, `shadow_preview.py`):** Opt-in
+  `RiskPolicy.max_price_source_divergence_bps` (default `None`) for cross-
+  provider Robinhood vs Alpaca valuation reconciliation, and verified local
+  `known_bot_broker_order_ids` -> `OrderOwnership.BOT` mapping (manual always
+  `EXTERNAL`, unverified always `UNKNOWN`).
+- **Bot 1 Income/Growth Strategies (`pm_shadow_strategy.py`, `application.py`):**
+  `LOW_TURN_DUAL_TREND_INCOME_V1` (`--shadow-strategy low_turn_dual_trend`) and
+  `DUAL_SLEEVE_TREND_SECTOR_MOMENTUM_V1` (`--shadow-strategy strategy_k`,
+  default `rank_buffer=2` + bear guard), plus `--withdrawal-reserve-pct 0..50`
+  (frozen A149 and `balanced_top3` unchanged).
+
+### Custody & worktree status
+
+All **79 immutable protected custody files**, 4 account-scope transcripts,
+17 canonical untracked artifacts, and **22 retained registered worktrees**
+remain untouched.
+
+### Next boundary
+
+After hosted FULL certification and exact-SHA `develop` fast-forward (no
+recursive docs closeout; no duplicate local FULL), Bot 1 source preparation is
+complete. Execute one separately reviewed **owner-executed read-only live
+mutation-schema check** on Robinhood MCP (`tools/list`, zero orders) before any
+small-money supervised live pilot is authorized. Live trading remains NO-GO.
+
+## Historical transition — PM-EXECUTION-HARDEN-Q1 live-safety hardening, official Robinhood MCP schema alignment, and balanced strategy upgrade
 
 Prior milestone `PM-AUTONOMOUS-DESKTOP-Q1`
 (`0237d29363de2c7556a686bd8b3f142508619e00` / tree

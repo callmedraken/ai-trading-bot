@@ -1,6 +1,47 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-AUTONOMOUS-DESKTOP-Q1 Architecture 147 desktop scheduler, OAuth expiry diagnostics, equity curve store, and backup verification
+## Current transition — PM-EXECUTION-HARDEN-Q1 live-safety hardening, official Robinhood MCP schema alignment, and balanced strategy upgrade
+
+Prior milestone `PM-AUTONOMOUS-DESKTOP-Q1`
+(`0237d29363de2c7556a686bd8b3f142508619e00` / tree
+`2d2d0594ceae60cecad5a18dc94c0ea1ab5c4991`) passed feature FULL `48020607839`
+and develop `48021831818` (`DEVELOP_CERTIFICATION_REUSE=True`).
+
+This source-only hardening sprint (executed via a 5-worker Gemini 4 Neon Low
+swarm + verifier + coordinator review) delivers:
+- **Official Robinhood MCP schema alignment (`supervised_robinhood_adapter.py`):**
+  Verified against public official `tools/list` dumps (`limit_price` input
+  instead of `price`, `data.order.id`/`data.order.state` extraction, single
+  MCP session per call, unsupported `required`-field rejection).
+- **Execution safety hardening (`supervised_execution.py`):** `RESERVED`
+  crash-window hold, `BaseException`/`mark_submitted()` latching,
+  `response["status"]` rejection handling, freshness/snapshot/coverage/open-
+  commitment guards, pre-trade `review_equity_order` + `order_checks`,
+  emergency `cancel_open_bot_orders()`, and read-only SQLite reads.
+- **Balanced strategy upgrade (`pm_shadow_strategy.py`):** `RiskPolicy`-driven
+  exposure caps (enabling `90%`/`10%` when configured), `inverse_volatility`
+  weighting, `rank_buffer` hysteresis, and `limit_price_collar_bps` collars
+  (frozen A149 untouched).
+- **Runtime/UI hardening (`autonomous_runtime.py`, `application_service.py`):**
+  Persisted restart session deduplication, `run_cycle` lock, read-only SQLite
+  reads, in-memory cached `kill_switch_state` (zero UI-thread write locks), and
+  `start()` blocking on engaged kill switch or expired OAuth token.
+
+### Custody & worktree status
+
+All **79 immutable protected custody files**, 4 account-scope transcripts,
+17 canonical untracked artifacts, and **22 retained registered worktrees**
+remain untouched.
+
+### Next boundary
+
+After hosted FULL certification and exact-SHA `develop` fast-forward (no
+recursive docs closeout; no duplicate local FULL), execute one separately
+reviewed read-only live mutation-schema check on Robinhood MCP (zero orders)
+before any small-money supervised live order is ever authorized. Live trading
+remains NO-GO until separately reviewed and accepted.
+
+## Historical transition — PM-AUTONOMOUS-DESKTOP-Q1 Architecture 147 desktop scheduler, OAuth expiry diagnostics, equity curve store, and backup verification
 
 Prior milestone `PM-SUPERVISED-PILOT-Q1`
 (`ec3b40eae1f947220c71b77581e8c22ea9086427` / tree

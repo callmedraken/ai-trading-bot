@@ -914,7 +914,12 @@ class PortfolioManagerApplicationService:
         self._manual_observed_seq = 0
         self._manual_research_ready_seq = 0
         self._manual_research_consumed_seq = 0
-        initial_kill_switch = self.kill_switch_state()
+        initial_kill_switch = (
+            None
+            if self._supervised_coordinator is None
+            else self._supervised_coordinator.store.kill_switch_state()
+        )
+        self._cached_kill_switch_state: KillSwitchState | None = initial_kill_switch
         oauth_expiry_status, oauth_expiry_detail = self._oauth_expiry_fields()
         self._snapshot = PortfolioManagerSnapshot(
             lifecycle=ServiceLifecycle.STOPPED,
@@ -1398,11 +1403,29 @@ class PortfolioManagerApplicationService:
         )
 
     def kill_switch_state(self) -> KillSwitchState | None:
-        """Read current durable kill-switch state if a coordinator is attached."""
+        """Return cached kill-switch state without touching SQLite on the UI thread."""
+        with self._condition:
+            return self._cached_kill_switch_state
+
+    def refresh_kill_switch_state(self) -> KillSwitchState | None:
+        """Explicitly reload durable kill-switch state from SQLite and update cache."""
         coordinator = self._supervised_coordinator
         if coordinator is None:
             return None
-        return coordinator.store.kill_switch_state()
+        state = coordinator.store.kill_switch_state()
+        with self._condition:
+            self._cached_kill_switch_state = state
+            if (
+                self._snapshot.kill_switch_engaged != state.engaged
+                or self._snapshot.kill_switch_reason != state.reason
+            ):
+                self._snapshot = replace(
+                    self._snapshot,
+                    kill_switch_engaged=state.engaged,
+                    kill_switch_reason=state.reason,
+                )
+            self._condition.notify_all()
+        return state
 
     def engage_kill_switch(
         self, reason: str, *, actor: str = "owner"
@@ -1413,6 +1436,7 @@ class PortfolioManagerApplicationService:
             raise RuntimeError("SUPERVISED_COORDINATOR_NOT_ATTACHED")
         state = coordinator.engage_kill_switch(reason, actor=actor, at=self._now())
         with self._condition:
+            self._cached_kill_switch_state = state
             self._refresh_lifecycle_locked()
             should_stop = (
                 self._snapshot.lifecycle
@@ -1433,7 +1457,6 @@ class PortfolioManagerApplicationService:
         return state
 
     def snapshot(self) -> PortfolioManagerSnapshot:
-        kill_switch = self.kill_switch_state()
         with self._condition:
             self._refresh_lifecycle_locked()
             self._publish_synthetic_pilot_snapshot_locked()
@@ -1441,6 +1464,7 @@ class PortfolioManagerApplicationService:
                 self._snapshot.observation, self._clock(), self._freshness_limit
             )
             oauth_expiry_status, oauth_expiry_detail = self._oauth_expiry_fields()
+            kill_switch = self._cached_kill_switch_state
             updates: dict[str, object] = {}
             if self._snapshot.freshness != freshness:
                 updates["freshness"] = freshness
@@ -1504,6 +1528,27 @@ class PortfolioManagerApplicationService:
                 self._snapshot = replace(
                     self._snapshot,
                     diagnostic="SYNTHETIC_SIMULATION_COMPOSITION_NOT_SELECTED",
+                )
+                return False
+            if (
+                self._cached_kill_switch_state is not None
+                and self._cached_kill_switch_state.engaged
+            ):
+                reason = self._cached_kill_switch_state.reason or "ENGAGED"
+                self._snapshot = replace(
+                    self._snapshot,
+                    kill_switch_engaged=True,
+                    kill_switch_reason=self._cached_kill_switch_state.reason,
+                    diagnostic=f"KILL_SWITCH_ENGAGED: {reason}",
+                )
+                return False
+            oauth_expiry_status, oauth_expiry_detail = self._oauth_expiry_fields()
+            if oauth_expiry_status == "EXPIRED":
+                self._snapshot = replace(
+                    self._snapshot,
+                    oauth_expiry_status=oauth_expiry_status,
+                    oauth_expiry_detail=oauth_expiry_detail,
+                    diagnostic="OAUTH_TOKEN_EXPIRED",
                 )
                 return False
             self._generation = 0

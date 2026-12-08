@@ -280,11 +280,12 @@ def test_scheduler_daily_dedup_month_end_and_preclose_resolution(
     coordinator, _, transport = _coordinator(state_root)
     observe_calls = 0
     preview_calls: list[tuple[UUID, datetime]] = []
+    current_now = datetime(2026, 11, 30, 21, 5, tzinfo=UTC)
 
     def observe() -> PortfolioObservation:
         nonlocal observe_calls
         observe_calls += 1
-        return _observation()
+        return _observation(observed_at=current_now)
 
     def preview(obs: PortfolioObservation, evaluated_at: datetime) -> dict[str, str]:
         preview_calls.append((obs.snapshot_id, evaluated_at))
@@ -340,8 +341,9 @@ def test_scheduler_daily_dedup_month_end_and_preclose_resolution(
     assert len(preview_calls) == 1
 
     # force=True allows re-evaluating the same closed session at a later timestamp
+    current_now = datetime(2026, 12, 1, 15, 5, tzinfo=UTC)
     forced_result = scheduler.run_cycle(
-        now_utc=datetime(2026, 12, 1, 15, 5, tzinfo=UTC),
+        now_utc=current_now,
         force=True,
     )
     assert forced_result.action is ScheduledCycleAction.RUN_MONTH_END_REBALANCE_PREVIEW
@@ -366,9 +368,8 @@ def test_scheduler_daily_dedup_month_end_and_preclose_resolution(
     assert weekend_month_end is False
 
     # Ordinary daily session on 2026-12-08 after close (21:10 UTC)
-    daily_result = scheduler.run_cycle(
-        now_utc=datetime(2026, 12, 8, 21, 10, tzinfo=UTC)
-    )
+    current_now = datetime(2026, 12, 8, 21, 10, tzinfo=UTC)
+    daily_result = scheduler.run_cycle(now_utc=current_now)
     assert daily_result.action is ScheduledCycleAction.RUN_DAILY_HEALTH_AND_SHADOW
     assert daily_result.latest_closed_session == date(2026, 12, 8)
     assert daily_result.is_month_end_session is False
@@ -537,7 +538,11 @@ def test_verify_state_backup_integrity_backs_up_dbs_and_leaves_sources_untouched
         benchmark_close=Decimal("500"),
     )
     _, exec_store, _ = _coordinator(state_root)
-    exec_store.kill_switch_state()
+    exec_store.engage_kill_switch(
+        "backup-fixture",
+        actor="owner",
+        at=datetime(2026, 12, 8, 21, 5, tzinfo=UTC),
+    )
 
     source_equity_before = equity_store.path.read_bytes()
     source_exec_before = exec_store.path.read_bytes()
@@ -593,3 +598,68 @@ def test_verify_state_backup_integrity_backs_up_dbs_and_leaves_sources_untouched
             account_fingerprint=_ACCOUNT,
             backup_dir=tmp_path / "backups" / "corrupt-snap",
         )
+
+
+def test_scheduler_restart_deduplicates_session_and_no_coordinator_reconciliation(
+    tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "restart-state"
+    equity_store = EquityCurveStore(state_root, _ACCOUNT)
+    assert equity_store.latest_session_date() is None
+    assert not equity_store.path.exists()
+
+    observe_calls = 0
+    preview_calls = 0
+
+    def observe() -> PortfolioObservation:
+        nonlocal observe_calls
+        observe_calls += 1
+        return _observation()
+
+    def preview(obs: PortfolioObservation, evaluated_at: datetime) -> None:
+        nonlocal preview_calls
+        preview_calls += 1
+
+    # Without coordinator attached, reconciliation_clean must be False.
+    scheduler_first = AutonomousDesktopScheduler(
+        account_binding=AccountBinding(_ACCOUNT),
+        equity_store=equity_store,
+        oauth_expires_at_utc=datetime(2026, 12, 20, 0, 0, tzinfo=UTC),
+        observe_fn=observe,
+        preview_fn=preview,
+        coordinator=None,
+    )
+    first_result = scheduler_first.run_cycle(
+        now_utc=datetime(2026, 12, 8, 21, 5, tzinfo=UTC)
+    )
+    assert first_result.action is ScheduledCycleAction.RUN_DAILY_HEALTH_AND_SHADOW
+    assert first_result.reconciliation_clean is False
+    assert first_result.equity_recorded is True
+    assert first_result.preview_generated is True
+    assert first_result.dispatch_authorized is False
+    assert equity_store.latest_session_date() == date(2026, 12, 8)
+    assert len(equity_store.list_points()) == 1
+    assert observe_calls == 1
+    assert preview_calls == 1
+
+    # Simulate desktop app restart with a fresh EquityCurveStore & Scheduler instance.
+    reopened_store = EquityCurveStore(state_root, _ACCOUNT)
+    assert reopened_store.latest_session_date() == date(2026, 12, 8)
+    scheduler_restarted = AutonomousDesktopScheduler(
+        account_binding=AccountBinding(_ACCOUNT),
+        equity_store=reopened_store,
+        oauth_expires_at_utc=datetime(2026, 12, 20, 0, 0, tzinfo=UTC),
+        observe_fn=observe,
+        preview_fn=preview,
+        coordinator=None,
+    )
+    restarted_result = scheduler_restarted.run_cycle(
+        now_utc=datetime(2026, 12, 8, 21, 30, tzinfo=UTC)
+    )
+    assert restarted_result.action is ScheduledCycleAction.SKIP_ALREADY_RAN_SESSION
+    assert restarted_result.latest_closed_session == date(2026, 12, 8)
+    assert restarted_result.equity_recorded is False
+    assert restarted_result.preview_generated is False
+    assert observe_calls == 1
+    assert preview_calls == 1
+    assert len(reopened_store.list_points()) == 1

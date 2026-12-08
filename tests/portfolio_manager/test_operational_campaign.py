@@ -2262,3 +2262,99 @@ def test_desktop_oauth_token_expiry_diagnostics_states(tmp_path):
             service.stop()
             _wait(application, service.shutdown_complete)
             window.close()
+
+
+def test_snapshot_cached_kill_switch_and_start_blocks_on_kill_switch_or_expired_oauth(
+    tmp_path, monkeypatch
+):
+    class _NoopTransport:
+        def review_equity_order(self, **_kwargs):
+            raise AssertionError("transport must not be called")
+
+        def place_equity_order(self, **_kwargs):
+            raise AssertionError("transport must not be called")
+
+        def cancel_equity_order(self, **_kwargs):
+            raise AssertionError("transport must not be called")
+
+    fixture = build_synthetic_a149_operational_fixture()
+    binding: AccountBinding = synthetic_account_binding()
+
+    class _FixtureSource:
+        def observe(self):
+            return fixture.observation
+
+    now = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+
+    # 1. snapshot() must NOT poll SQLite on UI thread; refresh_kill_switch_state() does.
+    ks_root = tmp_path / "cached_ks_root"
+    ks_store = SupervisedExecutionStore(ks_root, binding.fingerprint)
+    coordinator = SupervisedExecutionCoordinator(
+        account_binding=binding,
+        policy=SupervisedExecutionPolicy(
+            max_order_notional_usd=Decimal("1000"),
+            approved_symbols=frozenset({Symbol("SPY")}),
+        ),
+        store=ks_store,
+        transport=_NoopTransport(),
+    )
+    read_count = 0
+    original_read = ks_store.kill_switch_state
+
+    def _counting_read():
+        nonlocal read_count
+        read_count += 1
+        return original_read()
+
+    monkeypatch.setattr(ks_store, "kill_switch_state", _counting_read)
+
+    service_root = tmp_path / "cached_ks_service_state"
+    service = PortfolioManagerApplicationService(
+        account_binding=binding,
+        state_root=service_root,
+        observation_source=_FixtureSource(),
+        pipeline=fixture.pipeline,
+        research_interval=0.0,
+        state_store=PortfolioManagerStore(service_root, binding.fingerprint),
+        clock=lambda: now,
+        operating_mode=OperatingMode.RESEARCH,
+        supervised_coordinator=coordinator,
+    )
+    assert read_count == 1
+    for _ in range(5):
+        snap = service.snapshot()
+        assert snap.kill_switch_engaged is False
+    assert read_count == 1
+
+    # Engaging kill switch updates cache and blocks subsequent start() calls.
+    service.engage_kill_switch("OPERATOR_EMERGENCY_HALT", actor="owner")
+    assert service.snapshot().kill_switch_engaged is True
+    assert service.start() is False
+    blocked_ks = service.snapshot()
+    assert blocked_ks.lifecycle is ServiceLifecycle.STOPPED
+    assert blocked_ks.diagnostic is not None
+    assert "KILL_SWITCH_ENGAGED" in blocked_ks.diagnostic
+
+    # Explicit refresh_kill_switch_state() reloads from SQLite.
+    refreshed = service.refresh_kill_switch_state()
+    assert refreshed is not None and refreshed.engaged is True
+    assert read_count == 2
+
+    # 2. Expired OAuth token blocks start() with OAUTH_TOKEN_EXPIRED diagnostic.
+    expired_root = tmp_path / "expired_oauth_service_state"
+    expired_service = PortfolioManagerApplicationService(
+        account_binding=binding,
+        state_root=expired_root,
+        observation_source=_FixtureSource(),
+        pipeline=fixture.pipeline,
+        research_interval=0.0,
+        state_store=PortfolioManagerStore(expired_root, binding.fingerprint),
+        clock=lambda: now,
+        operating_mode=OperatingMode.RESEARCH,
+        oauth_expires_at_utc=now - timedelta(minutes=5),
+    )
+    assert expired_service.start() is False
+    blocked_oauth = expired_service.snapshot()
+    assert blocked_oauth.lifecycle is ServiceLifecycle.STOPPED
+    assert blocked_oauth.oauth_expiry_status == "EXPIRED"
+    assert blocked_oauth.diagnostic == "OAUTH_TOKEN_EXPIRED"

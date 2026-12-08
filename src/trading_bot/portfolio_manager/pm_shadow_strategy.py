@@ -105,6 +105,11 @@ BALANCED_TOP3_SIZING_POLICY: Final[str] = (
 
 _ZERO: Final[Decimal] = Decimal("0")
 _ONE: Final[Decimal] = Decimal("1")
+_TEN_THOUSAND: Final[Decimal] = Decimal("10000")
+_VOLATILITY_LOOKBACK: Final[int] = 60
+_VOLATILITY_FLOOR: Final[Decimal] = Decimal("1e-8")
+_VALID_WEIGHTING_MODES: Final[tuple[str, ...]] = ("equal", "inverse_volatility")
+_MAX_LIMIT_COLLAR_BPS: Final[int] = 500
 _MAX_BALANCED_TARGET_WEIGHT: Final[Decimal] = Decimal("0.25")
 _MAX_BALANCED_EXPOSURE_WEIGHT: Final[Decimal] = Decimal("0.75")
 _MIN_BALANCED_CASH_WEIGHT: Final[Decimal] = Decimal("0.25")
@@ -544,9 +549,18 @@ def _bounded_whole_share_buy_qty(
     max_pos_weight: Decimal,
     remaining_buy_budget: Decimal,
     running_exposure: Decimal,
+    limit_price_collar_bps: int = 0,
 ) -> tuple[Decimal, Decimal, Decimal]:
     if equity <= _ZERO or remaining_buy_budget <= policy.estimated_commission:
         return _ZERO, _ZERO, _ZERO
+
+    with localcontext(_FIXED_DECIMAL_CONTEXT):
+        collar_rate = Decimal(limit_price_collar_bps) / _TEN_THOUSAND
+    effective_buy_price = (
+        price
+        if limit_price_collar_bps == 0
+        else decimal_multiply(price, decimal_sum([_ONE, collar_rate]))
+    )
 
     max_pos_value = decimal_multiply(equity, max_pos_weight)
     max_exposure_value = decimal_multiply(equity, policy.maximum_total_exposure_weight)
@@ -556,7 +570,9 @@ def _bounded_whole_share_buy_qty(
     net_cash_for_notional = decimal_sum(
         [remaining_buy_budget, decimal_negate(policy.estimated_commission)]
     )
-    unit_cost = decimal_multiply(price, decimal_sum([_ONE, policy.slippage_rate]))
+    unit_cost = decimal_multiply(
+        effective_buy_price, decimal_sum([_ONE, policy.slippage_rate])
+    )
 
     with localcontext(_FIXED_DECIMAL_CONTEXT):
         qty_pos = (max_pos_value / price).to_integral_value(rounding=ROUND_FLOOR)
@@ -574,8 +590,9 @@ def _bounded_whole_share_buy_qty(
 
     while qty > _ZERO:
         gross = decimal_multiply(qty, price)
-        slippage = decimal_multiply(gross, policy.slippage_rate)
-        outflow = decimal_sum([gross, slippage, policy.estimated_commission])
+        collared_gross = decimal_multiply(qty, effective_buy_price)
+        slippage = decimal_multiply(collared_gross, policy.slippage_rate)
+        outflow = decimal_sum([collared_gross, slippage, policy.estimated_commission])
         if (
             outflow <= remaining_buy_budget
             and gross <= max_pos_value
@@ -1453,6 +1470,11 @@ class BalancedShadowAllocation:
     benchmark_momentum_score: Decimal | None = None
     selected_average_momentum: Decimal | None = None
     relative_momentum_vs_benchmark: Decimal | None = None
+    maximum_position_weight: Decimal = _MAX_BALANCED_TARGET_WEIGHT
+    maximum_total_exposure_weight: Decimal = _MAX_BALANCED_EXPOSURE_WEIGHT
+    minimum_cash_reserve_weight: Decimal = _MIN_BALANCED_CASH_WEIGHT
+    weighting_mode: str = "equal"
+    rank_buffer: int = 0
 
     def __post_init__(self) -> None:
         try:
@@ -1476,6 +1498,42 @@ class BalancedShadowAllocation:
             raise ShadowStrategyError("signal_date and valuation_session must be dates")
         if self.signal_date > self.valuation_session:
             raise ShadowStrategyError("signal_date cannot follow valuation_session")
+        if (
+            type(self.maximum_position_weight) is not Decimal
+            or not self.maximum_position_weight.is_finite()
+            or self.maximum_position_weight <= _ZERO
+            or self.maximum_position_weight > _ONE
+        ):
+            raise ShadowStrategyError(
+                "maximum_position_weight must be a finite Decimal in (0, 1]"
+            )
+        if (
+            type(self.maximum_total_exposure_weight) is not Decimal
+            or not self.maximum_total_exposure_weight.is_finite()
+            or self.maximum_total_exposure_weight <= _ZERO
+            or self.maximum_total_exposure_weight > _ONE
+        ):
+            raise ShadowStrategyError(
+                "maximum_total_exposure_weight must be a finite Decimal in (0, 1]"
+            )
+        if (
+            type(self.minimum_cash_reserve_weight) is not Decimal
+            or not self.minimum_cash_reserve_weight.is_finite()
+            or self.minimum_cash_reserve_weight < _ZERO
+            or self.minimum_cash_reserve_weight > _ONE
+        ):
+            raise ShadowStrategyError(
+                "minimum_cash_reserve_weight must be a finite Decimal in [0, 1]"
+            )
+        if (
+            type(self.weighting_mode) is not str
+            or self.weighting_mode not in _VALID_WEIGHTING_MODES
+        ):
+            raise ShadowStrategyError(
+                "weighting_mode must be 'equal' or 'inverse_volatility'"
+            )
+        if type(self.rank_buffer) is not int or self.rank_buffer < 0:
+            raise ShadowStrategyError("rank_buffer must be a non-negative int")
 
         ranked = tuple(self.ranked_scores)
         if not ranked or any(
@@ -1514,38 +1572,54 @@ class BalancedShadowAllocation:
                 or type(item[1]) is not Decimal
                 or not item[1].is_finite()
                 or item[1] <= _ZERO
-                or item[1] > _MAX_BALANCED_TARGET_WEIGHT
+                or item[1] > self.maximum_position_weight
             ):
                 raise ShadowStrategyError(
-                    "selected_targets weights must be finite Decimals in (0, 0.25]"
+                    "selected_targets weights must be finite Decimals in "
+                    f"(0, {self.maximum_position_weight:f}]"
                 )
             if score_by_sym[item[0]] <= _ZERO:
                 raise ShadowStrategyError(
                     "selected_targets can only include positive-momentum symbols"
                 )
-        ranked_selected_prefix = tuple(sym for sym, score in ranked if score > _ZERO)[
-            : len(targets)
-        ]
-        if tuple(sym for sym, _ in targets) != ranked_selected_prefix:
-            raise ShadowStrategyError(
-                "selected_targets must match the top positive-score ranked prefix"
-            )
+        positive_ranked = tuple(sym for sym, score in ranked if score > _ZERO)
+        selected_syms = tuple(sym for sym, _ in targets)
+        if self.rank_buffer == 0:
+            ranked_selected_prefix = positive_ranked[: len(targets)]
+            if selected_syms != ranked_selected_prefix:
+                raise ShadowStrategyError(
+                    "selected_targets must match the top positive-score ranked prefix"
+                )
+        else:
+            buffer_zone = positive_ranked[: len(targets) + self.rank_buffer]
+            buffer_indices = [
+                buffer_zone.index(sym) for sym in selected_syms if sym in buffer_zone
+            ]
+            if len(buffer_indices) != len(selected_syms) or buffer_indices != sorted(
+                buffer_indices
+            ):
+                raise ShadowStrategyError(
+                    "selected_targets must be ordered within the positive-score "
+                    "rank_buffer zone"
+                )
 
         with localcontext(_FIXED_DECIMAL_CONTEXT):
             total_weight = sum((w for _, w in targets), _ZERO)
             expected_cash = _ONE - total_weight
-        if total_weight > _MAX_BALANCED_EXPOSURE_WEIGHT:
+        if total_weight > self.maximum_total_exposure_weight:
             raise ShadowStrategyError(
-                "selected_targets total weight cannot exceed 0.75"
+                "selected_targets total weight cannot exceed "
+                f"{self.maximum_total_exposure_weight:f}"
             )
         if type(self.cash_weight) is not Decimal or not self.cash_weight.is_finite():
             raise ShadowStrategyError("cash_weight must be a finite Decimal")
         if (
             self.cash_weight != expected_cash
-            or self.cash_weight < _MIN_BALANCED_CASH_WEIGHT
+            or self.cash_weight < self.minimum_cash_reserve_weight
         ):
             raise ShadowStrategyError(
-                "cash_weight must equal (1 - sum(weights)) and be at least 0.25"
+                "cash_weight must equal (1 - sum(weights)) and be at least "
+                f"{self.minimum_cash_reserve_weight:f}"
             )
 
         if (
@@ -1611,12 +1685,110 @@ class BalancedShadowAllocation:
         object.__setattr__(self, "ranked_scores", ranked)
 
 
+def _compute_trailing_volatility(
+    packet: OperationalDualBasisPacket,
+    symbols: tuple[str, ...],
+) -> dict[str, Decimal]:
+    """Compute trailing 60-session daily return volatility under Decimal context."""
+    sessions = packet.scope.expected_signal_sessions
+    signal_date = packet.scope.signal_date
+    if signal_date not in sessions:
+        raise ShadowStrategyError("signal_date is absent from packet signal sessions")
+    signal_idx = sessions.index(signal_date)
+    if signal_idx < _VOLATILITY_LOOKBACK:
+        raise ShadowStrategyError(
+            f"signal_date requires at least {_VOLATILITY_LOOKBACK} prior sessions "
+            "for volatility"
+        )
+    series_by_symbol = {series.symbol: series for series in packet.signal_bars}
+    vol_by_symbol: dict[str, Decimal] = {}
+    with localcontext(_FIXED_DECIMAL_CONTEXT):
+        lookback_count = Decimal(_VOLATILITY_LOOKBACK)
+        for symbol in symbols:
+            series = series_by_symbol.get(symbol)
+            if (
+                series is None
+                or series.price_basis != OPERATIONAL_SIGNAL_PRICE_BASIS
+                or len(series.bars) != len(sessions)
+            ):
+                raise ShadowStrategyError(
+                    f"signal_bars missing or misaligned for volatility symbol {symbol}"
+                )
+            bars = series.bars
+            returns: list[Decimal] = []
+            for idx in range(signal_idx - _VOLATILITY_LOOKBACK + 1, signal_idx + 1):
+                prev_close = bars[idx - 1].close
+                curr_close = bars[idx].close
+                if (
+                    type(prev_close) is not Decimal
+                    or not prev_close.is_finite()
+                    or prev_close <= _ZERO
+                    or type(curr_close) is not Decimal
+                    or not curr_close.is_finite()
+                    or curr_close <= _ZERO
+                ):
+                    raise ShadowStrategyError(
+                        f"invalid signal close price for volatility symbol {symbol}"
+                    )
+                returns.append((curr_close - prev_close) / prev_close)
+            mean_ret = sum(returns, _ZERO) / lookback_count
+            variance = (
+                sum(((ret - mean_ret) * (ret - mean_ret) for ret in returns), _ZERO)
+                / lookback_count
+            )
+            vol = variance.sqrt()
+            if not vol.is_finite():
+                raise ShadowStrategyError(f"non-finite volatility for {symbol}")
+            vol_by_symbol[symbol] = max(vol, _VOLATILITY_FLOOR)
+    return vol_by_symbol
+
+
+def _compute_inverse_volatility_weights(
+    selected_symbols: tuple[str, ...],
+    vol_by_symbol: dict[str, Decimal],
+    *,
+    max_position_weight: Decimal,
+    effective_max_exposure: Decimal,
+) -> tuple[tuple[str, Decimal], ...]:
+    """Allocate target weights inversely by volatility with position/total caps."""
+    if not selected_symbols:
+        return ()
+    with localcontext(_FIXED_DECIMAL_CONTEXT):
+        inv_vol = {sym: _ONE / vol_by_symbol[sym] for sym in selected_symbols}
+        remaining = list(selected_symbols)
+        remaining_budget = min(
+            effective_max_exposure,
+            max_position_weight * Decimal(len(selected_symbols)),
+        )
+        weights: dict[str, Decimal] = {}
+        while remaining and remaining_budget > _ZERO:
+            inv_sum = sum((inv_vol[sym] for sym in remaining), _ZERO)
+            provisional = {
+                sym: remaining_budget * (inv_vol[sym] / inv_sum) for sym in remaining
+            }
+            over_cap = [
+                sym for sym in remaining if provisional[sym] > max_position_weight
+            ]
+            if not over_cap:
+                for sym in remaining:
+                    weights[sym] = provisional[sym]
+                break
+            for sym in over_cap:
+                weights[sym] = max_position_weight
+                remaining_budget -= max_position_weight
+            remaining = [sym for sym in remaining if sym not in over_cap]
+        return tuple((sym, weights[sym]) for sym in selected_symbols)
+
+
 def compute_balanced_top3_shadow_allocation(
     packet: OperationalDualBasisPacket,
     *,
     max_positions: int = 3,
     policy: RiskPolicy | None = None,
     benchmark_symbol: str | None = "SPY",
+    weighting_mode: str = "equal",
+    rank_buffer: int = 0,
+    held_symbols: tuple[str, ...] | frozenset[str] | set[str] = (),
 ) -> BalancedShadowAllocation:
     """Compute exploratory balanced top-N shadow weights from 12-1m momentum."""
     if type(packet) is not OperationalDualBasisPacket:
@@ -1642,22 +1814,50 @@ def compute_balanced_top3_shadow_allocation(
         type(benchmark_symbol) is not str or not benchmark_symbol.strip()
     ):
         raise ShadowStrategyError("benchmark_symbol must be nonblank text or None")
+    if type(weighting_mode) is not str or weighting_mode not in _VALID_WEIGHTING_MODES:
+        raise ShadowStrategyError(
+            "weighting_mode must be 'equal' or 'inverse_volatility'"
+        )
+    if type(rank_buffer) is not int or rank_buffer < 0:
+        raise ShadowStrategyError("rank_buffer must be a non-negative int")
+    held_set = frozenset(held_symbols)
 
     ranked_scores = _compute_ranked_momentum(packet, active_universe)
-    positive_symbols = [sym for sym, score in ranked_scores if score > _ZERO][
-        :max_positions
-    ]
+    positive_ranked = [sym for sym, score in ranked_scores if score > _ZERO]
+    if rank_buffer > 0 and held_set:
+        buffer_zone = positive_ranked[: max_positions + rank_buffer]
+        retained = [sym for sym in buffer_zone if sym in held_set][:max_positions]
+        fillers = [sym for sym in positive_ranked if sym not in retained][
+            : max_positions - len(retained)
+        ]
+        selected_set = set(retained) | set(fillers)
+        positive_symbols = [sym for sym in positive_ranked if sym in selected_set]
+    else:
+        positive_symbols = positive_ranked[:max_positions]
 
     with localcontext(_FIXED_DECIMAL_CONTEXT):
         effective_max_exposure = min(
             active_policy.maximum_total_exposure_weight,
             _ONE - active_policy.minimum_cash_reserve_weight,
         )
-        per_target_weight = min(
-            active_policy.maximum_position_weight,
-            effective_max_exposure / Decimal(max_positions),
-        )
-        selected_targets = tuple((sym, per_target_weight) for sym in positive_symbols)
+        if weighting_mode == "equal":
+            per_target_weight = min(
+                active_policy.maximum_position_weight,
+                effective_max_exposure / Decimal(max_positions),
+            )
+            selected_targets = tuple(
+                (sym, per_target_weight) for sym in positive_symbols
+            )
+        else:
+            vol_by_symbol = _compute_trailing_volatility(
+                packet, tuple(positive_symbols)
+            )
+            selected_targets = _compute_inverse_volatility_weights(
+                tuple(positive_symbols),
+                vol_by_symbol,
+                max_position_weight=active_policy.maximum_position_weight,
+                effective_max_exposure=effective_max_exposure,
+            )
         total_weight = sum((w for _, w in selected_targets), _ZERO)
         cash_weight = _ONE - total_weight
 
@@ -1692,6 +1892,8 @@ def compute_balanced_top3_shadow_allocation(
             signal_date.isoformat(),
             valuation_session.isoformat(),
             max_positions,
+            weighting_mode,
+            rank_buffer,
             canonical_decimal(active_policy.maximum_position_weight),
             canonical_decimal(active_policy.maximum_total_exposure_weight),
             canonical_decimal(active_policy.minimum_cash_reserve_weight),
@@ -1731,6 +1933,11 @@ def compute_balanced_top3_shadow_allocation(
         benchmark_momentum_score=benchmark_momentum_score,
         selected_average_momentum=selected_average_momentum,
         relative_momentum_vs_benchmark=relative_momentum_vs_benchmark,
+        maximum_position_weight=active_policy.maximum_position_weight,
+        maximum_total_exposure_weight=active_policy.maximum_total_exposure_weight,
+        minimum_cash_reserve_weight=active_policy.minimum_cash_reserve_weight,
+        weighting_mode=weighting_mode,
+        rank_buffer=rank_buffer,
     )
 
 
@@ -1743,6 +1950,9 @@ def _prepare_balanced_top3_inputs(
     policy: RiskPolicy | None = None,
     max_positions: int = 3,
     benchmark_symbol: str | None = "SPY",
+    weighting_mode: str = "equal",
+    rank_buffer: int = 0,
+    limit_price_collar_bps: int = 0,
 ) -> tuple[
     RiskPolicy,
     datetime,
@@ -1750,6 +1960,14 @@ def _prepare_balanced_top3_inputs(
     MarketResearchInput,
     DecisionBatch,
 ]:
+    if (
+        type(limit_price_collar_bps) is not int
+        or limit_price_collar_bps < 0
+        or limit_price_collar_bps > _MAX_LIMIT_COLLAR_BPS
+    ):
+        raise ShadowStrategyError(
+            f"limit_price_collar_bps must be an int from 0 to {_MAX_LIMIT_COLLAR_BPS}"
+        )
     active_policy, observation, stamp, close_utc = _validate_shadow_preview_inputs(
         shadow_snapshot=shadow_snapshot,
         packet=packet,
@@ -1758,11 +1976,16 @@ def _prepare_balanced_top3_inputs(
         policy=policy,
     )
     active_universe = tuple(item.symbol for item in packet.signal_bars)
+    held_qty = {pos.symbol.value: pos.quantity for pos in observation.positions}
+    held_positive_symbols = tuple(sym for sym, qty in held_qty.items() if qty > _ZERO)
     allocation = compute_balanced_top3_shadow_allocation(
         packet,
         max_positions=max_positions,
         policy=active_policy,
         benchmark_symbol=benchmark_symbol,
+        weighting_mode=weighting_mode,
+        rank_buffer=rank_buffer,
+        held_symbols=held_positive_symbols,
     )
     raw_closes, quotes = _extract_raw_quotes(
         packet, admission, close_utc, universe=active_universe
@@ -1794,7 +2017,6 @@ def _prepare_balanced_top3_inputs(
         evidence_available=True,
     )
 
-    held_qty = {pos.symbol.value: pos.quantity for pos in observation.positions}
     non_target_held = any(
         held_qty.get(sym, _ZERO) > _ZERO
         for sym in active_universe
@@ -1844,6 +2066,7 @@ def _prepare_balanced_top3_inputs(
             max_pos_weight=min(target_weight, active_policy.maximum_position_weight),
             remaining_buy_budget=remaining_buy_budget,
             running_exposure=running_exposure,
+            limit_price_collar_bps=limit_price_collar_bps,
         )
         planned_buys[sym] = buy_qty
         if buy_qty > _ZERO:
@@ -1965,6 +2188,9 @@ def build_balanced_top3_shadow_preview(
     policy: RiskPolicy | None = None,
     max_positions: int = 3,
     benchmark_symbol: str | None = "SPY",
+    weighting_mode: str = "equal",
+    rank_buffer: int = 0,
+    limit_price_collar_bps: int = 0,
 ) -> tuple[ShadowRiskPreview, ShadowStrategyLineage]:
     """Evaluate exploratory Balanced Top-N on an admitted packet and shadow snapshot."""
     active_policy, stamp, allocation, research, batch = _prepare_balanced_top3_inputs(
@@ -1975,6 +2201,9 @@ def build_balanced_top3_shadow_preview(
         policy=policy,
         max_positions=max_positions,
         benchmark_symbol=benchmark_symbol,
+        weighting_mode=weighting_mode,
+        rank_buffer=rank_buffer,
+        limit_price_collar_bps=limit_price_collar_bps,
     )
 
     try:
@@ -2026,7 +2255,16 @@ def build_balanced_top3_shadow_preview(
 class BalancedTop3ShadowStrategyPipeline:
     """Thin callable wrapper holding exploratory Balanced Top-3 shadow inputs."""
 
-    __slots__ = ("_packet", "_admission", "_policy", "_max_positions")
+    __slots__ = (
+        "_packet",
+        "_admission",
+        "_policy",
+        "_max_positions",
+        "_benchmark_symbol",
+        "_weighting_mode",
+        "_rank_buffer",
+        "_limit_price_collar_bps",
+    )
 
     def __init__(
         self,
@@ -2034,6 +2272,11 @@ class BalancedTop3ShadowStrategyPipeline:
         admission: OperationalMarketInputAdmission,
         policy: RiskPolicy | None = None,
         max_positions: int = 3,
+        *,
+        benchmark_symbol: str | None = "SPY",
+        weighting_mode: str = "equal",
+        rank_buffer: int = 0,
+        limit_price_collar_bps: int = 0,
     ) -> None:
         if type(packet) is not OperationalDualBasisPacket:
             raise ShadowStrategyError("packet must be OperationalDualBasisPacket")
@@ -2076,10 +2319,36 @@ class BalancedTop3ShadowStrategyPipeline:
             raise ShadowStrategyError(
                 f"max_positions must be an int from 1 to {max_allowed_positions}"
             )
+        if benchmark_symbol is not None and (
+            type(benchmark_symbol) is not str or not benchmark_symbol.strip()
+        ):
+            raise ShadowStrategyError("benchmark_symbol must be nonblank text or None")
+        if (
+            type(weighting_mode) is not str
+            or weighting_mode not in _VALID_WEIGHTING_MODES
+        ):
+            raise ShadowStrategyError(
+                "weighting_mode must be 'equal' or 'inverse_volatility'"
+            )
+        if type(rank_buffer) is not int or rank_buffer < 0:
+            raise ShadowStrategyError("rank_buffer must be a non-negative int")
+        if (
+            type(limit_price_collar_bps) is not int
+            or limit_price_collar_bps < 0
+            or limit_price_collar_bps > _MAX_LIMIT_COLLAR_BPS
+        ):
+            raise ShadowStrategyError(
+                f"limit_price_collar_bps must be an int from 0 to "
+                f"{_MAX_LIMIT_COLLAR_BPS}"
+            )
         self._packet = packet
         self._admission = admission
         self._policy = active_policy
         self._max_positions = max_positions
+        self._benchmark_symbol = benchmark_symbol
+        self._weighting_mode = weighting_mode
+        self._rank_buffer = rank_buffer
+        self._limit_price_collar_bps = limit_price_collar_bps
 
     @property
     def packet(self) -> OperationalDualBasisPacket:
@@ -2097,6 +2366,22 @@ class BalancedTop3ShadowStrategyPipeline:
     def max_positions(self) -> int:
         return self._max_positions
 
+    @property
+    def benchmark_symbol(self) -> str | None:
+        return self._benchmark_symbol
+
+    @property
+    def weighting_mode(self) -> str:
+        return self._weighting_mode
+
+    @property
+    def rank_buffer(self) -> int:
+        return self._rank_buffer
+
+    @property
+    def limit_price_collar_bps(self) -> int:
+        return self._limit_price_collar_bps
+
     def preview(
         self,
         shadow_snapshot: ShadowPortfolioSnapshot,
@@ -2110,6 +2395,10 @@ class BalancedTop3ShadowStrategyPipeline:
             decision_at=decision_at,
             policy=self._policy,
             max_positions=self._max_positions,
+            benchmark_symbol=self._benchmark_symbol,
+            weighting_mode=self._weighting_mode,
+            rank_buffer=self._rank_buffer,
+            limit_price_collar_bps=self._limit_price_collar_bps,
         )
 
     def __call__(
@@ -2189,6 +2478,10 @@ class BalancedTop3ShadowEvaluationPipeline:
             decision_at=decision_at,
             policy=self._shadow_pipeline.policy,
             max_positions=self._shadow_pipeline.max_positions,
+            benchmark_symbol=self._shadow_pipeline.benchmark_symbol,
+            weighting_mode=self._shadow_pipeline.weighting_mode,
+            rank_buffer=self._shadow_pipeline.rank_buffer,
+            limit_price_collar_bps=self._shadow_pipeline.limit_price_collar_bps,
         )
         return _shadow_preview_to_pipeline_evaluation(
             observation=observation,

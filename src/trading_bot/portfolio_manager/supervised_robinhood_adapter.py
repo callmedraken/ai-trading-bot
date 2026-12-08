@@ -27,7 +27,7 @@ LIMIT_ORDER_REQUIRED_PROPERTIES: Final[frozenset[str]] = frozenset(
         "market_hours",
         "time_in_force",
         "quantity",
-        "price",
+        "limit_price",
     }
 )
 _CANCEL_REQUIRED_PROPERTIES: Final[frozenset[str]] = frozenset(
@@ -63,6 +63,12 @@ def validate_limit_order_schemas(advertised_tools: Sequence[AdvertisedTool]) -> 
         or not _CANCEL_REQUIRED_PROPERTIES <= cancel.properties
     ):
         raise SupervisedExecutionError("LIMIT_ORDER_SCHEMA_MISSING")
+    if (
+        not review.required <= LIMIT_ORDER_REQUIRED_PROPERTIES
+        or not place.required <= (LIMIT_ORDER_REQUIRED_PROPERTIES | {"ref_id"})
+        or not cancel.required <= _CANCEL_REQUIRED_PROPERTIES
+    ):
+        raise SupervisedExecutionError("LIMIT_ORDER_SCHEMA_UNSUPPORTED_REQUIRED")
 
 
 def _require_nonblank_str(value: object, field_name: str) -> str:
@@ -141,10 +147,16 @@ def _normalize_place_response(
 ) -> dict[str, object]:
     data = payload.get("data")
     nested = data if isinstance(data, Mapping) else None
+    order_obj = nested.get("order") if nested is not None else None
+    nested_order = order_obj if isinstance(order_obj, Mapping) else None
 
     order_id = _extract_nonblank_str(payload.get("order_id"))
     if order_id is None:
         order_id = _extract_nonblank_str(payload.get("id"))
+    if order_id is None and nested_order is not None:
+        order_id = _extract_nonblank_str(nested_order.get("id"))
+    if order_id is None and nested_order is not None:
+        order_id = _extract_nonblank_str(nested_order.get("order_id"))
     if order_id is None and nested is not None:
         order_id = _extract_nonblank_str(nested.get("id"))
     if order_id is None and nested is not None:
@@ -155,6 +167,10 @@ def _normalize_place_response(
     status = _extract_nonblank_str(payload.get("status"))
     if status is None:
         status = _extract_nonblank_str(payload.get("state"))
+    if status is None and nested_order is not None:
+        status = _extract_nonblank_str(nested_order.get("status"))
+    if status is None and nested_order is not None:
+        status = _extract_nonblank_str(nested_order.get("state"))
     if status is None and nested is not None:
         status = _extract_nonblank_str(nested.get("status"))
     if status is None and nested is not None:
@@ -232,20 +248,26 @@ class RobinhoodLimitOrderExecutionAdapter(BrokerExecutionTransport):
             market_hours=market_hours,
         )
         acct = self._resolve_bound_account_number(account_fingerprint)
-        self._ensure_limit_schemas()
         try:
-            payload = self._transport.review_equity_order(
-                {
-                    "account_number": acct,
-                    "symbol": symbol,
-                    "side": side.lower(),
-                    "type": "limit",
-                    "quantity": str(quantity),
-                    "price": format(limit_price, "f"),
-                    "time_in_force": time_in_force,
-                    "market_hours": market_hours,
-                }
-            )
+            with self._transport:
+                self._ensure_limit_schemas()
+                try:
+                    payload = self._transport.review_equity_order(
+                        {
+                            "account_number": acct,
+                            "symbol": symbol,
+                            "side": side.lower(),
+                            "type": "limit",
+                            "quantity": str(quantity),
+                            "limit_price": format(limit_price, "f"),
+                            "time_in_force": time_in_force,
+                            "market_hours": market_hours,
+                        }
+                    )
+                except CurrentLiveTransportError:
+                    raise SupervisedExecutionError(
+                        "REVIEW_EQUITY_ORDER_FAILED"
+                    ) from None
         except CurrentLiveTransportError:
             raise SupervisedExecutionError("REVIEW_EQUITY_ORDER_FAILED") from None
         sanitized = _sanitize_value(payload, raw_account_number=acct)
@@ -275,21 +297,27 @@ class RobinhoodLimitOrderExecutionAdapter(BrokerExecutionTransport):
         )
         _require_nonblank_str(ref_id, "ref_id")
         acct = self._resolve_bound_account_number(account_fingerprint)
-        self._ensure_limit_schemas()
         try:
-            payload = self._transport.place_equity_order(
-                {
-                    "account_number": acct,
-                    "symbol": symbol,
-                    "side": side.lower(),
-                    "type": "limit",
-                    "quantity": str(quantity),
-                    "price": format(limit_price, "f"),
-                    "time_in_force": time_in_force,
-                    "market_hours": market_hours,
-                    "ref_id": ref_id,
-                }
-            )
+            with self._transport:
+                self._ensure_limit_schemas()
+                try:
+                    payload = self._transport.place_equity_order(
+                        {
+                            "account_number": acct,
+                            "symbol": symbol,
+                            "side": side.lower(),
+                            "type": "limit",
+                            "quantity": str(quantity),
+                            "limit_price": format(limit_price, "f"),
+                            "time_in_force": time_in_force,
+                            "market_hours": market_hours,
+                            "ref_id": ref_id,
+                        }
+                    )
+                except CurrentLiveTransportError:
+                    raise SupervisedExecutionError(
+                        "PLACE_EQUITY_ORDER_FAILED"
+                    ) from None
         except CurrentLiveTransportError:
             raise SupervisedExecutionError("PLACE_EQUITY_ORDER_FAILED") from None
         return _normalize_place_response(payload, raw_account_number=acct)
@@ -302,14 +330,20 @@ class RobinhoodLimitOrderExecutionAdapter(BrokerExecutionTransport):
     ) -> Mapping[str, object]:
         _require_nonblank_str(provider_order_id, "provider_order_id")
         acct = self._resolve_bound_account_number(account_fingerprint)
-        self._ensure_limit_schemas()
         try:
-            payload = self._transport.cancel_equity_order(
-                {
-                    "account_number": acct,
-                    "order_id": provider_order_id,
-                }
-            )
+            with self._transport:
+                self._ensure_limit_schemas()
+                try:
+                    payload = self._transport.cancel_equity_order(
+                        {
+                            "account_number": acct,
+                            "order_id": provider_order_id,
+                        }
+                    )
+                except CurrentLiveTransportError:
+                    raise SupervisedExecutionError(
+                        "CANCEL_EQUITY_ORDER_FAILED"
+                    ) from None
         except CurrentLiveTransportError:
             raise SupervisedExecutionError("CANCEL_EQUITY_ORDER_FAILED") from None
         sanitized = _sanitize_value(payload, raw_account_number=acct)

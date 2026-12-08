@@ -1,6 +1,57 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-AUTONOMOUS-DESKTOP-Q1 Architecture 147 desktop scheduler, OAuth expiry diagnostics, equity curve store, and SQLite backup verification
+## Current milestone — PM-EXECUTION-HARDEN-Q1 live-safety hardening, official Robinhood MCP schema alignment, and balanced strategy upgrade
+
+Building on accepted `PM-AUTONOMOUS-DESKTOP-Q1`
+(`0237d29363de2c7556a686bd8b3f142508619e00` / tree
+`2d2d0594ceae60cecad5a18dc94c0ea1ab5c4991`, feature FULL `48020607839`, develop
+`48021831818` SUCCESS with exact reuse), this source-only hardening sprint
+(executed via a 5-worker Gemini 4 Neon Low swarm + coordinator review) resolves
+all critical/high live-safety defects, aligns the Robinhood limit-order adapter
+with verified public official Robinhood MCP `tools/list` schemas, and upgrades
+the exploratory balanced strategy while keeping frozen A149 untouched and live
+trading gated (`live_order_dispatch_enabled=False` default):
+
+- **Official Robinhood MCP Schema Alignment & Execution Safety
+  (`supervised_execution.py`, `supervised_robinhood_adapter.py`):**
+  - Aligned `RobinhoodLimitOrderExecutionAdapter` with verified official
+    Robinhood MCP schemas (`limit_price` instead of `price`, nested
+    `data.order.id` / `data.order.state` response normalization, unsupported
+    `required`-field rejection, and single-session `with self._transport:` per
+    operation).
+  - Closed the `RESERVED` crash window (`_has_ambiguous_hold()` now treats
+    `status IN ('AMBIGUOUS_HOLD', 'RESERVED')` as active holds), added
+    `BaseException` / `mark_submitted()` failure latching, `response["status"]`
+    rejection handling (`mark_rejected()`), `observation_snapshot_id` +
+    freshness (`maximum_observation_age`) + coverage completeness + open
+    commitment deduction, pre-trade `review_equity_order()` with blocking
+    `order_checks` checks, emergency `cancel_open_bot_orders()`, and read-only
+    SQLite queries (`PRAGMA query_only = ON`).
+- **Balanced Strategy Upgrade (`pm_shadow_strategy.py`):** Decoupled
+  `BalancedShadowAllocation` ceilings to respect `RiskPolicy` (supporting up to
+  `90%` invested / `10%` cash when configured while keeping default `75%`/`25%`
+  backward-compatible), added deterministic trailing-60d `inverse_volatility`
+  weighting, `rank_buffer` turnover reduction, and `limit_price_collar_bps`
+  marketable-limit cash reservation. Frozen A149 remains untouched.
+- **Runtime & Desktop Hardening (`autonomous_runtime.py`,
+  `application_service.py`):** Persisted `last_completed_session` across
+  restarts in `EquityCurveStore`, added thread lock around `run_cycle()`, set
+  `reconciliation_clean=False` when `coordinator is None`, switched reads to
+  read-only SQLite, cached `kill_switch_state` off the 250 ms Qt UI thread, and
+  gated `PortfolioManagerApplicationService.start()` on engaged kill switch or
+  expired OAuth token.
+
+All 79 immutable protected custody files, 4 account-scope transcripts, and 22
+retained registered worktrees remain untouched.
+
+Next: after hosted FULL certification and exact-SHA `develop` fast-forward (no
+recursive docs closeout), run one separately reviewed **owner-executed read-only
+live mutation-schema check** (`tools/list` confirmation of `review_equity_order`
+/ `place_equity_order` / `cancel_equity_order` on your live Robinhood MCP
+server, zero orders placed) before any small-money supervised live order is
+ever authorized. Live trading remains NO-GO until separately reviewed.
+
+## Historical milestone — PM-AUTONOMOUS-DESKTOP-Q1 Architecture 147 desktop scheduler, OAuth expiry diagnostics, equity curve store, and SQLite backup verification
 
 Building on accepted `PM-SUPERVISED-PILOT-Q1`
 (`ec3b40eae1f947220c71b77581e8c22ea9086427` / tree

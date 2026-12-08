@@ -22,6 +22,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from decimal import Context, Decimal, localcontext
 from enum import StrEnum
 from pathlib import Path
+from threading import Lock
 from typing import Final
 from uuid import UUID, uuid5
 from zoneinfo import ZoneInfo
@@ -412,21 +413,31 @@ def _initialize_equity_schema(
 
 
 class _EquityStoreTransaction:
-    def __init__(self, path: Path, account_fingerprint: str) -> None:
+    def __init__(
+        self, path: Path, account_fingerprint: str, *, read_only: bool = False
+    ) -> None:
         self._path = path
         self._account_fingerprint = account_fingerprint
+        self._read_only = read_only
         self._connection: sqlite3.Connection | None = None
 
     def __enter__(self) -> sqlite3.Connection:
         connection: sqlite3.Connection | None = None
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            connection = sqlite3.connect(self._path, timeout=2.0)
-            connection.execute("PRAGMA busy_timeout = 2000")
-            connection.execute("PRAGMA journal_mode = DELETE")
-            connection.execute("PRAGMA synchronous = FULL")
-            connection.execute("BEGIN IMMEDIATE")
-            _initialize_equity_schema(connection, self._account_fingerprint)
+            if self._read_only:
+                uri = f"{self._path.resolve().as_uri()}?mode=ro"
+                connection = sqlite3.connect(uri, uri=True, timeout=2.0)
+                connection.execute("PRAGMA busy_timeout = 2000")
+                connection.execute("BEGIN DEFERRED")
+                _initialize_equity_schema(connection, self._account_fingerprint)
+            else:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                connection = sqlite3.connect(self._path, timeout=2.0)
+                connection.execute("PRAGMA busy_timeout = 2000")
+                connection.execute("PRAGMA journal_mode = DELETE")
+                connection.execute("PRAGMA synchronous = FULL")
+                connection.execute("BEGIN IMMEDIATE")
+                _initialize_equity_schema(connection, self._account_fingerprint)
         except AutonomousRuntimeError:
             if connection is not None:
                 connection.rollback()
@@ -451,7 +462,9 @@ class _EquityStoreTransaction:
         connection = self._connection
         if connection is not None:
             try:
-                if exc_type is None:
+                if self._read_only:
+                    connection.rollback()
+                elif exc_type is None:
                     connection.commit()
                 else:
                     connection.rollback()
@@ -532,8 +545,10 @@ class EquityCurveStore:
         """Return the bound account fingerprint."""
         return self._account_fingerprint
 
-    def _transaction(self) -> _EquityStoreTransaction:
-        return _EquityStoreTransaction(self._path, self._account_fingerprint)
+    def _transaction(self, *, read_only: bool = False) -> _EquityStoreTransaction:
+        return _EquityStoreTransaction(
+            self._path, self._account_fingerprint, read_only=read_only
+        )
 
     def record_snapshot(
         self,
@@ -593,6 +608,10 @@ class EquityCurveStore:
                     else canonical_decimal(bench_close_val),
                 ),
             )
+            connection.execute(
+                "INSERT OR REPLACE INTO store_metadata (name, value) VALUES (?, ?)",
+                ("last_completed_session", session_date.isoformat()),
+            )
 
             first_row = connection.execute(
                 "SELECT observed_at_utc, session_date, portfolio_equity, cash, "
@@ -619,9 +638,36 @@ class EquityCurveStore:
             benchmark_return_pct=benchmark_return_pct,
         )
 
+    def latest_session_date(self) -> date | None:
+        """Return the last persisted session date using a read-only transaction."""
+        if not self._path.exists():
+            return None
+        with self._transaction(read_only=True) as connection:
+            meta_row = connection.execute(
+                "SELECT value FROM store_metadata WHERE name = 'last_completed_session'"
+            ).fetchone()
+            if meta_row is not None:
+                raw_date = str(meta_row[0])
+            else:
+                point_row = connection.execute(
+                    "SELECT session_date FROM equity_curve_points "
+                    "ORDER BY sequence DESC LIMIT 1"
+                ).fetchone()
+                if point_row is None:
+                    return None
+                raw_date = str(point_row[0])
+        try:
+            return date.fromisoformat(raw_date)
+        except Exception as exc:
+            raise AutonomousRuntimeError(
+                "stored last_completed_session is malformed"
+            ) from exc
+
     def list_points(self) -> tuple[EquityCurvePoint, ...]:
         """Return all persisted equity curve points with exact cumulative returns."""
-        with self._transaction() as connection:
+        if not self._path.exists():
+            return ()
+        with self._transaction(read_only=True) as connection:
             rows = connection.execute(
                 "SELECT observed_at_utc, session_date, portfolio_equity, cash, "
                 "benchmark_symbol, benchmark_close "
@@ -780,7 +826,8 @@ class AutonomousDesktopScheduler:
         self._benchmark_close_fn = benchmark_close_fn
         self._warning_threshold = warning_threshold
         self._calendar = cal
-        self._last_completed_session: date | None = None
+        self._cycle_lock = Lock()
+        self._last_completed_session: date | None = equity_store.latest_session_date()
 
     def latest_closed_session(self, now_utc: datetime) -> tuple[date, bool]:
         """Resolve latest closed NYSE session and month-end flag as of now_utc."""
@@ -853,145 +900,151 @@ class AutonomousDesktopScheduler:
         now = normalize_utc(now_utc, "now_utc")
         _require_bool(force, "force")
 
-        closed_session, is_month_end = self.latest_closed_session(now)
-        oauth_status = evaluate_oauth_token_expiry(
-            expires_at_utc=self._oauth_expires_at_utc,
-            now_utc=now,
-            warning_threshold=self._warning_threshold,
-        )
+        with self._cycle_lock:
+            closed_session, is_month_end = self.latest_closed_session(now)
+            oauth_status = evaluate_oauth_token_expiry(
+                expires_at_utc=self._oauth_expires_at_utc,
+                now_utc=now,
+                warning_threshold=self._warning_threshold,
+            )
 
-        if self._coordinator is not None:
-            kill_switch = self._coordinator.store.kill_switch_state()
-            if kill_switch.engaged:
+            if self._coordinator is not None:
+                kill_switch = self._coordinator.store.kill_switch_state()
+                if kill_switch.engaged:
+                    return self._build_result(
+                        now_utc=now,
+                        closed_session=closed_session,
+                        is_month_end=is_month_end,
+                        oauth_status=oauth_status,
+                        action=ScheduledCycleAction.HALT_KILL_SWITCH,
+                        reconciliation_clean=False,
+                        kill_switch_engaged=True,
+                        equity_recorded=False,
+                        preview_generated=False,
+                        diagnostic=f"Halted by kill switch: {kill_switch.reason}",
+                    )
+
+            if oauth_status.status == "EXPIRED":
                 return self._build_result(
                     now_utc=now,
                     closed_session=closed_session,
                     is_month_end=is_month_end,
                     oauth_status=oauth_status,
-                    action=ScheduledCycleAction.HALT_KILL_SWITCH,
+                    action=ScheduledCycleAction.HALT_TOKEN_EXPIRED,
                     reconciliation_clean=False,
-                    kill_switch_engaged=True,
+                    kill_switch_engaged=False,
                     equity_recorded=False,
                     preview_generated=False,
-                    diagnostic=f"Halted by kill switch: {kill_switch.reason}",
+                    diagnostic=oauth_status.summary,
                 )
 
-        if oauth_status.status == "EXPIRED":
-            return self._build_result(
-                now_utc=now,
-                closed_session=closed_session,
-                is_month_end=is_month_end,
-                oauth_status=oauth_status,
-                action=ScheduledCycleAction.HALT_TOKEN_EXPIRED,
-                reconciliation_clean=False,
-                kill_switch_engaged=False,
-                equity_recorded=False,
-                preview_generated=False,
-                diagnostic=oauth_status.summary,
-            )
-
-        if closed_session == self._last_completed_session and not force:
-            return self._build_result(
-                now_utc=now,
-                closed_session=closed_session,
-                is_month_end=is_month_end,
-                oauth_status=oauth_status,
-                action=ScheduledCycleAction.SKIP_ALREADY_RAN_SESSION,
-                reconciliation_clean=False,
-                kill_switch_engaged=False,
-                equity_recorded=False,
-                preview_generated=False,
-                diagnostic=(
-                    f"Session {closed_session.isoformat()} already completed; "
-                    "skipping duplicate run"
-                ),
-            )
-
-        observation = self._observe_fn()
-        if not isinstance(observation, PortfolioObservation):
-            raise TypeError("observe_fn must return a PortfolioObservation")
-        if observation.account_fingerprint != self._account_binding.fingerprint:
-            raise AutonomousRuntimeError("ACCOUNT_FINGERPRINT_MISMATCH")
-
-        if self._coordinator is not None:
-            report = self._coordinator.reconcile_broker_state(observation, as_of=now)
-            if not report.clean:
+            if closed_session == self._last_completed_session and not force:
                 return self._build_result(
                     now_utc=now,
                     closed_session=closed_session,
                     is_month_end=is_month_end,
                     oauth_status=oauth_status,
-                    action=ScheduledCycleAction.HALT_RECONCILIATION_BLOCKED,
+                    action=ScheduledCycleAction.SKIP_ALREADY_RAN_SESSION,
                     reconciliation_clean=False,
                     kill_switch_engaged=False,
                     equity_recorded=False,
                     preview_generated=False,
                     diagnostic=(
-                        "Reconciliation blocked: "
-                        + (", ".join(report.blockers) or "UNSPECIFIED")
+                        f"Session {closed_session.isoformat()} already completed; "
+                        "skipping duplicate run"
                     ),
                 )
 
-        portfolio_equity = (
-            observation.broker_reported_equity
-            if observation.broker_reported_equity is not None
-            else observation.locally_computed_equity
-        )
-        if portfolio_equity is None or portfolio_equity <= _ZERO:
-            raise AutonomousRuntimeError(
-                "observation lacks valid positive portfolio equity for curve snapshot"
-            )
-        if observation.cash is None or observation.cash < _ZERO:
-            raise AutonomousRuntimeError(
-                "observation lacks valid nonnegative cash for curve snapshot"
-            )
+            observation = self._observe_fn()
+            if not isinstance(observation, PortfolioObservation):
+                raise TypeError("observe_fn must return a PortfolioObservation")
+            if observation.account_fingerprint != self._account_binding.fingerprint:
+                raise AutonomousRuntimeError("ACCOUNT_FINGERPRINT_MISMATCH")
 
-        self._preview_fn(observation, now)
-
-        benchmark_symbol: str | None = None
-        benchmark_close: Decimal | None = None
-        if self._benchmark_close_fn is not None:
-            benchmark_result = self._benchmark_close_fn(closed_session)
-            if benchmark_result is not None:
-                if (
-                    not isinstance(benchmark_result, tuple)
-                    or len(benchmark_result) != 2
-                ):
-                    raise AutonomousRuntimeError(
-                        "benchmark_close_fn must return (symbol, close) or None"
+            reconciliation_clean = False
+            if self._coordinator is not None:
+                report = self._coordinator.reconcile_broker_state(
+                    observation, as_of=now
+                )
+                if not report.clean:
+                    return self._build_result(
+                        now_utc=now,
+                        closed_session=closed_session,
+                        is_month_end=is_month_end,
+                        oauth_status=oauth_status,
+                        action=ScheduledCycleAction.HALT_RECONCILIATION_BLOCKED,
+                        reconciliation_clean=False,
+                        kill_switch_engaged=False,
+                        equity_recorded=False,
+                        preview_generated=False,
+                        diagnostic=(
+                            "Reconciliation blocked: "
+                            + (", ".join(report.blockers) or "UNSPECIFIED")
+                        ),
                     )
-                benchmark_symbol, benchmark_close = benchmark_result
+                reconciliation_clean = True
 
-        self._equity_store.record_snapshot(
-            observed_at_utc=now,
-            session_date=closed_session,
-            portfolio_equity=portfolio_equity,
-            cash=observation.cash,
-            benchmark_symbol=benchmark_symbol,
-            benchmark_close=benchmark_close,
-        )
-        self._last_completed_session = closed_session
+            portfolio_equity = (
+                observation.broker_reported_equity
+                if observation.broker_reported_equity is not None
+                else observation.locally_computed_equity
+            )
+            if portfolio_equity is None or portfolio_equity <= _ZERO:
+                raise AutonomousRuntimeError(
+                    "observation lacks valid positive portfolio equity "
+                    "for curve snapshot"
+                )
+            if observation.cash is None or observation.cash < _ZERO:
+                raise AutonomousRuntimeError(
+                    "observation lacks valid nonnegative cash for curve snapshot"
+                )
 
-        action = (
-            ScheduledCycleAction.RUN_MONTH_END_REBALANCE_PREVIEW
-            if is_month_end
-            else ScheduledCycleAction.RUN_DAILY_HEALTH_AND_SHADOW
-        )
-        return self._build_result(
-            now_utc=now,
-            closed_session=closed_session,
-            is_month_end=is_month_end,
-            oauth_status=oauth_status,
-            action=action,
-            reconciliation_clean=True,
-            kill_switch_engaged=False,
-            equity_recorded=True,
-            preview_generated=True,
-            diagnostic=(
-                f"Completed {action.value} for closed session "
-                f"{closed_session.isoformat()} ({oauth_status.status})"
-            ),
-        )
+            self._preview_fn(observation, now)
+
+            benchmark_symbol: str | None = None
+            benchmark_close: Decimal | None = None
+            if self._benchmark_close_fn is not None:
+                benchmark_result = self._benchmark_close_fn(closed_session)
+                if benchmark_result is not None:
+                    if (
+                        not isinstance(benchmark_result, tuple)
+                        or len(benchmark_result) != 2
+                    ):
+                        raise AutonomousRuntimeError(
+                            "benchmark_close_fn must return (symbol, close) or None"
+                        )
+                    benchmark_symbol, benchmark_close = benchmark_result
+
+            self._equity_store.record_snapshot(
+                observed_at_utc=now,
+                session_date=closed_session,
+                portfolio_equity=portfolio_equity,
+                cash=observation.cash,
+                benchmark_symbol=benchmark_symbol,
+                benchmark_close=benchmark_close,
+            )
+            self._last_completed_session = closed_session
+
+            action = (
+                ScheduledCycleAction.RUN_MONTH_END_REBALANCE_PREVIEW
+                if is_month_end
+                else ScheduledCycleAction.RUN_DAILY_HEALTH_AND_SHADOW
+            )
+            return self._build_result(
+                now_utc=now,
+                closed_session=closed_session,
+                is_month_end=is_month_end,
+                oauth_status=oauth_status,
+                action=action,
+                reconciliation_clean=reconciliation_clean,
+                kill_switch_engaged=False,
+                equity_recorded=True,
+                preview_generated=True,
+                diagnostic=(
+                    f"Completed {action.value} for closed session "
+                    f"{closed_session.isoformat()} ({oauth_status.status})"
+                ),
+            )
 
 
 def verify_state_backup_integrity(

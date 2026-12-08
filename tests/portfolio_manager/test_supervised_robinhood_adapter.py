@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import decimal
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -68,6 +68,7 @@ def _mcp_tool_schemas(
     omit_place_props: frozenset[str] = frozenset(),
     omit_cancel_props: frozenset[str] = frozenset(),
     omit_tools: frozenset[str] = frozenset(),
+    extra_required: Mapping[str, Sequence[str]] | None = None,
 ) -> list[SimpleNamespace]:
     entries: list[SimpleNamespace] = []
     for name in LIVE_TOOL_SURFACE:
@@ -84,7 +85,7 @@ def _mcp_tool_schemas(
                     "market_hours": {},
                     "time_in_force": {},
                     "quantity": {},
-                    "price": {},
+                    "limit_price": {},
                     "dollar_amount": {},
                 }
             )
@@ -100,7 +101,7 @@ def _mcp_tool_schemas(
                     "market_hours": {},
                     "time_in_force": {},
                     "quantity": {},
-                    "price": {},
+                    "limit_price": {},
                     "dollar_amount": {},
                     "ref_id": {},
                 }
@@ -117,6 +118,8 @@ def _mcp_tool_schemas(
                 for prop in ("account_number", "order_id")
                 if prop not in omit_cancel_props
             ]
+        if extra_required and name in extra_required:
+            required = [*required, *extra_required[name]]
         entries.append(
             SimpleNamespace(
                 name=name,
@@ -143,12 +146,14 @@ class _FakeMcpSession:
         self._discovery_error = discovery_error
         self.calls: list[tuple[str, dict[str, object]]] = []
         self.list_calls = 0
+        self.enter_count = 0
         self.client = SimpleNamespace(
             list_tools=self._list_tools,
             call_tool=self._call_tool,
         )
 
     async def __aenter__(self) -> SimpleNamespace:
+        self.enter_count += 1
         return self.client
 
     async def __aexit__(self, *args: object) -> None:
@@ -243,7 +248,7 @@ def _intent(
         quantity=quantity,
         limit_price=limit_price,
         preview_digest=hashlib.sha256(f"preview:rh:{label}".encode()).hexdigest(),
-        observation_snapshot_id=_SNAPSHOT_ID,
+        observation_snapshot_id=_observation().snapshot_id,
     )
 
 
@@ -281,13 +286,13 @@ def test_validate_limit_order_schemas_passes_and_fails_closed() -> None:
                 "market_hours",
                 "time_in_force",
                 "quantity",
-                "price",
+                "limit_price",
             }
         )
         == LIMIT_ORDER_REQUIRED_PROPERTIES
     )
 
-    for omitted in ("quantity", "price"):
+    for omitted in ("quantity", "limit_price"):
         missing_review = _advertised_tools_from_schemas(
             _mcp_tool_schemas(omit_review_props=frozenset({omitted}))
         )
@@ -321,6 +326,14 @@ def test_validate_limit_order_schemas_passes_and_fails_closed() -> None:
     )
     with pytest.raises(SupervisedExecutionError, match="LIMIT_ORDER_SCHEMA_MISSING"):
         validate_limit_order_schemas(missing_place_tool)
+
+    unsupported_req = _advertised_tools_from_schemas(
+        _mcp_tool_schemas(extra_required={"place_equity_order": ["dollar_amount"]})
+    )
+    with pytest.raises(
+        SupervisedExecutionError, match="LIMIT_ORDER_SCHEMA_UNSUPPORTED_REQUIRED"
+    ):
+        validate_limit_order_schemas(unsupported_req)
 
 
 def test_adapter_init_is_lazy_and_never_stores_raw_account_number() -> None:
@@ -529,7 +542,7 @@ def test_coordinator_and_adapter_eight_etf_small_money_limit_orders_and_no_resen
                 {"ok": True, "estimated_cost": "512.34"},
             ],
             "place_equity_order": [
-                {"data": {"id": "rh-pdbc-001", "state": "queued"}},
+                {"data": {"order": {"id": "rh-pdbc-001", "state": "queued"}}},
                 {"order_id": "rh-eem-002", "status": "submitted"},
                 {"id": "rh-qqq-003", "status": "confirmed"},
             ],
@@ -593,7 +606,8 @@ def test_coordinator_and_adapter_eight_etf_small_money_limit_orders_and_no_resen
             assert dispatch.dispatched is True
             assert dispatch.ambiguous_hold_latched is False
 
-    assert len(session.calls) == 6
+    assert len(session.calls) == 9
+    assert session.enter_count == 9
     place_calls = [args for name, args in session.calls if name == "place_equity_order"]
     assert len(place_calls) == 3
 
@@ -609,7 +623,7 @@ def test_coordinator_and_adapter_eight_etf_small_money_limit_orders_and_no_resen
             "side": "buy",
             "type": "limit",
             "quantity": str(qty),
-            "price": format(price, "f"),
+            "limit_price": format(price, "f"),
             "time_in_force": "gfd",
             "market_hours": "regular_hours",
             "ref_id": expected_intent.ref_id,
@@ -637,7 +651,7 @@ def test_coordinator_and_adapter_eight_etf_small_money_limit_orders_and_no_resen
     assert duplicate_result.status == "REJECTED"
     assert duplicate_result.reason == "DUPLICATE_ORDER_INTENT"
     assert duplicate_result.dispatched is False
-    assert len(session.calls) == 6
+    assert len(session.calls) == 9
 
 
 def test_transport_error_latches_durable_ambiguous_hold_across_restart(
@@ -783,9 +797,9 @@ def test_discovery_and_missing_order_id_and_transport_error_wrappers(
         )
     assert _RAW_ACCOUNT_NUMBER not in str(exc_disc.value)
 
-    # 2) Advertised schema missing price -> LIMIT_ORDER_SCHEMA_MISSING
+    # 2) Advertised schema missing limit_price -> LIMIT_ORDER_SCHEMA_MISSING
     bad_schema_session = _FakeMcpSession(
-        schemas=_mcp_tool_schemas(omit_place_props=frozenset({"price"}))
+        schemas=_mcp_tool_schemas(omit_place_props=frozenset({"limit_price"}))
     )
     adapter_bad_schema = _adapter(bad_schema_session)
     with pytest.raises(SupervisedExecutionError, match="LIMIT_ORDER_SCHEMA_MISSING"):

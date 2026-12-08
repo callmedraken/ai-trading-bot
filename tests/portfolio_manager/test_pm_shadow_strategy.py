@@ -1272,3 +1272,433 @@ def test_a149_custom_universe_packet_rejected_fail_closed() -> None:
             confirmed_candidate=ref,
             decision_at=decision_at,
         )
+
+
+def _make_oscillating_packet_and_admission(
+    *,
+    valuation_session: date,
+    as_of_utc: datetime,
+    slopes_by_symbol: dict[str, Decimal],
+    oscillation_by_symbol: dict[str, Decimal],
+    raw_close_by_symbol: dict[str, Decimal] | None = None,
+    universe: tuple[str, ...] = omi.OPERATIONAL_UNIVERSE,
+) -> tuple[omi.OperationalMarketInputAdmission, omi.OperationalDualBasisPacket]:
+    """Build a packet with controlled trailing daily return volatility per symbol."""
+    scope = omi.resolve_operational_market_input_scope(
+        valuation_session=valuation_session,
+        as_of_utc=as_of_utc,
+    )
+    sessions = scope.expected_signal_sessions
+    signal_series_list: list[omi.OperationalSymbolSeries] = []
+    exec_series_list: list[omi.OperationalSymbolSeries] = []
+
+    for sym_idx, sym in enumerate(universe):
+        slope = slopes_by_symbol[sym]
+        osc = oscillation_by_symbol.get(sym, Decimal("0"))
+        base = Decimal("100.00") + Decimal(sym_idx * 5)
+        sig_bars: list[omi.OperationalDailyBar] = []
+        for idx, sess in enumerate(sessions):
+            ts_utc = datetime(
+                sess.year, sess.month, sess.day, 0, 0, tzinfo=_NY
+            ).astimezone(UTC)
+            trend = base + Decimal(idx) * slope
+            jitter = osc if idx % 2 == 0 else -osc
+            close = (trend + jitter).quantize(Decimal("0.01"))
+            sig_bars.append(
+                omi.OperationalDailyBar(
+                    symbol=sym,
+                    session_date=sess,
+                    timestamp=ts_utc,
+                    open=close,
+                    high=close + Decimal("0.50"),
+                    low=close - Decimal("0.50"),
+                    close=close,
+                    volume=1_000_000 + idx,
+                )
+            )
+        signal_series_list.append(
+            omi.OperationalSymbolSeries(
+                symbol=sym,
+                price_basis=omi.OPERATIONAL_SIGNAL_PRICE_BASIS,
+                bars=tuple(sig_bars),
+            )
+        )
+        val_ts = datetime(
+            valuation_session.year,
+            valuation_session.month,
+            valuation_session.day,
+            0,
+            0,
+            tzinfo=_NY,
+        ).astimezone(UTC)
+        raw_close = (
+            raw_close_by_symbol[sym]
+            if raw_close_by_symbol is not None and sym in raw_close_by_symbol
+            else Decimal("200.00")
+        )
+        exec_series_list.append(
+            omi.OperationalSymbolSeries(
+                symbol=sym,
+                price_basis=omi.OPERATIONAL_EXECUTION_PRICE_BASIS,
+                bars=(
+                    omi.OperationalDailyBar(
+                        symbol=sym,
+                        session_date=valuation_session,
+                        timestamp=val_ts,
+                        open=raw_close,
+                        high=raw_close + Decimal("1.00"),
+                        low=raw_close - Decimal("1.00"),
+                        close=raw_close,
+                        volume=2_000_000,
+                    ),
+                ),
+            )
+        )
+
+    sig_tuple = tuple(signal_series_list)
+    exe_tuple = tuple(exec_series_list)
+    sig_id = omi._derive_dataset_identity(omi.OPERATIONAL_SIGNAL_PRICE_BASIS, sig_tuple)
+    exe_id = omi._derive_dataset_identity(
+        omi.OPERATIONAL_EXECUTION_PRICE_BASIS, exe_tuple
+    )
+    sig_sha = hashlib.sha256(sig_id.encode("utf-8")).hexdigest()
+    exe_sha = hashlib.sha256(exe_id.encode("utf-8")).hexdigest()
+    man_id = omi._derive_uuid5(
+        "test-manifest-osc", (valuation_session.isoformat(), sig_id, exe_id)
+    )
+    man_sha = hashlib.sha256(man_id.encode("utf-8")).hexdigest()
+    pkt_id = omi._derive_packet_identity(
+        scope=scope,
+        manifest_identity=man_id,
+        signal_dataset_identity=sig_id,
+        execution_dataset_identity=exe_id,
+        universe=universe,
+    )
+    packet = omi.OperationalDualBasisPacket(
+        packet_identity=pkt_id,
+        manifest_identity=man_id,
+        scope=scope,
+        signal_bars=sig_tuple,
+        execution_bars=exe_tuple,
+        signal_dataset_identity=sig_id,
+        signal_dataset_sha256=sig_sha,
+        execution_dataset_identity=exe_id,
+        execution_dataset_sha256=exe_sha,
+        manifest_sha256=man_sha,
+    )
+    admission = omi.OperationalMarketInputAdmission(
+        shadow_market_inputs_admitted=True,
+        valuation_session=scope.valuation_session,
+        signal_date=scope.signal_date,
+        as_of_utc=as_of_utc,
+        signal_dataset_identity=sig_id,
+        signal_dataset_sha256=sig_sha,
+        execution_dataset_identity=exe_id,
+        execution_dataset_sha256=exe_sha,
+        manifest_identity=man_id,
+        manifest_sha256=man_sha,
+        packet_identity=pkt_id,
+    )
+    return admission, packet
+
+
+def test_balanced_90pct_risk_policy_sizing() -> None:
+    valuation = date(2026, 12, 7)
+    observed_at = datetime(2026, 12, 7, 21, 1, 0, tzinfo=UTC)
+    decision_at = datetime(2026, 12, 7, 21, 2, 0, tzinfo=UTC)
+    slopes = {
+        "SPY": Decimal("0.20"),
+        "QQQ": Decimal("0.40"),
+        "IWM": Decimal("0.10"),
+        "EFA": Decimal("0.05"),
+        "EEM": Decimal("-0.02"),
+        "TLT": Decimal("0.02"),
+        "GLD": Decimal("0.30"),
+        "PDBC": Decimal("-0.04"),
+    }
+    raw_closes = {sym: Decimal("100.00") for sym in omi.OPERATIONAL_UNIVERSE}
+    admission, packet = _make_dual_basis_packet_and_admission(
+        valuation_session=valuation,
+        as_of_utc=observed_at,
+        slopes_by_symbol=slopes,
+        raw_close_by_symbol=raw_closes,
+    )
+    policy_90 = RiskPolicy(
+        maximum_position_weight=Decimal("0.30"),
+        maximum_total_exposure_weight=Decimal("0.90"),
+        minimum_cash_reserve_weight=Decimal("0.10"),
+    )
+    alloc_90 = pss.compute_balanced_top3_shadow_allocation(packet, policy=policy_90)
+    assert alloc_90.selected_targets == (
+        ("QQQ", Decimal("0.30")),
+        ("GLD", Decimal("0.30")),
+        ("SPY", Decimal("0.30")),
+    )
+    assert alloc_90.cash_weight == Decimal("0.10")
+    assert alloc_90.maximum_position_weight == Decimal("0.30")
+    assert alloc_90.maximum_total_exposure_weight == Decimal("0.90")
+    assert alloc_90.minimum_cash_reserve_weight == Decimal("0.10")
+
+    # Preview sizes 3 x 30% = 90% invested + 10% cash reserve.
+    snap = _make_q6_shadow_snapshot(observed_at=observed_at, cash=Decimal("10000.00"))
+    preview, _ = pss.build_balanced_top3_shadow_preview(
+        shadow_snapshot=snap,
+        packet=packet,
+        admission=admission,
+        decision_at=decision_at,
+        policy=policy_90,
+    )
+    assert not preview.order_plan.blocked
+    assert len(preview.order_plan.legs) == 3
+    total_gross = sum(
+        (leg.gross_notional for leg in preview.order_plan.legs), Decimal("0")
+    )
+    assert total_gross > Decimal("7500.00")
+    assert total_gross <= Decimal("9000.00")
+
+    # Default RiskPolicy() remains 25% x 3 = 75% + 25% cash.
+    alloc_default = pss.compute_balanced_top3_shadow_allocation(packet)
+    assert all(w == Decimal("0.25") for _, w in alloc_default.selected_targets)
+    assert alloc_default.cash_weight == Decimal("0.25")
+
+
+def test_balanced_inverse_volatility_weighting_and_ambient_context() -> None:
+    valuation = date(2026, 12, 7)
+    observed_at = datetime(2026, 12, 7, 21, 1, 0, tzinfo=UTC)
+    decision_at = datetime(2026, 12, 7, 21, 2, 0, tzinfo=UTC)
+    slopes = {
+        "SPY": Decimal("0.20"),
+        "QQQ": Decimal("0.40"),
+        "GLD": Decimal("0.30"),
+        "IWM": Decimal("0.05"),
+        "EFA": Decimal("-0.01"),
+        "EEM": Decimal("-0.02"),
+        "TLT": Decimal("-0.03"),
+        "PDBC": Decimal("-0.04"),
+    }
+    # SPY has low volatility, GLD medium, QQQ high.
+    oscillations = {
+        "SPY": Decimal("0.50"),
+        "GLD": Decimal("2.00"),
+        "QQQ": Decimal("6.00"),
+    }
+    raw_closes = {sym: Decimal("100.00") for sym in omi.OPERATIONAL_UNIVERSE}
+    admission, packet = _make_oscillating_packet_and_admission(
+        valuation_session=valuation,
+        as_of_utc=observed_at,
+        slopes_by_symbol=slopes,
+        oscillation_by_symbol=oscillations,
+        raw_close_by_symbol=raw_closes,
+    )
+    policy = RiskPolicy(
+        maximum_position_weight=Decimal("0.40"),
+        maximum_total_exposure_weight=Decimal("0.80"),
+        minimum_cash_reserve_weight=Decimal("0.20"),
+    )
+
+    alloc_normal = pss.compute_balanced_top3_shadow_allocation(
+        packet,
+        policy=policy,
+        weighting_mode="inverse_volatility",
+    )
+    with localcontext(Context(prec=4)):
+        alloc_prec4 = pss.compute_balanced_top3_shadow_allocation(
+            packet,
+            policy=policy,
+            weighting_mode="inverse_volatility",
+        )
+    assert alloc_prec4 == alloc_normal
+    assert alloc_normal.weighting_mode == "inverse_volatility"
+
+    weights = dict(alloc_normal.selected_targets)
+    assert set(weights) == {"QQQ", "GLD", "SPY"}
+    # Lower volatility receives higher weight (capped at 0.40).
+    assert weights["SPY"] > weights["GLD"] > weights["QQQ"]
+    assert all(Decimal("0") < w <= Decimal("0.40") for w in weights.values())
+    total_w = sum(weights.values(), Decimal("0"))
+    assert total_w <= Decimal("0.80")
+    assert alloc_normal.cash_weight >= Decimal("0.20")
+
+    snap = _make_q6_shadow_snapshot(observed_at=observed_at, cash=Decimal("10000.00"))
+    preview, _ = pss.build_balanced_top3_shadow_preview(
+        shadow_snapshot=snap,
+        packet=packet,
+        admission=admission,
+        decision_at=decision_at,
+        policy=policy,
+        weighting_mode="inverse_volatility",
+    )
+    assert not preview.order_plan.blocked
+    qty_by_sym = {str(leg.symbol): leg.quantity for leg in preview.order_plan.legs}
+    assert qty_by_sym["SPY"] > qty_by_sym["GLD"] > qty_by_sym["QQQ"]
+
+    with pytest.raises(pss.ShadowStrategyError, match="weighting_mode"):
+        pss.compute_balanced_top3_shadow_allocation(packet, weighting_mode="invalid")
+
+
+def test_balanced_rank_buffer_reduces_turnover() -> None:
+    valuation = date(2026, 12, 7)
+    close_utc = datetime(2026, 12, 7, 21, 0, 0, tzinfo=UTC)
+    observed_at = datetime(2026, 12, 7, 21, 1, 0, tzinfo=UTC)
+    decision_at = datetime(2026, 12, 7, 21, 2, 0, tzinfo=UTC)
+
+    # Positive ranks: QQQ (1), GLD (2), SPY (3), IWM (4), EFA (5); EEM negative.
+    slopes = {
+        "QQQ": Decimal("0.45"),
+        "GLD": Decimal("0.35"),
+        "SPY": Decimal("0.25"),
+        "IWM": Decimal("0.15"),
+        "EFA": Decimal("0.08"),
+        "TLT": Decimal("0.02"),
+        "EEM": Decimal("-0.05"),
+        "PDBC": Decimal("-0.10"),
+    }
+    raw_closes = {sym: Decimal("200.00") for sym in omi.OPERATIONAL_UNIVERSE}
+    admission, packet = _make_dual_basis_packet_and_admission(
+        valuation_session=valuation,
+        as_of_utc=observed_at,
+        slopes_by_symbol=slopes,
+        raw_close_by_symbol=raw_closes,
+    )
+    # Currently holding rank-4 IWM (positive) and negative-momentum EEM.
+    snap = _make_q6_shadow_snapshot(
+        observed_at=observed_at,
+        cash=Decimal("6000.00"),
+        positions=(
+            PositionObservation(
+                symbol=Symbol("IWM"),
+                quantity=Decimal("10"),
+                available_to_sell=Decimal("10"),
+                average_cost=Decimal("195.00"),
+                current_price=Decimal("200.00"),
+                price_observed_at=close_utc,
+                supported=True,
+                position_type=PositionType.LONG,
+            ),
+            PositionObservation(
+                symbol=Symbol("EEM"),
+                quantity=Decimal("10"),
+                available_to_sell=Decimal("10"),
+                average_cost=Decimal("195.00"),
+                current_price=Decimal("200.00"),
+                price_observed_at=close_utc,
+                supported=True,
+                position_type=PositionType.LONG,
+            ),
+        ),
+    )
+
+    # Without rank_buffer: IWM and EEM are both sold.
+    preview_no_buf, lineage_no_buf = pss.build_balanced_top3_shadow_preview(
+        shadow_snapshot=snap,
+        packet=packet,
+        admission=admission,
+        decision_at=decision_at,
+        rank_buffer=0,
+    )
+    sells_no_buf = {
+        str(leg.symbol)
+        for leg in preview_no_buf.order_plan.legs
+        if leg.side is PreviewSide.SELL
+    }
+    assert sells_no_buf == {"IWM", "EEM"}
+    assert lineage_no_buf.target_symbol == "QQQ,GLD,SPY"
+
+    # With rank_buffer=2: IWM (rank 4 <= 3+2) is retained; negative EEM is still sold.
+    preview_buf, lineage_buf = pss.build_balanced_top3_shadow_preview(
+        shadow_snapshot=snap,
+        packet=packet,
+        admission=admission,
+        decision_at=decision_at,
+        rank_buffer=2,
+    )
+    sells_buf = {
+        str(leg.symbol)
+        for leg in preview_buf.order_plan.legs
+        if leg.side is PreviewSide.SELL
+    }
+    assert sells_buf == {"EEM"}
+    assert lineage_buf.target_symbol == "QQQ,GLD,IWM"
+
+    with pytest.raises(pss.ShadowStrategyError, match="rank_buffer"):
+        pss.compute_balanced_top3_shadow_allocation(packet, rank_buffer=-1)
+
+
+def test_balanced_limit_price_collar_bps_and_pipeline_benchmark_forwarding() -> None:
+    valuation = date(2026, 12, 7)
+    observed_at = datetime(2026, 12, 7, 21, 1, 0, tzinfo=UTC)
+    decision_at = datetime(2026, 12, 7, 21, 2, 0, tzinfo=UTC)
+    slopes = {sym: Decimal("-0.05") for sym in omi.OPERATIONAL_UNIVERSE}
+    slopes["QQQ"] = Decimal("0.40")
+    raw_closes = {sym: Decimal("100.00") for sym in omi.OPERATIONAL_UNIVERSE}
+    admission, packet = _make_dual_basis_packet_and_admission(
+        valuation_session=valuation,
+        as_of_utc=observed_at,
+        slopes_by_symbol=slopes,
+        raw_close_by_symbol=raw_closes,
+    )
+    # Cash = 1000, zero slippage/commission, 0% reserve, 100% pos/exp cap:
+    # At price 100, collar=0 -> 10 shares ($1000); collar=30 bps -> $100.30 -> 9 shares.
+    tight_policy = RiskPolicy(
+        maximum_position_weight=Decimal("1.00"),
+        maximum_total_exposure_weight=Decimal("1.00"),
+        minimum_cash_reserve_weight=Decimal("0.00"),
+        slippage_bps=Decimal("0"),
+        estimated_commission=Decimal("0"),
+    )
+    snap = _make_q6_shadow_snapshot(observed_at=observed_at, cash=Decimal("1000.00"))
+    preview_0, _ = pss.build_balanced_top3_shadow_preview(
+        shadow_snapshot=snap,
+        packet=packet,
+        admission=admission,
+        decision_at=decision_at,
+        policy=tight_policy,
+        max_positions=1,
+        limit_price_collar_bps=0,
+    )
+    preview_30, _ = pss.build_balanced_top3_shadow_preview(
+        shadow_snapshot=snap,
+        packet=packet,
+        admission=admission,
+        decision_at=decision_at,
+        policy=tight_policy,
+        max_positions=1,
+        limit_price_collar_bps=30,
+    )
+    assert preview_0.order_plan.legs[0].quantity == Decimal("10")
+    assert preview_30.order_plan.legs[0].quantity == Decimal("9")
+
+    with pytest.raises(pss.ShadowStrategyError, match="limit_price_collar_bps"):
+        pss.build_balanced_top3_shadow_preview(
+            shadow_snapshot=snap,
+            packet=packet,
+            admission=admission,
+            decision_at=decision_at,
+            limit_price_collar_bps=-1,
+        )
+
+    # Verify benchmark_symbol and new options forward through both pipeline wrappers.
+    att = q6_accepted_account_scope_attestation()
+    binding = AccountBinding(att.account_fingerprint)
+    strategy_pipeline = pss.BalancedTop3ShadowStrategyPipeline(
+        packet,
+        admission,
+        policy=tight_policy,
+        max_positions=1,
+        benchmark_symbol="QQQ",
+        weighting_mode="inverse_volatility",
+        rank_buffer=1,
+        limit_price_collar_bps=30,
+    )
+    assert strategy_pipeline.benchmark_symbol == "QQQ"
+    assert strategy_pipeline.weighting_mode == "inverse_volatility"
+    assert strategy_pipeline.rank_buffer == 1
+    assert strategy_pipeline.limit_price_collar_bps == 30
+
+    eval_pipeline = pss.BalancedTop3ShadowEvaluationPipeline(
+        strategy_pipeline,
+        account_binding=binding,
+    )
+    evaluation = eval_pipeline(snap.observation, decision_at=decision_at)
+    assert len(evaluation.presentation.preview_legs) == 1
+    assert Decimal(evaluation.presentation.preview_legs[0].quantity) == Decimal("9")

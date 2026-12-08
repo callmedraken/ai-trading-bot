@@ -7,7 +7,7 @@ import re
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Protocol
@@ -18,11 +18,14 @@ from trading_bot.domain._validation import normalize_utc
 from trading_bot.portfolio_manager.models import (
     AccountBinding,
     ObservationCondition,
+    OrderCoverage,
     OrderOwnership,
     PortfolioObservation,
     _identity,
     canonical_decimal,
     decimal_multiply,
+    decimal_subtract,
+    decimal_sum,
 )
 
 _ZERO = Decimal("0")
@@ -154,6 +157,7 @@ class SupervisedExecutionPolicy:
     approved_symbols: frozenset[Symbol]
     whole_shares_only: bool = True
     limit_orders_only: bool = True
+    maximum_observation_age: timedelta = timedelta(minutes=5)
 
     def __post_init__(self) -> None:
         _require_bool(self.live_order_dispatch_enabled, "live_order_dispatch_enabled")
@@ -192,6 +196,10 @@ class SupervisedExecutionPolicy:
         _require_bool(self.limit_orders_only, "limit_orders_only")
         if self.limit_orders_only is not True:
             raise ValueError("limit_orders_only must be True")
+        if not isinstance(self.maximum_observation_age, timedelta):
+            raise TypeError("maximum_observation_age must be a timedelta")
+        if self.maximum_observation_age <= timedelta(0):
+            raise ValueError("maximum_observation_age must be positive")
 
 
 @dataclass(frozen=True, slots=True)
@@ -438,21 +446,30 @@ class BrokerExecutionTransport(Protocol):
 
 
 class _SupervisedStoreTransaction:
-    def __init__(self, path: Path, account_fingerprint: str) -> None:
+    def __init__(
+        self, path: Path, account_fingerprint: str, *, read_only: bool = False
+    ) -> None:
         self._path = path
         self._account_fingerprint = account_fingerprint
+        self._read_only = read_only
         self._connection: sqlite3.Connection | None = None
 
     def __enter__(self) -> sqlite3.Connection:
         connection: sqlite3.Connection | None = None
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
+            if not self._read_only:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
             connection = sqlite3.connect(self._path, timeout=2.0)
             connection.execute("PRAGMA busy_timeout = 2000")
-            connection.execute("PRAGMA journal_mode = DELETE")
-            connection.execute("PRAGMA synchronous = FULL")
-            connection.execute("BEGIN IMMEDIATE")
-            _initialize_schema(connection, self._account_fingerprint)
+            if self._read_only:
+                connection.execute("PRAGMA query_only = ON")
+                connection.execute("BEGIN")
+                _validate_existing_schema(connection, self._account_fingerprint)
+            else:
+                connection.execute("PRAGMA journal_mode = DELETE")
+                connection.execute("PRAGMA synchronous = FULL")
+                connection.execute("BEGIN IMMEDIATE")
+                _initialize_schema(connection, self._account_fingerprint)
         except SupervisedExecutionError:
             if connection is not None:
                 connection.rollback()
@@ -477,10 +494,10 @@ class _SupervisedStoreTransaction:
         connection = self._connection
         if connection is not None:
             try:
-                if exc_type is None:
-                    connection.commit()
-                else:
+                if self._read_only or exc_type is not None:
                     connection.rollback()
+                else:
+                    connection.commit()
             except sqlite3.Error:
                 connection.rollback()
                 raise SupervisedExecutionError(
@@ -557,6 +574,25 @@ def _initialize_schema(
         )
         return
 
+    _validate_existing_schema(
+        connection, account_fingerprint, existing_tables=existing_tables
+    )
+
+
+def _validate_existing_schema(
+    connection: sqlite3.Connection,
+    account_fingerprint: str,
+    *,
+    existing_tables: set[str] | None = None,
+) -> None:
+    if existing_tables is None:
+        existing_tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        }
     if frozenset(existing_tables) != _REQUIRED_TABLES:
         raise SupervisedExecutionError(
             "supervised execution database schema is incomplete"
@@ -641,7 +677,7 @@ def _read_kill_switch(connection: sqlite3.Connection) -> KillSwitchState:
 def _has_ambiguous_hold(connection: sqlite3.Connection) -> bool:
     row = connection.execute(
         "SELECT 1 FROM broker_execution_intents "
-        "WHERE ambiguous_hold = 1 OR status = 'AMBIGUOUS_HOLD' LIMIT 1"
+        "WHERE ambiguous_hold = 1 OR status IN ('AMBIGUOUS_HOLD', 'RESERVED') LIMIT 1"
     ).fetchone()
     return row is not None
 
@@ -735,11 +771,20 @@ class SupervisedExecutionStore:
         """Return the bound account fingerprint."""
         return self._account_fingerprint
 
-    def _transaction(self) -> _SupervisedStoreTransaction:
-        return _SupervisedStoreTransaction(self._path, self._account_fingerprint)
+    def _transaction(self, *, read_only: bool = False) -> _SupervisedStoreTransaction:
+        return _SupervisedStoreTransaction(
+            self._path, self._account_fingerprint, read_only=read_only
+        )
 
     def kill_switch_state(self) -> KillSwitchState:
-        with self._transaction() as connection:
+        if not self._path.exists():
+            return KillSwitchState(
+                engaged=False,
+                reason=None,
+                updated_at=datetime.fromisoformat(_EPOCH_UTC),
+                updated_by="system",
+            )
+        with self._transaction(read_only=True) as connection:
             return _read_kill_switch(connection)
 
     def engage_kill_switch(
@@ -790,7 +835,9 @@ class SupervisedExecutionStore:
             return _read_kill_switch(connection)
 
     def has_ambiguous_hold(self) -> bool:
-        with self._transaction() as connection:
+        if not self._path.exists():
+            return False
+        with self._transaction(read_only=True) as connection:
             return _has_ambiguous_hold(connection)
 
     def reserve_intent(
@@ -897,6 +944,59 @@ class SupervisedExecutionStore:
                 leg_id=leg_id,
                 actor="coordinator",
                 detail={"provider_order_id": provider_id},
+                occurred_at=at_utc,
+            )
+            updated = connection.execute(
+                f"{_INTENT_SELECT} WHERE intent_id = ? AND leg_id = ?",
+                (intent_id, leg_id),
+            ).fetchone()
+            assert updated is not None
+            return _row_to_stored_intent(updated)
+
+    def mark_rejected(
+        self,
+        intent_id: str,
+        leg_id: str,
+        *,
+        reason: str,
+        provider_order_id: str | None = None,
+        at: datetime,
+    ) -> StoredExecutionIntent:
+        _require_nonblank(intent_id, "intent_id")
+        _require_nonblank(leg_id, "leg_id")
+        _require_nonblank(reason, "reason")
+        provider_id: str | None = None
+        if provider_order_id is not None:
+            provider_id = _require_nonblank(
+                provider_order_id, "provider_order_id"
+            ).strip()
+        at_utc = normalize_utc(at, "at")
+        with self._transaction() as connection:
+            row = connection.execute(
+                f"{_INTENT_SELECT} WHERE intent_id = ? AND leg_id = ?",
+                (intent_id, leg_id),
+            ).fetchone()
+            if row is None:
+                raise SupervisedExecutionError("INTENT_NOT_FOUND")
+            stored = _row_to_stored_intent(row)
+            if stored.status != "RESERVED" or stored.ambiguous_hold:
+                raise SupervisedExecutionError(
+                    f"cannot mark_rejected from status {stored.status}"
+                )
+            connection.execute(
+                "UPDATE broker_execution_intents "
+                "SET status = 'REJECTED', provider_order_id = ?, "
+                "ambiguous_hold = 0, reason = ?, updated_at = ? "
+                "WHERE intent_id = ? AND leg_id = ?",
+                (provider_id, reason, at_utc.isoformat(), intent_id, leg_id),
+            )
+            _append_event(
+                connection,
+                event_type="INTENT_REJECTED",
+                intent_id=intent_id,
+                leg_id=leg_id,
+                actor="coordinator",
+                detail={"reason": reason, "provider_order_id": provider_id},
                 occurred_at=at_utc,
             )
             updated = connection.execute(
@@ -1046,10 +1146,15 @@ class SupervisedExecutionStore:
             if row is None:
                 raise SupervisedExecutionError("INTENT_NOT_FOUND")
             stored = _row_to_stored_intent(row)
-            if not stored.ambiguous_hold:
+            if not stored.ambiguous_hold and stored.status not in {
+                "AMBIGUOUS_HOLD",
+                "RESERVED",
+            }:
                 raise SupervisedExecutionError("NO_AMBIGUOUS_HOLD")
             next_status = (
-                "RESOLVED" if stored.status == "AMBIGUOUS_HOLD" else stored.status
+                "RESOLVED"
+                if stored.status in {"AMBIGUOUS_HOLD", "RESERVED"}
+                else stored.status
             )
             connection.execute(
                 "UPDATE broker_execution_intents "
@@ -1074,7 +1179,9 @@ class SupervisedExecutionStore:
             return _row_to_stored_intent(updated)
 
     def known_order_identities(self) -> tuple[frozenset[str], frozenset[str]]:
-        with self._transaction() as connection:
+        if not self._path.exists():
+            return frozenset(), frozenset()
+        with self._transaction(read_only=True) as connection:
             rows = connection.execute(
                 "SELECT provider_order_id, ref_id FROM broker_execution_intents"
             ).fetchall()
@@ -1087,7 +1194,9 @@ class SupervisedExecutionStore:
     def get_intent(self, intent_id: str, leg_id: str) -> StoredExecutionIntent | None:
         _require_nonblank(intent_id, "intent_id")
         _require_nonblank(leg_id, "leg_id")
-        with self._transaction() as connection:
+        if not self._path.exists():
+            return None
+        with self._transaction(read_only=True) as connection:
             row = connection.execute(
                 f"{_INTENT_SELECT} WHERE intent_id = ? AND leg_id = ?",
                 (intent_id, leg_id),
@@ -1095,9 +1204,51 @@ class SupervisedExecutionStore:
         return None if row is None else _row_to_stored_intent(row)
 
     def list_intents(self) -> tuple[StoredExecutionIntent, ...]:
-        with self._transaction() as connection:
+        if not self._path.exists():
+            return ()
+        with self._transaction(read_only=True) as connection:
             rows = connection.execute(f"{_INTENT_SELECT} ORDER BY rowid ASC").fetchall()
         return tuple(_row_to_stored_intent(row) for row in rows)
+
+
+def _review_response_has_blocking_rejection(response: Mapping[str, object]) -> bool:
+    containers: list[Mapping[str, object]] = [response]
+    nested_data = response.get("data")
+    if isinstance(nested_data, Mapping):
+        containers.append(nested_data)
+    for container in containers:
+        if container.get("ok") is False or container.get("approved") is False:
+            return True
+        raw_status = container.get("status")
+        if isinstance(raw_status, str) and raw_status.strip().casefold() in {
+            "rejected",
+            "failed",
+            "blocked",
+            "error",
+        }:
+            return True
+        for key in ("rejections", "errors", "blockers"):
+            items = container.get(key)
+            if isinstance(items, (list, tuple, set, frozenset)) and len(items) > 0:
+                return True
+        order_checks = container.get("order_checks")
+        if isinstance(order_checks, (list, tuple)):
+            for check in order_checks:
+                if not isinstance(check, Mapping):
+                    continue
+                if check.get("blocking") is True:
+                    return True
+                check_status = check.get("status") or check.get("result")
+                if isinstance(
+                    check_status, str
+                ) and check_status.strip().casefold() in {
+                    "failed",
+                    "rejected",
+                    "blocked",
+                    "error",
+                }:
+                    return True
+    return False
 
 
 class SupervisedExecutionCoordinator:
@@ -1176,6 +1327,27 @@ class SupervisedExecutionCoordinator:
             != self._account_binding.fingerprint
         ):
             blockers.append("ACCOUNT_FINGERPRINT_MISMATCH")
+
+        observation_age = checked_at - observation.observed_at
+        if (
+            observation_age < timedelta(0)
+            or observation_age > self._policy.maximum_observation_age
+        ):
+            blockers.append("OBSERVATION_STALE")
+
+        coverage = observation.coverage
+        if not (
+            coverage.portfolio_complete
+            and coverage.positions_complete
+            and coverage.quotes_complete
+            and coverage.pagination_complete
+        ):
+            blockers.append("INCOMPLETE_OBSERVATION_COVERAGE")
+        if coverage.order_scope in {
+            OrderCoverage.UNKNOWN,
+            OrderCoverage.NOT_AVAILABLE,
+        }:
+            blockers.append("ORDER_COVERAGE_UNAVAILABLE")
 
         if ObservationCondition.DUPLICATE_ORDER_ID in observation.conditions:
             blockers.append("DUPLICATE_ORDER_ID")
@@ -1316,11 +1488,39 @@ class SupervisedExecutionCoordinator:
         if not report.clean:
             return _rejected(f"RECONCILIATION_BLOCKED:{','.join(report.blockers)}")
 
-        if intent.side == "BUY":
+        if intent.observation_snapshot_id != observation.snapshot_id:
+            return _rejected("OBSERVATION_SNAPSHOT_MISMATCH")
+
+        existing_intents = self._store.list_intents()
+        for existing in existing_intents:
             if (
-                observation.unleveraged_buying_power is None
-                or observation.unleveraged_buying_power < intent.order_notional
-            ):
+                existing.intent_id == intent.intent_id
+                and existing.leg_id == intent.leg_id
+            ) or existing.ref_id == intent.ref_id:
+                return _rejected("DUPLICATE_ORDER_INTENT")
+
+        open_statuses = {"RESERVED", "SUBMITTED", "PARTIALLY_FILLED"}
+        if intent.side == "BUY":
+            committed_buy = decimal_sum(
+                [
+                    decimal_multiply(
+                        Decimal(existing.quantity - existing.filled_quantity),
+                        existing.limit_price,
+                    )
+                    for existing in existing_intents
+                    if existing.side == "BUY"
+                    and existing.status in open_statuses
+                    and existing.quantity > existing.filled_quantity
+                ]
+            )
+            available_bp = (
+                None
+                if observation.unleveraged_buying_power is None
+                else decimal_subtract(
+                    observation.unleveraged_buying_power, committed_buy
+                )
+            )
+            if available_bp is None or available_bp < intent.order_notional:
                 return _rejected("INSUFFICIENT_UNLEVERAGED_BUYING_POWER")
         else:
             available = _ZERO
@@ -1328,8 +1528,37 @@ class SupervisedExecutionCoordinator:
                 if position.symbol == intent.symbol:
                     available = position.available_to_sell
                     break
-            if available < Decimal(intent.quantity):
+            committed_sell = sum(
+                (
+                    existing.quantity - existing.filled_quantity
+                    for existing in existing_intents
+                    if existing.side == "SELL"
+                    and existing.symbol == intent.symbol
+                    and existing.status in open_statuses
+                    and existing.quantity > existing.filled_quantity
+                ),
+                start=0,
+            )
+            effective_available = decimal_subtract(available, Decimal(committed_sell))
+            if effective_available < Decimal(intent.quantity):
                 return _rejected("INSUFFICIENT_AVAILABLE_TO_SELL")
+
+        try:
+            review_response = self._transport.review_equity_order(
+                account_fingerprint=self._account_binding.fingerprint,
+                symbol=str(intent.symbol),
+                side=intent.side,
+                quantity=intent.quantity,
+                limit_price=intent.limit_price,
+                time_in_force=intent.time_in_force,
+                market_hours=intent.market_hours,
+            )
+        except Exception as exc:
+            return _rejected(f"ORDER_REVIEW_FAILED:{type(exc).__name__}")
+        if not isinstance(review_response, Mapping):
+            return _rejected("ORDER_REVIEW_FAILED:malformed_response")
+        if _review_response_has_blocking_rejection(review_response):
+            return _rejected("ORDER_REVIEW_REJECTED")
 
         try:
             self._store.reserve_intent(intent, at=now)
@@ -1365,11 +1594,49 @@ class SupervisedExecutionCoordinator:
                 ambiguous_hold_latched=True,
                 dispatched=True,
             )
+        except BaseException as exc:
+            reason = f"TRANSPORT_ERROR:{type(exc).__name__}"
+            self._store.mark_ambiguous_hold(
+                intent.intent_id,
+                intent.leg_id,
+                reason=reason,
+                at=now,
+            )
+            raise
 
+        raw_status = response.get("status") if isinstance(response, Mapping) else None
         raw_order_id = (
             response.get("order_id") if isinstance(response, Mapping) else None
         )
-        if not isinstance(raw_order_id, str) or not raw_order_id.strip():
+        provider_order_id = (
+            raw_order_id.strip()
+            if isinstance(raw_order_id, str) and raw_order_id.strip()
+            else None
+        )
+        if isinstance(raw_status, str) and raw_status.strip().casefold() in {
+            "rejected",
+            "failed",
+        }:
+            reason = f"BROKER_ORDER_{raw_status.strip().upper()}"
+            self._store.mark_rejected(
+                intent.intent_id,
+                intent.leg_id,
+                reason=reason,
+                provider_order_id=provider_order_id,
+                at=now,
+            )
+            return SupervisedDispatchResult(
+                intent_id=intent.intent_id,
+                leg_id=intent.leg_id,
+                ref_id=intent.ref_id,
+                status="REJECTED",
+                provider_order_id=provider_order_id,
+                reason=reason,
+                ambiguous_hold_latched=False,
+                dispatched=True,
+            )
+
+        if provider_order_id is None:
             reason = "MALFORMED_TRANSPORT_RESPONSE:missing_order_id"
             self._store.mark_ambiguous_hold(
                 intent.intent_id,
@@ -1388,13 +1655,34 @@ class SupervisedExecutionCoordinator:
                 dispatched=True,
             )
 
-        provider_order_id = raw_order_id.strip()
-        self._store.mark_submitted(
-            intent.intent_id,
-            intent.leg_id,
-            provider_order_id=provider_order_id,
-            at=now,
-        )
+        try:
+            self._store.mark_submitted(
+                intent.intent_id,
+                intent.leg_id,
+                provider_order_id=provider_order_id,
+                at=now,
+            )
+        except Exception as exc:
+            reason = f"STORE_UPDATE_FAILED:{type(exc).__name__}"
+            try:
+                self._store.mark_ambiguous_hold(
+                    intent.intent_id,
+                    intent.leg_id,
+                    reason=reason,
+                    at=now,
+                )
+            except Exception:
+                pass
+            return SupervisedDispatchResult(
+                intent_id=intent.intent_id,
+                leg_id=intent.leg_id,
+                ref_id=intent.ref_id,
+                status="AMBIGUOUS_HOLD",
+                provider_order_id=provider_order_id,
+                reason=reason,
+                ambiguous_hold_latched=True,
+                dispatched=True,
+            )
         return SupervisedDispatchResult(
             intent_id=intent.intent_id,
             leg_id=intent.leg_id,
@@ -1405,6 +1693,49 @@ class SupervisedExecutionCoordinator:
             ambiguous_hold_latched=False,
             dispatched=True,
         )
+
+    def cancel_open_bot_orders(
+        self, *, actor: str, at: datetime
+    ) -> tuple[StoredExecutionIntent, ...]:
+        _require_nonblank(actor, "actor")
+        at_utc = normalize_utc(at, "at")
+        open_intents = [
+            intent
+            for intent in self._store.list_intents()
+            if intent.status in {"SUBMITTED", "PARTIALLY_FILLED"}
+            and intent.provider_order_id is not None
+        ]
+        cancelled: list[StoredExecutionIntent] = []
+        failed_ids: list[str] = []
+        for intent in open_intents:
+            assert intent.provider_order_id is not None
+            try:
+                self._transport.cancel_equity_order(
+                    account_fingerprint=self._account_binding.fingerprint,
+                    provider_order_id=intent.provider_order_id,
+                )
+            except Exception as exc:
+                self._store.mark_ambiguous_hold(
+                    intent.intent_id,
+                    intent.leg_id,
+                    reason=f"CANCEL_ERROR:{type(exc).__name__}",
+                    at=at_utc,
+                )
+                failed_ids.append(intent.provider_order_id)
+                continue
+            updated = self._store.record_fill_progress(
+                intent.intent_id,
+                intent.leg_id,
+                filled_quantity=intent.filled_quantity,
+                status="CANCELLED",
+                at=at_utc,
+            )
+            cancelled.append(updated)
+        if failed_ids:
+            raise SupervisedExecutionError(
+                f"CANCEL_OPEN_BOT_ORDERS_FAILED:{','.join(failed_ids)}"
+            )
+        return tuple(cancelled)
 
 
 __all__ = [

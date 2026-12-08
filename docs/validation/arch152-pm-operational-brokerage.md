@@ -1,5 +1,24 @@
 # Portfolio Manager brokerage operating boundary
 
+## PM-EXECUTION-HARDEN-Q1 live-safety hardening and official MCP schema alignment (source-only)
+
+Aligned `supervised_robinhood_adapter.py` with official Robinhood Agentic
+Trading MCP `tools/list` schemas (`limit_price` instead of `price`, nested
+`data.order.id`/`data.order.state` extraction, single MCP session per call,
+unsupported `required`-field rejection) and hardened `supervised_execution.py`,
+`autonomous_runtime.py`, and `application_service.py`:
+
+- `_has_ambiguous_hold()` treats `status IN ('AMBIGUOUS_HOLD', 'RESERVED')` as
+  active holds, closing the process-crash window during `place_equity_order`.
+- `dispatch_order()` validates `observation_snapshot_id`, observation freshness,
+  coverage completeness, open commitments, pre-trade `review_equity_order()`
+  and `order_checks`, `response["status"]` rejections, and `BaseException`
+  latching; `cancel_open_bot_orders()` provides emergency bot-order cancel.
+- Read-only SQLite queries no longer acquire `BEGIN IMMEDIATE` write locks;
+  `PortfolioManagerApplicationService.start()` blocks when the durable kill
+  switch is engaged or OAuth is expired, and `AutonomousDesktopScheduler`
+  persists `last_completed_session` across restarts. Live trading remains NO-GO.
+
 ## PM-SUPERVISED-PILOT-Q1 Robinhood limit-order adapter and desktop kill switch (source-only)
 
 `src/trading_bot/portfolio_manager/supervised_robinhood_adapter.py` adds a

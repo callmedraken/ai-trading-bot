@@ -291,22 +291,22 @@ class A149ShadowSignal:
         object.__setattr__(self, "ranked_scores", ranked)
 
 
-def compute_a149_shadow_signal(
+def _compute_ranked_momentum(
     packet: OperationalDualBasisPacket,
-) -> A149ShadowSignal:
-    """Compute the frozen A149 12-1 month momentum signal from signal_bars.
-
-    Matches `experiments/arch149_monthly_defensive_rotation.py::_signals`
-    identically:
-    - Uses `DECIMAL_CONTEXT` inside `localcontext`
-    - `prior = bars[signal_idx - RANK_LOOKBACK].close` (`RANK_LOOKBACK = 252`)
-    - `recent = bars[signal_idx - SIGNAL_LOOKBACK].close` (`SIGNAL_LOOKBACK = 21`)
-    - `score = recent / prior - Decimal(1)`
-    - Tie-break by `OPERATIONAL_UNIVERSE.index(symbol)`
-    - Positive-score gate: top symbol if `score > 0`, else `"CASH"`.
-    """
+    universe: tuple[str, ...],
+) -> tuple[tuple[str, Decimal], ...]:
+    """Compute exact 12-1m momentum across `universe` with deterministic tie-break."""
     if type(packet) is not OperationalDualBasisPacket:
         raise ShadowStrategyError("packet must be an OperationalDualBasisPacket")
+    if (
+        not isinstance(universe, tuple)
+        or not universe
+        or len(set(universe)) != len(universe)
+        or any(type(sym) is not str or not sym.strip() for sym in universe)
+    ):
+        raise ShadowStrategyError(
+            "universe must be a non-empty tuple of unique symbols"
+        )
     sessions = packet.scope.expected_signal_sessions
     signal_date = packet.scope.signal_date
     if signal_date not in sessions:
@@ -316,10 +316,14 @@ def compute_a149_shadow_signal(
         raise ShadowStrategyError(
             f"signal_date requires at least {RANK_LOOKBACK} prior completed sessions"
         )
+    if len(packet.signal_bars) != len(universe):
+        raise ShadowStrategyError(
+            "signal_bars universe ordering or price basis mismatch"
+        )
 
     scores: list[tuple[str, Decimal]] = []
     with localcontext(DECIMAL_CONTEXT):
-        for symbol_idx, symbol in enumerate(OPERATIONAL_UNIVERSE):
+        for symbol_idx, symbol in enumerate(universe):
             series = packet.signal_bars[symbol_idx]
             if (
                 series.symbol != symbol
@@ -347,9 +351,25 @@ def compute_a149_shadow_signal(
                 raise ShadowStrategyError(f"non-finite momentum score for {symbol}")
             scores.append((symbol, score))
 
-    ranked = tuple(
-        sorted(scores, key=lambda item: (-item[1], OPERATIONAL_UNIVERSE.index(item[0])))
-    )
+    return tuple(sorted(scores, key=lambda item: (-item[1], universe.index(item[0]))))
+
+
+def compute_a149_shadow_signal(
+    packet: OperationalDualBasisPacket,
+) -> A149ShadowSignal:
+    """Compute the frozen A149 12-1 month momentum signal from signal_bars.
+
+    Matches `experiments/arch149_monthly_defensive_rotation.py::_signals`
+    identically:
+    - Uses `DECIMAL_CONTEXT` inside `localcontext`
+    - `prior = bars[signal_idx - RANK_LOOKBACK].close` (`RANK_LOOKBACK = 252`)
+    - `recent = bars[signal_idx - SIGNAL_LOOKBACK].close` (`SIGNAL_LOOKBACK = 21`)
+    - `score = recent / prior - Decimal(1)`
+    - Tie-break by `OPERATIONAL_UNIVERSE.index(symbol)`
+    - Positive-score gate: top symbol if `score > 0`, else `"CASH"`.
+    """
+    ranked = _compute_ranked_momentum(packet, OPERATIONAL_UNIVERSE)
+    signal_date = packet.scope.signal_date
     target_symbol = ranked[0][0] if ranked[0][1] > _ZERO else CASH
     signal_identity = _shadow_uuid5(
         "a149-shadow-signal",
@@ -472,17 +492,20 @@ class ShadowStrategyLineage:
                 f"production_status must be {SHADOW_PRODUCTION_STATUS}"
             )
         ranked = tuple(self.ranked_scores)
-        if len(ranked) != len(OPERATIONAL_UNIVERSE) or any(
+        if not ranked or any(
             type(item) is not tuple
             or len(item) != 2
             or type(item[0]) is not str
+            or not item[0].strip()
             or type(item[1]) is not str
-            or item[0] not in OPERATIONAL_UNIVERSE
+            or not item[1].strip()
             for item in ranked
         ):
             raise ShadowStrategyError(
-                "ranked_scores must contain (symbol, score_str) pairs for all 8 ETFs"
+                "ranked_scores must contain nonblank (symbol, score_str) pairs"
             )
+        if len({sym for sym, _ in ranked}) != len(ranked):
+            raise ShadowStrategyError("ranked_scores must contain unique symbols")
         object.__setattr__(self, "ranked_scores", ranked)
 
     def to_dict(self) -> dict[str, object]:
@@ -685,10 +708,23 @@ def _extract_raw_quotes(
     packet: OperationalDualBasisPacket,
     admission: OperationalMarketInputAdmission,
     close_utc: datetime,
+    *,
+    universe: tuple[str, ...] | None = None,
 ) -> tuple[dict[str, Decimal], tuple[MarketQuote, ...]]:
+    target_universe = (
+        tuple(item.symbol for item in packet.signal_bars)
+        if universe is None
+        else universe
+    )
+    if (
+        not target_universe
+        or len(set(target_universe)) != len(target_universe)
+        or len(packet.execution_bars) != len(target_universe)
+    ):
+        raise ShadowStrategyError("execution_bars universe mismatch")
     raw_closes: dict[str, Decimal] = {}
     quotes: list[MarketQuote] = []
-    for symbol in OPERATIONAL_UNIVERSE:
+    for symbol in target_universe:
         series = next(
             (item for item in packet.execution_bars if item.symbol == symbol), None
         )
@@ -754,7 +790,9 @@ def _prepare_a149_inputs(
     )
 
     signal = compute_a149_shadow_signal(packet)
-    raw_closes, quotes = _extract_raw_quotes(packet, admission, close_utc)
+    raw_closes, quotes = _extract_raw_quotes(
+        packet, admission, close_utc, universe=OPERATIONAL_UNIVERSE
+    )
 
     score_by_symbol = dict(signal.ranked_scores)
     market_signals = tuple(
@@ -993,6 +1031,14 @@ class A149ShadowStrategyPipeline:
         )
         if type(packet) is not OperationalDualBasisPacket:
             raise ShadowStrategyError("packet must be OperationalDualBasisPacket")
+        if (
+            tuple(item.symbol for item in packet.signal_bars) != OPERATIONAL_UNIVERSE
+            or tuple(item.symbol for item in packet.execution_bars)
+            != OPERATIONAL_UNIVERSE
+        ):
+            raise ShadowStrategyError(
+                "A149ShadowStrategyPipeline requires exact OPERATIONAL_UNIVERSE"
+            )
         if type(admission) is not OperationalMarketInputAdmission:
             raise ShadowStrategyError(
                 "admission must be OperationalMarketInputAdmission"
@@ -1391,7 +1437,7 @@ class A149ShadowEvaluationPipeline:
 
 @dataclass(frozen=True, slots=True)
 class BalancedShadowAllocation:
-    """Exploratory, unconfirmed balanced top-N cross-asset shadow allocation."""
+    """Exploratory, unconfirmed balanced top-N cross-asset/equity shadow allocation."""
 
     allocation_identity: str
     strategy_id: str
@@ -1403,6 +1449,10 @@ class BalancedShadowAllocation:
     ranked_scores: tuple[tuple[str, Decimal], ...]
     signal_dataset_sha256: str
     live_trading_approved: bool = False
+    benchmark_symbol: str | None = None
+    benchmark_momentum_score: Decimal | None = None
+    selected_average_momentum: Decimal | None = None
+    relative_momentum_vs_benchmark: Decimal | None = None
 
     def __post_init__(self) -> None:
         try:
@@ -1428,32 +1478,31 @@ class BalancedShadowAllocation:
             raise ShadowStrategyError("signal_date cannot follow valuation_session")
 
         ranked = tuple(self.ranked_scores)
-        if (
-            len(ranked) != len(OPERATIONAL_UNIVERSE)
-            or len({sym for sym, _ in ranked}) != len(OPERATIONAL_UNIVERSE)
-            or any(
-                sym not in OPERATIONAL_UNIVERSE
-                or type(score) is not Decimal
-                or not score.is_finite()
-                for sym, score in ranked
-            )
+        if not ranked or any(
+            type(item) is not tuple
+            or len(item) != 2
+            or type(item[0]) is not str
+            or not item[0].strip()
+            or type(item[1]) is not Decimal
+            or not item[1].is_finite()
+            for item in ranked
         ):
             raise ShadowStrategyError(
-                "ranked_scores must contain finite scores for all 8 frozen ETFs"
+                "ranked_scores must contain finite Decimal scores for a non-empty "
+                "universe"
             )
-        expected_order = tuple(
-            sorted(
-                ranked,
-                key=lambda item: (-item[1], OPERATIONAL_UNIVERSE.index(item[0])),
+        ranked_symbols = {sym for sym, _ in ranked}
+        if len(ranked_symbols) != len(ranked):
+            raise ShadowStrategyError("ranked_scores must contain unique symbols")
+        if any(ranked[idx][1] < ranked[idx + 1][1] for idx in range(len(ranked) - 1)):
+            raise ShadowStrategyError(
+                "ranked_scores must be sorted in descending score order"
             )
-        )
-        if ranked != expected_order:
-            raise ShadowStrategyError("ranked_scores must use A149 deterministic order")
 
         targets = tuple(self.selected_targets)
-        if len(targets) > len(OPERATIONAL_UNIVERSE) or len(
-            {sym for sym, _ in targets}
-        ) != len(targets):
+        if len(targets) > len(ranked) or len({sym for sym, _ in targets}) != len(
+            targets
+        ):
             raise ShadowStrategyError("selected_targets must contain unique symbols")
         score_by_sym = dict(ranked)
         for item in targets:
@@ -1461,7 +1510,7 @@ class BalancedShadowAllocation:
                 type(item) is not tuple
                 or len(item) != 2
                 or type(item[0]) is not str
-                or item[0] not in OPERATIONAL_UNIVERSE
+                or item[0] not in ranked_symbols
                 or type(item[1]) is not Decimal
                 or not item[1].is_finite()
                 or item[1] <= _ZERO
@@ -1508,6 +1557,56 @@ class BalancedShadowAllocation:
             raise ShadowStrategyError(
                 "exploratory balanced allocation never grants live trading approval"
             )
+
+        benchmark_fields = (
+            self.benchmark_symbol,
+            self.benchmark_momentum_score,
+            self.selected_average_momentum,
+            self.relative_momentum_vs_benchmark,
+        )
+        if any(value is not None for value in benchmark_fields):
+            if any(value is None for value in benchmark_fields):
+                raise ShadowStrategyError(
+                    "benchmark fields must all be populated together or all be None"
+                )
+            if (
+                type(self.benchmark_symbol) is not str
+                or self.benchmark_symbol not in ranked_symbols
+            ):
+                raise ShadowStrategyError(
+                    "benchmark_symbol must be in ranked_scores when set"
+                )
+            for name in (
+                "benchmark_momentum_score",
+                "selected_average_momentum",
+                "relative_momentum_vs_benchmark",
+            ):
+                val = getattr(self, name)
+                if type(val) is not Decimal or not val.is_finite():
+                    raise ShadowStrategyError(f"{name} must be a finite Decimal")
+            if self.benchmark_momentum_score != score_by_sym[self.benchmark_symbol]:
+                raise ShadowStrategyError(
+                    "benchmark_momentum_score must match ranked_scores"
+                )
+            with localcontext(_FIXED_DECIMAL_CONTEXT):
+                expected_avg = (
+                    sum((score_by_sym[sym] for sym, _ in targets), _ZERO)
+                    / Decimal(len(targets))
+                    if targets
+                    else _ZERO
+                )
+                expected_rel = expected_avg - self.benchmark_momentum_score
+            if self.selected_average_momentum != expected_avg:
+                raise ShadowStrategyError(
+                    "selected_average_momentum must match mean score of "
+                    "selected_targets"
+                )
+            if self.relative_momentum_vs_benchmark != expected_rel:
+                raise ShadowStrategyError(
+                    "relative_momentum_vs_benchmark must equal "
+                    "selected_average_momentum - benchmark_momentum_score"
+                )
+
         object.__setattr__(self, "selected_targets", targets)
         object.__setattr__(self, "ranked_scores", ranked)
 
@@ -1517,61 +1616,121 @@ def compute_balanced_top3_shadow_allocation(
     *,
     max_positions: int = 3,
     policy: RiskPolicy | None = None,
+    benchmark_symbol: str | None = "SPY",
 ) -> BalancedShadowAllocation:
-    """Compute exploratory balanced top-N shadow weights from A149 momentum."""
+    """Compute exploratory balanced top-N shadow weights from 12-1m momentum."""
+    if type(packet) is not OperationalDualBasisPacket:
+        raise ShadowStrategyError("packet must be an OperationalDualBasisPacket")
+    active_universe = tuple(item.symbol for item in packet.signal_bars)
+    if not active_universe or len(set(active_universe)) != len(active_universe):
+        raise ShadowStrategyError(
+            "packet signal_bars must define a non-empty unique universe"
+        )
+    max_allowed_positions = min(len(active_universe), 10)
     if (
         type(max_positions) is not int
         or max_positions < 1
-        or max_positions > len(OPERATIONAL_UNIVERSE)
+        or max_positions > max_allowed_positions
     ):
         raise ShadowStrategyError(
-            f"max_positions must be an int from 1 to {len(OPERATIONAL_UNIVERSE)}"
+            f"max_positions must be an int from 1 to {max_allowed_positions}"
         )
     active_policy = RiskPolicy() if policy is None else policy
     if type(active_policy) is not RiskPolicy:
         raise ShadowStrategyError("policy must be RiskPolicy or None")
+    if benchmark_symbol is not None and (
+        type(benchmark_symbol) is not str or not benchmark_symbol.strip()
+    ):
+        raise ShadowStrategyError("benchmark_symbol must be nonblank text or None")
 
-    signal = compute_a149_shadow_signal(packet)
-    positive_symbols = [sym for sym, score in signal.ranked_scores if score > _ZERO][
+    ranked_scores = _compute_ranked_momentum(packet, active_universe)
+    positive_symbols = [sym for sym, score in ranked_scores if score > _ZERO][
         :max_positions
     ]
 
     with localcontext(_FIXED_DECIMAL_CONTEXT):
+        effective_max_exposure = min(
+            active_policy.maximum_total_exposure_weight,
+            _ONE - active_policy.minimum_cash_reserve_weight,
+        )
         per_target_weight = min(
             active_policy.maximum_position_weight,
-            active_policy.maximum_total_exposure_weight / Decimal(max_positions),
+            effective_max_exposure / Decimal(max_positions),
         )
         selected_targets = tuple((sym, per_target_weight) for sym in positive_symbols)
         total_weight = sum((w for _, w in selected_targets), _ZERO)
         cash_weight = _ONE - total_weight
 
+    if benchmark_symbol is not None and benchmark_symbol in active_universe:
+        score_by_sym = dict(ranked_scores)
+        resolved_benchmark_symbol: str | None = benchmark_symbol
+        benchmark_momentum_score: Decimal | None = score_by_sym[benchmark_symbol]
+        with localcontext(_FIXED_DECIMAL_CONTEXT):
+            selected_average_momentum: Decimal | None = (
+                sum((score_by_sym[sym] for sym, _ in selected_targets), _ZERO)
+                / Decimal(len(selected_targets))
+                if selected_targets
+                else _ZERO
+            )
+            relative_momentum_vs_benchmark: Decimal | None = (
+                selected_average_momentum - benchmark_momentum_score
+            )
+    else:
+        resolved_benchmark_symbol = None
+        benchmark_momentum_score = None
+        selected_average_momentum = None
+        relative_momentum_vs_benchmark = None
+
+    signal_date = packet.scope.signal_date
+    valuation_session = packet.scope.valuation_session
     allocation_identity = _shadow_uuid5(
         "balanced-top3-shadow-allocation",
         (
             BALANCED_TOP3_STRATEGY_ID,
             BALANCED_TOP3_EVIDENCE_STATUS,
             packet.signal_dataset_identity,
-            signal.signal_date.isoformat(),
-            signal.valuation_session.isoformat(),
+            signal_date.isoformat(),
+            valuation_session.isoformat(),
             max_positions,
             canonical_decimal(active_policy.maximum_position_weight),
             canonical_decimal(active_policy.maximum_total_exposure_weight),
+            canonical_decimal(active_policy.minimum_cash_reserve_weight),
             tuple((sym, canonical_decimal(w)) for sym, w in selected_targets),
             canonical_decimal(cash_weight),
-            tuple((sym, canonical_decimal(val)) for sym, val in signal.ranked_scores),
+            tuple((sym, canonical_decimal(val)) for sym, val in ranked_scores),
+            resolved_benchmark_symbol,
+            (
+                None
+                if benchmark_momentum_score is None
+                else canonical_decimal(benchmark_momentum_score)
+            ),
+            (
+                None
+                if selected_average_momentum is None
+                else canonical_decimal(selected_average_momentum)
+            ),
+            (
+                None
+                if relative_momentum_vs_benchmark is None
+                else canonical_decimal(relative_momentum_vs_benchmark)
+            ),
         ),
     )
     return BalancedShadowAllocation(
         allocation_identity=allocation_identity,
         strategy_id=BALANCED_TOP3_STRATEGY_ID,
         evidence_status=BALANCED_TOP3_EVIDENCE_STATUS,
-        signal_date=signal.signal_date,
-        valuation_session=signal.valuation_session,
+        signal_date=signal_date,
+        valuation_session=valuation_session,
         selected_targets=selected_targets,
         cash_weight=cash_weight,
-        ranked_scores=signal.ranked_scores,
-        signal_dataset_sha256=signal.signal_dataset_sha256,
+        ranked_scores=ranked_scores,
+        signal_dataset_sha256=packet.signal_dataset_sha256,
         live_trading_approved=False,
+        benchmark_symbol=resolved_benchmark_symbol,
+        benchmark_momentum_score=benchmark_momentum_score,
+        selected_average_momentum=selected_average_momentum,
+        relative_momentum_vs_benchmark=relative_momentum_vs_benchmark,
     )
 
 
@@ -1583,6 +1742,7 @@ def _prepare_balanced_top3_inputs(
     decision_at: datetime,
     policy: RiskPolicy | None = None,
     max_positions: int = 3,
+    benchmark_symbol: str | None = "SPY",
 ) -> tuple[
     RiskPolicy,
     datetime,
@@ -1597,12 +1757,16 @@ def _prepare_balanced_top3_inputs(
         decision_at=decision_at,
         policy=policy,
     )
+    active_universe = tuple(item.symbol for item in packet.signal_bars)
     allocation = compute_balanced_top3_shadow_allocation(
         packet,
         max_positions=max_positions,
         policy=active_policy,
+        benchmark_symbol=benchmark_symbol,
     )
-    raw_closes, quotes = _extract_raw_quotes(packet, admission, close_utc)
+    raw_closes, quotes = _extract_raw_quotes(
+        packet, admission, close_utc, universe=active_universe
+    )
 
     selected_weight_by_symbol = dict(allocation.selected_targets)
     selected_label = ",".join(sym for sym, _ in allocation.selected_targets) or CASH
@@ -1618,7 +1782,7 @@ def _prepare_balanced_top3_inputs(
             ),
             evidence_available=True,
         )
-        for symbol in OPERATIONAL_UNIVERSE
+        for symbol in active_universe
     )
     research = MarketResearchInput(
         portfolio_snapshot_id=observation.snapshot_id,
@@ -1633,7 +1797,7 @@ def _prepare_balanced_top3_inputs(
     held_qty = {pos.symbol.value: pos.quantity for pos in observation.positions}
     non_target_held = any(
         held_qty.get(sym, _ZERO) > _ZERO
-        for sym in OPERATIONAL_UNIVERSE
+        for sym in active_universe
         if sym not in selected_weight_by_symbol
     )
 
@@ -1699,7 +1863,7 @@ def _prepare_balanced_top3_inputs(
 
     sig_date_iso = allocation.signal_date.isoformat()
     recommendations: list[Recommendation] = []
-    for symbol in OPERATIONAL_UNIVERSE:
+    for symbol in active_universe:
         current = held_qty.get(symbol, _ZERO)
         diagnostics: list[RecommendationDiagnostic] = [base_diag]
         action: Action
@@ -1800,8 +1964,9 @@ def build_balanced_top3_shadow_preview(
     decision_at: datetime,
     policy: RiskPolicy | None = None,
     max_positions: int = 3,
+    benchmark_symbol: str | None = "SPY",
 ) -> tuple[ShadowRiskPreview, ShadowStrategyLineage]:
-    """Evaluate exploratory Balanced Top-3 on an admitted packet and shadow snapshot."""
+    """Evaluate exploratory Balanced Top-N on an admitted packet and shadow snapshot."""
     active_policy, stamp, allocation, research, batch = _prepare_balanced_top3_inputs(
         shadow_snapshot=shadow_snapshot,
         packet=packet,
@@ -1809,6 +1974,7 @@ def build_balanced_top3_shadow_preview(
         decision_at=decision_at,
         policy=policy,
         max_positions=max_positions,
+        benchmark_symbol=benchmark_symbol,
     )
 
     try:
@@ -1896,13 +2062,19 @@ class BalancedTop3ShadowStrategyPipeline:
         active_policy = RiskPolicy() if policy is None else policy
         if type(active_policy) is not RiskPolicy:
             raise ShadowStrategyError("policy must be RiskPolicy or None")
+        active_universe = tuple(item.symbol for item in packet.signal_bars)
+        if not active_universe or len(set(active_universe)) != len(active_universe):
+            raise ShadowStrategyError(
+                "packet signal_bars must define a non-empty unique universe"
+            )
+        max_allowed_positions = min(len(active_universe), 10)
         if (
             type(max_positions) is not int
             or max_positions < 1
-            or max_positions > len(OPERATIONAL_UNIVERSE)
+            or max_positions > max_allowed_positions
         ):
             raise ShadowStrategyError(
-                f"max_positions must be an int from 1 to {len(OPERATIONAL_UNIVERSE)}"
+                f"max_positions must be an int from 1 to {max_allowed_positions}"
             )
         self._packet = packet
         self._admission = admission

@@ -1,6 +1,54 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-SHADOW-DESKTOP-Q1 end-to-end disarmed shadow desktop and exploratory balanced top-3 cross-asset sleeve
+## Current milestone — PM-EXECUTION-QUAL-Q1 supervised execution safety layer and configurable balanced equity/ETF universe
+
+Building on accepted `PM-SHADOW-DESKTOP-Q1`
+(`b9b86af149bfccfcef09bc9767b1af56a2884af2` / tree
+`a6b7243475c18a371a3f1b586c2fb6103509ba34`, feature FULL `47999162523`, develop
+`48000172967` SUCCESS with exact reuse), this source-only milestone advances
+toward a balanced-portfolio desktop trading bot targeting S&P 500
+outperformance without hardcoded ETF constraints, while preserving all safety
+and live-trading gates (`live_order_dispatch_enabled=False` default, zero live
+orders):
+
+- **Supervised Execution Safety, Durable Intent / No-Resend, Kill Switch &
+  Reconciliation (`supervised_execution.py`, `state_maintenance.py`):** Adds
+  `SUPERVISED_EXECUTION_STATE_ROOT`, `SupervisedExecutionPolicy` (default
+  disarmed `live_order_dispatch_enabled=False`, small-money notional cap,
+  whole-share limit orders only, monotonic-ns approval TTL, configurable
+  approved symbol set), account-namespaced SQLite `SupervisedExecutionStore`
+  (`BEGIN IMMEDIATE`, `PRAGMA synchronous=FULL`, pre-dispatch atomic
+  reservation, single-use no-resend interlock, durable `AMBIGUOUS_HOLD` across
+  restarts, monotonic partial-fill tracking, durable kill switch), and
+  `SupervisedExecutionCoordinator` with `reconcile_broker_state` (detecting
+  out-of-band/manual/unknown orders, working partial fills, unsettled sell
+  proceeds, and broker-vs-local equity drift). Source-only over injected fake
+  transport; no live broker calls.
+- **Configurable Balanced Equity/ETF Universe (`operational_market_inputs.py`,
+  `pm_shadow_strategy.py`):** Adds `validate_operational_universe` (up to 20
+  owner-configured ordinary equities/ETFs, preserving `OPERATIONAL_UNIVERSE`
+  default and exact `2026-12-07` packet UUID
+  `4af21475-9386-5fca-a866-deee12a57323`), CLI `--universe` /
+  `--allow-custom-universe`, generalized balanced multi-asset/equity shadow
+  allocator (`compute_balanced_top3_shadow_allocation`,
+  `BalancedTop3ShadowStrategyPipeline`, `BalancedTop3ShadowEvaluationPipeline`)
+  across arbitrary valid universes with descriptive S&P 500 (`SPY`) relative
+  momentum diagnostics (`benchmark_momentum_score`,
+  `selected_average_momentum`, `relative_momentum_vs_benchmark`), while keeping
+  frozen `A149` strictly pinned to `OPERATIONAL_UNIVERSE`.
+
+All 79 immutable protected custody files, 4 account-scope transcripts, and 22
+retained registered worktrees remain untouched.
+
+Next: after hosted FULL certification and exact-SHA `develop` fast-forward (no
+recursive docs closeout), inspect the actual Robinhood MCP limit-order
+`review_equity_order` / `place_equity_order` / `cancel_equity_order` schemas
+(from the quarantined Stage 2 metadata surface) and wire a bounded supervised
+small-money pilot adapter (`PM-SUPERVISED-PILOT-Q1`) behind explicit owner
+approval and the new kill-switch / reconciliation / no-resend interlocks. Live
+trading remains NO-GO until separately reviewed and accepted.
+
+## Historical milestone — PM-SHADOW-DESKTOP-Q1 end-to-end disarmed shadow desktop and exploratory balanced top-3 cross-asset sleeve
 
 Building on admitted `2026-12-07` dual-basis operational market inputs
 (`4af21475-9386-5fca-a866-deee12a57323`, closeout

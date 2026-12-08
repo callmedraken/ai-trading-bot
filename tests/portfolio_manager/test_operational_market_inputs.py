@@ -83,6 +83,7 @@ class _FakeOperationalAlpacaHarness:
         self,
         scope: omi.OperationalMarketInputScope,
         *,
+        universe: tuple[str, ...] = omi.OPERATIONAL_UNIVERSE,
         paginate_symbol: str | None = None,
         cycle_symbol: str | None = None,
         drop_last_signal_for: str | None = None,
@@ -92,6 +93,7 @@ class _FakeOperationalAlpacaHarness:
         fail_kind: str = "http429",
     ) -> None:
         self._scope = scope
+        self._universe = universe
         self._paginate_symbol = paginate_symbol
         self._cycle_symbol = cycle_symbol
         self._drop_last_signal_for = drop_last_signal_for
@@ -148,7 +150,7 @@ class _FakeOperationalAlpacaHarness:
                 symbol = qs["symbols"][0]
                 adjustment = qs["adjustment"][0]
                 page_token = qs.get("page_token", [None])[0]
-                sym_idx = omi.OPERATIONAL_UNIVERSE.index(symbol)
+                sym_idx = harness._universe.index(symbol)
                 base_price = Decimal("60.00") + Decimal(sym_idx * 15)
 
                 if adjustment == "all":
@@ -683,3 +685,322 @@ def test_cli_help_inert_and_admit_dir_offline(tmp_path: Path) -> None:
     assert admit_json["shadow_market_inputs_admitted"] is True
     assert admit_json["live_trading_approved"] is False
     assert admit_json["packet_identity"] == acq_json["packet_identity"]
+
+
+def test_validate_operational_universe_defaults_normalization_and_rejections() -> None:
+    assert omi.MAX_OPERATIONAL_UNIVERSE_SIZE == 20
+    assert omi.validate_operational_universe(None) == omi.OPERATIONAL_UNIVERSE
+    assert omi.validate_operational_universe([" spy ", "aapl", "BRK.B", "msft"]) == (
+        "SPY",
+        "AAPL",
+        "BRK.B",
+        "MSFT",
+    )
+
+    invalid_inputs: list[object] = [
+        "SPY,AAPL",
+        b"SPY",
+        {"SPY", "AAPL"},
+        [],
+        (),
+        [f"SYM{i}" for i in range(omi.MAX_OPERATIONAL_UNIVERSE_SIZE + 1)],
+        ["SPY", "spy"],
+        ["AAPL", "AAPL"],
+        ["", "SPY"],
+        ["   ", "SPY"],
+        ["SPY/USD"],
+        ["BAD$TICK"],
+        ["TOOLONGTICKER"],
+        [123],
+    ]
+    for bad in invalid_inputs:
+        with pytest.raises(omi.OperationalMarketInputError):
+            omi.validate_operational_universe(bad)  # type: ignore[arg-type]
+
+
+def test_custom_universe_acquisition_admission_and_cli_roundtrip(
+    tmp_path: Path,
+) -> None:
+    custom_universe = ("SPY", "AAPL", "MSFT", "NVDA", "GLD", "TLT")
+    valuation = date(2026, 12, 7)
+    as_of = datetime(2026, 12, 7, 22, 0, 0, tzinfo=UTC)
+    scope = omi.resolve_operational_market_input_scope(
+        valuation_session=valuation, as_of_utc=as_of
+    )
+    harness = _FakeOperationalAlpacaHarness(scope, universe=custom_universe)
+    out_dir = tmp_path / "custom-6-pkt"
+
+    summary = omi.acquire_operational_dual_basis_market_inputs(
+        output_dir=out_dir,
+        valuation_session=valuation,
+        as_of_utc=as_of,
+        owner_consent=True,
+        agreement_acknowledged=True,
+        universe=custom_universe,
+        secrets_factory=lambda: ScopedAlpacaSecrets(_FAKE_KEY, _FAKE_SECRET),
+        transport_factory=lambda: StdlibAlpacaHistoricalBarsTransport(
+            connection_factory=harness
+        ),
+    )
+
+    assert len(harness.calls) == 12
+    assert summary["universe"] == list(custom_universe)
+    assert [c["qs"]["symbols"][0] for c in harness.calls[:6]] == list(custom_universe)
+    assert [c["qs"]["symbols"][0] for c in harness.calls[6:]] == list(custom_universe)
+
+    for fname in (
+        "acquisition-request.json",
+        "signal-dataset.json",
+        "execution-dataset.json",
+        "operational-market-inputs-manifest.json",
+    ):
+        doc = json.loads((out_dir / fname).read_text(encoding="utf-8"))
+        assert doc["universe"] == list(custom_universe)
+
+    # Default admission rejects non-OPERATIONAL_UNIVERSE fail-closed.
+    with pytest.raises(omi.OperationalMarketInputError, match="OPERATIONAL_UNIVERSE"):
+        omi.admit_operational_market_input_packet(out_dir, as_of_utc=as_of)
+
+    # Wrong expected_universe order fails closed.
+    with pytest.raises(omi.OperationalMarketInputError, match="expected_universe"):
+        omi.admit_operational_market_input_packet(
+            out_dir,
+            as_of_utc=as_of,
+            expected_universe=("SPY", "AAPL", "MSFT", "NVDA", "TLT", "GLD"),
+        )
+
+    # Admission with explicit expected_universe succeeds.
+    adm_exp, pkt_exp = omi.admit_operational_market_input_packet(
+        out_dir,
+        as_of_utc=as_of,
+        expected_universe=custom_universe,
+    )
+    assert pkt_exp.universe == custom_universe
+    assert (
+        adm_exp.packet_identity == pkt_exp.packet_identity == summary["packet_identity"]
+    )
+    assert (
+        pkt_exp.execution_bar_for("NVDA").close
+        != pkt_exp.signal_series_for("NVDA").bars[-1].close
+    )
+
+    # Admission with allow_custom_universe=True succeeds identically.
+    adm_auto, pkt_auto = omi.admit_operational_market_input_packet(
+        out_dir,
+        as_of_utc=as_of,
+        allow_custom_universe=True,
+    )
+    assert pkt_auto.universe == custom_universe
+    assert adm_auto.packet_identity == adm_exp.packet_identity
+
+    # Tampered acquisition-request.json universe fails closed.
+    req_path = out_dir / "acquisition-request.json"
+    orig_req = req_path.read_text(encoding="utf-8")
+    req_obj = json.loads(orig_req)
+    req_obj["universe"] = list(omi.OPERATIONAL_UNIVERSE)
+    req_path.write_text(json.dumps(req_obj), encoding="utf-8")
+    with pytest.raises(
+        omi.OperationalMarketInputError, match="acquisition-request.json"
+    ):
+        omi.admit_operational_market_input_packet(
+            out_dir, as_of_utc=as_of, allow_custom_universe=True
+        )
+    req_path.write_text(orig_req, encoding="utf-8")
+
+    # CLI roundtrip with --universe and --allow-custom-universe.
+    cli_dir = tmp_path / "cli-custom-6"
+    cli_harness = _FakeOperationalAlpacaHarness(scope, universe=custom_universe)
+    out_acq = io.StringIO()
+    code_acq = omi.main(
+        [
+            "--execute-alpaca-acquisition",
+            "--owner-consent",
+            "--agreement-acknowledged",
+            "--output-dir",
+            str(cli_dir),
+            "--valuation-session",
+            "2026-12-07",
+            "--as-of-utc",
+            "2026-12-07T22:00:00Z",
+            "--universe",
+            "SPY,AAPL,MSFT,NVDA,GLD,TLT",
+        ],
+        stream=out_acq,
+        secrets_factory=lambda: ScopedAlpacaSecrets(_FAKE_KEY, _FAKE_SECRET),
+        transport_factory=lambda: StdlibAlpacaHistoricalBarsTransport(
+            connection_factory=cli_harness
+        ),
+    )
+    assert code_acq == 0
+    acq_json = json.loads(out_acq.getvalue())
+    assert acq_json["universe"] == list(custom_universe)
+
+    out_admit_exp = io.StringIO()
+    assert (
+        omi.main(
+            [
+                "--admit-dir",
+                str(cli_dir),
+                "--as-of-utc",
+                "2026-12-07T22:00:00Z",
+                "--universe",
+                "SPY,AAPL,MSFT,NVDA,GLD,TLT",
+            ],
+            stream=out_admit_exp,
+        )
+        == 0
+    )
+    assert (
+        json.loads(out_admit_exp.getvalue())["packet_identity"]
+        == acq_json["packet_identity"]
+    )
+
+    out_admit_custom = io.StringIO()
+    assert (
+        omi.main(
+            [
+                "--admit-dir",
+                str(cli_dir),
+                "--as-of-utc",
+                "2026-12-07T22:00:00Z",
+                "--allow-custom-universe",
+            ],
+            stream=out_admit_custom,
+        )
+        == 0
+    )
+    assert (
+        json.loads(out_admit_custom.getvalue())["packet_identity"]
+        == acq_json["packet_identity"]
+    )
+
+    # CLI rejects invalid --universe and misused --allow-custom-universe.
+    with pytest.raises(SystemExit):
+        omi.main(
+            [
+                "--admit-dir",
+                str(cli_dir),
+                "--as-of-utc",
+                "2026-12-07T22:00:00Z",
+                "--universe",
+                "SPY,SPY",
+            ]
+        )
+    with pytest.raises(SystemExit):
+        omi.main(
+            [
+                "--execute-alpaca-acquisition",
+                "--owner-consent",
+                "--agreement-acknowledged",
+                "--output-dir",
+                str(tmp_path / "cli-rejected"),
+                "--valuation-session",
+                "2026-12-07",
+                "--as-of-utc",
+                "2026-12-07T22:00:00Z",
+                "--allow-custom-universe",
+            ]
+        )
+
+
+def test_default_operational_universe_identity_determinism_and_symbol_guards(
+    tmp_path: Path,
+) -> None:
+    valuation = date(2026, 12, 7)
+    as_of = datetime(2026, 12, 7, 22, 0, 0, tzinfo=UTC)
+    scope = omi.resolve_operational_market_input_scope(
+        valuation_session=valuation, as_of_utc=as_of
+    )
+    harness = _FakeOperationalAlpacaHarness(scope)
+    pkt_dir = tmp_path / "default-det"
+    summary = omi.acquire_operational_dual_basis_market_inputs(
+        output_dir=pkt_dir,
+        valuation_session=valuation,
+        as_of_utc=as_of,
+        owner_consent=True,
+        agreement_acknowledged=True,
+        secrets_factory=lambda: ScopedAlpacaSecrets(_FAKE_KEY, _FAKE_SECRET),
+        transport_factory=lambda: StdlibAlpacaHistoricalBarsTransport(
+            connection_factory=harness
+        ),
+    )
+    admission, packet = omi.admit_operational_market_input_packet(
+        pkt_dir, as_of_utc=as_of
+    )
+    assert packet.universe == omi.OPERATIONAL_UNIVERSE
+    expected_legacy_packet_id = omi._derive_uuid5(
+        "dual-basis-packet",
+        (
+            scope.valuation_session.isoformat(),
+            scope.signal_date.isoformat(),
+            scope.signal_start_session.isoformat(),
+            admission.manifest_identity,
+            admission.signal_dataset_identity,
+            admission.execution_dataset_identity,
+        ),
+    )
+    assert (
+        admission.packet_identity
+        == expected_legacy_packet_id
+        == summary["packet_identity"]
+    )
+
+    # OperationalDailyBar/Series accept valid equity tickers and reject bad ones.
+    ts = datetime(2026, 12, 7, 5, 0, 0, tzinfo=UTC)
+    bar_aapl = omi.OperationalDailyBar(
+        symbol="AAPL",
+        session_date=valuation,
+        timestamp=ts,
+        open=Decimal("200"),
+        high=Decimal("205"),
+        low=Decimal("199"),
+        close=Decimal("203"),
+        volume=1000,
+    )
+    assert bar_aapl.symbol == "AAPL"
+    series_aapl = omi.OperationalSymbolSeries(
+        symbol="AAPL",
+        price_basis=omi.OPERATIONAL_EXECUTION_PRICE_BASIS,
+        bars=(bar_aapl,),
+    )
+    assert series_aapl.symbol == "AAPL"
+
+    with pytest.raises(omi.OperationalMarketInputError):
+        omi.OperationalDailyBar(
+            symbol="BAD!",
+            session_date=valuation,
+            timestamp=ts,
+            open=Decimal("200"),
+            high=Decimal("205"),
+            low=Decimal("199"),
+            close=Decimal("203"),
+            volume=1000,
+        )
+    with pytest.raises(omi.OperationalMarketInputError):
+        omi.OperationalDailyBar(
+            symbol="aapl",
+            session_date=valuation,
+            timestamp=ts,
+            open=Decimal("200"),
+            high=Decimal("205"),
+            low=Decimal("199"),
+            close=Decimal("203"),
+            volume=1000,
+        )
+
+    # OperationalDualBasisPacket rejects mismatched signal/execution symbol order.
+    with pytest.raises(
+        omi.OperationalMarketInputError, match="identical ordered universe"
+    ):
+        omi.OperationalDualBasisPacket(
+            packet_identity=packet.packet_identity,
+            manifest_identity=packet.manifest_identity,
+            scope=packet.scope,
+            signal_bars=packet.signal_bars,
+            execution_bars=tuple(reversed(packet.execution_bars)),
+            signal_dataset_identity=packet.signal_dataset_identity,
+            signal_dataset_sha256=packet.signal_dataset_sha256,
+            execution_dataset_identity=packet.execution_dataset_identity,
+            execution_dataset_sha256=packet.execution_dataset_sha256,
+            manifest_sha256=packet.manifest_sha256,
+        )

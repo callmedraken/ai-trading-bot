@@ -1,5 +1,30 @@
 # Portfolio Manager brokerage operating boundary
 
+## PM-EXECUTION-QUAL-Q1 supervised execution safety, durable kill switch, and reconciliation gate (source-only)
+
+`src/trading_bot/portfolio_manager/supervised_execution.py` and
+`SUPERVISED_EXECUTION_STATE_ROOT` in `state_maintenance.py` add the source-only
+supervised execution safety boundary over an injected `BrokerExecutionTransport`
+protocol (zero real broker or credential calls):
+
+- `SupervisedExecutionPolicy` defaults to `live_order_dispatch_enabled=False`,
+  enforcing whole-share limit orders (`type="limit"`, `time_in_force="gfd"`,
+  `market_hours="regular_hours"`), a hard per-order dollar notional ceiling,
+  monotonic-ns approval TTL, and an explicit owner-approved symbol set (up to
+  20 ordinary equities/ETFs).
+- `SupervisedExecutionStore` persists account-namespaced SQLite tables
+  (`broker_execution_intents`, `broker_execution_events`, `kill_switch_state`)
+  under `BEGIN IMMEDIATE` + `PRAGMA synchronous=FULL`, enforcing pre-dispatch
+  atomic reservation, single-use no-resend duplicate rejection, durable
+  `AMBIGUOUS_HOLD` latching across restarts on transport errors or missing
+  `order_id`, monotonic cumulative fill tracking, and a durable kill switch
+  that cannot be reset until reconciliation is clean and no ambiguous hold is
+  active.
+- `SupervisedExecutionCoordinator.reconcile_broker_state()` fails closed on
+  out-of-band/manual/unknown orders, working partial fills, unsettled sell
+  proceeds (`unleveraged_buying_power < cash`), and broker-vs-local equity
+  drift exceeding `max_equity_drift_usd`. Live trading remains NO-GO.
+
 ## PM-BROKERAGE-ADOPTION-Q1 disarmed shadow adoption and risk-preview boundary (source-only)
 
 Building on accepted Q6 live observation `14caf747bc4c4c94a6c6122b3bf19fc6`

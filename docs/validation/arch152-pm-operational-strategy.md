@@ -1,5 +1,23 @@
 # Portfolio Manager operating strategy and market inputs
 
+## PM-EXECUTION-QUAL-Q1 configurable balanced equity/ETF universe and descriptive S&P 500 benchmark
+
+To support a balanced portfolio targeting S&P 500 outperformance without
+hardcoding the 8 A149 ETFs, `operational_market_inputs.py` and
+`pm_shadow_strategy.py` now accept an explicit owner-configured universe of up
+to 20 ordinary long-only US equities/ETFs (`validate_operational_universe`,
+`--universe`, `--allow-custom-universe`) while preserving `OPERATIONAL_UNIVERSE`
+as the default and keeping frozen `A149` (`MONTHLY_CROSS_ASSET_DEFENSIVE_ROTATION_V1`)
+strictly pinned to `OPERATIONAL_UNIVERSE`:
+
+- `compute_balanced_top3_shadow_allocation()` operates over any valid
+  `OperationalDualBasisPacket` universe (`max_positions` up to
+  `min(len(universe), 10)`), enforces `RiskPolicy()` per-position/exposure/cash
+  bounds, and computes descriptive relative momentum vs `SPY`
+  (`benchmark_momentum_score`, `selected_average_momentum`,
+  `relative_momentum_vs_benchmark`) when `SPY` is present in the universe
+  (never claiming official SPTR or guaranteed outperformance).
+
 ## PM-SHADOW-DESKTOP-Q1 exploratory balanced top-3 cross-asset shadow sleeve
 
 To support a balanced multi-ETF shadow portfolio under unchanged default PM1

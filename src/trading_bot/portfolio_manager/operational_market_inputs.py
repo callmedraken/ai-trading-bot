@@ -2,7 +2,8 @@
 
 Acquires and offline-admits current operational daily bars from Alpaca Market
 Data (`GET /v2/stocks/bars`) in two strictly separated price bases for the
-frozen Architecture 149 eight-ETF universe:
+default Architecture 149 eight-ETF universe or a validated custom balanced
+equity/ETF universe (up to `MAX_OPERATIONAL_UNIVERSE_SIZE` symbols):
 
 - Signal basis:    `ALPACA_ALL_ADJUSTED_PRICE_V1` (`adjustment=all`) spanning
   at least 253 completed NYSE sessions up to and including the latest completed
@@ -29,7 +30,7 @@ import json
 import os
 import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Context, Decimal, InvalidOperation, localcontext
@@ -40,6 +41,7 @@ from uuid import UUID, uuid5
 from zoneinfo import ZoneInfo
 
 from trading_bot.domain._validation import normalize_utc
+from trading_bot.domain.market import Symbol
 from trading_bot.market_calendar.exceptions import (
     CalendarDateOutOfRangeError,
     InvalidCalendarInputError,
@@ -83,6 +85,7 @@ OPERATIONAL_UNIVERSE: Final[tuple[str, ...]] = (
     "GLD",
     "PDBC",
 )
+MAX_OPERATIONAL_UNIVERSE_SIZE: Final[int] = 20
 MIN_SIGNAL_SESSIONS: Final[int] = 253
 CAPTURE_VINTAGE: Final[str] = "CAPTURE_TIME_REVISED_NO_PIT_VINTAGE"
 RAW_RESPONSE_CUSTODY_POLICY: Final[str] = (
@@ -120,6 +123,61 @@ _PROVIDER_TS_PATTERN: Final[re.Pattern[str]] = re.compile(
 
 class OperationalMarketInputError(RuntimeError):
     """Fail-closed error for operational market-input scope, fetch, or admission."""
+
+
+def _require_canonical_symbol(value: object, label: str) -> str:
+    if type(value) is not str or not value.strip():
+        raise OperationalMarketInputError(f"{label} symbol must be a nonblank string")
+    try:
+        normalized = Symbol(value).value
+    except (TypeError, ValueError) as exc:
+        raise OperationalMarketInputError(f"{label} symbol invalid: {exc}") from exc
+    if normalized != value:
+        raise OperationalMarketInputError(
+            f"{label} symbol must be normalized uppercase without whitespace"
+        )
+    return normalized
+
+
+def validate_operational_universe(
+    symbols: Sequence[str] | None,
+) -> tuple[str, ...]:
+    """Validate and normalize an ordered equity/ETF universe for operational inputs."""
+    if symbols is None:
+        return OPERATIONAL_UNIVERSE
+    if isinstance(symbols, (str, bytes, bytearray)) or not isinstance(
+        symbols, Sequence
+    ):
+        raise OperationalMarketInputError(
+            "universe must be a non-string Sequence of ticker symbols"
+        )
+    if not symbols:
+        raise OperationalMarketInputError("universe must not be empty")
+    if len(symbols) > MAX_OPERATIONAL_UNIVERSE_SIZE:
+        raise OperationalMarketInputError(
+            f"universe size {len(symbols)} exceeds maximum "
+            f"{MAX_OPERATIONAL_UNIVERSE_SIZE}"
+        )
+    normalized_out: list[str] = []
+    seen: set[str] = set()
+    for item in symbols:
+        if type(item) is not str or not item.strip():
+            raise OperationalMarketInputError(
+                "universe symbol must be a nonblank string"
+            )
+        try:
+            normalized = Symbol(item).value
+        except (TypeError, ValueError) as exc:
+            raise OperationalMarketInputError(
+                f"invalid universe symbol {item!r}: {exc}"
+            ) from exc
+        if normalized in seen:
+            raise OperationalMarketInputError(
+                f"duplicate universe symbol: {normalized}"
+            )
+        seen.add(normalized)
+        normalized_out.append(normalized)
+    return tuple(normalized_out)
 
 
 def _require_utc(value: object, field_name: str) -> datetime:
@@ -291,10 +349,7 @@ class OperationalDailyBar:
     volume: int
 
     def __post_init__(self) -> None:
-        if type(self.symbol) is not str or self.symbol not in OPERATIONAL_UNIVERSE:
-            raise OperationalMarketInputError(
-                "bar symbol is outside OPERATIONAL_UNIVERSE"
-            )
+        _require_canonical_symbol(self.symbol, "bar")
         _require_date(self.session_date, "session_date")
         ts = _require_utc(self.timestamp, "timestamp")
         object.__setattr__(self, "timestamp", ts)
@@ -334,10 +389,7 @@ class OperationalSymbolSeries:
     bars: tuple[OperationalDailyBar, ...]
 
     def __post_init__(self) -> None:
-        if type(self.symbol) is not str or self.symbol not in OPERATIONAL_UNIVERSE:
-            raise OperationalMarketInputError(
-                "series symbol is outside OPERATIONAL_UNIVERSE"
-            )
+        _require_canonical_symbol(self.symbol, "series")
         if self.price_basis not in (
             OPERATIONAL_SIGNAL_PRICE_BASIS,
             OPERATIONAL_EXECUTION_PRICE_BASIS,
@@ -391,8 +443,7 @@ class OperationalPageReceipt:
         )
         if expected_adj is None or self.adjustment != expected_adj:
             raise OperationalMarketInputError("receipt basis/adjustment mismatch")
-        if type(self.symbol) is not str or self.symbol not in OPERATIONAL_UNIVERSE:
-            raise OperationalMarketInputError("receipt symbol invalid")
+        _require_canonical_symbol(self.symbol, "receipt")
         if (
             type(self.page_index) is not int
             or not 1 <= self.page_index <= _MAX_PAGES_PER_SYMBOL
@@ -606,18 +657,28 @@ def _derive_packet_identity(
     manifest_identity: str,
     signal_dataset_identity: str,
     execution_dataset_identity: str,
+    universe: tuple[str, ...] = OPERATIONAL_UNIVERSE,
 ) -> str:
-    return _derive_uuid5(
-        "dual-basis-packet",
-        (
+    if universe == OPERATIONAL_UNIVERSE:
+        material: tuple[object, ...] = (
             scope.valuation_session.isoformat(),
             scope.signal_date.isoformat(),
             scope.signal_start_session.isoformat(),
             manifest_identity,
             signal_dataset_identity,
             execution_dataset_identity,
-        ),
-    )
+        )
+    else:
+        material = (
+            scope.valuation_session.isoformat(),
+            scope.signal_date.isoformat(),
+            scope.signal_start_session.isoformat(),
+            universe,
+            manifest_identity,
+            signal_dataset_identity,
+            execution_dataset_identity,
+        )
+    return _derive_uuid5("dual-basis-packet", material)
 
 
 @dataclass(frozen=True, slots=True)
@@ -660,26 +721,25 @@ class OperationalDualBasisPacket:
             )
         sig = tuple(self.signal_bars)
         exe = tuple(self.execution_bars)
-        if (
-            len(sig) != len(OPERATIONAL_UNIVERSE)
-            or any(type(item) is not OperationalSymbolSeries for item in sig)
-            or tuple(item.symbol for item in sig) != OPERATIONAL_UNIVERSE
-            or any(item.price_basis != OPERATIONAL_SIGNAL_PRICE_BASIS for item in sig)
+        if any(type(item) is not OperationalSymbolSeries for item in sig) or any(
+            item.price_basis != OPERATIONAL_SIGNAL_PRICE_BASIS for item in sig
         ):
             raise OperationalMarketInputError(
-                "signal_bars must cover OPERATIONAL_UNIVERSE with adjustment=all basis"
+                "signal_bars must contain OperationalSymbolSeries with "
+                "adjustment=all basis"
             )
-        if (
-            len(exe) != len(OPERATIONAL_UNIVERSE)
-            or any(type(item) is not OperationalSymbolSeries for item in exe)
-            or tuple(item.symbol for item in exe) != OPERATIONAL_UNIVERSE
-            or any(
-                item.price_basis != OPERATIONAL_EXECUTION_PRICE_BASIS for item in exe
-            )
+        if any(type(item) is not OperationalSymbolSeries for item in exe) or any(
+            item.price_basis != OPERATIONAL_EXECUTION_PRICE_BASIS for item in exe
         ):
             raise OperationalMarketInputError(
-                "execution_bars must cover OPERATIONAL_UNIVERSE with "
+                "execution_bars must contain OperationalSymbolSeries with "
                 "adjustment=raw basis"
+            )
+        sig_universe = validate_operational_universe(tuple(item.symbol for item in sig))
+        exe_universe = validate_operational_universe(tuple(item.symbol for item in exe))
+        if sig_universe != exe_universe:
+            raise OperationalMarketInputError(
+                "signal_bars and execution_bars must have identical ordered universe"
             )
         for item in sig:
             if tuple(bar.session_date for bar in item.bars) != (
@@ -708,11 +768,16 @@ class OperationalDualBasisPacket:
             manifest_identity=self.manifest_identity,
             signal_dataset_identity=self.signal_dataset_identity,
             execution_dataset_identity=self.execution_dataset_identity,
+            universe=sig_universe,
         )
         if self.packet_identity != expected_packet_id:
             raise OperationalMarketInputError("packet_identity mismatch")
         object.__setattr__(self, "signal_bars", sig)
         object.__setattr__(self, "execution_bars", exe)
+
+    @property
+    def universe(self) -> tuple[str, ...]:
+        return tuple(item.symbol for item in self.signal_bars)
 
     def signal_series_for(self, symbol: str) -> OperationalSymbolSeries:
         for item in self.signal_bars:
@@ -1069,13 +1134,19 @@ def _serialize_dataset(
     start_session: date,
     end_session: date,
     series: tuple[OperationalSymbolSeries, ...],
+    universe: tuple[str, ...] | None = None,
 ) -> bytes:
+    active_universe = (
+        tuple(item.symbol for item in series) if universe is None else universe
+    )
+    if tuple(item.symbol for item in series) != active_universe:
+        raise OperationalMarketInputError("dataset series universe mismatch")
     payload: dict[str, object] = {
         "schema": OPERATIONAL_DATASET_SCHEMA,
         "dataset_identity": dataset_identity,
         "price_basis": price_basis,
         "adjustment": adjustment,
-        "universe": list(OPERATIONAL_UNIVERSE),
+        "universe": list(active_universe),
         "start_session": start_session.isoformat(),
         "end_session": end_session.isoformat(),
         "series": [
@@ -1096,28 +1167,31 @@ def _deserialize_dataset(
     expected_adjustment: str,
     expected_sessions: tuple[date, ...],
     label: str,
+    expected_universe: tuple[str, ...] = OPERATIONAL_UNIVERSE,
 ) -> tuple[str, tuple[OperationalSymbolSeries, ...]]:
     root = _strict_load_json(raw_bytes, label)
     if type(root) is not dict:
         raise OperationalMarketInputError(f"{label} root must be an object")
+    raw_universe = root.get("universe")
     if (
         root.get("schema") != OPERATIONAL_DATASET_SCHEMA
         or root.get("price_basis") != expected_price_basis
         or root.get("adjustment") != expected_adjustment
-        or tuple(root.get("universe", [])) != OPERATIONAL_UNIVERSE
+        or type(raw_universe) is not list
+        or tuple(raw_universe) != expected_universe
         or root.get("start_session") != expected_sessions[0].isoformat()
         or root.get("end_session") != expected_sessions[-1].isoformat()
     ):
         raise OperationalMarketInputError(f"{label} metadata mismatch")
     raw_series = root.get("series")
-    if type(raw_series) is not list or len(raw_series) != len(OPERATIONAL_UNIVERSE):
+    if type(raw_series) is not list or len(raw_series) != len(expected_universe):
         raise OperationalMarketInputError(f"{label} series count mismatch")
     parsed_series: list[OperationalSymbolSeries] = []
     for idx, entry in enumerate(raw_series):
         if type(entry) is not dict:
             raise OperationalMarketInputError(f"{label} series entry must be an object")
         symbol = entry.get("symbol")
-        if symbol != OPERATIONAL_UNIVERSE[idx]:
+        if symbol != expected_universe[idx]:
             raise OperationalMarketInputError(f"{label} symbol ordering mismatch")
         raw_bars = entry.get("bars")
         if type(raw_bars) is not list:
@@ -1219,6 +1293,7 @@ def acquire_operational_dual_basis_market_inputs(
     as_of_utc: datetime,
     owner_consent: bool,
     agreement_acknowledged: bool,
+    universe: Sequence[str] | None = None,
     secrets_factory: Callable[
         [], ScopedAlpacaSecrets
     ] = read_current_product_alpaca_secrets,
@@ -1239,6 +1314,7 @@ def acquire_operational_dual_basis_market_inputs(
         )
     if not isinstance(output_dir, Path):
         raise OperationalMarketInputError("output_dir must be a Path")
+    active_universe = validate_operational_universe(universe)
     if output_dir.exists() or output_dir.is_symlink():
         raise OperationalMarketInputError(
             f"output_dir must not already exist (create-once): {output_dir}"
@@ -1261,7 +1337,7 @@ def acquire_operational_dual_basis_market_inputs(
                 "provider_origin": f"https://{ALPACA_DATA_HOST}",
                 "endpoint_path": "/v2/stocks/bars",
                 "http_method": "GET",
-                "universe": list(OPERATIONAL_UNIVERSE),
+                "universe": list(active_universe),
                 "signal_price_basis": OPERATIONAL_SIGNAL_PRICE_BASIS,
                 "execution_price_basis": OPERATIONAL_EXECUTION_PRICE_BASIS,
                 "signal_adjustment": _SIGNAL_ADJUSTMENT,
@@ -1301,7 +1377,7 @@ def acquire_operational_dual_basis_market_inputs(
         transport = transport_factory()
         secrets = secrets_factory()
         with secrets:
-            for symbol in OPERATIONAL_UNIVERSE:
+            for symbol in active_universe:
                 signal_series.append(
                     _fetch_symbol_series(
                         symbol=symbol,
@@ -1314,7 +1390,7 @@ def acquire_operational_dual_basis_market_inputs(
                         partial_receipts=partial_receipts,
                     )
                 )
-            for symbol in OPERATIONAL_UNIVERSE:
+            for symbol in active_universe:
                 execution_series.append(
                     _fetch_symbol_series(
                         symbol=symbol,
@@ -1391,6 +1467,7 @@ def acquire_operational_dual_basis_market_inputs(
         start_session=scope.signal_start_session,
         end_session=scope.valuation_session,
         series=signal_tuple,
+        universe=active_universe,
     )
     execution_bytes = _serialize_dataset(
         price_basis=OPERATIONAL_EXECUTION_PRICE_BASIS,
@@ -1399,6 +1476,7 @@ def acquire_operational_dual_basis_market_inputs(
         start_session=scope.valuation_session,
         end_session=scope.valuation_session,
         series=execution_tuple,
+        universe=active_universe,
     )
     signal_dataset_sha256 = hashlib.sha256(signal_bytes).hexdigest()
     execution_dataset_sha256 = hashlib.sha256(execution_bytes).hexdigest()
@@ -1419,7 +1497,7 @@ def acquire_operational_dual_basis_market_inputs(
         "capture_vintage": CAPTURE_VINTAGE,
         "corporate_actions_included": False,
         "live_trading_approved": False,
-        "universe": list(OPERATIONAL_UNIVERSE),
+        "universe": list(active_universe),
         "signal_price_basis": OPERATIONAL_SIGNAL_PRICE_BASIS,
         "execution_price_basis": OPERATIONAL_EXECUTION_PRICE_BASIS,
         "signal_adjustment": _SIGNAL_ADJUSTMENT,
@@ -1455,6 +1533,7 @@ def acquire_operational_dual_basis_market_inputs(
         manifest_identity=manifest_identity,
         signal_dataset_identity=signal_dataset_identity,
         execution_dataset_identity=execution_dataset_identity,
+        universe=active_universe,
     )
     manifest_payload = {
         **manifest_material,
@@ -1489,6 +1568,7 @@ def acquire_operational_dual_basis_market_inputs(
         "signal_dataset_file": str(signal_dataset_path),
         "execution_dataset_file": str(execution_dataset_path),
         "manifest_file": str(manifest_path),
+        "universe": list(active_universe),
         "valuation_session": scope.valuation_session.isoformat(),
         "signal_date": scope.signal_date.isoformat(),
         "signal_start_session": scope.signal_start_session.isoformat(),
@@ -1520,12 +1600,13 @@ def _validate_manifest_receipts(
     expected_signal_count: int,
     expected_execution_count: int,
     expected_total_pages: object,
+    expected_universe: tuple[str, ...] = OPERATIONAL_UNIVERSE,
 ) -> None:
     if (
         type(receipts) is not list
         or type(expected_total_pages) is not int
         or len(receipts) != expected_total_pages
-        or len(receipts) < len(OPERATIONAL_UNIVERSE) * 2
+        or len(receipts) < len(expected_universe) * 2
     ):
         raise OperationalMarketInputError("manifest page_receipts count invalid")
 
@@ -1588,13 +1669,13 @@ def _validate_manifest_receipts(
             counts[sym] += receipt.bar_count
             if not receipt.has_next_page:
                 closed.add(sym)
-        if tuple(by_symbol_order) != OPERATIONAL_UNIVERSE:
+        if tuple(by_symbol_order) != expected_universe:
             raise OperationalMarketInputError(
-                "page receipts do not cover OPERATIONAL_UNIVERSE in exact order"
+                "page receipts do not cover expected universe in exact order"
             )
-        if closed != set(OPERATIONAL_UNIVERSE):
+        if closed != set(expected_universe):
             raise OperationalMarketInputError("incomplete pagination in page receipts")
-        for sym in OPERATIONAL_UNIVERSE:
+        for sym in expected_universe:
             if counts[sym] != expected_bars:
                 raise OperationalMarketInputError(
                     f"receipt bar_count mismatch for {sym}"
@@ -1654,6 +1735,8 @@ def admit_operational_market_input_packet(
     as_of_utc: datetime,
     max_age_sessions: int = 1,
     calendar: NYSEMarketCalendar | None = None,
+    expected_universe: Sequence[str] | None = None,
+    allow_custom_universe: bool = False,
 ) -> tuple[OperationalMarketInputAdmission, OperationalDualBasisPacket]:
     """Offline-verify and admit an on-disk dual-basis packet for shadow previews."""
     if not isinstance(packet_dir, Path):
@@ -1661,10 +1744,18 @@ def admit_operational_market_input_packet(
     as_of = _require_utc(as_of_utc, "as_of_utc")
     if type(max_age_sessions) is not int or max_age_sessions < 0:
         raise OperationalMarketInputError("max_age_sessions must be an int >= 0")
+    if type(allow_custom_universe) is not bool:
+        raise OperationalMarketInputError("allow_custom_universe must be a bool")
+    resolved_expected_universe = (
+        validate_operational_universe(expected_universe)
+        if expected_universe is not None
+        else None
+    )
     cal = NYSEMarketCalendar() if calendar is None else calendar
     if not isinstance(cal, NYSEMarketCalendar):
         raise OperationalMarketInputError("calendar must be NYSEMarketCalendar or None")
 
+    request_file = packet_dir / "acquisition-request.json"
     outcome_file = packet_dir / "acquisition-outcome.json"
     manifest_file = packet_dir / "operational-market-inputs-manifest.json"
     signal_file = packet_dir / "signal-dataset.json"
@@ -1707,7 +1798,6 @@ def admit_operational_market_input_packet(
         or manifest.get("capture_vintage") != CAPTURE_VINTAGE
         or manifest.get("corporate_actions_included") is not False
         or manifest.get("live_trading_approved") is not False
-        or tuple(manifest.get("universe", [])) != OPERATIONAL_UNIVERSE
         or manifest.get("signal_price_basis") != OPERATIONAL_SIGNAL_PRICE_BASIS
         or manifest.get("execution_price_basis") != OPERATIONAL_EXECUTION_PRICE_BASIS
         or manifest.get("signal_adjustment") != _SIGNAL_ADJUSTMENT
@@ -1722,6 +1812,28 @@ def admit_operational_market_input_packet(
         or manifest.get("execution_dataset_file") != "execution-dataset.json"
     ):
         raise OperationalMarketInputError("operational market-inputs manifest rejected")
+
+    raw_manifest_universe = manifest.get("universe")
+    if type(raw_manifest_universe) is not list:
+        raise OperationalMarketInputError("manifest universe must be a list")
+    if resolved_expected_universe is not None:
+        if tuple(raw_manifest_universe) != resolved_expected_universe:
+            raise OperationalMarketInputError(
+                "manifest universe does not match expected_universe"
+            )
+        active_universe = resolved_expected_universe
+    elif allow_custom_universe:
+        active_universe = validate_operational_universe(raw_manifest_universe)
+        if tuple(raw_manifest_universe) != active_universe:
+            raise OperationalMarketInputError(
+                "manifest universe must contain normalized uppercase symbols"
+            )
+    else:
+        if tuple(raw_manifest_universe) != OPERATIONAL_UNIVERSE:
+            raise OperationalMarketInputError(
+                "manifest universe must match default OPERATIONAL_UNIVERSE"
+            )
+        active_universe = OPERATIONAL_UNIVERSE
 
     declared_manifest_id = manifest.get("manifest_identity")
     declared_packet_id = manifest.get("packet_identity")
@@ -1777,11 +1889,34 @@ def admit_operational_market_input_packet(
             "acquisition outcome disagrees with manifest request counts"
         )
 
+    if request_file.exists() or request_file.is_symlink():
+        if not request_file.is_file():
+            raise OperationalMarketInputError(
+                "acquisition-request.json must be a regular file"
+            )
+        request_doc = _strict_load_json(
+            request_file.read_bytes(), "acquisition-request.json"
+        )
+        if (
+            type(request_doc) is not dict
+            or request_doc.get("schema") != OPERATIONAL_REQUEST_SCHEMA
+            or type(request_doc.get("universe")) is not list
+            or tuple(request_doc["universe"]) != active_universe
+            or request_doc.get("valuation_session") != valuation_session.isoformat()
+            or request_doc.get("signal_date") != scope.signal_date.isoformat()
+            or request_doc.get("signal_start_session")
+            != scope.signal_start_session.isoformat()
+        ):
+            raise OperationalMarketInputError(
+                "acquisition-request.json disagrees with manifest scope or universe"
+            )
+
     _validate_manifest_receipts(
         manifest.get("page_receipts"),
         expected_signal_count=len(scope.expected_signal_sessions),
         expected_execution_count=len(scope.expected_execution_sessions),
         expected_total_pages=manifest.get("total_pages"),
+        expected_universe=active_universe,
     )
 
     signal_bytes = signal_file.read_bytes()
@@ -1798,6 +1933,7 @@ def admit_operational_market_input_packet(
         expected_adjustment=_SIGNAL_ADJUSTMENT,
         expected_sessions=scope.expected_signal_sessions,
         label="signal-dataset.json",
+        expected_universe=active_universe,
     )
     if signal_identity != manifest.get("signal_dataset_identity"):
         raise OperationalMarketInputError("signal_dataset_identity mismatch")
@@ -1816,6 +1952,7 @@ def admit_operational_market_input_packet(
         expected_adjustment=_EXECUTION_ADJUSTMENT,
         expected_sessions=scope.expected_execution_sessions,
         label="execution-dataset.json",
+        expected_universe=active_universe,
     )
     if execution_identity != manifest.get("execution_dataset_identity"):
         raise OperationalMarketInputError("execution_dataset_identity mismatch")
@@ -1825,6 +1962,7 @@ def admit_operational_market_input_packet(
         manifest_identity=expected_manifest_id,
         signal_dataset_identity=signal_identity,
         execution_dataset_identity=execution_identity,
+        universe=active_universe,
     )
     if declared_packet_id != expected_packet_id:
         raise OperationalMarketInputError("packet_identity mismatch")
@@ -1872,6 +2010,13 @@ def _parse_iso_utc(raw: str) -> datetime:
     return _require_utc(parsed, "as_of_utc")
 
 
+def _parse_cli_universe(raw: str | None) -> tuple[str, ...] | None:
+    if raw is None:
+        return None
+    parts = [part.strip() for part in raw.split(",")]
+    return validate_operational_universe(parts)
+
+
 def build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -1887,6 +2032,18 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--admit-dir", type=Path)
     parser.add_argument("--as-of-utc")
     parser.add_argument("--max-age-sessions", type=int, default=1)
+    parser.add_argument(
+        "--universe",
+        help=(
+            "Optional comma-separated ticker symbols "
+            "(default: 8-ETF OPERATIONAL_UNIVERSE)"
+        ),
+    )
+    parser.add_argument(
+        "--allow-custom-universe",
+        action="store_true",
+        help="Allow admitting a validated non-default universe from packet manifest",
+    )
     return parser
 
 
@@ -1911,7 +2068,14 @@ def main(
             "specify exactly one of --execute-alpaca-acquisition or --admit-dir"
         )
 
+    try:
+        parsed_universe = _parse_cli_universe(args.universe)
+    except OperationalMarketInputError as exc:
+        parser.error(str(exc))
+
     if args.execute_alpaca_acquisition:
+        if args.allow_custom_universe:
+            parser.error("--allow-custom-universe is only valid with --admit-dir")
         if not (
             args.owner_consent
             and args.agreement_acknowledged
@@ -1935,6 +2099,7 @@ def main(
             as_of_utc=as_of,
             owner_consent=True,
             agreement_acknowledged=True,
+            universe=parsed_universe,
             secrets_factory=secrets_factory,
             transport_factory=transport_factory,
             calendar=calendar,
@@ -1957,6 +2122,8 @@ def main(
         as_of_utc=as_of,
         max_age_sessions=args.max_age_sessions,
         calendar=calendar,
+        expected_universe=parsed_universe,
+        allow_custom_universe=args.allow_custom_universe,
     )
     print(
         json.dumps(admission.to_dict(), sort_keys=True, ensure_ascii=True),
@@ -1969,6 +2136,7 @@ def main(
 __all__ = [
     "CAPTURE_VINTAGE",
     "LOCAL_INTEGRITY_LIMITATION",
+    "MAX_OPERATIONAL_UNIVERSE_SIZE",
     "MIN_SIGNAL_SESSIONS",
     "OPERATIONAL_DATASET_SCHEMA",
     "OPERATIONAL_EXECUTION_PRICE_BASIS",
@@ -1990,6 +2158,7 @@ __all__ = [
     "build_argument_parser",
     "main",
     "resolve_operational_market_input_scope",
+    "validate_operational_universe",
 ]
 
 

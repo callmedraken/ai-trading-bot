@@ -1,6 +1,50 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-SHADOW-DESKTOP-Q1 end-to-end disarmed shadow desktop and exploratory balanced top-3 sleeve
+## Current transition — PM-EXECUTION-QUAL-Q1 supervised execution safety layer and configurable balanced equity/ETF universe
+
+Prior milestone `PM-SHADOW-DESKTOP-Q1`
+(`b9b86af149bfccfcef09bc9767b1af56a2884af2` / tree
+`a6b7243475c18a371a3f1b586c2fb6103509ba34`) passed feature FULL `47999162523`
+and develop `48000172967` (`DEVELOP_CERTIFICATION_REUSE=True`).
+
+This source-only milestone (implemented via three parallel `flash` workers with
+disjoint file ownership and coordinator review) delivers:
+- **Worker 1 (`supervised_execution.py`, `state_maintenance.py`):**
+  `SUPERVISED_EXECUTION_STATE_ROOT`, `SupervisedExecutionPolicy`
+  (`live_order_dispatch_enabled=False` default, whole-share limit orders only,
+  small-money notional cap, 30 s monotonic-ns TTL), `SupervisedExecutionStore`
+  (account-namespaced SQLite, `BEGIN IMMEDIATE`, `PRAGMA synchronous=FULL`,
+  pre-dispatch reservation, no-resend, durable kill switch, durable
+  `AMBIGUOUS_HOLD`, monotonic partial-fill tracking), and
+  `SupervisedExecutionCoordinator` with `reconcile_broker_state` (out-of-band /
+  manual / unknown orders, partial fills, unsettled sell proceeds, equity
+  drift).
+- **Worker 2 (`operational_market_inputs.py`):** `validate_operational_universe`
+  (up to 20 ordinary equities/ETFs), custom-universe acquisition & admission
+  (`--universe`, `--allow-custom-universe`), while keeping `OPERATIONAL_UNIVERSE`
+  default and preserving exact `2026-12-07` packet UUID
+  `4af21475-9386-5fca-a866-deee12a57323`.
+- **Worker 3 (`pm_shadow_strategy.py`):** Generalized balanced shadow allocator
+  and pipelines across any owner-configured equity/ETF universe with
+  descriptive relative-momentum diagnostics vs `SPY` (S&P 500 benchmark),
+  while keeping frozen `A149` strictly pinned to `OPERATIONAL_UNIVERSE`.
+
+### Custody & worktree status
+
+All **79 immutable protected custody files**, 4 account-scope transcripts,
+17 canonical untracked artifacts, and **22 retained registered worktrees**
+remain untouched.
+
+### Next boundary
+
+After hosted FULL certification and exact-SHA `develop` fast-forward (no
+recursive closeout; no duplicate local FULL), proceed to
+**`PM-SUPERVISED-PILOT-Q1`**: qualify the Robinhood MCP limit-order
+review/place/cancel schema boundary and connect `SupervisedExecutionCoordinator`
+to desktop interactive per-order approval under a small-money cap. Live trading
+remains NO-GO until separately reviewed and accepted.
+
+## Historical transition — PM-SHADOW-DESKTOP-Q1 end-to-end disarmed shadow desktop and exploratory balanced top-3 sleeve
 
 Prior docs closeout `49292d3c975f13d74a3d96f6fef9bd35a987d739` / tree
 `937cbbfaedd285a44300a4d09c749ba7789ac7a4` passed feature docs `47993798811`

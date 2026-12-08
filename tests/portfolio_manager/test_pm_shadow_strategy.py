@@ -50,6 +50,7 @@ def _make_dual_basis_packet_and_admission(
     slopes_by_symbol: dict[str, Decimal],
     raw_close_by_symbol: dict[str, Decimal] | None = None,
     tail_override_last_21: dict[str, Decimal] | None = None,
+    universe: tuple[str, ...] = omi.OPERATIONAL_UNIVERSE,
 ) -> tuple[omi.OperationalMarketInputAdmission, omi.OperationalDualBasisPacket]:
     scope = omi.resolve_operational_market_input_scope(
         valuation_session=valuation_session,
@@ -60,7 +61,7 @@ def _make_dual_basis_packet_and_admission(
     signal_series_list: list[omi.OperationalSymbolSeries] = []
     exec_series_list: list[omi.OperationalSymbolSeries] = []
 
-    for sym_idx, sym in enumerate(omi.OPERATIONAL_UNIVERSE):
+    for sym_idx, sym in enumerate(universe):
         slope = slopes_by_symbol[sym]
         base = Decimal("100.00") + Decimal(sym_idx * 5)
         sig_bars: list[omi.OperationalDailyBar] = []
@@ -145,6 +146,7 @@ def _make_dual_basis_packet_and_admission(
         manifest_identity=man_id,
         signal_dataset_identity=sig_id,
         execution_dataset_identity=exe_id,
+        universe=universe,
     )
     packet = omi.OperationalDualBasisPacket(
         packet_identity=pkt_id,
@@ -764,6 +766,22 @@ def test_compute_balanced_top3_shadow_allocation_counts_and_context() -> None:
             "0.75"
         )
         assert alloc.cash_weight >= Decimal("0.25")
+        assert alloc.benchmark_symbol == "SPY"
+        score_map = dict(alloc.ranked_scores)
+        assert alloc.benchmark_momentum_score == score_map["SPY"]
+        if alloc.selected_targets:
+            with localcontext(pss._FIXED_DECIMAL_CONTEXT):
+                expected_avg = sum(
+                    (score_map[sym] for sym, _ in alloc.selected_targets),
+                    Decimal("0"),
+                ) / Decimal(len(alloc.selected_targets))
+                expected_rel = expected_avg - score_map["SPY"]
+        else:
+            expected_avg = Decimal("0")
+            with localcontext(pss._FIXED_DECIMAL_CONTEXT):
+                expected_rel = expected_avg - score_map["SPY"]
+        assert alloc.selected_average_momentum == expected_avg
+        assert alloc.relative_momentum_vs_benchmark == expected_rel
 
     # Fail-closed bounds on max_positions and allocation invariants.
     _, pkt = _make_dual_basis_packet_and_admission(
@@ -1019,3 +1037,238 @@ def test_balanced_top3_shadow_evaluation_pipeline() -> None:
     )
     with pytest.raises(ShadowPreviewError, match="SHADOW_PROVENANCE_INVALID"):
         eval_pipeline(bad_obs, decision_at=decision_at)
+
+
+def test_balanced_allocation_and_lineage_custom_symbol_validation() -> None:
+    valuation = date(2026, 12, 7)
+    as_of = datetime(2026, 12, 7, 21, 1, 0, tzinfo=UTC)
+    slopes = {sym: Decimal("-0.02") for sym in omi.OPERATIONAL_UNIVERSE}
+    slopes["QQQ"] = Decimal("0.30")
+    _, pkt = _make_dual_basis_packet_and_admission(
+        valuation_session=valuation,
+        as_of_utc=as_of,
+        slopes_by_symbol=slopes,
+    )
+
+    # benchmark_symbol=None clears all benchmark fields cleanly.
+    no_bench = pss.compute_balanced_top3_shadow_allocation(pkt, benchmark_symbol=None)
+    assert no_bench.benchmark_symbol is None
+    assert no_bench.benchmark_momentum_score is None
+    assert no_bench.selected_average_momentum is None
+    assert no_bench.relative_momentum_vs_benchmark is None
+
+    # Direct BalancedShadowAllocation & ShadowStrategyLineage accept non-8-ETF scores.
+    custom_scores = (
+        ("NVDA", Decimal("0.50")),
+        ("AAPL", Decimal("0.30")),
+        ("SPY", Decimal("0.20")),
+        ("MSFT", Decimal("0.10")),
+        ("GLD", Decimal("-0.05")),
+        ("TLT", Decimal("-0.10")),
+    )
+    with localcontext(pss._FIXED_DECIMAL_CONTEXT):
+        expected_avg = (Decimal("0.50") + Decimal("0.30") + Decimal("0.20")) / Decimal(
+            "3"
+        )
+        expected_rel = expected_avg - Decimal("0.20")
+    custom_alloc = pss.BalancedShadowAllocation(
+        allocation_identity=no_bench.allocation_identity,
+        strategy_id=pss.BALANCED_TOP3_STRATEGY_ID,
+        evidence_status=pss.BALANCED_TOP3_EVIDENCE_STATUS,
+        signal_date=no_bench.signal_date,
+        valuation_session=no_bench.valuation_session,
+        selected_targets=(
+            ("NVDA", Decimal("0.25")),
+            ("AAPL", Decimal("0.25")),
+            ("SPY", Decimal("0.25")),
+        ),
+        cash_weight=Decimal("0.25"),
+        ranked_scores=custom_scores,
+        signal_dataset_sha256=no_bench.signal_dataset_sha256,
+        benchmark_symbol="SPY",
+        benchmark_momentum_score=Decimal("0.20"),
+        selected_average_momentum=expected_avg,
+        relative_momentum_vs_benchmark=expected_rel,
+    )
+    assert custom_alloc.relative_momentum_vs_benchmark == expected_rel
+
+    with pytest.raises(pss.ShadowStrategyError, match="benchmark"):
+        pss.BalancedShadowAllocation(
+            allocation_identity=no_bench.allocation_identity,
+            strategy_id=pss.BALANCED_TOP3_STRATEGY_ID,
+            evidence_status=pss.BALANCED_TOP3_EVIDENCE_STATUS,
+            signal_date=no_bench.signal_date,
+            valuation_session=no_bench.valuation_session,
+            selected_targets=custom_alloc.selected_targets,
+            cash_weight=Decimal("0.25"),
+            ranked_scores=custom_scores,
+            signal_dataset_sha256=no_bench.signal_dataset_sha256,
+            benchmark_symbol="SPY",
+        )
+
+    lineage = pss.ShadowStrategyLineage(
+        status=pss.SHADOW_LINEAGE_STATUS,
+        evidence_status=pss.BALANCED_TOP3_EVIDENCE_STATUS,
+        source_kind=pss.SHADOW_SOURCE_KIND,
+        strategy_id=pss.BALANCED_TOP3_STRATEGY_ID,
+        source_replay_id="UNCONFIRMED_EXPLORATORY",
+        target_symbol="NVDA,AAPL,SPY",
+        signal_date="2026-11-30",
+        effective_session="2026-12-07",
+        market_input_binding_id="binding-1",
+        market_input_session="2026-12-07",
+        sizing_policy=pss.BALANCED_TOP3_SIZING_POLICY,
+        order_authority=False,
+        production_status=pss.SHADOW_PRODUCTION_STATUS,
+        ranked_scores=tuple((sym, str(val)) for sym, val in custom_scores),
+        confirmation_report_id=None,
+        confirmation_classification=pss.BALANCED_TOP3_CONFIRMATION_CLASSIFICATION,
+        research_snapshot_id="snap-1",
+        decision_batch_id="batch-1",
+        shadow_preview_id="prev-1",
+    )
+    assert len(lineage.ranked_scores) == 6
+    assert lineage.confirmation_report_id is None
+    assert lineage.order_authority is False
+
+
+def test_balanced_custom_universe_and_spy_relative_momentum() -> None:
+    valuation = date(2026, 12, 7)
+    observed_at = datetime(2026, 12, 7, 21, 1, 0, tzinfo=UTC)
+    decision_at = datetime(2026, 12, 7, 21, 2, 0, tzinfo=UTC)
+    custom_universe = ("SPY", "AAPL", "MSFT", "NVDA", "GLD", "TLT")
+    slopes = {
+        "SPY": Decimal("0.10"),
+        "AAPL": Decimal("0.30"),
+        "MSFT": Decimal("0.25"),
+        "NVDA": Decimal("0.45"),
+        "GLD": Decimal("0.05"),
+        "TLT": Decimal("-0.05"),
+    }
+    raw_closes = {sym: Decimal("200.00") for sym in custom_universe}
+    admission, packet = _make_dual_basis_packet_and_admission(
+        valuation_session=valuation,
+        as_of_utc=observed_at,
+        slopes_by_symbol=slopes,
+        raw_close_by_symbol=raw_closes,
+        universe=custom_universe,
+    )
+
+    with localcontext(Context(prec=4)):
+        alloc = pss.compute_balanced_top3_shadow_allocation(packet)
+    assert alloc.selected_targets == (
+        ("NVDA", Decimal("0.25")),
+        ("AAPL", Decimal("0.25")),
+        ("MSFT", Decimal("0.25")),
+    )
+    assert alloc.cash_weight == Decimal("0.25")
+    assert alloc.benchmark_symbol == "SPY"
+    score_map = dict(alloc.ranked_scores)
+    with localcontext(pss._FIXED_DECIMAL_CONTEXT):
+        expected_avg = (
+            score_map["NVDA"] + score_map["AAPL"] + score_map["MSFT"]
+        ) / Decimal("3")
+        expected_rel = expected_avg - score_map["SPY"]
+    assert alloc.benchmark_momentum_score == score_map["SPY"]
+    assert alloc.selected_average_momentum == expected_avg
+    assert alloc.relative_momentum_vs_benchmark == expected_rel
+    assert alloc.relative_momentum_vs_benchmark > Decimal("0")
+
+    snapshot = _make_q6_shadow_snapshot(
+        observed_at=observed_at,
+        cash=Decimal("10000.00"),
+    )
+    preview, lineage = pss.build_balanced_top3_shadow_preview(
+        shadow_snapshot=snapshot,
+        packet=packet,
+        admission=admission,
+        decision_at=decision_at,
+    )
+    assert preview.dispatch_authorized is False
+    assert {str(leg.symbol) for leg in preview.order_plan.legs} == {
+        "NVDA",
+        "AAPL",
+        "MSFT",
+    }
+    assert lineage.evidence_status == pss.BALANCED_TOP3_EVIDENCE_STATUS
+    assert lineage.confirmation_report_id is None
+    assert lineage.order_authority is False
+    assert len(lineage.ranked_scores) == 6
+
+    att = q6_accepted_account_scope_attestation()
+    binding = AccountBinding(att.account_fingerprint)
+    strategy_pipeline = pss.BalancedTop3ShadowStrategyPipeline(packet, admission)
+    eval_pipeline = pss.BalancedTop3ShadowEvaluationPipeline(
+        strategy_pipeline,
+        account_binding=binding,
+    )
+    evaluation = eval_pipeline(snapshot.observation, decision_at=decision_at)
+    assert len(evaluation.presentation.decisions) == 6
+    assert len(evaluation.presentation.preview_legs) == 3
+    research_view = _research_view_from_payload(
+        evaluation.audit_payload, evaluation.presentation
+    )
+    assert research_view is not None
+    assert research_view.lineage is not None
+    assert research_view.lineage.confirmation_report_id is None
+    assert evaluation.audit_payload["shadow_preview"]["dispatch_authorized"] is False
+
+
+def test_balanced_custom_universe_without_spy_benchmark_none() -> None:
+    valuation = date(2026, 12, 7)
+    observed_at = datetime(2026, 12, 7, 21, 1, 0, tzinfo=UTC)
+    no_spy_universe = ("AAPL", "MSFT", "NVDA", "GOOGL", "AMZN", "TLT")
+    slopes = {
+        "AAPL": Decimal("0.20"),
+        "MSFT": Decimal("0.15"),
+        "NVDA": Decimal("0.40"),
+        "GOOGL": Decimal("0.10"),
+        "AMZN": Decimal("0.05"),
+        "TLT": Decimal("-0.04"),
+    }
+    _, packet = _make_dual_basis_packet_and_admission(
+        valuation_session=valuation,
+        as_of_utc=observed_at,
+        slopes_by_symbol=slopes,
+        universe=no_spy_universe,
+    )
+    alloc = pss.compute_balanced_top3_shadow_allocation(packet, max_positions=4)
+    assert len(alloc.selected_targets) == 4
+    assert alloc.benchmark_symbol is None
+    assert alloc.benchmark_momentum_score is None
+    assert alloc.selected_average_momentum is None
+    assert alloc.relative_momentum_vs_benchmark is None
+    with pytest.raises(pss.ShadowStrategyError, match="max_positions"):
+        pss.compute_balanced_top3_shadow_allocation(packet, max_positions=7)
+
+
+def test_a149_custom_universe_packet_rejected_fail_closed() -> None:
+    valuation = date(2026, 12, 7)
+    observed_at = datetime(2026, 12, 7, 21, 1, 0, tzinfo=UTC)
+    decision_at = datetime(2026, 12, 7, 21, 2, 0, tzinfo=UTC)
+    custom_universe = ("SPY", "AAPL", "MSFT", "NVDA", "GLD", "TLT")
+    slopes = {sym: Decimal("0.10") for sym in custom_universe}
+    admission, packet = _make_dual_basis_packet_and_admission(
+        valuation_session=valuation,
+        as_of_utc=observed_at,
+        slopes_by_symbol=slopes,
+        universe=custom_universe,
+    )
+    snapshot = _make_q6_shadow_snapshot(
+        observed_at=observed_at,
+        cash=Decimal("10000.00"),
+    )
+    ref = pss.q2_confirmed_a149_reference()
+
+    with pytest.raises(pss.ShadowStrategyError, match="signal_bars"):
+        pss.compute_a149_shadow_signal(packet)
+    with pytest.raises(pss.ShadowStrategyError, match="OPERATIONAL_UNIVERSE"):
+        pss.A149ShadowStrategyPipeline(packet, admission, ref)
+    with pytest.raises(pss.ShadowStrategyError, match="signal_bars"):
+        pss.build_a149_shadow_preview(
+            shadow_snapshot=snapshot,
+            packet=packet,
+            admission=admission,
+            confirmed_candidate=ref,
+            decision_at=decision_at,
+        )

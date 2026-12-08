@@ -38,6 +38,9 @@ OPERATIONAL_RESEARCH_STATE_ROOT = Path(
 OPERATIONAL_SHADOW_STATE_ROOT = Path(
     r"F:\AI\portfolio-manager-state\operational-shadow"
 )
+SUPERVISED_EXECUTION_STATE_ROOT = Path(
+    r"F:\AI\portfolio-manager-state\supervised-execution"
+)
 PM1_BACKUP_ROOT = Path(r"F:\AI\portfolio-manager-backups\pm1")
 SIMULATION_BACKUP_ROOT = Path(r"F:\AI\portfolio-manager-backups\synthetic-simulation")
 OPERATIONAL_SIMULATION_BACKUP_ROOT = Path(
@@ -534,6 +537,7 @@ __all__ = [
     "PortfolioManagerStateLock",
     "SIMULATION_BACKUP_ROOT",
     "SIMULATION_STATE_ROOT",
+    "SUPERVISED_EXECUTION_STATE_ROOT",
     "StateMaintenanceBusy",
     "StateMaintenanceError",
     "backup_state",

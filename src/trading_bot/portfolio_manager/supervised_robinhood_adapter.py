@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from decimal import Decimal
@@ -14,6 +13,14 @@ from trading_bot.portfolio_manager.models import AccountBinding
 from trading_bot.portfolio_manager.supervised_execution import (
     BrokerExecutionTransport,
     SupervisedExecutionError,
+)
+from trading_bot.robinhood_mcp._current_session import (
+    _RobinhoodSession,
+    _RobinhoodSessionCleanupError,
+    _RobinhoodSessionError,
+    _RobinhoodSessionEventLoopError,
+    _RobinhoodSessionScopeError,
+    _RobinhoodSessionThreadError,
 )
 from trading_bot.robinhood_mcp.current_live_transport import (
     AdvertisedTool,
@@ -215,9 +222,7 @@ class RobinhoodLimitOrderLiveTransport:
     __slots__ = (
         "_oauth_factory",
         "_session_factory",
-        "_runner",
-        "_session_cm",
-        "_client",
+        "_session",
         "_session_discovered",
         "_schemas",
         "_counts",
@@ -228,12 +233,17 @@ class RobinhoodLimitOrderLiveTransport:
             raise TypeError("OAuth factory must be callable")
         self._oauth_factory = oauth_factory
         self._session_factory: Callable[[], object] | None = None
-        self._runner: asyncio.Runner | None = None
-        self._session_cm: AbstractAsyncContextManager[object] | None = None
-        self._client: object | None = None
+        self._session = _RobinhoodSession(
+            self._new_session,
+            on_stop=self._reset_session_state,
+        )
         self._session_discovered = False
         self._schemas: tuple[AdvertisedTool, ...] = ()
         self._counts: dict[str, int] = dict.fromkeys(_LIMIT_ORDER_TRANSPORT_TOOLS, 0)
+
+    def _reset_session_state(self) -> None:
+        self._session_discovered = False
+        self._schemas = ()
 
     @classmethod
     def for_test(
@@ -255,32 +265,13 @@ class RobinhoodLimitOrderLiveTransport:
         return open_robinhood_client(self._oauth_factory)
 
     def __enter__(self) -> Self:
-        if self._runner is not None:
-            raise CurrentLiveTransportError("LIVE_SESSION_REENTRY_REJECTED")
         try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            pass
-        else:
-            raise CurrentLiveTransportError("LIVE_EVENT_LOOP_REJECTED")
-
-        runner = asyncio.Runner()
-        runner.__enter__()
-        try:
-            session_cm = self._new_session()
-            client = runner.run(session_cm.__aenter__())
-        except Exception:
-            try:
-                runner.__exit__(None, None, None)
-            except Exception:
-                pass
-            raise CurrentLiveTransportError("LIVE_SESSION_FAILED") from None
-
-        self._runner = runner
-        self._session_cm = session_cm
-        self._client = client
-        self._session_discovered = False
-        self._schemas = ()
+            self._session.start()
+        except _RobinhoodSessionEventLoopError:
+            raise CurrentLiveTransportError("LIVE_EVENT_LOOP_REJECTED") from None
+        except (_RobinhoodSessionScopeError, _RobinhoodSessionThreadError):
+            raise CurrentLiveTransportError("LIVE_SESSION_REENTRY_REJECTED") from None
+        self._reset_session_state()
         return self
 
     def __exit__(
@@ -289,32 +280,15 @@ class RobinhoodLimitOrderLiveTransport:
         exc: BaseException | None,
         traceback: TracebackType | None,
     ) -> bool:
-        runner = self._runner
-        session_cm = self._session_cm
-        self._runner = None
-        self._session_cm = None
-        self._client = None
-        self._session_discovered = False
-        self._schemas = ()
-
-        if runner is None:
+        del exc, traceback
+        if not self._session.in_scope:
+            self._reset_session_state()
             return False
-
-        cleanup_failed = False
         try:
-            if session_cm is not None:
-                try:
-                    runner.run(session_cm.__aexit__(exc_type, exc, traceback))
-                except Exception:
-                    cleanup_failed = True
-        finally:
-            try:
-                runner.__exit__(exc_type, exc, traceback)
-            except Exception:
-                cleanup_failed = True
-
-        if exc_type is None and cleanup_failed:
-            raise CurrentLiveTransportError("LIVE_SESSION_CLEANUP_FAILED") from None
+            self._session.stop()
+        except (_RobinhoodSessionCleanupError, _RobinhoodSessionError):
+            if exc_type is None:
+                raise CurrentLiveTransportError("LIVE_SESSION_CLEANUP_FAILED") from None
         return False
 
     def discover_required_capabilities(self) -> tuple[AdvertisedTool, ...]:
@@ -361,7 +335,7 @@ class RobinhoodLimitOrderLiveTransport:
         operation: Callable[[object], Awaitable[object]],
         failure_code: str,
     ) -> object:
-        if self._runner is not None and self._client is not None:
+        if self._session.in_scope:
             return self._run_in_session(operation, failure_code)
         with self:
             return self._run_in_session(operation, failure_code)
@@ -371,12 +345,14 @@ class RobinhoodLimitOrderLiveTransport:
         operation: Callable[[object], Awaitable[object]],
         failure_code: str,
     ) -> object:
-        assert self._runner is not None
-        assert self._client is not None
         try:
-            return self._runner.run(operation(self._client))
+            return self._session.run(operation)
         except (CurrentLiveTransportError, SupervisedExecutionError):
             raise
+        except _RobinhoodSessionEventLoopError:
+            raise CurrentLiveTransportError("LIVE_EVENT_LOOP_REJECTED") from None
+        except _RobinhoodSessionError:
+            raise CurrentLiveTransportError("LIVE_SESSION_FAILED") from None
         except Exception:
             raise CurrentLiveTransportError(failure_code) from None
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import decimal
 import hashlib
 from collections.abc import Mapping, Sequence
@@ -942,15 +943,26 @@ class _PaginatedLiveSession(_FakeMcpSession):
         self._enter_error = enter_error
         self._exit_error = exit_error
         self.exit_count = 0
+        self._enter_task: asyncio.Task[object] | None = None
+        self.observed_tasks: list[tuple[str, asyncio.Task[object] | None]] = []
 
     async def __aenter__(self) -> SimpleNamespace:
         self.enter_count += 1
+        self._enter_task = asyncio.current_task()
+        self.observed_tasks.append(("enter", self._enter_task))
         if self._enter_error is not None:
             raise self._enter_error
         return self.client
 
     async def __aexit__(self, *args: object) -> None:
         self.exit_count += 1
+        exit_task = asyncio.current_task()
+        self.observed_tasks.append(("exit", exit_task))
+        if exit_task is not self._enter_task:
+            raise RuntimeError(
+                "Attempted to exit cancel scope in a different task "
+                "than it was entered in"
+            )
         if self._exit_error is not None:
             raise self._exit_error
         return None
@@ -958,10 +970,17 @@ class _PaginatedLiveSession(_FakeMcpSession):
     async def _list_tools(self, cursor: object = None) -> SimpleNamespace:
         del cursor
         self.list_calls += 1
+        self.observed_tasks.append(("list_tools", asyncio.current_task()))
         tools, next_cursor = self._pages[self._page_idx]
         if self._page_idx + 1 < len(self._pages):
             self._page_idx += 1
         return SimpleNamespace(tools=tools, next_cursor=next_cursor)
+
+    async def _call_tool(
+        self, name: str, arguments: dict[str, object]
+    ) -> SimpleNamespace:
+        self.observed_tasks.append(("call_tool", asyncio.current_task()))
+        return await super()._call_tool(name, arguments)
 
 
 def test_limit_order_live_transport_accepts_exact_live_schemas_and_paginates() -> None:
@@ -1188,3 +1207,29 @@ def test_limit_order_live_transport_preserves_errors_and_sanitizes() -> None:
         ("place_equity_order", 1),
         ("cancel_equity_order", 0),
     )
+
+
+def test_limit_order_live_transport_runs_lifecycle_on_single_asyncio_task() -> None:
+    live_schemas = _live_style_robinhood_tool_schemas()
+    session = _PaginatedLiveSession(
+        pages=[(live_schemas, None)],
+        tool_responses={
+            "review_equity_order": [{"ok": True, "estimated_cost": "50.00"}],
+        },
+    )
+    transport = RobinhoodLimitOrderLiveTransport.for_test(lambda: session)
+
+    with transport:
+        transport.discover_required_capabilities()
+        result = transport.review_equity_order({"symbol": "SPY"})
+
+    assert result == {"ok": True, "estimated_cost": "50.00"}
+    assert [step for step, _ in session.observed_tasks] == [
+        "enter",
+        "list_tools",
+        "call_tool",
+        "exit",
+    ]
+    tasks = [task for _, task in session.observed_tasks]
+    assert tasks[0] is not None
+    assert all(task is tasks[0] for task in tasks)

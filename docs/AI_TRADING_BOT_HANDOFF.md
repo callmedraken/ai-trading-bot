@@ -1,93 +1,111 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-BROKERAGE-ACCOUNT-SCOPE-Q5-C1 schema-authorized omitted cursor handling
+## Current transition — PM-BROKERAGE-ACCOUNT-SCOPE-Q6 actual account-scope observation accepted
 
-Q4-C1 executable `dd24aab77b9518de3d3cb78ffb75b8856cd60ab5` / tree
-`04c8c0466964b0f43d1f064f4e9d8349142d210c` passed feature FULL `47926039760`
-(attempt 1, 9/9 lanes + `active-coverage-from-full` + 11 unexpired artifacts)
-and develop `47927438100` (`DEVELOP_CERTIFICATION_REUSE=True`,
+Q5-C1 executable `b749743262a9b90c219bbd86c3acbd14c61eca20` / tree
+`76b8453b0b29eaeaceb94792c62b0864a0d64221` passed feature FULL `47938387636`
+(attempt 1, 9/9 lanes max 264 s < 300 s + `active-coverage-from-full` + 11
+unexpired artifacts) and develop `47939569669` (`DEVELOP_CERTIFICATION_REUSE=True`,
 `REASON=exact_feature_certification`, `IDENTITY_STABLE=True`, `OVERALL=PASS`,
-develop static artifact `16107173820`). Local/remote `develop` and
-`feature/robinhood-portfolio-manager-current` synchronized at `dd24aab7`.
+develop static artifact `16114395306`). Local/remote `develop` and
+`feature/robinhood-portfolio-manager-current` synchronized at `b7497432`.
 
-Actual Q5 owner attempt `eeb337bdaff743bb83096261693c9c48` on `dd24aab7` /
-`04c8c046` (FULL `47926039760`) is permanently consumed: `AMBIGUOUS /
-CURSOR_INVALID`, operator exit 2, 77.9252389 s wall time, no completion
-receipt, `SOURCE_STABLE=YES`, `unresolved_native_resources=0`. Native
-containment clean: `SUSPENDED`, `ASSIGNED`, `DELIVERED`, 1 resume,
-`EXITED_ZERO` before 60 s acceptance deadline, `loopback_cleanup=NOT_REQUIRED`,
-`parent_cleanup=COMPLETE`.
+Actual Q6 owner attempt `14caf747bc4c4c94a6c6122b3bf19fc6` on `b7497432` /
+`76b8453b` (FULL `47938387636`, reserved `2026-12-08T00:36:35.737679+00:00`) is
+permanently consumed and **ACCEPTED** for request-bound read-only account-scope
+observation: `CAPTURED_FOR_REVIEW / ACCOUNT_SCOPE_OBSERVATION_COMPLETE`,
+`accepted=true`, operator exit 0, 114.8568922 s total wall time,
+`source_stable_after_attempt=true`, `source_verified_after_worker=true`,
+`unresolved_native_resources=0`. Live `completion-receipt.json` accepted at
+`accepted_monotonic_ns=228884052789000` < `deadline_monotonic_ns=228911639349000`
+(27.59 s headroom before the 60 s worker deadline). Native containment clean:
+`SUSPENDED`, `ASSIGNED`, `DELIVERED`, 1 resume, `EXITED_ZERO` before deadline,
+`loopback_cleanup=NOT_REQUIRED`, `parent_cleanup=COMPLETE`,
+`browser_termination=NOT_CLAIMED`.
 
-Q5 verified live:
-- `schema_qualification.status=MATCHED`, 1 `tools/list` page, 5 tools, 10/10
-  pinned Stage 2 schema digests matched.
-- `get_accounts` (`requests=1, responses=1`): `account_count=2`,
-  `eligible_account_count=1`, `request_binding=SELECTED_FROM_EXACT_DISCOVERY_RESPONSE`.
-- `get_portfolio` (`requests=1, responses=1`): read and validated cleanly.
-- `get_equity_positions` (`requests=1, responses=1`): HTTP 200 SSE (1,243 B,
-  1 SSE event, 1 JSON-RPC message, `sse_responses_validated=5`,
+Q6 live observation summary (sanitized; zero secrets, symbols, or values):
+- Authority & wire: `arch152-pm-account-scope-authority/v2`,
+  `account-scope-streamable-http/v2`, `JSON_AND_BOUNDED_POST_SSE_NO_GET`,
+  `sse_responses_validated=6` (`initialize`, `tools/list`, `get_accounts`,
+  `get_portfolio`, `get_equity_positions`, `get_equity_orders`),
+  `json_responses_validated=0`, `session_response_validated=true`,
   `validation_stage=COMPLETE`, `rejection_detail=NONE`,
-  `response_correlation=VERIFIED_FOR_RECEIVED_RESPONSES`, all prohibited
-  counters zero), passed `mcp` 2.2.0 `jsonschema` `outputSchema` validation,
-  then failed with `CURSOR_INVALID`.
+  `request_binding=SELECTED_FROM_EXACT_DISCOVERY_RESPONSE`,
+  `response_correlation=VERIFIED_FOR_RECEIVED_RESPONSES`,
+  `read_tool_calls=4`, `read_tool_responses=4`, `account_bound_calls=3`, all
+  prohibited counters (`placement`, `review`, `cancellation`, `other_tool`) zero.
+- Schema qualification: `MATCHED`, 1 `tools/list` page, 5 recognized read tools,
+  10/10 pinned Stage 2 schema SHA-256 digests matched live.
+- Selected account (`f377529245bd1682f382d17b22ac8d55362f7138a4f7fc307593c16847e551cf`):
+  `account_count=2`, `eligible_account_count=1`,
+  `portfolio_values_available=true`, `portfolio_echo_observed=false`,
+  `positions={pages: 1, rows: 0, terminal_page_observed: true, account_echo_observed: false}`,
+  `orders={pages: 1, rows: 0, terminal_page_observed: true, account_echo_observed: false}`,
+  `quotes={calls: 0, fresh: true, scope: VALIDATED_SELECTED_ACCOUNT_POSITIONS_ONLY}`.
+- Unqualified boundaries preserved fail-closed: `adoptable=false`,
+  `account_exposure=UNQUALIFIED`, `independent_account_corroboration=NOT_PERFORMED`,
+  `orders.provider_scope=ALL_SOURCE_AND_AGE_COMPLETENESS_UNQUALIFIED`,
+  `orders.retention_window=UNKNOWN`, `orders.advanced_orders=OUT_OF_SCOPE`,
+  `qualification=REQUIRES_INDEPENDENT_REVIEW`.
 
-Root cause and Q5-C1 correction: `data.get("next")` in
-`windows_metadata_worker_entry.py` collapsed an omitted optional `data.next`
-key into `None`, failing `_account_scope_cursor_value_allowed` because the
-pinned schema declares `data.next` as non-nullable `"type": "string"` (and
-`account_scope_next_cursor` unconditionally required `"next"`). Q5-C1 adds
-`_account_scope_cursor_omission_allowed(tool)` (true only for a closed
-`additionalProperties: false` schema whose `data.required` omits `"next"`),
-distinguishes `_MISSING_ACCOUNT_SCOPE_VALUE` from explicit JSON `null`, and
-passes explicit `allow_missing_position_cursor` / `allow_missing_order_cursor`
-into `account_scope_observation.py` (which still rejects omitted `"next"` by
-default and always rejects alternate cursor keys `nextCursor`, `next_cursor`,
-`cursor`, `nextPageToken`, `next_page_token`).
+### Custody extension — 74 files plus separately pinned Q3, Q4, Q5, and Q6 transcripts
 
-### Custody extension — 70 files plus separately pinned Q3, Q4, and Q5 transcripts
+Preserve prior 70-file manifest baseline plus Q3, Q4, and Q5 transcripts. Add 4
+immutable Q6 packet files under
+`F:\AI\temp\arch152-pm-account-scope-attempt-14caf747bc4c4c94a6c6122b3bf19fc6`
+(all 4 byte lengths, SHA-256 digests, and internal cross-links independently
+verified on disk):
+- `attempt.json`: 10,305 bytes, SHA-256 `736a0a6da06a6c7006640ea9a13e0a4d74a14d9a8a533ac2d56860dde20d35fd`
+- `worker-claim.json`: 505 bytes, SHA-256 `bb008f7c225fdbfe63dffbc187631fd0d1a0470bb18d8e9374e4151931ffd7a4`
+- `evidence.json`: 11,955 bytes, SHA-256 `ffc42e6cebf9b6063e59f4d2bc805f90b2fc6e7e6be829de2e9dfbf98971bb1d`
+- `completion-receipt.json`: 900 bytes, SHA-256 `57900e82953253e9f871aa4d76f437892947a1dbc0e5e20a0ba40aa595f5aaa5`
 
-Preserve prior 67-file manifest baseline plus Q3 and Q4 transcripts. Add 3
-immutable Q5 packet files under
+Separately preserve Q6 owner transcript
+`F:\AI\temp\pm-account-scope-q6-owner-output-14caf747bc4c4c94a6c6122b3bf19fc6.txt`
+(730 bytes, SHA-256
+`260b73a0664a980aa3ee7ee793f8b3d3a9a1a42fca8eb7b03bd3083c03931f78`, verified
+free of raw account numbers or secrets). All 74 protected files, all 4
+account-scope transcripts, and all 31 registered worktrees remain preserved
+with zero removals. Do not replay Q6 or any prior consumed attempt.
+
+### Next boundary — Docs-only closeout, then next-gate read-only design review
+
+Finish terminal docs-only feature CI and exact-SHA `develop` fast-forward for
+this closeout (no recursive docs closeout; no duplicate local FULL). Next
+bounded workstream is read-only design review before any new source edits or
+provider calls:
+1. **Adoption & read-only shadow reconciliation boundary (`PM-BROKERAGE-ADOPTION-Q1`):**
+   Define the exact fail-closed contract for bringing a request-bound,
+   owner-selected Robinhood account observation (lacking provider account
+   echoes and all-source/all-age order proof) into a **disarmed read-only
+   shadow / risk-preview** posture without weakening live-execution
+   reconciliation gates.
+2. **Operational current market inputs & A149 strategy admission (`PM-OPERATIONAL-MARKET-INPUTS-Q1`):**
+   Define the bounded dual-basis Alpaca daily acquisition (`adjustment=all`
+   signal + `adjustment=raw` execution valuation) and operational strategy
+   eligibility contract to feed frozen A149 (`CONFIRMATION_CANDIDATE_ONLY`)
+   into real-input disarmed risk preview.
+
+No account adoption, durable reconciliation, real-input risk preview, shadow
+execution, supervised pilot, live order placement, scheduler, or
+`FINAL_HOLDOUT` is authorized by Q6 acceptance.
+
+## Historical transition — PM-BROKERAGE-ACCOUNT-SCOPE-Q5-C1 accepted and integrated
+
+Q5-C1 executable `b749743262a9b90c219bbd86c3acbd14c61eca20` / tree
+`76b8453b0b29eaeaceb94792c62b0864a0d64221` (feature FULL `47938387636`, develop
+`47939569669` SUCCESS with exact reuse) fixed schema-authorized omitted
+terminal `data.next` handling after consumed Q5 attempt
+`eeb337bdaff743bb83096261693c9c48` (`AMBIGUOUS / CURSOR_INVALID`, exit 2,
+77.9252389 s wall time, `unresolved_native_resources=0`). Preserve
 `F:\AI\temp\arch152-pm-account-scope-attempt-eeb337bdaff743bb83096261693c9c48`:
 - `attempt.json`: 9,923 bytes, SHA-256 `a7c19013533825b54163ecdffbf725f2cee944bb3b451c3e91f3ebdf6afdcad6`
 - `worker-claim.json`: 505 bytes, SHA-256 `72bc23e488bf4ed8200683888f5db3ed34052a757e5aceacf7b62c43d0e8b817`
 - `evidence.json`: 11,545 bytes, SHA-256 `3da81a8aa40bb87dfb9d92ba3d8cac5a79cec0c1bfa3481f49e2d9f143943c7a`
-
-Separately preserve Q5 transcript
+And Q5 transcript
 `F:\AI\temp\pm-account-scope-q5-owner-output-eeb337bdaff743bb83096261693c9c48.txt`
 (730 bytes, SHA-256
 `688fbfe8d344f13baa93d6f9b95b4edf315262bf511bf90bbda0b6377c394c97`).
-No Q5 completion receipt exists; no replay or modification. All 70 protected
-files, all 3 transcripts, and all 31 registered worktrees remain preserved with
-zero removals.
-
-### Next owner boundary — Q6 blocked pending Q5-C1 FULL certification and integration
-
-No Q6 attempt has been reserved or executed. Q6 actual account-scope
-qualification is BLOCKED pending Q5-C1 exact-source acceptance, Q5-C1's own
-terminal hosted FULL certification (do not reuse `47926039760`), and ordinary
-fast-forward `develop` integration with verified develop certification reuse.
-Because Q5-C1 includes these current documentation updates, no recursive
-docs-only closeout commit is needed after Q5-C1 integration. Do not run a
-duplicate local FULL suite.
-
-Only after Q5-C1 acceptance, new terminal FULL certification, and `develop`
-fast-forward integration may one fresh separately reviewed owner Q6 attempt
-proceed on the synchronized Q5-C1 HEAD/tree using Q5-C1's new FULL run ID,
-canonical interpreter, exact worktree `src`, and direct interactive console I/O
-(`Start-Transcript` after local SHA-256 derivation; never pipe `input()`
-through `Tee-Object`). Operator
-`trading_bot.portfolio_manager.windows_metadata_operator
---execute-pm-account-scope --selected-account-fingerprint --attempt-id
---expected-source-head --expected-source-tree --source-certification-run-id`.
-Interactive consent `AUTHORIZE ONE READ-ONLY PM ACCOUNT-SCOPE QUALIFICATION`.
-Existing token only, freshness checked; no refresh, OAuth, retry, reconnect,
-metadata-only replay, GET stream, resume or Last-Event-ID. Accept only with
-`CAPTURED_FOR_REVIEW`, live accepted receipt, exit zero, zero unresolved native
-resources. Request-bound observation remains non-adoptable
-(`CURRENT_PROVIDER_ORDER_SCOPE_UNQUALIFIED`); no adoption, reconciliation, risk
-preview, shadow authority, order effects, production, scheduler, or
-`FINAL_HOLDOUT`.
 
 ## Historical transition — PM-BROKERAGE-ACCOUNT-SCOPE-Q4-C1 accepted and integrated
 

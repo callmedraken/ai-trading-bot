@@ -1,52 +1,77 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-BROKERAGE-ACCOUNT-SCOPE-Q5-C1 schema-authorized omitted cursor handling
+## Current milestone — PM-BROKERAGE-ACCOUNT-SCOPE-Q6 actual account-scope observation accepted
 
+Q5-C1 executable HEAD `b749743262a9b90c219bbd86c3acbd14c61eca20` / tree
+`76b8453b0b29eaeaceb94792c62b0864a0d64221` was accepted and fast-forward
+integrated: feature FULL `47938387636` and develop `47939569669` terminal
+SUCCESS attempt 1 with exact feature certification reuse
+(`DEVELOP_CERTIFICATION_REUSE=True`, `REASON=exact_feature_certification`,
+9/9 lanes max 264 s < 300 s, authenticated active coverage, 11 retained
+artifacts).
+
+Actual Q6 owner attempt `14caf747bc4c4c94a6c6122b3bf19fc6` on accepted Q5-C1
+source is permanently consumed and **ACCEPTED** for request-bound read-only
+account-scope observation: `CAPTURED_FOR_REVIEW /
+ACCOUNT_SCOPE_OBSERVATION_COMPLETE`, `accepted=true`, operator exit 0,
+114.8568922 s total wall time, live verified `completion-receipt.json`
+accepted 27.59 s before the 60 s worker acceptance deadline,
+`unresolved_native_resources=0`, worker `EXITED_ZERO`, parent cleanup
+`COMPLETE`, source stable after attempt. All four packet byte sizes, SHA-256
+hashes, and cross-links plus the clean Q6 owner transcript were independently
+verified on disk. Custody extends from 70 to **74 immutable protected files**
+plus separately pinned Q3/Q4/Q5/Q6 owner transcripts; all 31 registered
+worktrees remain preserved with zero removals.
+
+Q6 verified live against Robinhood MCP over bounded POST SSE
+(`account-scope-streamable-http/v2`, `JSON_AND_BOUNDED_POST_SSE_NO_GET`,
+`sse_responses_validated=6`, `json_responses_validated=0`,
+`validation_stage=COMPLETE`, `rejection_detail=NONE`,
+`response_correlation=VERIFIED_FOR_RECEIVED_RESPONSES`, all prohibited
+dispatch counters zero):
+- `tools/list`: `MATCHED`, 1 page, 5 recognized read tools, 10/10 pinned
+  Stage 2 schema SHA-256 digests matched live.
+- `get_accounts` (`requests=1, responses=1`): `account_count=2`,
+  `eligible_account_count=1`, selected account bound by exact local SHA-256
+  fingerprint `f377529245bd1682f382d17b22ac8d55362f7138a4f7fc307593c16847e551cf`.
+- `get_portfolio` (`requests=1, responses=1`): `portfolio_values_available=true`,
+  `portfolio_echo_observed=false`.
+- `get_equity_positions` (`requests=1, responses=1`): `pages=1, rows=0,
+  terminal_page_observed=true, account_echo_observed=false`.
+- `get_equity_orders` (`requests=1, responses=1`): `pages=1, rows=0,
+  terminal_page_observed=true, account_echo_observed=false`.
+- `get_equity_quotes` (`requests=0, responses=0`): `fresh=true` (zero position
+  symbols to quote).
+
+Q6 establishes request-bound observation only (`adoptable=false`):
+`independent_account_corroboration=NOT_PERFORMED`,
+`account_exposure=UNQUALIFIED`, `orders.provider_scope=ALL_SOURCE_AND_AGE_COMPLETENESS_UNQUALIFIED`,
+`orders.retention_window=UNKNOWN`, and `orders.advanced_orders=OUT_OF_SCOPE`
+remain truthfully recorded. Do not replay Q6 or any prior consumed attempt.
+
+Next: finish terminal docs-only closeout CI and exact-SHA `develop`
+fast-forward (no recursive docs closeout), then enter bounded read-only
+design review for the next product gate: (a) **adoption & read-only shadow
+reconciliation boundary** given Q6's live findings (missing provider account
+echoes, zero open positions/orders observed, unqualified all-source/all-age
+order scope), and/or (b) **current operational market-input (dual-basis
+Alpaca daily signal/execution bars) & operational strategy admission** to
+connect frozen A149 (`CONFIRMATION_CANDIDATE_ONLY`) to disarmed real-input
+shadow risk preview. No account adoption, reconciliation, risk preview,
+supervised pilot, order placement, scheduler, `FINAL_HOLDOUT`, or live
+trading is authorized. No duplicate local FULL.
+
+## Historical milestone — PM-BROKERAGE-ACCOUNT-SCOPE-Q5-C1 integrated
+
+Q5-C1 executable HEAD `b749743262a9b90c219bbd86c3acbd14c61eca20` / tree
+`76b8453b0b29eaeaceb94792c62b0864a0d64221` (feature FULL `47938387636`, develop
+`47939569669` SUCCESS with exact feature certification reuse) resolved the
+omitted optional non-nullable `data.next` terminal-cursor defect discovered
+by consumed Q5 attempt `eeb337bdaff743bb83096261693c9c48` (`AMBIGUOUS /
+CURSOR_INVALID`, exit 2, 77.925 s wall time, `unresolved_native_resources=0`).
 Q4-C1 executable HEAD `dd24aab77b9518de3d3cb78ffb75b8856cd60ab5` / tree
-`04c8c0466964b0f43d1f064f4e9d8349142d210c` accepted and fast-forward
-integrated: feature FULL `47926039760` and develop `47927438100` terminal
-SUCCESS with exact feature certification reuse (`DEVELOP_CERTIFICATION_REUSE=True`,
-`REASON=exact_feature_certification`, 9/9 lanes, authenticated active coverage,
-11 retained artifacts).
-
-Actual Q5 owner attempt `eeb337bdaff743bb83096261693c9c48` on accepted Q4-C1
-source is permanently consumed: `AMBIGUOUS / CURSOR_INVALID`, exit 2, 77.925 s
-wall time, no completion receipt, `unresolved_native_resources=0`, worker
-exited zero before deadline, parent cleanup `COMPLETE`, source stable. Q5
-verified live: `initialize`, `tools/list` (`MATCHED`, 10/10 schema pins),
-`get_accounts` (`account_count=2`, `eligible_account_count=1`, selected account
-bound), `get_portfolio` (read and validated), and `get_equity_positions`
-(HTTP 200 SSE, 1,243 bytes, `sse_responses_validated=5`, wire-validated
-`COMPLETE` / `rejection_detail=NONE`, passed `mcp` 2.2.0 `jsonschema`
-`outputSchema` validation). Custody extends from 67 to 70 immutable protected
-files plus separately pinned Q5 live transcript; all 31 worktrees preserved.
-
-Root cause proven from Q5 evidence: `get_equity_positions` passed `jsonschema`
-validation against Robinhood's own pinned closed `outputSchema` before failing
-with `CURSOR_INVALID` in `windows_metadata_worker_entry.py`, which occurs only
-when `data.next` has non-nullable `"type": "string"`, is optional (absent from
-`data.required`), and Robinhood omits `"next"` on a terminal page—where
-`data.get("next")` collapsed key omission into `None` and rejected it against
-the non-nullable string schema (and `account_scope_next_cursor` unconditionally
-required `"next"`). Q5-C1 distinguishes omitted `data.next` from explicit JSON
-`null`, permits omission as terminal ONLY when the tool's pinned closed
-(`additionalProperties: false`) `outputSchema` makes `data.next` optional and
-no alternate cursor key is present, preserves strict fail-closed rejection for
-explicit `null`, required `next`, open schemas, and standalone defaults, and
-adds unit plus isolated `python -I -S -B` five-tool SSE regression coverage.
-
-Next: Q6 actual account-scope qualification is BLOCKED pending Q5-C1 source
-acceptance, its own terminal hosted FULL certification (do not reuse
-`47926039760`), and exact-SHA fast-forward `develop` integration with verified
-certification reuse. No recursive docs closeout is needed after Q5-C1. Only
-after Q5-C1 acceptance and integration may one fresh separately reviewed owner
-Q6 attempt proceed using existing fresh token, explicit local account
-fingerprint, direct interactive console I/O, and interactive consent. No
-replay, refresh, reconnect, retry or metadata-only operation. No adoption,
-reconciliation, risk preview, trading or scheduler. Provider order scope and
-independent account identity remain unqualified. A149 remains
-`CONFIRMATION_CANDIDATE_ONLY`; current market inputs and operating strategy
-admission gated. No `FINAL_HOLDOUT` or duplicate local FULL.
+`04c8c0466964b0f43d1f064f4e9d8349142d210c` (feature FULL `47926039760`, develop
+`47927438100`) preceded it. Both Q5 and Q4 remain permanently consumed.
 
 ## Historical milestone — PM-BROKERAGE-ACCOUNT-SCOPE-Q4-C1 integrated
 

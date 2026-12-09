@@ -656,3 +656,85 @@ def test_trading_window_status_badge_renders_open_closed_and_none(tmp_path):
         window.close()
         service.stop()
         application.processEvents()
+
+
+def test_operational_window_renders_strategy_pivot_advisory_states(tmp_path):
+    from trading_bot.portfolio_manager.strategy_pivot import (
+        StrategyEvidence,
+        evaluate_strategy_pivot,
+    )
+
+    application = _application()
+    now = datetime(2026, 6, 15, 15, 0, tzinfo=UTC)
+    service = PortfolioManagerApplicationService(
+        account_binding=synthetic_account_binding(),
+        state_root=tmp_path,
+        observation_source=SyntheticDemoObservationSource(clock=lambda: now),
+        pipeline=SyntheticPortfolioPipeline(),
+        monitoring_interval=0.05,
+        clock=lambda: now,
+    )
+    window = OperationalPortfolioManagerWindow(service, refresh_ms=50)
+    try:
+        label = window.findChild(QLabel, "pmStrategyPivotAdvisory")
+        assert label is not None
+        base_snapshot = service.snapshot()
+
+        # State 1: None
+        window._render_research(replace(base_snapshot, strategy_pivot=None))
+        assert label.text() == "Strategy pivot review: no candidate evidence supplied"
+
+        active = StrategyEvidence(
+            strategy_id="a149",
+            evaluation_window="OOS 2016-01..2026-11",
+            cagr=Decimal("0.1100"),
+            sharpe=Decimal("0.85"),
+            max_drawdown=Decimal("-0.1134"),
+            positive_month_fraction=Decimal("0.62"),
+            observations=131,
+            after_tax=True,
+        )
+
+        # State 2: pivot_advisory=True
+        qualifying_candidate = StrategyEvidence(
+            strategy_id="strategy_k",
+            evaluation_window="OOS 2016-01..2026-11",
+            cagr=Decimal("0.1350"),
+            sharpe=Decimal("1.02"),
+            max_drawdown=Decimal("-0.1200"),
+            positive_month_fraction=Decimal("0.65"),
+            observations=131,
+            after_tax=True,
+        )
+        advisory = evaluate_strategy_pivot(active, [qualifying_candidate])
+        window._render_research(replace(base_snapshot, strategy_pivot=advisory))
+        text = label.text()
+        assert "Possible strategy pivot: strategy_k (requires owner review)" in text
+        assert "Sharpe +0.17" in text
+        assert "CAGR +2.50pp" in text
+        assert "MaxDD -0.66pp" in text
+        assert "OOS 2016-01..2026-11" in text
+        assert (
+            "Advisory only — the running strategy is unchanged; "
+            "restart with the new --shadow-strategy after owner review."
+        ) in text
+        assert "e-" not in text.lower() and "e+" not in text.lower()
+
+        # State 3: pivot_advisory=False
+        weak_candidate = StrategyEvidence(
+            strategy_id="balanced_top3",
+            evaluation_window="OOS 2016-01..2026-11",
+            cagr=Decimal("0.1050"),
+            sharpe=Decimal("0.88"),
+            max_drawdown=Decimal("-0.1200"),
+            positive_month_fraction=Decimal("0.60"),
+            observations=131,
+            after_tax=True,
+        )
+        no_pivot = evaluate_strategy_pivot(active, [weak_candidate])
+        window._render_research(replace(base_snapshot, strategy_pivot=no_pivot))
+        assert label.text() == "No strategy pivot: active strategy remains preferred"
+    finally:
+        window.close()
+        service.stop()
+        application.processEvents()

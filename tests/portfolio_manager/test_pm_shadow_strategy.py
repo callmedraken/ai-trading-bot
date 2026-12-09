@@ -17,6 +17,7 @@ from trading_bot.portfolio_manager.application_service import (
     _research_view_from_payload,
     _risk_summary,
 )
+from trading_bot.portfolio_manager.decision import MarketQuote
 from trading_bot.portfolio_manager.models import (
     AccountBinding,
     ObservationCondition,
@@ -2065,6 +2066,9 @@ def test_fractional_shares_low_turn_dual_trend_small_account_and_min_notional() 
     for dec in buy_decisions:
         assert "share(s)" in dec.rationale
         assert "whole share(s)" not in dec.rationale
+        assert "target weight 0.45;" in dec.rationale
+        assert "e-" not in dec.rationale.lower()
+        assert "0." in dec.rationale.split("shadow preview for ", 1)[1]
 
     # Sub-$1.00 notional ($1.50 cash -> 45% = $0.675 < $1.00) produces NO_ORDER.
     snap_tiny = _make_q6_shadow_snapshot(
@@ -2185,4 +2189,167 @@ def test_fractional_shares_balanced_top3_and_strategy_k_small_account() -> None:
             sk_pkt,
             sk_adm,
             allow_fractional_shares=0,  # type: ignore[arg-type]
+        )
+
+
+def test_display_decimal_fixed_point_without_exponent() -> None:
+    assert pss._display_decimal(Decimal("45e-2")) == "0.45"
+    assert pss._display_decimal(Decimal("62123e-6")) == "0.062123"
+    assert pss._display_decimal(Decimal("3")) == "3"
+    assert pss._display_decimal(Decimal("3.00")) == "3"
+    assert pss._display_decimal(Decimal("0")) == "0"
+    assert pss._display_decimal(Decimal("-0.00")) == "0"
+    with localcontext(Context(prec=2)):
+        assert pss._display_decimal(Decimal("62123e-6")) == "0.062123"
+
+
+def test_market_quotes_override_next_open_fresh_stale_and_validation() -> None:
+    valuation = date(2026, 12, 7)
+    close_utc = datetime(2026, 12, 7, 21, 0, 0, tzinfo=UTC)
+    admission_as_of = datetime(2026, 12, 7, 21, 5, 0, tzinfo=UTC)
+    # Next-day open decision: well > 300s after valuation close.
+    next_open_obs = datetime(2026, 12, 8, 14, 34, 0, tzinfo=UTC)
+    next_open_decision = datetime(2026, 12, 8, 14, 35, 0, tzinfo=UTC)
+
+    slopes = {
+        "SPY": Decimal("0.20"),
+        "QQQ": Decimal("-0.20"),
+        "SHY": Decimal("0.02"),
+        "IEF": Decimal("0.01"),
+    }
+    raw_closes = {
+        "SPY": Decimal("600.00"),
+        "QQQ": Decimal("500.00"),
+        "SHY": Decimal("82.00"),
+        "IEF": Decimal("95.00"),
+    }
+    admission, packet = _make_dual_basis_packet_and_admission(
+        valuation_session=valuation,
+        as_of_utc=admission_as_of,
+        slopes_by_symbol=slopes,
+        raw_close_by_symbol=raw_closes,
+        universe=pss.LOW_TURN_DUAL_TREND_UNIVERSE,
+    )
+    snap_100 = _make_q6_shadow_snapshot(
+        observed_at=next_open_obs,
+        cash=Decimal("100.00"),
+    )
+
+    # 1. Without market_quotes override, next-open preview is BLOCKED STALE_PRICE.
+    base_pipe = pss.LowTurnDualTrendShadowStrategyPipeline(
+        packet,
+        admission,
+        withdrawal_reserve_fraction=Decimal("0.10"),
+        allow_fractional_shares=True,
+    )
+    stale_preview, stale_lineage = base_pipe.preview(
+        snap_100, decision_at=next_open_decision
+    )
+    assert stale_preview.order_plan.blocked
+    assert any(
+        any(c.value == "STALE_PRICE" for c in e.codes)
+        for e in stale_preview.evaluations
+    )
+
+    # 2. Fresh market_quotes at next-open decision time -> PREVIEW_APPROVED buys.
+    fresh_quotes = (
+        MarketQuote(
+            symbol=Symbol("SPY"),
+            price=Decimal("605.00"),
+            observed_at=next_open_obs,
+            source_id="LIVE_QUOTE_TEST",
+        ),
+        MarketQuote(
+            symbol=Symbol("SHY"),
+            price=Decimal("82.50"),
+            observed_at=next_open_obs,
+            source_id="LIVE_QUOTE_TEST",
+        ),
+    )
+    live_pipe = pss.LowTurnDualTrendShadowStrategyPipeline(
+        packet,
+        admission,
+        withdrawal_reserve_fraction=Decimal("0.10"),
+        allow_fractional_shares=True,
+        market_quotes=fresh_quotes,
+    )
+    assert live_pipe.market_quotes == fresh_quotes
+    live_preview, live_lineage = live_pipe.preview(
+        snap_100, decision_at=next_open_decision
+    )
+    assert not live_preview.order_plan.blocked
+    legs_by_sym = {leg.symbol.value: leg for leg in live_preview.order_plan.legs}
+    assert set(legs_by_sym) == {"SPY", "SHY"}
+    assert legs_by_sym["SPY"].reference_price == Decimal("605.00")
+    assert legs_by_sym["SHY"].reference_price == Decimal("82.50")
+    approved = [
+        e
+        for e in live_preview.evaluations
+        if e.disposition is RiskDisposition.PREVIEW_APPROVED
+    ]
+    assert len(approved) == 2
+
+    # Target weights / ranked scores are identical with or without overrides.
+    assert live_lineage.target_symbol == stale_lineage.target_symbol
+    assert live_lineage.ranked_scores == stale_lineage.ranked_scores
+
+    # EvaluationPipeline adapter passes market_quotes through and notes live quote.
+    att = q6_accepted_account_scope_attestation()
+    eval_pipe = pss.LowTurnDualTrendShadowEvaluationPipeline(
+        live_pipe,
+        account_binding=AccountBinding(att.account_fingerprint),
+    )
+    evaluation = eval_pipe(snap_100.observation, decision_at=next_open_decision)
+    buy_decisions = [d for d in evaluation.presentation.decisions if d.action == "BUY"]
+    assert len(buy_decisions) == 2
+    for dec in buy_decisions:
+        assert "priced from live quote" in dec.rationale
+
+    # 3. Stale overrides (< close_utc or > decision_at) are ignored -> STALE_PRICE.
+    bad_window_quotes = (
+        MarketQuote(
+            symbol=Symbol("SPY"),
+            price=Decimal("605.00"),
+            observed_at=close_utc - timedelta(minutes=5),
+            source_id="OLD_QUOTE",
+        ),
+        MarketQuote(
+            symbol=Symbol("SHY"),
+            price=Decimal("82.50"),
+            observed_at=next_open_decision + timedelta(minutes=1),
+            source_id="FUTURE_QUOTE",
+        ),
+    )
+    ignored_pipe = pss.LowTurnDualTrendShadowStrategyPipeline(
+        packet,
+        admission,
+        withdrawal_reserve_fraction=Decimal("0.10"),
+        allow_fractional_shares=True,
+        market_quotes=bad_window_quotes,
+    )
+    ignored_preview, _ = ignored_pipe.preview(snap_100, decision_at=next_open_decision)
+    assert ignored_preview.order_plan.blocked
+    assert any(
+        any(c.value == "STALE_PRICE" for c in e.codes)
+        for e in ignored_preview.evaluations
+    )
+
+    # 4. Validation errors fail closed.
+    with pytest.raises(pss.ShadowStrategyError, match="market_quotes"):
+        pss.LowTurnDualTrendShadowStrategyPipeline(
+            packet,
+            admission,
+            market_quotes="SPY",  # type: ignore[arg-type]
+        )
+    with pytest.raises(pss.ShadowStrategyError, match="MarketQuote"):
+        pss.LowTurnDualTrendShadowStrategyPipeline(
+            packet,
+            admission,
+            market_quotes=("not-a-quote",),  # type: ignore[arg-type]
+        )
+    with pytest.raises(pss.ShadowStrategyError, match="duplicate market_quotes symbol"):
+        pss.LowTurnDualTrendShadowStrategyPipeline(
+            packet,
+            admission,
+            market_quotes=(fresh_quotes[0], fresh_quotes[0]),
         )

@@ -9,16 +9,19 @@ from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from trading_bot.domain import Symbol
 from trading_bot.portfolio_manager.live_shadow_capture import (
     READ_ONLY_CAPTURE_TOOLS,
     LiveShadowCaptureError,
     RobinhoodReadOnlyShadowTransport,
     capture_live_shadow_observation_json,
+    load_market_quotes_from_capture_json,
     main,
 )
 from trading_bot.portfolio_manager.models import AccountBinding
@@ -231,6 +234,7 @@ def test_happy_path_capture_round_trip_and_shadow_source(tmp_path: Path) -> None
         "get_portfolio": 1,
         "get_equity_positions": 1,
         "get_equity_orders": 1,
+        "get_equity_quotes": 0,
     }
     assert all(name in READ_ONLY_CAPTURE_TOOLS for name, _ in calls)
 
@@ -302,6 +306,7 @@ def test_multipage_pagination_positions_and_orders(tmp_path: Path) -> None:
         "get_portfolio": 1,
         "get_equity_positions": 2,
         "get_equity_orders": 2,
+        "get_equity_quotes": 0,
     }
 
 
@@ -450,7 +455,377 @@ def test_cli_happy_path_prints_redacted_summary(
     assert summary["account_fingerprint"] == _ACCOUNT_FINGERPRINT
     assert summary["positions_count"] == 0
     assert summary["orders_count"] == 0
+    assert summary["quotes_count"] == 0
     assert summary["orders_placed"] == 0
     assert summary["read_only"] is True
     assert summary["validated"] is True
     assert _RAW_ACCOUNT_NUMBER not in captured.out
+
+
+def _quote_entry(
+    symbol: str,
+    price: str,
+    timestamp_iso: str,
+    *,
+    state: str = "active",
+    has_traded: bool = True,
+) -> dict[str, object]:
+    return {
+        "quote": {
+            "symbol": symbol,
+            "adjusted_previous_close": price,
+            "ask_price": price,
+            "bid_price": price,
+            "has_traded": has_traded,
+            "last_non_reg_trade_price": None,
+            "last_trade_price": price,
+            "previous_close": price,
+            "previous_close_date": "2026-04-17",
+            "state": state,
+            "venue_ask_time": timestamp_iso,
+            "venue_bid_time": timestamp_iso,
+            "venue_last_non_reg_trade_time": None,
+            "venue_last_trade_time": timestamp_iso,
+        },
+        "close": None,
+    }
+
+
+def _quotes_payload(entries: list[dict[str, object]]) -> dict[str, object]:
+    return {"data": {"results": entries, "closes_error": None}}
+
+
+class _SchemaAwareFakeMcpClient(_FakeMcpClient):
+    """Fake MCP client that also advertises tools/list and supports per-symbol calls."""
+
+    def __init__(
+        self,
+        responses: dict[tuple[str, str | None], Mapping[str, object]],
+        *,
+        calls: list[tuple[str, dict[str, object]]],
+        tools_list: list[dict[str, object]] | None = None,
+        per_symbol_quotes: dict[str, Mapping[str, object]] | None = None,
+    ) -> None:
+        super().__init__(responses, calls=calls)
+        self._tools_list = tools_list
+        self._per_symbol_quotes = per_symbol_quotes or {}
+
+    async def list_tools(self) -> list[dict[str, object]]:
+        return list(self._tools_list) if self._tools_list is not None else []
+
+    async def call_tool(
+        self, name: str, arguments: dict[str, object]
+    ) -> _FakeToolResult:
+        if name == "get_equity_quotes" and "symbol" in arguments:
+            self._calls.append((name, dict(arguments)))
+            sym = str(arguments["symbol"])
+            if sym not in self._per_symbol_quotes:
+                raise AssertionError(f"unexpected single-symbol quote: {sym}")
+            return _FakeToolResult(
+                structured_content=self._per_symbol_quotes[sym], is_error=False
+            )
+        return await super().call_tool(name, arguments)
+
+
+def test_cash_only_capture_with_symbols_round_trip_and_loader(tmp_path: Path) -> None:
+    """Verify cash-only capture writes market_quote_payloads and loads MarketQuotes."""
+    calls: list[tuple[str, dict[str, object]]] = []
+    quote_ts = "2026-04-20T15:29:55Z"
+    responses: dict[tuple[str, str | None], Mapping[str, object]] = {
+        ("get_accounts", None): _accounts_payload(),
+        ("get_portfolio", None): _cash_only_portfolio_payload(),
+        ("get_equity_positions", None): _empty_positions_page(),
+        ("get_equity_orders", None): _empty_orders_page(),
+        ("get_equity_quotes", None): _quotes_payload(
+            [
+                _quote_entry("SPY", "512.34", quote_ts),
+                _quote_entry("QQQ", "440.10", quote_ts),
+                _quote_entry("SHY", "82.15", quote_ts),
+                _quote_entry("IEF", "94.50", quote_ts),
+            ]
+        ),
+    }
+
+    @asynccontextmanager
+    async def session_factory():
+        yield _FakeMcpClient(responses, calls=calls)
+
+    attestation = _test_attestation()
+    transport = RobinhoodReadOnlyShadowTransport.for_test(session_factory)
+    out_file = tmp_path / "cash_only_with_quotes.json"
+    observed_at = datetime(2026, 4, 20, 15, 30, 0, tzinfo=UTC)
+
+    summary = capture_live_shadow_observation_json(
+        output_file=out_file,
+        transport=transport,
+        attestation=attestation,
+        observed_at=observed_at,
+        symbols=["SPY", "QQQ", "SPY", "SHY", "IEF"],
+    )
+
+    assert summary.validated is True
+    assert summary.positions_count == 0
+    assert summary.quotes_count == 4
+    assert dict(transport.call_counts())["get_equity_quotes"] == 1
+    quote_call_args = [args for name, args in calls if name == "get_equity_quotes"]
+    assert quote_call_args == [{"symbols": ["SPY", "QQQ", "SHY", "IEF"]}]
+
+    raw_json = json.loads(out_file.read_text(encoding="utf-8"))
+    assert raw_json["quote_payloads"] == []
+    assert len(raw_json["market_quote_payloads"]) == 1
+
+    quotes = load_market_quotes_from_capture_json(
+        out_file, expected_symbols=["IEF", "SPY", "QQQ", "SHY"]
+    )
+    assert [q.symbol for q in quotes] == [
+        Symbol("IEF"),
+        Symbol("SPY"),
+        Symbol("QQQ"),
+        Symbol("SHY"),
+    ]
+    assert quotes[0].price == Decimal("94.50")
+    assert quotes[1].price == Decimal("512.34")
+    expected_quote_dt = datetime(2026, 4, 20, 15, 29, 55, tzinfo=UTC)
+    assert all(q.observed_at == expected_quote_dt for q in quotes)
+    assert all((observed_at - q.observed_at).total_seconds() == 5.0 for q in quotes)
+
+
+def test_quote_missing_symbol_fails_closed(tmp_path: Path) -> None:
+    """Verify missing requested symbol fails closed with QUOTE_MISSING:<SYM>."""
+    calls: list[tuple[str, dict[str, object]]] = []
+    responses: dict[tuple[str, str | None], Mapping[str, object]] = {
+        ("get_accounts", None): _accounts_payload(),
+        ("get_portfolio", None): _cash_only_portfolio_payload(),
+        ("get_equity_positions", None): _empty_positions_page(),
+        ("get_equity_orders", None): _empty_orders_page(),
+        ("get_equity_quotes", None): _quotes_payload(
+            [_quote_entry("SPY", "512.34", "2026-04-20T15:29:55Z")]
+        ),
+    }
+
+    @asynccontextmanager
+    async def session_factory():
+        yield _FakeMcpClient(responses, calls=calls)
+
+    transport = RobinhoodReadOnlyShadowTransport.for_test(session_factory)
+    out_file = tmp_path / "missing_quote.json"
+    with pytest.raises(LiveShadowCaptureError, match="QUOTE_MISSING:QQQ"):
+        capture_live_shadow_observation_json(
+            output_file=out_file,
+            transport=transport,
+            attestation=_test_attestation(),
+            symbols=["SPY", "QQQ"],
+        )
+    assert not out_file.exists()
+
+
+@pytest.mark.parametrize(
+    ("bad_symbols", "expected_error"),
+    [
+        (["spy"], "SYMBOLS_INVALID"),
+        ([" SPY"], "SYMBOLS_INVALID"),
+        ([""], "SYMBOLS_INVALID"),
+        ("SPY", "SYMBOLS_INVALID"),
+        ([f"S{i}" for i in range(51)], "SYMBOLS_LIMIT_EXCEEDED"),
+    ],
+)
+def test_invalid_symbols_rejected_before_session(
+    tmp_path: Path,
+    bad_symbols: Any,
+    expected_error: str,
+) -> None:
+    """Verify invalid or oversized symbol lists fail closed before opening a session."""
+    entered = False
+
+    @asynccontextmanager
+    async def session_factory():
+        nonlocal entered
+        entered = True
+        yield _FakeMcpClient({}, calls=[])
+
+    transport = RobinhoodReadOnlyShadowTransport.for_test(session_factory)
+    with pytest.raises(LiveShadowCaptureError, match=expected_error):
+        capture_live_shadow_observation_json(
+            output_file=tmp_path / "bad_syms.json",
+            transport=transport,
+            attestation=_test_attestation(),
+            symbols=bad_symbols,
+        )
+    assert entered is False
+
+
+def test_quote_schema_mismatch_fails_closed(tmp_path: Path) -> None:
+    """Verify advertised quote schema without symbols/symbol fails closed."""
+    calls: list[tuple[str, dict[str, object]]] = []
+    responses: dict[tuple[str, str | None], Mapping[str, object]] = {
+        ("get_accounts", None): _accounts_payload(),
+        ("get_portfolio", None): _cash_only_portfolio_payload(),
+        ("get_equity_positions", None): _empty_positions_page(),
+        ("get_equity_orders", None): _empty_orders_page(),
+    }
+    tools_list = [
+        {
+            "name": "get_equity_quotes",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"tickers": {"type": "array"}},
+            },
+        }
+    ]
+
+    @asynccontextmanager
+    async def session_factory():
+        yield _SchemaAwareFakeMcpClient(responses, calls=calls, tools_list=tools_list)
+
+    transport = RobinhoodReadOnlyShadowTransport.for_test(session_factory)
+    with pytest.raises(LiveShadowCaptureError, match="QUOTE_SCHEMA_MISMATCH"):
+        capture_live_shadow_observation_json(
+            output_file=tmp_path / "schema_mismatch.json",
+            transport=transport,
+            attestation=_test_attestation(),
+            symbols=["SPY"],
+        )
+
+
+def test_quote_schema_single_symbol_fallback(tmp_path: Path) -> None:
+    """Verify advertised singular `symbol` schema calls get_equity_quotes per symbol."""
+    calls: list[tuple[str, dict[str, object]]] = []
+    quote_ts = "2026-04-20T15:29:55Z"
+    responses: dict[tuple[str, str | None], Mapping[str, object]] = {
+        ("get_accounts", None): _accounts_payload(),
+        ("get_portfolio", None): _cash_only_portfolio_payload(),
+        ("get_equity_positions", None): _empty_positions_page(),
+        ("get_equity_orders", None): _empty_orders_page(),
+    }
+    tools_list = [
+        {
+            "name": "get_equity_quotes",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"symbol": {"type": "string"}},
+            },
+        }
+    ]
+    per_symbol_quotes: dict[str, Mapping[str, object]] = {
+        "SPY": _quotes_payload([_quote_entry("SPY", "510.00", quote_ts)]),
+        "QQQ": _quotes_payload([_quote_entry("QQQ", "430.00", quote_ts)]),
+    }
+
+    @asynccontextmanager
+    async def session_factory():
+        yield _SchemaAwareFakeMcpClient(
+            responses,
+            calls=calls,
+            tools_list=tools_list,
+            per_symbol_quotes=per_symbol_quotes,
+        )
+
+    transport = RobinhoodReadOnlyShadowTransport.for_test(session_factory)
+    out_file = tmp_path / "single_sym_quotes.json"
+    summary = capture_live_shadow_observation_json(
+        output_file=out_file,
+        transport=transport,
+        attestation=_test_attestation(),
+        observed_at=datetime(2026, 4, 20, 15, 30, 0, tzinfo=UTC),
+        symbols=["SPY", "QQQ"],
+    )
+    assert summary.quotes_count == 2
+    assert dict(transport.call_counts())["get_equity_quotes"] == 2
+    loaded = load_market_quotes_from_capture_json(out_file)
+    assert [str(q.symbol) for q in loaded] == ["SPY", "QQQ"]
+
+
+def test_load_market_quotes_fails_closed_on_duplicate_or_non_positive(
+    tmp_path: Path,
+) -> None:
+    """Verify loader rejects duplicate symbols and non-positive quote prices."""
+    quote_ts = "2026-04-20T15:29:55Z"
+    dup_path = tmp_path / "dup.json"
+    dup_path.write_text(
+        json.dumps(
+            {
+                "schema": _SHADOW_JSON_SCHEMA,
+                "observed_at": "2026-04-20T15:30:00Z",
+                "market_quote_payloads": [
+                    _quotes_payload(
+                        [
+                            _quote_entry("SPY", "500.00", quote_ts),
+                            _quote_entry("SPY", "501.00", quote_ts),
+                        ]
+                    )
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(LiveShadowCaptureError, match="QUOTE_SYMBOL_DUPLICATE"):
+        load_market_quotes_from_capture_json(dup_path)
+
+    zero_path = tmp_path / "zero.json"
+    zero_path.write_text(
+        json.dumps(
+            {
+                "schema": _SHADOW_JSON_SCHEMA,
+                "observed_at": "2026-04-20T15:30:00Z",
+                "market_quote_payloads": [
+                    _quotes_payload([_quote_entry("SPY", "0.00", quote_ts)])
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(LiveShadowCaptureError, match="QUOTE_MISSING:SPY"):
+        load_market_quotes_from_capture_json(zero_path)
+
+
+def test_cli_symbols_parsing_and_summary_quotes_count(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify CLI --symbols parses comma-separated tickers and reports quotes_count."""
+    calls: list[tuple[str, dict[str, object]]] = []
+    quote_ts = "2026-04-20T15:29:55Z"
+    responses: dict[tuple[str, str | None], Mapping[str, object]] = {
+        ("get_accounts", None): _accounts_payload(),
+        ("get_portfolio", None): _cash_only_portfolio_payload(),
+        ("get_equity_positions", None): _empty_positions_page(),
+        ("get_equity_orders", None): _empty_orders_page(),
+        ("get_equity_quotes", None): _quotes_payload(
+            [
+                _quote_entry("SPY", "512.34", quote_ts),
+                _quote_entry("QQQ", "440.10", quote_ts),
+                _quote_entry("SHY", "82.15", quote_ts),
+                _quote_entry("IEF", "94.50", quote_ts),
+            ]
+        ),
+    }
+
+    @asynccontextmanager
+    async def session_factory():
+        yield _FakeMcpClient(responses, calls=calls)
+
+    monkeypatch.setattr(
+        "trading_bot.portfolio_manager.live_shadow_capture.q6_accepted_account_scope_attestation",
+        _test_attestation,
+    )
+    out_file = tmp_path / "cli_quotes.json"
+    exit_code = main(
+        [
+            "--execute-read-only-capture",
+            "--owner-consent",
+            "--output-file",
+            str(out_file),
+            "--symbols",
+            "SPY,QQQ,SHY,IEF",
+        ],
+        transport_factory=lambda: RobinhoodReadOnlyShadowTransport.for_test(
+            session_factory
+        ),
+    )
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    summary = json.loads(captured.out)
+    assert summary["quotes_count"] == 4
+    assert summary["read_only"] is True
+    assert summary["orders_placed"] == 0

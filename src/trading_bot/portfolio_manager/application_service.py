@@ -43,6 +43,7 @@ from trading_bot.portfolio_manager.store import (
     PortfolioManagerStoreError,
     StoredOutcome,
 )
+from trading_bot.portfolio_manager.strategy_pivot import PivotAssessment
 from trading_bot.portfolio_manager.supervised_execution import (
     KillSwitchState,
     SupervisedExecutionCoordinator,
@@ -657,6 +658,7 @@ class PortfolioManagerSnapshot:
     oauth_expiry_detail: str | None = None
     equity_curve_points: tuple[tuple[str, float, float | None], ...] = ()
     trading_window: TradingWindowAssessment | None = None
+    strategy_pivot: PivotAssessment | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.lifecycle, ServiceLifecycle):
@@ -734,6 +736,10 @@ class PortfolioManagerSnapshot:
             self.trading_window, TradingWindowAssessment
         ):
             raise TypeError("trading_window must be TradingWindowAssessment or None")
+        if self.strategy_pivot is not None and not isinstance(
+            self.strategy_pivot, PivotAssessment
+        ):
+            raise TypeError("strategy_pivot must be PivotAssessment or None")
         unavailable = tuple(self.unavailable)
         if any(not isinstance(item, UnavailabilityDisplay) for item in unavailable):
             raise TypeError("unavailable must contain UnavailabilityDisplay values")
@@ -804,6 +810,7 @@ class PortfolioManagerApplicationService:
         supervised_coordinator: SupervisedExecutionCoordinator | None = None,
         oauth_expires_at_utc: datetime | None = None,
         trading_window_evaluator: TradingWindowEvaluator | None = None,
+        strategy_pivot: PivotAssessment | None = None,
     ) -> None:
         if not isinstance(account_binding, AccountBinding):
             raise TypeError("an explicit AccountBinding is required")
@@ -885,6 +892,10 @@ class PortfolioManagerApplicationService:
             raise TypeError(
                 "trading_window_evaluator must be TradingWindowEvaluator or None"
             )
+        if strategy_pivot is not None and not isinstance(
+            strategy_pivot, PivotAssessment
+        ):
+            raise TypeError("strategy_pivot must be PivotAssessment or None")
         self._binding = account_binding
         self._source = observation_source
         self._pipeline = pipeline
@@ -905,6 +916,7 @@ class PortfolioManagerApplicationService:
             if trading_window_evaluator is not None
             else TradingWindowEvaluator()
         )
+        self._strategy_pivot = strategy_pivot
         self._operating_mode = operating_mode
         self._shadow_observation_attested = shadow_observation_attested
         self._shadow_market_inputs_admitted = shadow_market_inputs_admitted
@@ -973,6 +985,7 @@ class PortfolioManagerApplicationService:
             ),
             oauth_expiry_status=oauth_expiry_status,
             oauth_expiry_detail=oauth_expiry_detail,
+            strategy_pivot=self._strategy_pivot,
         )
 
     @property

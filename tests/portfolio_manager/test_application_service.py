@@ -1838,3 +1838,243 @@ def test_build_application_service_leaves_a149_shadow_without_fractional_kwarg(
 
     assert isinstance(service._pipeline, _FakeA149EvalPipeline)
     assert "allow_fractional_shares" not in captured["kwargs"]
+
+
+def test_application_service_surfaces_optional_strategy_pivot_on_snapshot(tmp_path):
+    from decimal import Decimal
+
+    from trading_bot.portfolio_manager.strategy_pivot import (
+        StrategyEvidence,
+        evaluate_strategy_pivot,
+    )
+
+    default_service = _service(tmp_path / "default")
+    assert default_service.snapshot().strategy_pivot is None
+
+    with pytest.raises(TypeError, match="PivotAssessment"):
+        PortfolioManagerApplicationService(
+            account_binding=synthetic_account_binding(),
+            state_root=tmp_path / "bad",
+            observation_source=SyntheticDemoObservationSource(),
+            pipeline=SyntheticPortfolioPipeline(),
+            strategy_pivot="invalid",  # type: ignore[arg-type]
+        )
+
+    assessment = evaluate_strategy_pivot(
+        StrategyEvidence(
+            strategy_id="a149",
+            evaluation_window="OOS 2016-01..2026-11",
+            cagr=Decimal("0.1100"),
+            sharpe=Decimal("0.85"),
+            max_drawdown=Decimal("-0.1134"),
+            positive_month_fraction=Decimal("0.62"),
+            observations=131,
+            after_tax=True,
+        ),
+        [
+            StrategyEvidence(
+                strategy_id="strategy_k",
+                evaluation_window="OOS 2016-01..2026-11",
+                cagr=Decimal("0.1350"),
+                sharpe=Decimal("1.02"),
+                max_drawdown=Decimal("-0.1200"),
+                positive_month_fraction=Decimal("0.65"),
+                observations=131,
+                after_tax=True,
+            )
+        ],
+    )
+    service = PortfolioManagerApplicationService(
+        account_binding=synthetic_account_binding(),
+        state_root=tmp_path / "with_pivot",
+        observation_source=SyntheticDemoObservationSource(),
+        pipeline=SyntheticPortfolioPipeline(),
+        strategy_pivot=assessment,
+    )
+    assert service.snapshot().strategy_pivot == assessment
+
+
+def test_cli_pivot_evidence_json_wires_assessment_and_fails_cleanly(tmp_path, capsys):
+    evidence_file = tmp_path / "pivot.json"
+    evidence_file.write_text(
+        json.dumps(
+            {
+                "schema": "pm-strategy-pivot-evidence/v1",
+                "active": {
+                    "strategy_id": "a149",
+                    "evaluation_window": "OOS 2016-01..2026-11",
+                    "cagr": "0.1100",
+                    "sharpe": "0.85",
+                    "max_drawdown": "-0.1134",
+                    "positive_month_fraction": "0.62",
+                    "observations": 131,
+                    "after_tax": True,
+                },
+                "candidates": [
+                    {
+                        "strategy_id": "strategy_k",
+                        "evaluation_window": "OOS 2016-01..2026-11",
+                        "cagr": "0.1350",
+                        "sharpe": "1.02",
+                        "max_drawdown": "-0.1200",
+                        "positive_month_fraction": "0.65",
+                        "observations": 131,
+                        "after_tax": True,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    parser = _parser()
+    args = parser.parse_args(
+        ["--mode", "research", "--pivot-evidence-json", str(evidence_file)]
+    )
+    service = build_application_service(args, state_root_override=tmp_path / "state")
+    pivot = service.snapshot().strategy_pivot
+    assert pivot is not None
+    assert pivot.pivot_advisory is True
+    assert pivot.recommended_candidate is not None
+    assert pivot.recommended_candidate.strategy_id == "strategy_k"
+
+    bad_file = tmp_path / "bad_pivot.json"
+    bad_file.write_text('{"schema": "wrong"}', encoding="utf-8")
+    exit_code = application_main(
+        ["--mode", "research", "--pivot-evidence-json", str(bad_file)]
+    )
+    assert exit_code == 2
+    assert "schema" in capsys.readouterr().err.lower()
+
+
+def test_shadow_observation_json_wires_market_quotes_when_present(
+    tmp_path, monkeypatch
+):
+    from decimal import Decimal
+
+    from trading_bot.portfolio_manager import (
+        operational_market_inputs,
+        pm_shadow_strategy,
+        shadow_preview,
+    )
+
+    captured_calls: list[dict[str, object]] = []
+
+    class _FakeLowTurnStrategyPipeline:
+        def __init__(self, *args, **kwargs):
+            captured_calls.append(kwargs)
+
+    class _FakeLowTurnEvalPipeline:
+        def __init__(self, strategy_pipeline, *, account_binding, attestation):
+            self.strategy_pipeline = strategy_pipeline
+
+        def __call__(self, observation, *, decision_at):
+            raise NotImplementedError
+
+    monkeypatch.setattr(
+        operational_market_inputs,
+        "admit_operational_market_input_packet",
+        lambda *_args, **_kwargs: (object(), object()),
+    )
+    monkeypatch.setattr(
+        shadow_preview,
+        "load_shadow_observation_from_json",
+        lambda *_args, **_kwargs: object(),
+    )
+    monkeypatch.setattr(
+        pm_shadow_strategy,
+        "LowTurnDualTrendShadowStrategyPipeline",
+        _FakeLowTurnStrategyPipeline,
+    )
+    monkeypatch.setattr(
+        pm_shadow_strategy,
+        "LowTurnDualTrendShadowEvaluationPipeline",
+        _FakeLowTurnEvalPipeline,
+    )
+
+    # Case 1: observation JSON with market_quote_payloads
+    with_quotes_json = tmp_path / "obs_with_quotes.json"
+    with_quotes_json.write_text(
+        json.dumps(
+            {
+                "schema": "arch152-pm-shadow-account-scope-observation/v1",
+                "observed_at": "2026-06-10T15:00:00Z",
+                "market_quote_payloads": [
+                    {
+                        "data": {
+                            "results": [
+                                {
+                                    "quote": {
+                                        "symbol": "SPY",
+                                        "adjusted_previous_close": "540.00",
+                                        "ask_price": "542.15",
+                                        "bid_price": "542.14",
+                                        "has_traded": True,
+                                        "last_non_reg_trade_price": None,
+                                        "last_trade_price": "542.15",
+                                        "previous_close": "540.00",
+                                        "previous_close_date": "2026-06-09",
+                                        "state": "active",
+                                        "venue_ask_time": "2026-06-10T14:59:00Z",
+                                        "venue_bid_time": "2026-06-10T14:59:00Z",
+                                        "venue_last_non_reg_trade_time": None,
+                                        "venue_last_trade_time": "2026-06-10T14:59:00Z",
+                                    },
+                                    "close": None,
+                                }
+                            ],
+                            "closes_error": None,
+                        }
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    parser = _parser()
+    args = parser.parse_args(
+        [
+            "--mode",
+            "shadow",
+            "--shadow-strategy",
+            "low_turn_dual_trend",
+            "--market-inputs-dir",
+            str(tmp_path),
+            "--shadow-observation-json",
+            str(with_quotes_json),
+        ]
+    )
+    service = build_application_service(
+        args,
+        state_root_override=tmp_path / "state1",
+        shadow_clock=lambda: datetime(2026, 6, 10, 15, 0, tzinfo=UTC),
+    )
+    assert isinstance(service._pipeline, _FakeLowTurnEvalPipeline)
+    quotes = captured_calls[-1]["market_quotes"]
+    assert quotes is not None
+    assert len(quotes) == 1
+    assert str(quotes[0].symbol) == "SPY"
+    assert quotes[0].price == Decimal("542.15")
+
+    # Case 2: legacy observation JSON without market_quote_payloads
+    legacy_json = tmp_path / "obs_legacy.json"
+    legacy_json.write_text("{}", encoding="utf-8")
+    args_legacy = parser.parse_args(
+        [
+            "--mode",
+            "shadow",
+            "--shadow-strategy",
+            "low_turn_dual_trend",
+            "--market-inputs-dir",
+            str(tmp_path),
+            "--shadow-observation-json",
+            str(legacy_json),
+        ]
+    )
+    build_application_service(
+        args_legacy,
+        state_root_override=tmp_path / "state2",
+        shadow_clock=lambda: datetime(2026, 6, 10, 15, 0, tzinfo=UTC),
+    )
+    assert captured_calls[-1]["market_quotes"] is None

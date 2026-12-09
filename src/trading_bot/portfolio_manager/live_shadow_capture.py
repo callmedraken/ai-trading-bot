@@ -18,20 +18,26 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from types import TracebackType
 from typing import Final, Self, cast
 
+from trading_bot.domain import Symbol
 from trading_bot.domain._validation import normalize_utc
 from trading_bot.portfolio_manager.account_scope_observation import (
     AccountScopeObservationError,
     account_scope_next_cursor,
+    position_page_symbols,
 )
+from trading_bot.portfolio_manager.decision import MarketQuote
 from trading_bot.portfolio_manager.models import AccountBinding
 from trading_bot.portfolio_manager.shadow_preview import (
     _SHADOW_JSON_SCHEMA,
     ShadowObservationAttestation,
     ShadowPreviewError,
+    _load_strict_json_object,
+    _parse_iso_utc,
     load_shadow_observation_from_json,
     q6_accepted_account_scope_attestation,
 )
@@ -44,9 +50,15 @@ from trading_bot.robinhood_mcp._current_session import (
     _RobinhoodSessionThreadError,
 )
 from trading_bot.robinhood_mcp.current_live_transport import open_robinhood_client
+from trading_bot.robinhood_mcp.models import RobinhoodMcpSchemaError, RobinhoodQuoteData
+from trading_bot.robinhood_mcp.parsing import parse_equity_quotes_response
 
 DEFAULT_REDIRECT_URI: Final[str] = "http://127.0.0.1:8765/robinhood/callback"
 DEFAULT_MAX_PAGES: Final[int] = 20
+MAX_QUOTE_SYMBOLS: Final[int] = 50
+_QUOTE_BATCH_SIZE: Final[int] = 20
+_ZERO: Final[Decimal] = Decimal("0")
+_MARKET_QUOTE_SOURCE_ID: Final[str] = "robinhood_mcp:get_equity_quotes"
 
 READ_ONLY_CAPTURE_TOOLS: Final[frozenset[str]] = frozenset(
     {
@@ -54,6 +66,7 @@ READ_ONLY_CAPTURE_TOOLS: Final[frozenset[str]] = frozenset(
         "get_portfolio",
         "get_equity_positions",
         "get_equity_orders",
+        "get_equity_quotes",
     }
 )
 _ORDERED_READ_ONLY_TOOLS: Final[tuple[str, ...]] = (
@@ -61,6 +74,7 @@ _ORDERED_READ_ONLY_TOOLS: Final[tuple[str, ...]] = (
     "get_portfolio",
     "get_equity_positions",
     "get_equity_orders",
+    "get_equity_quotes",
 )
 
 
@@ -78,6 +92,7 @@ class LiveShadowCaptureSummary:
     account_fingerprint: str
     positions_count: int
     orders_count: int
+    quotes_count: int = 0
     orders_placed: int = 0
     read_only: bool = True
     validated: bool = True
@@ -91,6 +106,7 @@ class LiveShadowCaptureSummary:
             "account_fingerprint": self.account_fingerprint,
             "positions_count": self.positions_count,
             "orders_count": self.orders_count,
+            "quotes_count": self.quotes_count,
             "orders_placed": self.orders_placed,
             "read_only": self.read_only,
             "validated": self.validated,
@@ -204,6 +220,71 @@ class RobinhoodReadOnlyShadowTransport:
         if cursor is not None:
             args["cursor"] = cursor
         return self.call_tool("get_equity_orders", args)
+
+    def get_equity_quotes(self, symbols: Sequence[str]) -> list[dict[str, object]]:
+        """Read equity quotes via `get_equity_quotes` with schema validation."""
+        normalized = _normalize_symbols(symbols)
+        if not normalized:
+            return []
+        arg_name = self._resolve_quote_argument_name()
+        payloads: list[dict[str, object]] = []
+        if arg_name == "symbols":
+            for offset in range(0, len(normalized), _QUOTE_BATCH_SIZE):
+                batch = list(normalized[offset : offset + _QUOTE_BATCH_SIZE])
+                payloads.append(
+                    dict(self.call_tool("get_equity_quotes", {"symbols": batch}))
+                )
+        else:
+            for sym in normalized:
+                payloads.append(
+                    dict(self.call_tool("get_equity_quotes", {"symbol": sym}))
+                )
+        return payloads
+
+    def _resolve_quote_argument_name(self) -> str:
+        result = self._run_operation(
+            self._inspect_quote_schema,
+            "LIVE_REQUEST_FAILED",
+        )
+        if result not in ("symbols", "symbol"):
+            raise LiveShadowCaptureError("QUOTE_SCHEMA_MISMATCH")
+        return cast(str, result)
+
+    async def _inspect_quote_schema(self, client: object) -> str:
+        list_tools = getattr(client, "list_tools", None)
+        if not callable(list_tools):
+            return "symbols"
+        tools_result = await list_tools()
+        tools = getattr(tools_result, "tools", tools_result)
+        if not isinstance(tools, Sequence) or isinstance(
+            tools, (str, bytes, bytearray)
+        ):
+            return "symbols"
+        for tool in tools:
+            tool_name = (
+                tool.get("name")
+                if isinstance(tool, Mapping)
+                else getattr(tool, "name", None)
+            )
+            if tool_name != "get_equity_quotes":
+                continue
+            schema = (
+                tool.get("inputSchema") or tool.get("input_schema")
+                if isinstance(tool, Mapping)
+                else (
+                    getattr(tool, "inputSchema", None)
+                    or getattr(tool, "input_schema", None)
+                )
+            )
+            if isinstance(schema, Mapping):
+                props = schema.get("properties")
+                if isinstance(props, Mapping):
+                    if "symbols" in props:
+                        return "symbols"
+                    if "symbol" in props:
+                        return "symbol"
+                    raise LiveShadowCaptureError("QUOTE_SCHEMA_MISMATCH")
+        return "symbols"
 
     def _run_operation(
         self,
@@ -332,6 +413,205 @@ def _atomic_write_json(path: Path, payload: Mapping[str, object]) -> None:
         raise LiveShadowCaptureError("OUTPUT_WRITE_FAILED") from None
 
 
+def _normalize_symbols(symbols: Sequence[str] | None) -> tuple[str, ...]:
+    """Validate uppercase ticker symbols, deduplicate in caller order, cap at 50."""
+    if symbols is None:
+        return ()
+    if not isinstance(symbols, Sequence) or isinstance(
+        symbols, (str, bytes, bytearray)
+    ):
+        raise LiveShadowCaptureError("SYMBOLS_INVALID")
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for raw in symbols:
+        if (
+            not isinstance(raw, str)
+            or not raw
+            or raw != raw.strip()
+            or raw != raw.upper()
+        ):
+            raise LiveShadowCaptureError("SYMBOLS_INVALID")
+        try:
+            validated = str(Symbol(raw))
+        except (TypeError, ValueError):
+            raise LiveShadowCaptureError("SYMBOLS_INVALID") from None
+        if validated != raw:
+            raise LiveShadowCaptureError("SYMBOLS_INVALID")
+        if validated not in seen:
+            seen.add(validated)
+            ordered.append(validated)
+    if len(ordered) > MAX_QUOTE_SYMBOLS:
+        raise LiveShadowCaptureError("SYMBOLS_LIMIT_EXCEEDED")
+    return tuple(ordered)
+
+
+def _parse_cli_symbols(raw: str | None) -> tuple[str, ...] | None:
+    """Parse comma-separated CLI --symbols into validated uppercase tickers."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise LiveShadowCaptureError("SYMBOLS_INVALID")
+    parts = [part.strip() for part in raw.split(",")]
+    if any(not part for part in parts):
+        raise LiveShadowCaptureError("SYMBOLS_INVALID")
+    return _normalize_symbols(parts)
+
+
+def _validate_usable_quote(
+    quote: RobinhoodQuoteData,
+) -> tuple[Decimal, datetime | None]:
+    if quote.state != "active" or quote.has_traded is not True:
+        raise LiveShadowCaptureError(f"QUOTE_MISSING:{quote.symbol}")
+    try:
+        price, timestamp = quote.current_trade_candidate()
+    except Exception:
+        raise LiveShadowCaptureError("QUOTE_RESPONSE_INVALID") from None
+    if type(price) is not Decimal or not price.is_finite() or price <= _ZERO:
+        raise LiveShadowCaptureError(f"QUOTE_MISSING:{quote.symbol}")
+    normalized_ts = (
+        normalize_utc(timestamp, "quote timestamp") if timestamp is not None else None
+    )
+    return price, normalized_ts
+
+
+def _validate_captured_quotes(
+    payloads: Sequence[Mapping[str, object]],
+    requested_symbols: tuple[str, ...],
+) -> dict[str, RobinhoodQuoteData]:
+    """Parse and validate captured quote payloads, failing closed on missing symbols."""
+    quotes_by_symbol: dict[str, RobinhoodQuoteData] = {}
+    for payload in payloads:
+        try:
+            parsed = parse_equity_quotes_response(payload)
+        except (RobinhoodMcpSchemaError, TypeError, ValueError):
+            raise LiveShadowCaptureError("QUOTE_RESPONSE_INVALID") from None
+        for item in parsed.results:
+            if item is None or item.quote is None:
+                continue
+            quote = item.quote
+            sym = str(quote.symbol)
+            if sym in quotes_by_symbol:
+                raise LiveShadowCaptureError("QUOTE_SYMBOL_DUPLICATE")
+            _validate_usable_quote(quote)
+            quotes_by_symbol[sym] = quote
+    for sym in requested_symbols:
+        if sym not in quotes_by_symbol:
+            raise LiveShadowCaptureError(f"QUOTE_MISSING:{sym}")
+    return quotes_by_symbol
+
+
+def _filter_quote_payloads_for_symbols(
+    payloads: Sequence[Mapping[str, object]],
+    allowed_symbols: frozenset[str],
+) -> list[dict[str, object]]:
+    """Return quote payloads containing only entries for symbols in allowed_symbols."""
+    if not allowed_symbols:
+        return []
+    filtered: list[dict[str, object]] = []
+    for payload in payloads:
+        data = payload.get("data")
+        if not isinstance(data, Mapping):
+            continue
+        raw_results = data.get("results")
+        if not isinstance(raw_results, list):
+            continue
+        kept_results: list[object] = []
+        for entry in raw_results:
+            if not isinstance(entry, Mapping):
+                continue
+            raw_quote = entry.get("quote")
+            if not isinstance(raw_quote, Mapping):
+                continue
+            sym = raw_quote.get("symbol")
+            if isinstance(sym, str) and sym in allowed_symbols:
+                kept_results.append(dict(entry))
+        if kept_results:
+            new_data = dict(data)
+            new_data["results"] = kept_results
+            filtered.append({"data": new_data})
+    return filtered
+
+
+def load_market_quotes_from_capture_json(
+    path: str | Path,
+    *,
+    expected_symbols: Sequence[str] | None = None,
+) -> tuple[MarketQuote, ...]:
+    """Load and strictly validate market quotes from a capture JSON artifact.
+
+    Each returned `MarketQuote` uses the quote's provider UTC timestamp
+    (`venue_last_trade_time` / `venue_last_non_reg_trade_time` via
+    `RobinhoodQuoteData.current_trade_candidate()`), falling back to the
+    capture's `observed_at` UTC timestamp only if the provider supplies no
+    timestamp. Fails closed on invalid schema, missing/duplicate symbols,
+    inactive/untraded quotes, or non-positive/non-finite prices.
+    """
+    if not isinstance(path, (str, Path)) or not str(path).strip():
+        raise LiveShadowCaptureError("CAPTURE_JSON_PATH_INVALID")
+    normalized_expected = (
+        _normalize_symbols(expected_symbols) if expected_symbols is not None else None
+    )
+    try:
+        payload = _load_strict_json_object(Path(path))
+    except ShadowPreviewError as error:
+        raise LiveShadowCaptureError(f"CAPTURE_JSON_INVALID:{error}") from None
+
+    if payload.get("schema") != _SHADOW_JSON_SCHEMA:
+        raise LiveShadowCaptureError("CAPTURE_JSON_SCHEMA_INVALID")
+    try:
+        capture_observed_at = _parse_iso_utc(
+            payload.get("observed_at"),
+            reason="OBSERVED_AT_INVALID",
+        )
+    except ShadowPreviewError:
+        raise LiveShadowCaptureError("OBSERVED_AT_INVALID") from None
+
+    raw_market_payloads = payload.get("market_quote_payloads", ())
+    if not isinstance(raw_market_payloads, Sequence) or isinstance(
+        raw_market_payloads, (str, bytes, bytearray)
+    ):
+        raise LiveShadowCaptureError("QUOTE_RESPONSE_INVALID")
+    for item in raw_market_payloads:
+        if not isinstance(item, Mapping):
+            raise LiveShadowCaptureError("QUOTE_RESPONSE_INVALID")
+
+    quotes_by_symbol: dict[str, MarketQuote] = {}
+    ordered_symbols: list[str] = []
+    for quote_payload in raw_market_payloads:
+        try:
+            parsed = parse_equity_quotes_response(quote_payload)
+        except (RobinhoodMcpSchemaError, TypeError, ValueError):
+            raise LiveShadowCaptureError("QUOTE_RESPONSE_INVALID") from None
+        for entry in parsed.results:
+            if entry is None or entry.quote is None:
+                continue
+            quote = entry.quote
+            sym = str(quote.symbol)
+            if sym in quotes_by_symbol:
+                raise LiveShadowCaptureError("QUOTE_SYMBOL_DUPLICATE")
+            price, provider_ts = _validate_usable_quote(quote)
+            quote_observed_at = (
+                provider_ts if provider_ts is not None else capture_observed_at
+            )
+            quotes_by_symbol[sym] = MarketQuote(
+                symbol=quote.symbol,
+                price=price,
+                observed_at=quote_observed_at,
+                source_id=_MARKET_QUOTE_SOURCE_ID,
+            )
+            ordered_symbols.append(sym)
+
+    if normalized_expected is not None:
+        result: list[MarketQuote] = []
+        for sym in normalized_expected:
+            if sym not in quotes_by_symbol:
+                raise LiveShadowCaptureError(f"QUOTE_MISSING:{sym}")
+            result.append(quotes_by_symbol[sym])
+        return tuple(result)
+
+    return tuple(quotes_by_symbol[sym] for sym in ordered_symbols)
+
+
 def capture_live_shadow_observation_json(
     *,
     output_file: str | Path,
@@ -339,6 +619,7 @@ def capture_live_shadow_observation_json(
     attestation: ShadowObservationAttestation | None = None,
     observed_at: datetime | None = None,
     max_pages: int = DEFAULT_MAX_PAGES,
+    symbols: Sequence[str] | None = None,
 ) -> LiveShadowCaptureSummary:
     """Capture a read-only live shadow observation, write atomically, and validate."""
     if not isinstance(transport, RobinhoodReadOnlyShadowTransport):
@@ -347,6 +628,7 @@ def capture_live_shadow_observation_json(
         raise LiveShadowCaptureError("OUTPUT_FILE_INVALID")
     if type(max_pages) is not int or max_pages <= 0:
         raise LiveShadowCaptureError("MAX_PAGES_INVALID")
+    normalized_symbols = _normalize_symbols(symbols)
 
     active_attestation = (
         q6_accepted_account_scope_attestation() if attestation is None else attestation
@@ -380,6 +662,20 @@ def capture_live_shadow_observation_json(
             max_pages=max_pages,
             limit_error_code="ORDER_PAGE_LIMIT_EXCEEDED",
         )
+        market_quote_payloads: list[dict[str, object]] = []
+        if normalized_symbols:
+            market_quote_payloads = transport.get_equity_quotes(normalized_symbols)
+            _validate_captured_quotes(market_quote_payloads, normalized_symbols)
+
+    held_symbols: set[str] = set()
+    for page in position_pages:
+        try:
+            held_symbols.update(position_page_symbols(page, allow_missing_cursor=True))
+        except AccountScopeObservationError:
+            pass
+    position_quote_payloads = _filter_quote_payloads_for_symbols(
+        market_quote_payloads, frozenset(held_symbols)
+    )
 
     observed_at_iso = stamp.isoformat().replace("+00:00", "Z")
     artifact: dict[str, object] = {
@@ -390,7 +686,8 @@ def capture_live_shadow_observation_json(
         "portfolio_payload": portfolio_payload,
         "position_pages": position_pages,
         "order_pages": order_pages,
-        "quote_payloads": [],
+        "quote_payloads": position_quote_payloads,
+        "market_quote_payloads": market_quote_payloads,
         "allow_missing_position_cursor": True,
         "allow_missing_order_cursor": True,
     }
@@ -405,6 +702,11 @@ def capture_live_shadow_observation_json(
     except ShadowPreviewError as error:
         raise LiveShadowCaptureError(f"SHADOW_VALIDATION_FAILED:{error}") from None
 
+    if normalized_symbols:
+        load_market_quotes_from_capture_json(
+            out_path, expected_symbols=normalized_symbols
+        )
+
     return LiveShadowCaptureSummary(
         schema=_SHADOW_JSON_SCHEMA,
         output_file=str(out_path),
@@ -412,6 +714,7 @@ def capture_live_shadow_observation_json(
         account_fingerprint=active_attestation.account_fingerprint,
         positions_count=len(observation.positions),
         orders_count=len(observation.orders),
+        quotes_count=len(normalized_symbols),
         orders_placed=0,
         read_only=True,
         validated=True,
@@ -459,6 +762,15 @@ def _build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Required destination path for the shadow observation JSON artifact.",
+    )
+    parser.add_argument(
+        "--symbols",
+        type=str,
+        default=None,
+        help=(
+            "Optional comma-separated uppercase tickers for live quote capture "
+            "(e.g. SPY,QQQ,SHY,IEF)."
+        ),
     )
     parser.add_argument(
         "--redirect-uri",
@@ -525,6 +837,7 @@ def main(
         return 2
 
     try:
+        parsed_symbols = _parse_cli_symbols(args.symbols)
         transport = (
             _build_default_windows_transport(
                 redirect_uri=args.redirect_uri,
@@ -536,6 +849,7 @@ def main(
         summary = capture_live_shadow_observation_json(
             output_file=args.output_file,
             transport=transport,
+            symbols=parsed_symbols,
         )
     except LiveShadowCaptureError as error:
         print(
@@ -558,11 +872,13 @@ def main(
 __all__ = [
     "DEFAULT_MAX_PAGES",
     "DEFAULT_REDIRECT_URI",
+    "MAX_QUOTE_SYMBOLS",
     "READ_ONLY_CAPTURE_TOOLS",
     "LiveShadowCaptureError",
     "LiveShadowCaptureSummary",
     "RobinhoodReadOnlyShadowTransport",
     "capture_live_shadow_observation_json",
+    "load_market_quotes_from_capture_json",
     "main",
 ]
 

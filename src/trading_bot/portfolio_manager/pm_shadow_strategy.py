@@ -232,6 +232,72 @@ def _session_close_utc(session_date: date) -> datetime:
     ).astimezone(UTC)
 
 
+def _display_decimal(value: Decimal) -> str:
+    """Format a finite Decimal as fixed-point text without trailing zeros."""
+    with localcontext(_FIXED_DECIMAL_CONTEXT):
+        text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return "0" if text in ("", "-0") else text
+
+
+def _validate_market_quotes(
+    market_quotes: Sequence[MarketQuote] | None,
+) -> tuple[MarketQuote, ...] | None:
+    if market_quotes is None:
+        return None
+    if isinstance(market_quotes, (str, bytes)) or not isinstance(
+        market_quotes, Sequence
+    ):
+        raise ShadowStrategyError(
+            "market_quotes must be a sequence of MarketQuote or None"
+        )
+    validated: list[MarketQuote] = []
+    seen_symbols: set[str] = set()
+    for item in market_quotes:
+        if type(item) is not MarketQuote:
+            raise ShadowStrategyError("market_quotes entries must be MarketQuote")
+        sym = item.symbol.value
+        if sym in seen_symbols:
+            raise ShadowStrategyError(f"duplicate market_quotes symbol: {sym}")
+        seen_symbols.add(sym)
+        if (
+            type(item.price) is not Decimal
+            or not item.price.is_finite()
+            or item.price <= _ZERO
+        ):
+            raise ShadowStrategyError(
+                f"market_quotes price must be positive finite Decimal for {sym}"
+            )
+        _require_utc(item.observed_at, "market_quote.observed_at")
+        validated.append(item)
+    return tuple(validated)
+
+
+def _apply_market_quote_overrides(
+    raw_closes: dict[str, Decimal],
+    quotes: tuple[MarketQuote, ...],
+    market_quotes: tuple[MarketQuote, ...] | None,
+    *,
+    close_utc: datetime,
+    decision_at: datetime,
+) -> tuple[dict[str, Decimal], tuple[MarketQuote, ...], set[str]]:
+    effective_prices = dict(raw_closes)
+    effective_quotes = list(quotes)
+    live_quoted_symbols: set[str] = set()
+    if not market_quotes:
+        return effective_prices, tuple(effective_quotes), live_quoted_symbols
+    override_by_symbol = {item.symbol.value: item for item in market_quotes}
+    for idx, quote in enumerate(effective_quotes):
+        sym = quote.symbol.value
+        override = override_by_symbol.get(sym)
+        if override is not None and close_utc <= override.observed_at <= decision_at:
+            effective_prices[sym] = override.price
+            effective_quotes[idx] = override
+            live_quoted_symbols.add(sym)
+    return effective_prices, tuple(effective_quotes), live_quoted_symbols
+
+
 @dataclass(frozen=True, slots=True)
 class ConfirmedCandidateReference:
     """Immutable binding to accepted offline confirmation screening evidence."""
@@ -2083,6 +2149,7 @@ def _prepare_balanced_top3_inputs(
     rank_buffer: int = 0,
     limit_price_collar_bps: int = 0,
     allow_fractional_shares: bool = False,
+    market_quotes: Sequence[MarketQuote] | None = None,
 ) -> tuple[
     RiskPolicy,
     datetime,
@@ -2100,6 +2167,7 @@ def _prepare_balanced_top3_inputs(
         )
     if not isinstance(allow_fractional_shares, bool):
         raise ShadowStrategyError("allow_fractional_shares must be a bool")
+    validated_quotes = _validate_market_quotes(market_quotes)
     active_policy, observation, stamp, close_utc = _validate_shadow_preview_inputs(
         shadow_snapshot=shadow_snapshot,
         packet=packet,
@@ -2122,6 +2190,13 @@ def _prepare_balanced_top3_inputs(
     raw_closes, quotes = _extract_raw_quotes(
         packet, admission, close_utc, universe=active_universe
     )
+    raw_closes, quotes, live_quoted_symbols = _apply_market_quote_overrides(
+        raw_closes,
+        quotes,
+        validated_quotes,
+        close_utc=close_utc,
+        decision_at=stamp,
+    )
 
     selected_weight_by_symbol = dict(allocation.selected_targets)
     selected_label = ",".join(sym for sym, _ in allocation.selected_targets) or CASH
@@ -2139,9 +2214,21 @@ def _prepare_balanced_top3_inputs(
         )
         for symbol in active_universe
     )
+    research_observed_at = (
+        max(
+            admission.as_of_utc,
+            *(
+                quote.observed_at
+                for quote in quotes
+                if quote.symbol.value in live_quoted_symbols
+            ),
+        )
+        if live_quoted_symbols
+        else admission.as_of_utc
+    )
     research = MarketResearchInput(
         portfolio_snapshot_id=observation.snapshot_id,
-        observed_at=admission.as_of_utc,
+        observed_at=research_observed_at,
         quotes=quotes,
         signals=market_signals,
         provider_id=SHADOW_SOURCE_KIND,
@@ -2226,6 +2313,11 @@ def _prepare_balanced_top3_inputs(
     for symbol in active_universe:
         current = held_qty.get(symbol, _ZERO)
         diagnostics: list[RecommendationDiagnostic] = [base_diag]
+        price_source_note = (
+            "priced from live quote"
+            if symbol in live_quoted_symbols
+            else "priced from valuation close"
+        )
         action: Action
         target_qty: Decimal | None
 
@@ -2236,7 +2328,7 @@ def _prepare_balanced_top3_inputs(
                 rationale = (
                     f"Exploratory Balanced Top-{max_positions} ({sig_date_iso}) "
                     f"selected {selected_label}; shadow exit preview for "
-                    f"non-target {symbol}."
+                    f"non-target {symbol} ({price_source_note})."
                 )
             else:
                 action = Action.HOLD
@@ -2251,7 +2343,7 @@ def _prepare_balanced_top3_inputs(
             rationale = (
                 f"Exploratory Balanced Top-{max_positions} ({sig_date_iso}) "
                 f"retains {symbol}; already holding "
-                f"{canonical_decimal(current)} share(s)."
+                f"{_display_decimal(current)} share(s)."
             )
         else:
             computed_qty = planned_buys.get(symbol, _ZERO)
@@ -2263,9 +2355,9 @@ def _prepare_balanced_top3_inputs(
                 rationale = (
                     f"Exploratory Balanced Top-{max_positions} ({sig_date_iso}) "
                     f"selected {symbol} at target weight "
-                    f"{canonical_decimal(target_weight)}; shadow preview for "
-                    f"{canonical_decimal(computed_qty)} {share_unit} within "
-                    "cumulative budget and exposure limits."
+                    f"{_display_decimal(target_weight)}; shadow preview for "
+                    f"{_display_decimal(computed_qty)} {share_unit} within "
+                    f"cumulative budget and exposure limits ({price_source_note})."
                 )
             else:
                 action = Action.HOLD
@@ -2348,6 +2440,7 @@ def build_balanced_top3_shadow_preview(
     rank_buffer: int = 0,
     limit_price_collar_bps: int = 0,
     allow_fractional_shares: bool = False,
+    market_quotes: Sequence[MarketQuote] | None = None,
 ) -> tuple[ShadowRiskPreview, ShadowStrategyLineage]:
     """Evaluate exploratory Balanced Top-N on an admitted packet and shadow snapshot."""
     active_policy, stamp, allocation, research, batch = _prepare_balanced_top3_inputs(
@@ -2362,6 +2455,7 @@ def build_balanced_top3_shadow_preview(
         rank_buffer=rank_buffer,
         limit_price_collar_bps=limit_price_collar_bps,
         allow_fractional_shares=allow_fractional_shares,
+        market_quotes=market_quotes,
     )
 
     try:
@@ -2423,6 +2517,7 @@ class BalancedTop3ShadowStrategyPipeline:
         "_rank_buffer",
         "_limit_price_collar_bps",
         "_allow_fractional_shares",
+        "_market_quotes",
     )
 
     def __init__(
@@ -2437,6 +2532,7 @@ class BalancedTop3ShadowStrategyPipeline:
         rank_buffer: int = 0,
         limit_price_collar_bps: int = 0,
         allow_fractional_shares: bool = False,
+        market_quotes: Sequence[MarketQuote] | None = None,
     ) -> None:
         if type(packet) is not OperationalDualBasisPacket:
             raise ShadowStrategyError("packet must be OperationalDualBasisPacket")
@@ -2503,6 +2599,7 @@ class BalancedTop3ShadowStrategyPipeline:
             )
         if not isinstance(allow_fractional_shares, bool):
             raise ShadowStrategyError("allow_fractional_shares must be a bool")
+        validated_quotes = _validate_market_quotes(market_quotes)
         self._packet = packet
         self._admission = admission
         self._policy = active_policy
@@ -2512,6 +2609,7 @@ class BalancedTop3ShadowStrategyPipeline:
         self._rank_buffer = rank_buffer
         self._limit_price_collar_bps = limit_price_collar_bps
         self._allow_fractional_shares = allow_fractional_shares
+        self._market_quotes = validated_quotes
 
     @property
     def packet(self) -> OperationalDualBasisPacket:
@@ -2549,6 +2647,10 @@ class BalancedTop3ShadowStrategyPipeline:
     def allow_fractional_shares(self) -> bool:
         return self._allow_fractional_shares
 
+    @property
+    def market_quotes(self) -> tuple[MarketQuote, ...] | None:
+        return self._market_quotes
+
     def preview(
         self,
         shadow_snapshot: ShadowPortfolioSnapshot,
@@ -2567,6 +2669,7 @@ class BalancedTop3ShadowStrategyPipeline:
             rank_buffer=self._rank_buffer,
             limit_price_collar_bps=self._limit_price_collar_bps,
             allow_fractional_shares=self._allow_fractional_shares,
+            market_quotes=self._market_quotes,
         )
 
     def __call__(
@@ -2651,6 +2754,7 @@ class BalancedTop3ShadowEvaluationPipeline:
             rank_buffer=self._shadow_pipeline.rank_buffer,
             limit_price_collar_bps=self._shadow_pipeline.limit_price_collar_bps,
             allow_fractional_shares=self._shadow_pipeline.allow_fractional_shares,
+            market_quotes=self._shadow_pipeline.market_quotes,
         )
         return _shadow_preview_to_pipeline_evaluation(
             observation=observation,
@@ -3227,6 +3331,7 @@ def _prepare_target_weights_shadow_inputs(
     strategy_label: str,
     limit_price_collar_bps: int = 0,
     allow_fractional_shares: bool = False,
+    market_quotes: Sequence[MarketQuote] | None = None,
 ) -> tuple[
     RiskPolicy,
     datetime,
@@ -3243,6 +3348,7 @@ def _prepare_target_weights_shadow_inputs(
         )
     if not isinstance(allow_fractional_shares, bool):
         raise ShadowStrategyError("allow_fractional_shares must be a bool")
+    validated_quotes = _validate_market_quotes(market_quotes)
     active_policy, observation, stamp, close_utc = _validate_shadow_preview_inputs(
         shadow_snapshot=shadow_snapshot,
         packet=packet,
@@ -3258,6 +3364,13 @@ def _prepare_target_weights_shadow_inputs(
             )
     raw_closes, quotes = _extract_raw_quotes(
         packet, admission, close_utc, universe=active_universe
+    )
+    raw_closes, quotes, live_quoted_symbols = _apply_market_quote_overrides(
+        raw_closes,
+        quotes,
+        validated_quotes,
+        close_utc=close_utc,
+        decision_at=stamp,
     )
 
     selected_weight_by_symbol = dict(selected_targets)
@@ -3275,9 +3388,21 @@ def _prepare_target_weights_shadow_inputs(
         )
         for symbol in active_universe
     )
+    research_observed_at = (
+        max(
+            admission.as_of_utc,
+            *(
+                quote.observed_at
+                for quote in quotes
+                if quote.symbol.value in live_quoted_symbols
+            ),
+        )
+        if live_quoted_symbols
+        else admission.as_of_utc
+    )
     research = MarketResearchInput(
         portfolio_snapshot_id=observation.snapshot_id,
-        observed_at=admission.as_of_utc,
+        observed_at=research_observed_at,
         quotes=quotes,
         signals=market_signals,
         provider_id=SHADOW_SOURCE_KIND,
@@ -3360,6 +3485,11 @@ def _prepare_target_weights_shadow_inputs(
     for symbol in active_universe:
         current = held_qty.get(symbol, _ZERO)
         diagnostics: list[RecommendationDiagnostic] = [base_diag]
+        price_source_note = (
+            "priced from live quote"
+            if symbol in live_quoted_symbols
+            else "priced from valuation close"
+        )
         action: Action
         target_qty: Decimal | None
 
@@ -3369,7 +3499,8 @@ def _prepare_target_weights_shadow_inputs(
                 target_qty = _ZERO
                 rationale = (
                     f"{strategy_label} ({sig_date_iso}) selected {selected_label}; "
-                    f"shadow exit preview for non-target {symbol}."
+                    f"shadow exit preview for non-target {symbol} "
+                    f"({price_source_note})."
                 )
             else:
                 action = Action.HOLD
@@ -3383,7 +3514,7 @@ def _prepare_target_weights_shadow_inputs(
             target_qty = None
             rationale = (
                 f"{strategy_label} ({sig_date_iso}) retains {symbol}; already holding "
-                f"{canonical_decimal(current)} share(s)."
+                f"{_display_decimal(current)} share(s)."
             )
         else:
             computed_qty = planned_buys.get(symbol, _ZERO)
@@ -3394,9 +3525,9 @@ def _prepare_target_weights_shadow_inputs(
                 share_unit = "share(s)" if allow_fractional_shares else "whole share(s)"
                 rationale = (
                     f"{strategy_label} ({sig_date_iso}) selected {symbol} at target "
-                    f"weight {canonical_decimal(target_weight)}; shadow preview for "
-                    f"{canonical_decimal(computed_qty)} {share_unit} within "
-                    "cumulative budget and exposure limits."
+                    f"weight {_display_decimal(target_weight)}; shadow preview for "
+                    f"{_display_decimal(computed_qty)} {share_unit} within "
+                    f"cumulative budget and exposure limits ({price_source_note})."
                 )
             else:
                 action = Action.HOLD
@@ -3503,6 +3634,7 @@ def build_low_turn_dual_trend_shadow_preview(
     withdrawal_reserve_fraction: Decimal = _ZERO,
     limit_price_collar_bps: int = 0,
     allow_fractional_shares: bool = False,
+    market_quotes: Sequence[MarketQuote] | None = None,
 ) -> tuple[ShadowRiskPreview, ShadowStrategyLineage]:
     """Evaluate Low-Turn Dual Trend on an admitted packet and shadow snapshot."""
     reserve = _validate_withdrawal_reserve_fraction(withdrawal_reserve_fraction)
@@ -3530,6 +3662,7 @@ def build_low_turn_dual_trend_shadow_preview(
         strategy_label="Low-Turn Dual Trend",
         limit_price_collar_bps=limit_price_collar_bps,
         allow_fractional_shares=allow_fractional_shares,
+        market_quotes=market_quotes,
     )
     try:
         preview = evaluate_shadow_recommendations(
@@ -3589,6 +3722,7 @@ class LowTurnDualTrendShadowStrategyPipeline:
         "_withdrawal_reserve_fraction",
         "_limit_price_collar_bps",
         "_allow_fractional_shares",
+        "_market_quotes",
     )
 
     def __init__(
@@ -3600,6 +3734,7 @@ class LowTurnDualTrendShadowStrategyPipeline:
         withdrawal_reserve_fraction: Decimal = _ZERO,
         limit_price_collar_bps: int = 0,
         allow_fractional_shares: bool = False,
+        market_quotes: Sequence[MarketQuote] | None = None,
     ) -> None:
         _validate_packet_and_admission(packet, admission)
         reserve = _validate_withdrawal_reserve_fraction(withdrawal_reserve_fraction)
@@ -3619,12 +3754,14 @@ class LowTurnDualTrendShadowStrategyPipeline:
             )
         if not isinstance(allow_fractional_shares, bool):
             raise ShadowStrategyError("allow_fractional_shares must be a bool")
+        validated_quotes = _validate_market_quotes(market_quotes)
         self._packet = packet
         self._admission = admission
         self._policy = active_policy
         self._withdrawal_reserve_fraction = reserve
         self._limit_price_collar_bps = limit_price_collar_bps
         self._allow_fractional_shares = allow_fractional_shares
+        self._market_quotes = validated_quotes
 
     @property
     def packet(self) -> OperationalDualBasisPacket:
@@ -3650,6 +3787,10 @@ class LowTurnDualTrendShadowStrategyPipeline:
     def allow_fractional_shares(self) -> bool:
         return self._allow_fractional_shares
 
+    @property
+    def market_quotes(self) -> tuple[MarketQuote, ...] | None:
+        return self._market_quotes
+
     def preview(
         self,
         shadow_snapshot: ShadowPortfolioSnapshot,
@@ -3665,6 +3806,7 @@ class LowTurnDualTrendShadowStrategyPipeline:
             withdrawal_reserve_fraction=self._withdrawal_reserve_fraction,
             limit_price_collar_bps=self._limit_price_collar_bps,
             allow_fractional_shares=self._allow_fractional_shares,
+            market_quotes=self._market_quotes,
         )
 
     def __call__(
@@ -3757,6 +3899,7 @@ class LowTurnDualTrendShadowEvaluationPipeline:
             strategy_label="Low-Turn Dual Trend",
             limit_price_collar_bps=self._shadow_pipeline.limit_price_collar_bps,
             allow_fractional_shares=self._shadow_pipeline.allow_fractional_shares,
+            market_quotes=self._shadow_pipeline.market_quotes,
         )
         return _shadow_preview_to_pipeline_evaluation(
             observation=observation,
@@ -3782,6 +3925,7 @@ def build_strategy_k_shadow_preview(
     withdrawal_reserve_fraction: Decimal = _ZERO,
     limit_price_collar_bps: int = 0,
     allow_fractional_shares: bool = False,
+    market_quotes: Sequence[MarketQuote] | None = None,
 ) -> tuple[ShadowRiskPreview, ShadowStrategyLineage]:
     """Evaluate Strategy K on an admitted packet and shadow snapshot."""
     reserve = _validate_withdrawal_reserve_fraction(withdrawal_reserve_fraction)
@@ -3818,6 +3962,7 @@ def build_strategy_k_shadow_preview(
         strategy_label="Strategy K Dual-Sleeve",
         limit_price_collar_bps=limit_price_collar_bps,
         allow_fractional_shares=allow_fractional_shares,
+        market_quotes=market_quotes,
     )
     try:
         preview = evaluate_shadow_recommendations(
@@ -3877,6 +4022,7 @@ class StrategyKShadowStrategyPipeline:
         "_withdrawal_reserve_fraction",
         "_limit_price_collar_bps",
         "_allow_fractional_shares",
+        "_market_quotes",
     )
 
     def __init__(
@@ -3889,6 +4035,7 @@ class StrategyKShadowStrategyPipeline:
         withdrawal_reserve_fraction: Decimal = _ZERO,
         limit_price_collar_bps: int = 0,
         allow_fractional_shares: bool = False,
+        market_quotes: Sequence[MarketQuote] | None = None,
     ) -> None:
         _validate_packet_and_admission(packet, admission)
         reserve = _validate_withdrawal_reserve_fraction(withdrawal_reserve_fraction)
@@ -3908,6 +4055,7 @@ class StrategyKShadowStrategyPipeline:
             )
         if not isinstance(allow_fractional_shares, bool):
             raise ShadowStrategyError("allow_fractional_shares must be a bool")
+        validated_quotes = _validate_market_quotes(market_quotes)
         self._packet = packet
         self._admission = admission
         self._policy = active_policy
@@ -3915,6 +4063,7 @@ class StrategyKShadowStrategyPipeline:
         self._withdrawal_reserve_fraction = reserve
         self._limit_price_collar_bps = limit_price_collar_bps
         self._allow_fractional_shares = allow_fractional_shares
+        self._market_quotes = validated_quotes
 
     @property
     def packet(self) -> OperationalDualBasisPacket:
@@ -3944,6 +4093,10 @@ class StrategyKShadowStrategyPipeline:
     def allow_fractional_shares(self) -> bool:
         return self._allow_fractional_shares
 
+    @property
+    def market_quotes(self) -> tuple[MarketQuote, ...] | None:
+        return self._market_quotes
+
     def preview(
         self,
         shadow_snapshot: ShadowPortfolioSnapshot,
@@ -3960,6 +4113,7 @@ class StrategyKShadowStrategyPipeline:
             withdrawal_reserve_fraction=self._withdrawal_reserve_fraction,
             limit_price_collar_bps=self._limit_price_collar_bps,
             allow_fractional_shares=self._allow_fractional_shares,
+            market_quotes=self._market_quotes,
         )
 
     def __call__(
@@ -4060,6 +4214,7 @@ class StrategyKShadowEvaluationPipeline:
             strategy_label="Strategy K Dual-Sleeve",
             limit_price_collar_bps=self._shadow_pipeline.limit_price_collar_bps,
             allow_fractional_shares=self._shadow_pipeline.allow_fractional_shares,
+            market_quotes=self._shadow_pipeline.market_quotes,
         )
         return _shadow_preview_to_pipeline_evaluation(
             observation=observation,

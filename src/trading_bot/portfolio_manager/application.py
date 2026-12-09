@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
 
     from trading_bot.portfolio_manager.risk import RiskPolicy
     from trading_bot.portfolio_manager.shadow_preview import ShadowObservationSource
+    from trading_bot.portfolio_manager.strategy_pivot import PivotAssessment
     from trading_bot.portfolio_manager.window import PortfolioManagerWindow
 
 from trading_bot.domain._validation import normalize_utc
@@ -203,6 +205,15 @@ def _parser() -> argparse.ArgumentParser:
             "(default allows Robinhood fractional shares)."
         ),
     )
+    parser.add_argument(
+        "--pivot-evidence-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional advisory-only strategy pivot evidence JSON file "
+            "(schema pm-strategy-pivot-evidence/v1)."
+        ),
+    )
     return parser
 
 
@@ -224,6 +235,18 @@ def build_application_service(
     shadow_strategy = getattr(arguments, "shadow_strategy", "a149")
     universe = getattr(arguments, "universe", None)
     whole_shares_only = bool(getattr(arguments, "whole_shares_only", False))
+    pivot_evidence_json = getattr(arguments, "pivot_evidence_json", None)
+    strategy_pivot: PivotAssessment | None = None
+    if pivot_evidence_json is not None:
+        from trading_bot.portfolio_manager.strategy_pivot import (
+            evaluate_strategy_pivot,
+            load_pivot_evidence_json,
+        )
+
+        active_evidence, candidate_evidences = load_pivot_evidence_json(
+            pivot_evidence_json
+        )
+        strategy_pivot = evaluate_strategy_pivot(active_evidence, candidate_evidences)
     raw_open_buffer = getattr(arguments, "open_buffer_minutes", 0)
     raw_close_buffer = getattr(arguments, "close_buffer_minutes", 0)
     open_buffer_minutes = 0 if raw_open_buffer is None else raw_open_buffer
@@ -286,6 +309,11 @@ def build_application_service(
                 fake_response=synthetic_pilot_fake_response,
             )
             service._trading_window_evaluator = trading_window_evaluator
+            if strategy_pivot is not None:
+                service._strategy_pivot = strategy_pivot
+                service._snapshot = replace(
+                    service._snapshot, strategy_pivot=strategy_pivot
+                )
             return service
         if mode == "shadow":
             if (
@@ -298,6 +326,7 @@ def build_application_service(
                     research_interval=arguments.research_interval,
                     mode=mode,
                     trading_window_evaluator=trading_window_evaluator,
+                    strategy_pivot=strategy_pivot,
                 )
             return _build_operational_shadow_service(
                 state_root=state_root or OPERATIONAL_SHADOW_STATE_ROOT,
@@ -313,12 +342,14 @@ def build_application_service(
                 shadow_max_age_sessions=shadow_max_age_sessions,
                 shadow_policy=shadow_policy,
                 trading_window_evaluator=trading_window_evaluator,
+                strategy_pivot=strategy_pivot,
             )
         return _build_operational_research_service(
             state_root=state_root or OPERATIONAL_RESEARCH_STATE_ROOT,
             research_interval=arguments.research_interval,
             mode=mode,
             trading_window_evaluator=trading_window_evaluator,
+            strategy_pivot=strategy_pivot,
         )
     if arguments.demo == "a149":
         from trading_bot.experiments.filtered_trend_campaign import (
@@ -356,6 +387,7 @@ def _build_operational_research_service(
     research_interval: float,
     mode: str,
     trading_window_evaluator: TradingWindowEvaluator | None = None,
+    strategy_pivot: PivotAssessment | None = None,
 ) -> PortfolioManagerApplicationService:
     """Build the synthetic A149-session composition used by explicit modes."""
     from datetime import timedelta
@@ -388,6 +420,7 @@ def _build_operational_research_service(
         clock=lambda: fixture.session_close + timedelta(seconds=1),
         operating_mode=selected_mode,
         trading_window_evaluator=trading_window_evaluator,
+        strategy_pivot=strategy_pivot,
     )
 
 
@@ -406,6 +439,7 @@ def _build_operational_shadow_service(
     shadow_max_age_sessions: int,
     shadow_policy: RiskPolicy | None,
     trading_window_evaluator: TradingWindowEvaluator | None = None,
+    strategy_pivot: PivotAssessment | None = None,
 ) -> PortfolioManagerApplicationService:
     """Build the disarmed READ_ONLY_SHADOW composition from admitted inputs."""
     from trading_bot.portfolio_manager.operational_composition import OperatingMode
@@ -516,6 +550,29 @@ def _build_operational_shadow_service(
     if market_inputs_admitted and obs_attested:
         assert packet is not None and admission is not None
         allow_fractional = not whole_shares_only
+        loaded_market_quotes = None
+        if shadow_observation_json is not None and shadow_strategy in (
+            "balanced_top3",
+            "low_turn_dual_trend",
+            "strategy_k",
+        ):
+            import json as _json
+
+            from trading_bot.portfolio_manager.live_shadow_capture import (
+                load_market_quotes_from_capture_json,
+            )
+
+            try:
+                _obs_raw = _json.loads(
+                    Path(shadow_observation_json).read_text(encoding="utf-8")
+                )
+            except (OSError, _json.JSONDecodeError):
+                _obs_raw = None
+            if isinstance(_obs_raw, dict) and _obs_raw.get("market_quote_payloads"):
+                loaded_market_quotes = (
+                    load_market_quotes_from_capture_json(shadow_observation_json)
+                    or None
+                )
         if shadow_strategy == "balanced_top3":
             eval_pipeline = BalancedTop3ShadowEvaluationPipeline(
                 BalancedTop3ShadowStrategyPipeline(
@@ -523,6 +580,7 @@ def _build_operational_shadow_service(
                     admission,
                     policy=shadow_policy,
                     allow_fractional_shares=allow_fractional,
+                    market_quotes=loaded_market_quotes,
                 ),
                 account_binding=binding,
                 attestation=attestation,
@@ -542,6 +600,7 @@ def _build_operational_shadow_service(
                     policy=effective_policy,
                     withdrawal_reserve_fraction=withdrawal_reserve_fraction,
                     allow_fractional_shares=allow_fractional,
+                    market_quotes=loaded_market_quotes,
                 ),
                 account_binding=binding,
                 attestation=attestation,
@@ -561,6 +620,7 @@ def _build_operational_shadow_service(
                     policy=effective_policy,
                     withdrawal_reserve_fraction=withdrawal_reserve_fraction,
                     allow_fractional_shares=allow_fractional,
+                    market_quotes=loaded_market_quotes,
                 ),
                 account_binding=binding,
                 attestation=attestation,
@@ -597,6 +657,7 @@ def _build_operational_shadow_service(
         shadow_observation_attested=obs_attested,
         shadow_market_inputs_admitted=market_inputs_admitted,
         trading_window_evaluator=trading_window_evaluator,
+        strategy_pivot=strategy_pivot,
     )
 
 
@@ -699,6 +760,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
 
+    from trading_bot.portfolio_manager.live_shadow_capture import (
+        LiveShadowCaptureError,
+    )
     from trading_bot.portfolio_manager.operational_market_inputs import (
         OperationalMarketInputError,
     )
@@ -709,6 +773,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         service = build_application_service(arguments, state_root_override=state_root)
     except (
         ValueError,
+        LiveShadowCaptureError,
         OperationalMarketInputError,
         ShadowPreviewError,
         ShadowStrategyError,

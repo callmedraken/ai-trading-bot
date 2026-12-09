@@ -66,6 +66,10 @@ from trading_bot.portfolio_manager.operational_presentation import (
     EvidenceLineChart,
 )
 from trading_bot.portfolio_manager.planning import PreviewSide
+from trading_bot.portfolio_manager.strategy_pivot import (
+    PivotAssessment,
+    format_fixed_decimal,
+)
 
 
 class _BackgroundSignals(QObject):
@@ -726,6 +730,9 @@ class PortfolioManagerWindow(QMainWindow):
         )
         self._progress = self._label("portfolioManagerResearchProgress", research_card)
         self._lineage_summary = self._label("pmResearchLineage", research_card)
+        self._strategy_pivot_advisory = self._label(
+            "pmStrategyPivotAdvisory", research_card
+        )
         self._research_lineage_table = _table(
             ("Evidence field", "Observed value"), research_card
         )
@@ -738,6 +745,7 @@ class PortfolioManagerWindow(QMainWindow):
         research_layout.addWidget(self._research_summary)
         research_layout.addWidget(self._progress)
         research_layout.addWidget(self._lineage_summary)
+        research_layout.addWidget(self._strategy_pivot_advisory)
         research_layout.addWidget(self._research_lineage_table)
         research_layout.addWidget(self._research_lineage_empty)
         layout.addWidget(research_card)
@@ -1621,6 +1629,7 @@ class PortfolioManagerWindow(QMainWindow):
             )
             lineage = research.lineage
         self._render_lineage(lineage)
+        self._render_strategy_pivot(snapshot.strategy_pivot)
         latest = snapshot.latest
         decisions = () if latest is None else latest.decisions
         running = snapshot.lifecycle in {
@@ -1723,6 +1732,34 @@ class PortfolioManagerWindow(QMainWindow):
             list(fields),
             empty_label=self._research_lineage_empty,
         )
+
+    def _render_strategy_pivot(self, assessment: PivotAssessment | None) -> None:
+        if assessment is None:
+            _set_label_text(
+                self._strategy_pivot_advisory,
+                "Strategy pivot review: no candidate evidence supplied",
+            )
+            return
+        if assessment.pivot_advisory and assessment.recommended_evaluation is not None:
+            ev = assessment.recommended_evaluation
+            sharpe_delta = format_fixed_decimal(ev.sharpe_delta, 2, signed=True)
+            cagr_delta_pp = format_fixed_decimal(
+                ev.cagr_delta * Decimal("100"), 2, signed=True
+            )
+            max_dd_delta_pp = format_fixed_decimal(
+                ev.max_drawdown_delta * Decimal("100"), 2, signed=True
+            )
+            _set_label_text(
+                self._strategy_pivot_advisory,
+                f"{assessment.headline} · "
+                f"Sharpe {sharpe_delta}, CAGR {cagr_delta_pp}pp, "
+                f"MaxDD {max_dd_delta_pp}pp vs {assessment.active.strategy_id} "
+                f"({assessment.active.evaluation_window}). "
+                "Advisory only — the running strategy is unchanged; "
+                "restart with the new --shadow-strategy after owner review.",
+            )
+            return
+        _set_label_text(self._strategy_pivot_advisory, assessment.headline)
 
     def _render_activity(self, snapshot: PortfolioManagerSnapshot) -> None:
         running = snapshot.lifecycle in {

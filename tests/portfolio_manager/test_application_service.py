@@ -16,6 +16,8 @@ from trading_bot.portfolio_manager.account_reconciliation import (
 )
 from trading_bot.portfolio_manager.application import (
     PM1_STATE_ROOT,
+    _parser,
+    build_application_service,
     build_synthetic_service,
 )
 from trading_bot.portfolio_manager.application import (
@@ -1556,3 +1558,77 @@ def test_trading_window_out_of_range_synthetic_clock_falls_back_on_snapshot(tmp_
 
     snapshot = service.snapshot()
     assert snapshot.trading_window is None
+
+
+def test_cli_parser_accepts_trading_window_buffer_flags():
+    parser = _parser()
+
+    default_args = parser.parse_args([])
+    assert default_args.open_buffer_minutes == 0
+    assert default_args.close_buffer_minutes == 0
+
+    configured_args = parser.parse_args(
+        ["--open-buffer-minutes", "15", "--close-buffer-minutes", "10"]
+    )
+    assert configured_args.open_buffer_minutes == 15
+    assert configured_args.close_buffer_minutes == 10
+
+
+@pytest.mark.parametrize("mode", ["research", "simulation", "shadow", "supervised"])
+def test_build_application_service_wires_trading_window_buffers(tmp_path, mode):
+    parser = _parser()
+    args = parser.parse_args(
+        [
+            "--mode",
+            mode,
+            "--open-buffer-minutes",
+            "15",
+            "--close-buffer-minutes",
+            "10",
+        ]
+    )
+
+    service = build_application_service(args, state_root_override=tmp_path)
+
+    evaluator = service._trading_window_evaluator
+    assert evaluator.open_buffer_minutes == 15
+    assert evaluator.close_buffer_minutes == 10
+
+
+def test_build_application_service_backward_compatible_without_buffer_attrs(tmp_path):
+    parser = _parser()
+    args = parser.parse_args(["--mode", "research"])
+    delattr(args, "open_buffer_minutes")
+    delattr(args, "close_buffer_minutes")
+
+    service = build_application_service(args, state_root_override=tmp_path)
+
+    evaluator = service._trading_window_evaluator
+    assert evaluator.open_buffer_minutes == 0
+    assert evaluator.close_buffer_minutes == 0
+
+
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    [
+        ("--open-buffer-minutes", "-1"),
+        ("--open-buffer-minutes", "180"),
+        ("--close-buffer-minutes", "-5"),
+        ("--close-buffer-minutes", "180"),
+    ],
+)
+def test_build_application_service_rejects_invalid_trading_window_buffers(
+    tmp_path, flag, value
+):
+    parser = _parser()
+    args = parser.parse_args(["--mode", "research", flag, value])
+
+    with pytest.raises(ValueError, match="must be in range"):
+        build_application_service(args, state_root_override=tmp_path)
+
+
+def test_application_main_rejects_invalid_trading_window_buffer_cli(capsys):
+    result = application_main(["--mode", "research", "--open-buffer-minutes", "-1"])
+
+    assert result == 2
+    assert "open_buffer_minutes" in capsys.readouterr().err

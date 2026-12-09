@@ -1144,6 +1144,8 @@ class PortfolioManagerWindow(QMainWindow):
         sources_layout.addWidget(self._diagnostics_summary)
         self._oauth_expiry_label = self._label("pmOAuthExpiryStatus", sources_card)
         sources_layout.addWidget(self._oauth_expiry_label)
+        self._trading_window_label = self._label("pmTradingWindowStatus", sources_card)
+        sources_layout.addWidget(self._trading_window_label)
         layout.addWidget(sources_card)
         layout.addStretch(1)
 
@@ -1858,6 +1860,32 @@ class PortfolioManagerWindow(QMainWindow):
             else "OAuth token expiry: not configured (offline/synthetic mode)"
         )
         _set_label_text(self._oauth_expiry_label, oauth_text, tooltip=True)
+        trading_window = snapshot.trading_window
+        if trading_window is None:
+            window_text = (
+                "NYSE trading window: unavailable (out-of-range synthetic clock)"
+            )
+        elif trading_window.is_within_trading_window:
+            closes_text = (
+                f"{trading_window.window_close_utc:%Y-%m-%d %H:%M UTC}"
+                if trading_window.window_close_utc is not None
+                else "unknown"
+            )
+            window_text = (
+                f"NYSE trading window: OPEN "
+                f"({trading_window.session_date}, closes {closes_text})"
+            )
+        else:
+            next_open_text = (
+                f"{trading_window.next_window_open_utc:%Y-%m-%d %H:%M UTC}"
+                if trading_window.next_window_open_utc is not None
+                else "unavailable"
+            )
+            window_text = (
+                f"NYSE trading window: {trading_window.state.value} "
+                f"— next open {next_open_text}"
+            )
+        _set_label_text(self._trading_window_label, window_text, tooltip=True)
 
     def _render_simulation_actions(self, snapshot: PortfolioManagerSnapshot) -> None:
         is_simulation = snapshot.operating_mode is OperatingMode.SYNTHETIC_SIMULATION

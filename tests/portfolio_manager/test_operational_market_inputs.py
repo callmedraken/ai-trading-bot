@@ -1004,3 +1004,65 @@ def test_default_operational_universe_identity_determinism_and_symbol_guards(
             execution_dataset_sha256=packet.execution_dataset_sha256,
             manifest_sha256=packet.manifest_sha256,
         )
+
+
+def test_cli_valuation_session_auto_pre_and_post_midnight_utc(tmp_path: Path) -> None:
+    # Pre-midnight UTC on Monday 2026-12-07 resolves to prior settled session
+    # (Friday 2026-12-04).
+    as_of_pre = datetime(2026, 12, 7, 22, 0, 0, tzinfo=UTC)
+    scope_pre = omi.resolve_operational_market_input_scope(
+        valuation_session=date(2026, 12, 4), as_of_utc=as_of_pre
+    )
+    harness_pre = _FakeOperationalAlpacaHarness(scope_pre)
+    out_pre = io.StringIO()
+    code_pre = omi.main(
+        [
+            "--execute-alpaca-acquisition",
+            "--owner-consent",
+            "--agreement-acknowledged",
+            "--output-dir",
+            str(tmp_path / "auto-pre"),
+            "--valuation-session",
+            "auto",
+            "--as-of-utc",
+            "2026-12-07T22:00:00Z",
+        ],
+        stream=out_pre,
+        secrets_factory=lambda: ScopedAlpacaSecrets(_FAKE_KEY, _FAKE_SECRET),
+        transport_factory=lambda: StdlibAlpacaHistoricalBarsTransport(
+            connection_factory=harness_pre
+        ),
+    )
+    assert code_pre == 0
+    summary_pre = json.loads(out_pre.getvalue())
+    assert summary_pre["valuation_session"] == "2026-12-04"
+
+    # Post-midnight UTC on Tuesday 2026-12-08 (case-insensitive AUTO) resolves
+    # to Monday 2026-12-07.
+    as_of_post = datetime(2026, 12, 8, 0, 5, 0, tzinfo=UTC)
+    scope_post = omi.resolve_operational_market_input_scope(
+        valuation_session=date(2026, 12, 7), as_of_utc=as_of_post
+    )
+    harness_post = _FakeOperationalAlpacaHarness(scope_post)
+    out_post = io.StringIO()
+    code_post = omi.main(
+        [
+            "--execute-alpaca-acquisition",
+            "--owner-consent",
+            "--agreement-acknowledged",
+            "--output-dir",
+            str(tmp_path / "auto-post"),
+            "--valuation-session",
+            "AUTO",
+            "--as-of-utc",
+            "2026-12-08T00:05:00Z",
+        ],
+        stream=out_post,
+        secrets_factory=lambda: ScopedAlpacaSecrets(_FAKE_KEY, _FAKE_SECRET),
+        transport_factory=lambda: StdlibAlpacaHistoricalBarsTransport(
+            connection_factory=harness_post
+        ),
+    )
+    assert code_post == 0
+    summary_post = json.loads(out_post.getvalue())
+    assert summary_post["valuation_session"] == "2026-12-07"

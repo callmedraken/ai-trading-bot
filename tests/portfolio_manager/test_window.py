@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from pathlib import Path
@@ -40,10 +41,17 @@ from trading_bot.portfolio_manager.models import (
     OrderObservation,
     OrderOwnership,
 )
+from trading_bot.portfolio_manager.operational_window import (
+    PortfolioManagerWindow as OperationalPortfolioManagerWindow,
+)
 from trading_bot.portfolio_manager.synthetic_demo import (
     SyntheticDemoObservationSource,
     SyntheticPortfolioPipeline,
     synthetic_account_binding,
+)
+from trading_bot.portfolio_manager.trading_window import (
+    TradingWindowAssessment,
+    TradingWindowState,
 )
 from trading_bot.portfolio_manager.window import PortfolioManagerWindow
 
@@ -566,3 +574,85 @@ def test_actual_a149_entrypoint_starts_renders_and_shuts_down(tmp_path, monkeypa
     assert image_path.is_file()
     window = state["window"]
     assert window._service.shutdown_complete()  # type: ignore[attr-defined]
+
+
+def test_trading_window_status_badge_renders_open_closed_and_none(tmp_path):
+    application = _application()
+    service = PortfolioManagerApplicationService(
+        account_binding=synthetic_account_binding(),
+        state_root=tmp_path,
+        observation_source=SyntheticDemoObservationSource(),
+        pipeline=SyntheticPortfolioPipeline(),
+    )
+    window = OperationalPortfolioManagerWindow(service)
+    try:
+        label = window.findChild(QLabel, "pmTradingWindowStatus")
+        assert label is not None
+        base_snapshot = service.snapshot()
+
+        open_assessment = TradingWindowAssessment(
+            evaluated_at_utc=datetime(2026, 6, 15, 15, 0, tzinfo=UTC),
+            state=TradingWindowState.OPEN_TRADING_WINDOW,
+            is_within_trading_window=True,
+            session_date=date(2026, 6, 15),
+            window_open_utc=datetime(2026, 6, 15, 13, 35, tzinfo=UTC),
+            window_close_utc=datetime(2026, 6, 15, 19, 55, tzinfo=UTC),
+            next_window_open_utc=None,
+            reason_code="OPEN_TRADING_WINDOW",
+        )
+        window._render_diagnostics(
+            replace(base_snapshot, trading_window=open_assessment)
+        )
+        assert (
+            label.text()
+            == "NYSE trading window: OPEN (2026-06-15, closes 2026-06-15 19:55 UTC)"
+        )
+        assert label.toolTip() == label.text()
+
+        after_hours_assessment = TradingWindowAssessment(
+            evaluated_at_utc=datetime(2026, 6, 15, 21, 0, tzinfo=UTC),
+            state=TradingWindowState.AFTER_HOURS,
+            is_within_trading_window=False,
+            session_date=date(2026, 6, 15),
+            window_open_utc=datetime(2026, 6, 15, 13, 35, tzinfo=UTC),
+            window_close_utc=datetime(2026, 6, 15, 19, 55, tzinfo=UTC),
+            next_window_open_utc=datetime(2026, 6, 16, 13, 35, tzinfo=UTC),
+            reason_code="AFTER_HOURS",
+        )
+        window._render_diagnostics(
+            replace(base_snapshot, trading_window=after_hours_assessment)
+        )
+        assert (
+            label.text()
+            == "NYSE trading window: AFTER_HOURS — next open 2026-06-16 13:35 UTC"
+        )
+        assert label.toolTip() == label.text()
+
+        closed_no_next = TradingWindowAssessment(
+            evaluated_at_utc=datetime(2026, 6, 13, 15, 0, tzinfo=UTC),
+            state=TradingWindowState.CLOSED_WEEKEND_OR_HOLIDAY,
+            is_within_trading_window=False,
+            session_date=None,
+            window_open_utc=None,
+            window_close_utc=None,
+            next_window_open_utc=None,
+            reason_code="CLOSED_WEEKEND_OR_HOLIDAY",
+        )
+        window._render_diagnostics(
+            replace(base_snapshot, trading_window=closed_no_next)
+        )
+        assert (
+            label.text()
+            == "NYSE trading window: CLOSED_WEEKEND_OR_HOLIDAY — next open unavailable"
+        )
+
+        window._render_diagnostics(replace(base_snapshot, trading_window=None))
+        assert (
+            label.text()
+            == "NYSE trading window: unavailable (out-of-range synthetic clock)"
+        )
+        assert label.toolTip() == label.text()
+    finally:
+        window.close()
+        service.stop()
+        application.processEvents()

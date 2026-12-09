@@ -218,6 +218,40 @@ class TradingWindowEvaluator:
         return next_open
 
 
+def resolve_latest_settled_session(
+    now_utc: datetime,
+    *,
+    calendar: NYSEMarketCalendar | None = None,
+) -> date:
+    """Resolve the latest NYSE trading session date settled as of ``now_utc``.
+
+    On Alpaca free-tier SIP, a NYSE session ``D`` is settled once the UTC
+    calendar date advances past ``D`` (``D < now_utc.date()``).
+    """
+    try:
+        evaluated_at = normalize_utc(now_utc, "now_utc")
+    except (TypeError, ValueError) as error:
+        raise TradingWindowError(str(error)) from error
+
+    if calendar is None:
+        resolved_calendar = NYSEMarketCalendar()
+    elif isinstance(calendar, NYSEMarketCalendar):
+        resolved_calendar = calendar
+    else:
+        raise TradingWindowError("calendar must be an NYSEMarketCalendar or None")
+
+    # Anchor at 12:00 America/New_York on the UTC calendar date so that
+    # NYSEMarketCalendar.previous_session() steps strictly before now_utc.date().
+    utc_date = evaluated_at.date()
+    anchor_utc = datetime.combine(utc_date, time(12, 0), tzinfo=_NEW_YORK).astimezone(
+        UTC
+    )
+    try:
+        return resolved_calendar.previous_session(anchor_utc).session_date
+    except (CalendarDateOutOfRangeError, InvalidCalendarInputError) as error:
+        raise TradingWindowError(str(error)) from error
+
+
 __all__ = [
     "TradingWindowAssessment",
     "TradingWindowError",
@@ -225,4 +259,5 @@ __all__ = [
     "TradingWindowState",
     "XNYS_EARLY_CLOSE_LOCAL",
     "XNYS_REGULAR_OPEN_LOCAL",
+    "resolve_latest_settled_session",
 ]

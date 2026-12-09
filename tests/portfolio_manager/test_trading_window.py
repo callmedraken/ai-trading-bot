@@ -13,6 +13,7 @@ from trading_bot.portfolio_manager.trading_window import (
     TradingWindowError,
     TradingWindowEvaluator,
     TradingWindowState,
+    resolve_latest_settled_session,
 )
 
 _NEW_YORK = ZoneInfo("America/New_York")
@@ -273,3 +274,78 @@ def test_out_of_range_dates_fail_closed() -> None:
     # Last day of 2100 after close: next_session is in 2101 -> fail closed.
     with pytest.raises(TradingWindowError):
         evaluator.evaluate(datetime(2100, 12, 31, 22, 0, tzinfo=UTC))
+
+
+def test_resolve_latest_settled_session_pre_and_post_midnight_utc() -> None:
+    # Pre-midnight UTC on Tue 2026-12-08 -> Mon 2026-12-07.
+    assert resolve_latest_settled_session(
+        datetime(2026, 12, 8, 23, 17, tzinfo=UTC)
+    ) == date(2026, 12, 7)
+    assert resolve_latest_settled_session(
+        datetime(2026, 12, 8, 23, 59, 59, tzinfo=UTC)
+    ) == date(2026, 12, 7)
+
+    # Exact midnight and post-midnight UTC on Wed 2026-12-09 -> Tue 2026-12-08.
+    assert resolve_latest_settled_session(
+        datetime(2026, 12, 9, 0, 0, tzinfo=UTC)
+    ) == date(2026, 12, 8)
+    assert resolve_latest_settled_session(
+        datetime(2026, 12, 9, 0, 5, tzinfo=UTC)
+    ) == date(2026, 12, 8)
+
+    # Non-UTC aware datetime (Tue 19:05 EST = Wed 00:05 UTC) normalizes to UTC.
+    ny_after_utc_midnight = datetime(2026, 12, 8, 19, 5, tzinfo=_NEW_YORK)
+    assert resolve_latest_settled_session(ny_after_utc_midnight) == date(2026, 12, 8)
+
+
+def test_resolve_latest_settled_session_weekend_and_post_holiday() -> None:
+    calendar = NYSEMarketCalendar()
+
+    # Weekend and Monday -> prior Friday 2026-12-11.
+    assert resolve_latest_settled_session(
+        datetime(2026, 12, 12, 12, 0, tzinfo=UTC), calendar=calendar
+    ) == date(2026, 12, 11)
+    assert resolve_latest_settled_session(
+        datetime(2026, 12, 13, 15, 0, tzinfo=UTC), calendar=calendar
+    ) == date(2026, 12, 11)
+    assert resolve_latest_settled_session(
+        datetime(2026, 12, 14, 15, 0, tzinfo=UTC), calendar=calendar
+    ) == date(2026, 12, 11)
+
+    # Tuesday 2026-01-20 after Monday MLK Day holiday (2026-01-19) -> Fri 2026-01-16.
+    assert resolve_latest_settled_session(
+        datetime(2026, 1, 20, 14, 0, tzinfo=UTC), calendar=calendar
+    ) == date(2026, 1, 16)
+
+    # Friday 2026-11-27 after Thursday Thanksgiving (2026-11-26) -> Wed 2026-11-25.
+    assert resolve_latest_settled_session(
+        datetime(2026, 11, 27, 14, 0, tzinfo=UTC), calendar=calendar
+    ) == date(2026, 11, 25)
+
+
+def test_resolve_latest_settled_session_fail_closed() -> None:
+    # Naive datetime rejected.
+    with pytest.raises(TradingWindowError):
+        resolve_latest_settled_session(datetime(2026, 12, 9, 0, 5))
+
+    # Non-datetime rejected.
+    with pytest.raises(TradingWindowError):
+        resolve_latest_settled_session("2026-12-09T00:05:00Z")  # type: ignore[arg-type]
+
+    # Invalid calendar rejected.
+    with pytest.raises(TradingWindowError, match="NYSEMarketCalendar"):
+        resolve_latest_settled_session(
+            datetime(2026, 12, 9, 0, 5, tzinfo=UTC),
+            calendar="not-a-calendar",  # type: ignore[arg-type]
+        )
+
+    # Out-of-range dates fail closed.
+    with pytest.raises(TradingWindowError):
+        resolve_latest_settled_session(datetime(1997, 12, 31, 15, 0, tzinfo=UTC))
+
+    # 1998-01-01 is New Year's Day, so previous session before 1998-01-02 is in 1997.
+    with pytest.raises(TradingWindowError):
+        resolve_latest_settled_session(datetime(1998, 1, 2, 0, 5, tzinfo=UTC))
+
+    with pytest.raises(TradingWindowError):
+        resolve_latest_settled_session(datetime(2101, 1, 1, 0, 5, tzinfo=UTC))

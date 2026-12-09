@@ -46,6 +46,10 @@ from trading_bot.portfolio_manager.state_maintenance import (
 )
 from trading_bot.portfolio_manager.store import PortfolioManagerStore
 from trading_bot.portfolio_manager.synthetic_demo import synthetic_account_binding
+from trading_bot.portfolio_manager.trading_window import (
+    TradingWindowError,
+    TradingWindowEvaluator,
+)
 
 A149_STATE_ROOT_PARENT = Path(r"F:\AI\temp")
 
@@ -172,6 +176,24 @@ def _parser() -> argparse.ArgumentParser:
             "(default: 8 major ETFs)."
         ),
     )
+    parser.add_argument(
+        "--open-buffer-minutes",
+        type=int,
+        default=0,
+        help=(
+            "Optional NYSE open buffer in minutes (0..179, default: 0) "
+            "before the trading window opens."
+        ),
+    )
+    parser.add_argument(
+        "--close-buffer-minutes",
+        type=int,
+        default=0,
+        help=(
+            "Optional NYSE close buffer in minutes (0..179, default: 0) "
+            "before the trading window closes."
+        ),
+    )
     return parser
 
 
@@ -192,6 +214,17 @@ def build_application_service(
     shadow_observation_json = getattr(arguments, "shadow_observation_json", None)
     shadow_strategy = getattr(arguments, "shadow_strategy", "a149")
     universe = getattr(arguments, "universe", None)
+    raw_open_buffer = getattr(arguments, "open_buffer_minutes", 0)
+    raw_close_buffer = getattr(arguments, "close_buffer_minutes", 0)
+    open_buffer_minutes = 0 if raw_open_buffer is None else raw_open_buffer
+    close_buffer_minutes = 0 if raw_close_buffer is None else raw_close_buffer
+    try:
+        trading_window_evaluator = TradingWindowEvaluator(
+            open_buffer_minutes=open_buffer_minutes,
+            close_buffer_minutes=close_buffer_minutes,
+        )
+    except TradingWindowError as exc:
+        raise ValueError(str(exc)) from exc
     raw_reserve_pct = getattr(arguments, "withdrawal_reserve_pct", Decimal("0"))
     if raw_reserve_pct is None:
         raw_reserve_pct = Decimal("0")
@@ -234,12 +267,14 @@ def build_application_service(
                 build_operational_simulation_service,
             )
 
-            return build_operational_simulation_service(
+            service = build_operational_simulation_service(
                 state_root=state_root or OPERATIONAL_SIMULATION_STATE_ROOT,
                 research_interval=arguments.research_interval,
                 synthetic_pilot_controller=synthetic_pilot_controller,
                 fake_response=synthetic_pilot_fake_response,
             )
+            service._trading_window_evaluator = trading_window_evaluator
+            return service
         if mode == "shadow":
             if (
                 market_inputs_dir is None
@@ -250,6 +285,7 @@ def build_application_service(
                     state_root=state_root or OPERATIONAL_SHADOW_STATE_ROOT,
                     research_interval=arguments.research_interval,
                     mode=mode,
+                    trading_window_evaluator=trading_window_evaluator,
                 )
             return _build_operational_shadow_service(
                 state_root=state_root or OPERATIONAL_SHADOW_STATE_ROOT,
@@ -263,11 +299,13 @@ def build_application_service(
                 shadow_clock=shadow_clock,
                 shadow_max_age_sessions=shadow_max_age_sessions,
                 shadow_policy=shadow_policy,
+                trading_window_evaluator=trading_window_evaluator,
             )
         return _build_operational_research_service(
             state_root=state_root or OPERATIONAL_RESEARCH_STATE_ROOT,
             research_interval=arguments.research_interval,
             mode=mode,
+            trading_window_evaluator=trading_window_evaluator,
         )
     if arguments.demo == "a149":
         from trading_bot.experiments.filtered_trend_campaign import (
@@ -300,7 +338,11 @@ def build_application_service(
 
 
 def _build_operational_research_service(
-    *, state_root: str | Path, research_interval: float, mode: str
+    *,
+    state_root: str | Path,
+    research_interval: float,
+    mode: str,
+    trading_window_evaluator: TradingWindowEvaluator | None = None,
 ) -> PortfolioManagerApplicationService:
     """Build the synthetic A149-session composition used by explicit modes."""
     from datetime import timedelta
@@ -332,6 +374,7 @@ def _build_operational_research_service(
         state_store=PortfolioManagerStore(state_root, binding.fingerprint),
         clock=lambda: fixture.session_close + timedelta(seconds=1),
         operating_mode=selected_mode,
+        trading_window_evaluator=trading_window_evaluator,
     )
 
 
@@ -348,6 +391,7 @@ def _build_operational_shadow_service(
     shadow_clock: Callable[[], datetime] | None,
     shadow_max_age_sessions: int,
     shadow_policy: RiskPolicy | None,
+    trading_window_evaluator: TradingWindowEvaluator | None = None,
 ) -> PortfolioManagerApplicationService:
     """Build the disarmed READ_ONLY_SHADOW composition from admitted inputs."""
     from trading_bot.portfolio_manager.operational_composition import OperatingMode
@@ -532,6 +576,7 @@ def _build_operational_shadow_service(
         synthetic_pilot_controller=None,
         shadow_observation_attested=obs_attested,
         shadow_market_inputs_admitted=market_inputs_admitted,
+        trading_window_evaluator=trading_window_evaluator,
     )
 
 

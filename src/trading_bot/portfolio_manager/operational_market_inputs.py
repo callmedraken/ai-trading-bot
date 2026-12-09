@@ -57,6 +57,10 @@ from trading_bot.market_data.alpaca_http import (
     StdlibAlpacaHistoricalBarsTransport,
 )
 from trading_bot.portfolio_manager.market_data import XNYS_REGULAR_CLOSE_LOCAL
+from trading_bot.portfolio_manager.trading_window import (
+    TradingWindowError,
+    resolve_latest_settled_session,
+)
 from trading_bot.review_paper.alpaca_windows_credentials import (
     AlpacaCredentialReadError,
     ScopedAlpacaSecrets,
@@ -2028,7 +2032,13 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--owner-consent", action="store_true")
     parser.add_argument("--agreement-acknowledged", action="store_true")
     parser.add_argument("--output-dir", type=Path)
-    parser.add_argument("--valuation-session")
+    parser.add_argument(
+        "--valuation-session",
+        help=(
+            "Target NYSE valuation session ISO date (YYYY-MM-DD), or 'auto' to "
+            "resolve the latest UTC-settled NYSE session as of --as-of-utc"
+        ),
+    )
     parser.add_argument("--admit-dir", type=Path)
     parser.add_argument("--as-of-utc")
     parser.add_argument("--max-age-sessions", type=int, default=1)
@@ -2089,9 +2099,12 @@ def main(
                 "and --as-of-utc"
             )
         try:
-            valuation = date.fromisoformat(args.valuation_session)
             as_of = _parse_iso_utc(args.as_of_utc)
-        except (ValueError, OperationalMarketInputError) as exc:
+            if args.valuation_session.strip().lower() == "auto":
+                valuation = resolve_latest_settled_session(as_of, calendar=calendar)
+            else:
+                valuation = date.fromisoformat(args.valuation_session)
+        except (ValueError, OperationalMarketInputError, TradingWindowError) as exc:
             parser.error(str(exc))
         summary = acquire_operational_dual_basis_market_inputs(
             output_dir=args.output_dir,

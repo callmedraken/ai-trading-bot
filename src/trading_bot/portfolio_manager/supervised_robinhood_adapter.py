@@ -94,30 +94,51 @@ def _require_nonblank_str(value: object, field_name: str) -> str:
     return value
 
 
-def _validate_limit_order_inputs(
+def _validate_order_inputs(
     *,
     symbol: str,
     side: str,
-    quantity: int,
-    limit_price: Decimal,
+    quantity: int | None,
+    limit_price: Decimal | None,
     time_in_force: str,
     market_hours: str,
+    order_type: str = "limit",
+    dollar_amount: Decimal | None = None,
 ) -> None:
     _require_nonblank_str(symbol, "symbol")
     if side not in {"BUY", "SELL"}:
         raise ValueError("side must be 'BUY' or 'SELL'")
-    if type(quantity) is not int or quantity <= 0:
-        raise ValueError("quantity must be a positive int")
-    if (
-        not isinstance(limit_price, Decimal)
-        or not limit_price.is_finite()
-        or limit_price <= Decimal("0")
-    ):
-        raise ValueError("limit_price must be a positive finite Decimal")
     if time_in_force != "gfd":
         raise ValueError("time_in_force must be 'gfd'")
     if market_hours != "regular_hours":
         raise ValueError("market_hours must be 'regular_hours'")
+    if order_type not in {"limit", "market"}:
+        raise ValueError("order_type must be 'limit' or 'market'")
+    if order_type == "limit":
+        if dollar_amount is not None:
+            raise ValueError("dollar_amount must be None for limit orders")
+        if type(quantity) is not int or quantity <= 0:
+            raise ValueError("quantity must be a positive int")
+        if (
+            not isinstance(limit_price, Decimal)
+            or not limit_price.is_finite()
+            or limit_price <= Decimal("0")
+        ):
+            raise ValueError("limit_price must be a positive finite Decimal")
+    else:
+        if quantity is not None:
+            raise ValueError("quantity must be None for market orders")
+        if limit_price is not None:
+            raise ValueError("limit_price must be None for market orders")
+        if (
+            not isinstance(dollar_amount, Decimal)
+            or not dollar_amount.is_finite()
+            or dollar_amount < Decimal("1.00")
+        ):
+            raise ValueError("dollar_amount must be a finite Decimal >= 1.00")
+        exp = dollar_amount.as_tuple().exponent
+        if isinstance(exp, int) and exp < -2:
+            raise ValueError("dollar_amount must have at most 2 decimal places")
 
 
 def _extract_nonblank_str(value: object) -> str | None:
@@ -450,12 +471,23 @@ class RobinhoodLimitOrderExecutionAdapter(BrokerExecutionTransport):
             raise SupervisedExecutionError("ACCOUNT_NUMBER_FINGERPRINT_MISMATCH")
         return raw
 
-    def _ensure_limit_schemas(self) -> None:
+    def _ensure_order_schemas(self, *, order_type: str = "limit") -> None:
         try:
             tools = self._transport.discover_required_capabilities()
         except CurrentLiveTransportError:
             raise SupervisedExecutionError("TRANSPORT_DISCOVERY_FAILED") from None
         validate_limit_order_schemas(tools)
+        if order_type == "market":
+            by_name = {tool.name: tool for tool in tools}
+            review = by_name.get("review_equity_order")
+            place = by_name.get("place_equity_order")
+            if (
+                review is None
+                or place is None
+                or "dollar_amount" not in review.properties
+                or "dollar_amount" not in place.properties
+            ):
+                raise SupervisedExecutionError("MARKET_ORDER_SCHEMA_MISSING")
 
     def review_equity_order(
         self,
@@ -463,36 +495,44 @@ class RobinhoodLimitOrderExecutionAdapter(BrokerExecutionTransport):
         account_fingerprint: str,
         symbol: str,
         side: str,
-        quantity: int,
-        limit_price: Decimal,
+        quantity: int | None = None,
+        limit_price: Decimal | None = None,
         time_in_force: str,
         market_hours: str,
+        order_type: str = "limit",
+        dollar_amount: Decimal | None = None,
     ) -> Mapping[str, object]:
-        _validate_limit_order_inputs(
+        _validate_order_inputs(
             symbol=symbol,
             side=side,
             quantity=quantity,
             limit_price=limit_price,
             time_in_force=time_in_force,
             market_hours=market_hours,
+            order_type=order_type,
+            dollar_amount=dollar_amount,
         )
         acct = self._resolve_bound_account_number(account_fingerprint)
+        arguments: dict[str, object] = {
+            "account_number": acct,
+            "symbol": symbol,
+            "side": side.lower(),
+            "type": order_type,
+            "time_in_force": time_in_force,
+            "market_hours": market_hours,
+        }
+        if order_type == "limit":
+            assert quantity is not None and limit_price is not None
+            arguments["quantity"] = str(quantity)
+            arguments["limit_price"] = format(limit_price, "f")
+        else:
+            assert dollar_amount is not None
+            arguments["dollar_amount"] = format(dollar_amount, "f")
         try:
             with self._transport:
-                self._ensure_limit_schemas()
+                self._ensure_order_schemas(order_type=order_type)
                 try:
-                    payload = self._transport.review_equity_order(
-                        {
-                            "account_number": acct,
-                            "symbol": symbol,
-                            "side": side.lower(),
-                            "type": "limit",
-                            "quantity": str(quantity),
-                            "limit_price": format(limit_price, "f"),
-                            "time_in_force": time_in_force,
-                            "market_hours": market_hours,
-                        }
-                    )
+                    payload = self._transport.review_equity_order(arguments)
                 except CurrentLiveTransportError:
                     raise SupervisedExecutionError(
                         "REVIEW_EQUITY_ORDER_FAILED"
@@ -510,39 +550,47 @@ class RobinhoodLimitOrderExecutionAdapter(BrokerExecutionTransport):
         account_fingerprint: str,
         symbol: str,
         side: str,
-        quantity: int,
-        limit_price: Decimal,
+        quantity: int | None = None,
+        limit_price: Decimal | None = None,
         time_in_force: str,
         market_hours: str,
         ref_id: str,
+        order_type: str = "limit",
+        dollar_amount: Decimal | None = None,
     ) -> Mapping[str, object]:
-        _validate_limit_order_inputs(
+        _validate_order_inputs(
             symbol=symbol,
             side=side,
             quantity=quantity,
             limit_price=limit_price,
             time_in_force=time_in_force,
             market_hours=market_hours,
+            order_type=order_type,
+            dollar_amount=dollar_amount,
         )
         _require_nonblank_str(ref_id, "ref_id")
         acct = self._resolve_bound_account_number(account_fingerprint)
+        arguments: dict[str, object] = {
+            "account_number": acct,
+            "symbol": symbol,
+            "side": side.lower(),
+            "type": order_type,
+            "time_in_force": time_in_force,
+            "market_hours": market_hours,
+            "ref_id": ref_id,
+        }
+        if order_type == "limit":
+            assert quantity is not None and limit_price is not None
+            arguments["quantity"] = str(quantity)
+            arguments["limit_price"] = format(limit_price, "f")
+        else:
+            assert dollar_amount is not None
+            arguments["dollar_amount"] = format(dollar_amount, "f")
         try:
             with self._transport:
-                self._ensure_limit_schemas()
+                self._ensure_order_schemas(order_type=order_type)
                 try:
-                    payload = self._transport.place_equity_order(
-                        {
-                            "account_number": acct,
-                            "symbol": symbol,
-                            "side": side.lower(),
-                            "type": "limit",
-                            "quantity": str(quantity),
-                            "limit_price": format(limit_price, "f"),
-                            "time_in_force": time_in_force,
-                            "market_hours": market_hours,
-                            "ref_id": ref_id,
-                        }
-                    )
+                    payload = self._transport.place_equity_order(arguments)
                 except CurrentLiveTransportError:
                     raise SupervisedExecutionError(
                         "PLACE_EQUITY_ORDER_FAILED"
@@ -561,7 +609,7 @@ class RobinhoodLimitOrderExecutionAdapter(BrokerExecutionTransport):
         acct = self._resolve_bound_account_number(account_fingerprint)
         try:
             with self._transport:
-                self._ensure_limit_schemas()
+                self._ensure_order_schemas()
                 try:
                     payload = self._transport.cancel_equity_order(
                         {

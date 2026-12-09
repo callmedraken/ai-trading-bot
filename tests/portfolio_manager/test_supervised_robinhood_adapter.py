@@ -1233,3 +1233,170 @@ def test_limit_order_live_transport_runs_lifecycle_on_single_asyncio_task() -> N
     tasks = [task for _, task in session.observed_tasks]
     assert tasks[0] is not None
     assert all(task is tasks[0] for task in tasks)
+
+
+def test_adapter_fractional_dollar_amount_market_order_review_and_place(
+    tmp_path: Path,
+) -> None:
+    session = _FakeMcpSession(
+        tool_responses={
+            "review_equity_order": [{"ok": True, "estimated_cost": "45.00"}],
+            "place_equity_order": [{"order_id": "rh-frac-001", "status": "submitted"}],
+        }
+    )
+    adapter = _adapter(session)
+    store = SupervisedExecutionStore(tmp_path / "exec-state", _ACCOUNT_FINGERPRINT)
+    policy = SupervisedExecutionPolicy(
+        live_order_dispatch_enabled=True,
+        max_order_notional_usd=Decimal("600"),
+        approved_symbols=_APPROVED_SYMBOLS,
+    )
+    coordinator = SupervisedExecutionCoordinator(
+        account_binding=AccountBinding(_ACCOUNT_FINGERPRINT),
+        policy=policy,
+        store=store,
+        transport=adapter,
+    )
+
+    obs = _observation()
+    intent = SupervisedOrderIntent(
+        intent_id=str(uuid5(NAMESPACE_URL, "intent:rh:frac-spy")),
+        leg_id="leg-frac-spy",
+        account_fingerprint=_ACCOUNT_FINGERPRINT,
+        symbol=Symbol("SPY"),
+        side="BUY",
+        preview_digest=hashlib.sha256(b"preview:rh:frac-spy").hexdigest(),
+        observation_snapshot_id=obs.snapshot_id,
+        order_type="market",
+        dollar_amount=Decimal("45.00"),
+    )
+    approval = coordinator.authorize_order(
+        intent,
+        approved_by="operator",
+        approved_at=_NOW,
+        approved_monotonic_ns=1_000,
+    )
+    result = coordinator.dispatch_order(
+        approval,
+        obs,
+        now_utc=_NOW,
+        now_monotonic_ns=1_500,
+    )
+    assert result.status == "SUBMITTED"
+    assert result.provider_order_id == "rh-frac-001"
+    assert result.dispatched is True
+
+    assert session.calls == [
+        (
+            "review_equity_order",
+            {
+                "account_number": _RAW_ACCOUNT_NUMBER,
+                "symbol": "SPY",
+                "side": "buy",
+                "type": "market",
+                "dollar_amount": "45.00",
+                "time_in_force": "gfd",
+                "market_hours": "regular_hours",
+            },
+        ),
+        (
+            "place_equity_order",
+            {
+                "account_number": _RAW_ACCOUNT_NUMBER,
+                "symbol": "SPY",
+                "side": "buy",
+                "type": "market",
+                "dollar_amount": "45.00",
+                "time_in_force": "gfd",
+                "market_hours": "regular_hours",
+                "ref_id": intent.ref_id,
+            },
+        ),
+    ]
+
+
+def test_adapter_fractional_market_order_validation_and_schema_fail_closed() -> None:
+    session = _FakeMcpSession()
+    adapter = _adapter(session)
+    ref_id = str(uuid5(NAMESPACE_URL, "ref:frac-val"))
+
+    # < $1.00 or >2 decimal places rejected
+    for bad_amount in (Decimal("0.99"), Decimal("0"), Decimal("45.001")):
+        with pytest.raises(ValueError):
+            adapter.place_equity_order(
+                account_fingerprint=_ACCOUNT_FINGERPRINT,
+                symbol="SPY",
+                side="BUY",
+                time_in_force="gfd",
+                market_hours="regular_hours",
+                ref_id=ref_id,
+                order_type="market",
+                dollar_amount=bad_amount,
+            )
+
+    # Mixed fields rejected
+    with pytest.raises(ValueError):
+        adapter.review_equity_order(
+            account_fingerprint=_ACCOUNT_FINGERPRINT,
+            symbol="SPY",
+            side="BUY",
+            quantity=1,
+            time_in_force="gfd",
+            market_hours="regular_hours",
+            order_type="market",
+            dollar_amount=Decimal("45.00"),
+        )
+    with pytest.raises(ValueError):
+        adapter.review_equity_order(
+            account_fingerprint=_ACCOUNT_FINGERPRINT,
+            symbol="SPY",
+            side="BUY",
+            quantity=1,
+            limit_price=Decimal("500.00"),
+            time_in_force="gfd",
+            market_hours="regular_hours",
+            order_type="limit",
+            dollar_amount=Decimal("45.00"),
+        )
+    assert session.calls == []
+
+    # Missing dollar_amount in MCP schema fails closed for market orders
+    # (current live transport rejects at discovery; limit transport rejects
+    # at the market-order schema check).
+    no_dollar_session = _FakeMcpSession(
+        schemas=_mcp_tool_schemas(omit_place_props=frozenset({"dollar_amount"}))
+    )
+    no_dollar_adapter = _adapter(no_dollar_session)
+    with pytest.raises(SupervisedExecutionError, match="TRANSPORT_DISCOVERY_FAILED"):
+        no_dollar_adapter.place_equity_order(
+            account_fingerprint=_ACCOUNT_FINGERPRINT,
+            symbol="SPY",
+            side="BUY",
+            time_in_force="gfd",
+            market_hours="regular_hours",
+            ref_id=ref_id,
+            order_type="market",
+            dollar_amount=Decimal("45.00"),
+        )
+    assert no_dollar_session.calls == []
+
+    no_dollar_limit_transport = RobinhoodLimitOrderLiveTransport.for_test(
+        lambda: no_dollar_session
+    )
+    no_dollar_limit_adapter = RobinhoodLimitOrderExecutionAdapter(
+        transport=no_dollar_limit_transport,
+        account_binding=AccountBinding(_ACCOUNT_FINGERPRINT),
+        account_number_resolver=lambda _: _RAW_ACCOUNT_NUMBER,
+    )
+    with pytest.raises(SupervisedExecutionError, match="MARKET_ORDER_SCHEMA_MISSING"):
+        no_dollar_limit_adapter.place_equity_order(
+            account_fingerprint=_ACCOUNT_FINGERPRINT,
+            symbol="SPY",
+            side="BUY",
+            time_in_force="gfd",
+            market_hours="regular_hours",
+            ref_id=ref_id,
+            order_type="market",
+            dollar_amount=Decimal("45.00"),
+        )
+    assert no_dollar_session.calls == []

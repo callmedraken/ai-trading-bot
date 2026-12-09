@@ -158,6 +158,8 @@ _VOLATILITY_LOOKBACK: Final[int] = 60
 _VOLATILITY_FLOOR: Final[Decimal] = Decimal("1e-8")
 _VALID_WEIGHTING_MODES: Final[tuple[str, ...]] = ("equal", "inverse_volatility")
 _MAX_LIMIT_COLLAR_BPS: Final[int] = 500
+_FRACTIONAL_SHARE_QUANT: Final[Decimal] = Decimal("0.000001")
+_MIN_FRACTIONAL_ORDER_NOTIONAL: Final[Decimal] = Decimal("1.00")
 _MAX_BALANCED_TARGET_WEIGHT: Final[Decimal] = Decimal("0.25")
 _MAX_BALANCED_EXPOSURE_WEIGHT: Final[Decimal] = Decimal("0.75")
 _MIN_BALANCED_CASH_WEIGHT: Final[Decimal] = Decimal("0.25")
@@ -658,6 +660,79 @@ def _bounded_whole_share_buy_qty(
         ):
             return qty, gross, outflow
         qty -= _ONE
+    return _ZERO, _ZERO, _ZERO
+
+
+def _bounded_fractional_share_buy_qty(
+    *,
+    equity: Decimal,
+    price: Decimal,
+    policy: RiskPolicy,
+    max_pos_weight: Decimal,
+    remaining_buy_budget: Decimal,
+    running_exposure: Decimal,
+    limit_price_collar_bps: int = 0,
+) -> tuple[Decimal, Decimal, Decimal]:
+    if equity <= _ZERO or remaining_buy_budget <= policy.estimated_commission:
+        return _ZERO, _ZERO, _ZERO
+
+    with localcontext(_FIXED_DECIMAL_CONTEXT):
+        collar_rate = Decimal(limit_price_collar_bps) / _TEN_THOUSAND
+    effective_buy_price = (
+        price
+        if limit_price_collar_bps == 0
+        else decimal_multiply(price, decimal_sum([_ONE, collar_rate]))
+    )
+
+    max_pos_value = decimal_multiply(equity, max_pos_weight)
+    max_exposure_value = decimal_multiply(equity, policy.maximum_total_exposure_weight)
+    exposure_headroom = max(
+        _ZERO, decimal_sum([max_exposure_value, decimal_negate(running_exposure)])
+    )
+    net_cash_for_notional = decimal_sum(
+        [remaining_buy_budget, decimal_negate(policy.estimated_commission)]
+    )
+    unit_cost = decimal_multiply(
+        effective_buy_price, decimal_sum([_ONE, policy.slippage_rate])
+    )
+
+    with localcontext(_FIXED_DECIMAL_CONTEXT):
+        qty_pos = (max_pos_value / price).quantize(
+            _FRACTIONAL_SHARE_QUANT, rounding=ROUND_DOWN
+        )
+        qty_exp = (exposure_headroom / price).quantize(
+            _FRACTIONAL_SHARE_QUANT, rounding=ROUND_DOWN
+        )
+        qty_cash = (net_cash_for_notional / unit_cost).quantize(
+            _FRACTIONAL_SHARE_QUANT, rounding=ROUND_DOWN
+        )
+        candidates = [qty_pos, qty_exp, qty_cash]
+        if policy.maximum_order_notional is not None:
+            qty_notional = (policy.maximum_order_notional / price).quantize(
+                _FRACTIONAL_SHARE_QUANT, rounding=ROUND_DOWN
+            )
+            candidates.append(qty_notional)
+        qty = max(_ZERO, min(candidates))
+
+    while qty > _ZERO:
+        gross = decimal_multiply(qty, price)
+        if gross < _MIN_FRACTIONAL_ORDER_NOTIONAL:
+            return _ZERO, _ZERO, _ZERO
+        collared_gross = decimal_multiply(qty, effective_buy_price)
+        slippage = decimal_multiply(collared_gross, policy.slippage_rate)
+        outflow = decimal_sum([collared_gross, slippage, policy.estimated_commission])
+        if (
+            outflow <= remaining_buy_budget
+            and gross <= max_pos_value
+            and decimal_sum([running_exposure, gross]) <= max_exposure_value
+            and (
+                policy.maximum_order_notional is None
+                or gross <= policy.maximum_order_notional
+            )
+        ):
+            return qty, gross, outflow
+        with localcontext(_FIXED_DECIMAL_CONTEXT):
+            qty = qty - _FRACTIONAL_SHARE_QUANT
     return _ZERO, _ZERO, _ZERO
 
 
@@ -2007,6 +2082,7 @@ def _prepare_balanced_top3_inputs(
     weighting_mode: str = "equal",
     rank_buffer: int = 0,
     limit_price_collar_bps: int = 0,
+    allow_fractional_shares: bool = False,
 ) -> tuple[
     RiskPolicy,
     datetime,
@@ -2022,6 +2098,8 @@ def _prepare_balanced_top3_inputs(
         raise ShadowStrategyError(
             f"limit_price_collar_bps must be an int from 0 to {_MAX_LIMIT_COLLAR_BPS}"
         )
+    if not isinstance(allow_fractional_shares, bool):
+        raise ShadowStrategyError("allow_fractional_shares must be a bool")
     active_policy, observation, stamp, close_utc = _validate_shadow_preview_inputs(
         shadow_snapshot=shadow_snapshot,
         packet=packet,
@@ -2109,11 +2187,16 @@ def _prepare_balanced_top3_inputs(
 
     # Size unheld selected targets in ranked score order so cumulative cash and
     # exposure headroom respect sell_proceeds_assumed_available == 0.
+    sizing_fn = (
+        _bounded_fractional_share_buy_qty
+        if allow_fractional_shares
+        else _bounded_whole_share_buy_qty
+    )
     planned_buys: dict[str, Decimal] = {}
     for sym, target_weight in allocation.selected_targets:
         if held_qty.get(sym, _ZERO) > _ZERO or equity is None:
             continue
-        buy_qty, gross, outflow = _bounded_whole_share_buy_qty(
+        buy_qty, gross, outflow = sizing_fn(
             equity=equity,
             price=raw_closes[sym],
             policy=active_policy,
@@ -2176,31 +2259,50 @@ def _prepare_balanced_top3_inputs(
                 action = Action.REBALANCE if non_target_held else Action.BUY
                 target_qty = computed_qty
                 target_weight = selected_weight_by_symbol[symbol]
+                share_unit = "share(s)" if allow_fractional_shares else "whole share(s)"
                 rationale = (
                     f"Exploratory Balanced Top-{max_positions} ({sig_date_iso}) "
                     f"selected {symbol} at target weight "
                     f"{canonical_decimal(target_weight)}; shadow preview for "
-                    f"{canonical_decimal(computed_qty)} whole share(s) within "
+                    f"{canonical_decimal(computed_qty)} {share_unit} within "
                     "cumulative budget and exposure limits."
                 )
             else:
                 action = Action.HOLD
                 target_qty = None
-                diagnostics.append(
-                    RecommendationDiagnostic(
-                        code="INSUFFICIENT_WHOLE_SHARE_BUDGET",
-                        message=(
-                            "Whole-share allocation capped by cumulative budget, "
-                            "exposure headroom, and RiskPolicy yielded zero shares."
-                        ),
-                        kind=RecommendationDiagnosticKind.RISK_CONTEXT,
+                if allow_fractional_shares:
+                    diagnostics.append(
+                        RecommendationDiagnostic(
+                            code="INSUFFICIENT_FRACTIONAL_SHARE_BUDGET",
+                            message=(
+                                "Fractional-share allocation capped by cumulative "
+                                "budget, exposure headroom, minimum notional, and "
+                                "RiskPolicy yielded zero shares."
+                            ),
+                            kind=RecommendationDiagnosticKind.RISK_CONTEXT,
+                        )
                     )
-                )
-                rationale = (
-                    f"Exploratory Balanced Top-{max_positions} ({sig_date_iso}) "
-                    f"selected {symbol}, but zero whole shares fit active "
-                    "budget/exposure caps."
-                )
+                    rationale = (
+                        f"Exploratory Balanced Top-{max_positions} ({sig_date_iso}) "
+                        f"selected {symbol}, but zero fractional shares fit active "
+                        "budget/exposure/minimum-notional caps."
+                    )
+                else:
+                    diagnostics.append(
+                        RecommendationDiagnostic(
+                            code="INSUFFICIENT_WHOLE_SHARE_BUDGET",
+                            message=(
+                                "Whole-share allocation capped by cumulative budget, "
+                                "exposure headroom, and RiskPolicy yielded zero shares."
+                            ),
+                            kind=RecommendationDiagnosticKind.RISK_CONTEXT,
+                        )
+                    )
+                    rationale = (
+                        f"Exploratory Balanced Top-{max_positions} ({sig_date_iso}) "
+                        f"selected {symbol}, but zero whole shares fit active "
+                        "budget/exposure caps."
+                    )
 
         recommendations.append(
             Recommendation(
@@ -2245,6 +2347,7 @@ def build_balanced_top3_shadow_preview(
     weighting_mode: str = "equal",
     rank_buffer: int = 0,
     limit_price_collar_bps: int = 0,
+    allow_fractional_shares: bool = False,
 ) -> tuple[ShadowRiskPreview, ShadowStrategyLineage]:
     """Evaluate exploratory Balanced Top-N on an admitted packet and shadow snapshot."""
     active_policy, stamp, allocation, research, batch = _prepare_balanced_top3_inputs(
@@ -2258,6 +2361,7 @@ def build_balanced_top3_shadow_preview(
         weighting_mode=weighting_mode,
         rank_buffer=rank_buffer,
         limit_price_collar_bps=limit_price_collar_bps,
+        allow_fractional_shares=allow_fractional_shares,
     )
 
     try:
@@ -2318,6 +2422,7 @@ class BalancedTop3ShadowStrategyPipeline:
         "_weighting_mode",
         "_rank_buffer",
         "_limit_price_collar_bps",
+        "_allow_fractional_shares",
     )
 
     def __init__(
@@ -2331,6 +2436,7 @@ class BalancedTop3ShadowStrategyPipeline:
         weighting_mode: str = "equal",
         rank_buffer: int = 0,
         limit_price_collar_bps: int = 0,
+        allow_fractional_shares: bool = False,
     ) -> None:
         if type(packet) is not OperationalDualBasisPacket:
             raise ShadowStrategyError("packet must be OperationalDualBasisPacket")
@@ -2395,6 +2501,8 @@ class BalancedTop3ShadowStrategyPipeline:
                 f"limit_price_collar_bps must be an int from 0 to "
                 f"{_MAX_LIMIT_COLLAR_BPS}"
             )
+        if not isinstance(allow_fractional_shares, bool):
+            raise ShadowStrategyError("allow_fractional_shares must be a bool")
         self._packet = packet
         self._admission = admission
         self._policy = active_policy
@@ -2403,6 +2511,7 @@ class BalancedTop3ShadowStrategyPipeline:
         self._weighting_mode = weighting_mode
         self._rank_buffer = rank_buffer
         self._limit_price_collar_bps = limit_price_collar_bps
+        self._allow_fractional_shares = allow_fractional_shares
 
     @property
     def packet(self) -> OperationalDualBasisPacket:
@@ -2436,6 +2545,10 @@ class BalancedTop3ShadowStrategyPipeline:
     def limit_price_collar_bps(self) -> int:
         return self._limit_price_collar_bps
 
+    @property
+    def allow_fractional_shares(self) -> bool:
+        return self._allow_fractional_shares
+
     def preview(
         self,
         shadow_snapshot: ShadowPortfolioSnapshot,
@@ -2453,6 +2566,7 @@ class BalancedTop3ShadowStrategyPipeline:
             weighting_mode=self._weighting_mode,
             rank_buffer=self._rank_buffer,
             limit_price_collar_bps=self._limit_price_collar_bps,
+            allow_fractional_shares=self._allow_fractional_shares,
         )
 
     def __call__(
@@ -2536,6 +2650,7 @@ class BalancedTop3ShadowEvaluationPipeline:
             weighting_mode=self._shadow_pipeline.weighting_mode,
             rank_buffer=self._shadow_pipeline.rank_buffer,
             limit_price_collar_bps=self._shadow_pipeline.limit_price_collar_bps,
+            allow_fractional_shares=self._shadow_pipeline.allow_fractional_shares,
         )
         return _shadow_preview_to_pipeline_evaluation(
             observation=observation,
@@ -3111,6 +3226,7 @@ def _prepare_target_weights_shadow_inputs(
     signal_date: date,
     strategy_label: str,
     limit_price_collar_bps: int = 0,
+    allow_fractional_shares: bool = False,
 ) -> tuple[
     RiskPolicy,
     datetime,
@@ -3125,6 +3241,8 @@ def _prepare_target_weights_shadow_inputs(
         raise ShadowStrategyError(
             f"limit_price_collar_bps must be an int from 0 to {_MAX_LIMIT_COLLAR_BPS}"
         )
+    if not isinstance(allow_fractional_shares, bool):
+        raise ShadowStrategyError("allow_fractional_shares must be a bool")
     active_policy, observation, stamp, close_utc = _validate_shadow_preview_inputs(
         shadow_snapshot=shadow_snapshot,
         packet=packet,
@@ -3204,11 +3322,16 @@ def _prepare_target_weights_shadow_inputs(
         ]
     )
 
+    sizing_fn = (
+        _bounded_fractional_share_buy_qty
+        if allow_fractional_shares
+        else _bounded_whole_share_buy_qty
+    )
     planned_buys: dict[str, Decimal] = {}
     for sym, target_weight in selected_targets:
         if held_qty.get(sym, _ZERO) > _ZERO or equity is None:
             continue
-        buy_qty, gross, outflow = _bounded_whole_share_buy_qty(
+        buy_qty, gross, outflow = sizing_fn(
             equity=equity,
             price=raw_closes[sym],
             policy=active_policy,
@@ -3268,29 +3391,48 @@ def _prepare_target_weights_shadow_inputs(
                 action = Action.REBALANCE if non_target_held else Action.BUY
                 target_qty = computed_qty
                 target_weight = selected_weight_by_symbol[symbol]
+                share_unit = "share(s)" if allow_fractional_shares else "whole share(s)"
                 rationale = (
                     f"{strategy_label} ({sig_date_iso}) selected {symbol} at target "
                     f"weight {canonical_decimal(target_weight)}; shadow preview for "
-                    f"{canonical_decimal(computed_qty)} whole share(s) within "
+                    f"{canonical_decimal(computed_qty)} {share_unit} within "
                     "cumulative budget and exposure limits."
                 )
             else:
                 action = Action.HOLD
                 target_qty = None
-                diagnostics.append(
-                    RecommendationDiagnostic(
-                        code="INSUFFICIENT_WHOLE_SHARE_BUDGET",
-                        message=(
-                            "Whole-share allocation capped by cumulative budget, "
-                            "exposure headroom, and RiskPolicy yielded zero shares."
-                        ),
-                        kind=RecommendationDiagnosticKind.RISK_CONTEXT,
+                if allow_fractional_shares:
+                    diagnostics.append(
+                        RecommendationDiagnostic(
+                            code="INSUFFICIENT_FRACTIONAL_SHARE_BUDGET",
+                            message=(
+                                "Fractional-share allocation capped by cumulative "
+                                "budget, exposure headroom, minimum notional, and "
+                                "RiskPolicy yielded zero shares."
+                            ),
+                            kind=RecommendationDiagnosticKind.RISK_CONTEXT,
+                        )
                     )
-                )
-                rationale = (
-                    f"{strategy_label} ({sig_date_iso}) selected {symbol}, but zero "
-                    "whole shares fit active budget/exposure caps."
-                )
+                    rationale = (
+                        f"{strategy_label} ({sig_date_iso}) selected {symbol}, but "
+                        "zero fractional shares fit active "
+                        "budget/exposure/minimum-notional caps."
+                    )
+                else:
+                    diagnostics.append(
+                        RecommendationDiagnostic(
+                            code="INSUFFICIENT_WHOLE_SHARE_BUDGET",
+                            message=(
+                                "Whole-share allocation capped by cumulative budget, "
+                                "exposure headroom, and RiskPolicy yielded zero shares."
+                            ),
+                            kind=RecommendationDiagnosticKind.RISK_CONTEXT,
+                        )
+                    )
+                    rationale = (
+                        f"{strategy_label} ({sig_date_iso}) selected {symbol}, but "
+                        "zero whole shares fit active budget/exposure caps."
+                    )
 
         recommendations.append(
             Recommendation(
@@ -3360,6 +3502,7 @@ def build_low_turn_dual_trend_shadow_preview(
     policy: RiskPolicy | None = None,
     withdrawal_reserve_fraction: Decimal = _ZERO,
     limit_price_collar_bps: int = 0,
+    allow_fractional_shares: bool = False,
 ) -> tuple[ShadowRiskPreview, ShadowStrategyLineage]:
     """Evaluate Low-Turn Dual Trend on an admitted packet and shadow snapshot."""
     reserve = _validate_withdrawal_reserve_fraction(withdrawal_reserve_fraction)
@@ -3386,6 +3529,7 @@ def build_low_turn_dual_trend_shadow_preview(
         signal_date=allocation.signal_date,
         strategy_label="Low-Turn Dual Trend",
         limit_price_collar_bps=limit_price_collar_bps,
+        allow_fractional_shares=allow_fractional_shares,
     )
     try:
         preview = evaluate_shadow_recommendations(
@@ -3444,6 +3588,7 @@ class LowTurnDualTrendShadowStrategyPipeline:
         "_policy",
         "_withdrawal_reserve_fraction",
         "_limit_price_collar_bps",
+        "_allow_fractional_shares",
     )
 
     def __init__(
@@ -3454,6 +3599,7 @@ class LowTurnDualTrendShadowStrategyPipeline:
         *,
         withdrawal_reserve_fraction: Decimal = _ZERO,
         limit_price_collar_bps: int = 0,
+        allow_fractional_shares: bool = False,
     ) -> None:
         _validate_packet_and_admission(packet, admission)
         reserve = _validate_withdrawal_reserve_fraction(withdrawal_reserve_fraction)
@@ -3471,11 +3617,14 @@ class LowTurnDualTrendShadowStrategyPipeline:
                 f"limit_price_collar_bps must be an int from 0 to "
                 f"{_MAX_LIMIT_COLLAR_BPS}"
             )
+        if not isinstance(allow_fractional_shares, bool):
+            raise ShadowStrategyError("allow_fractional_shares must be a bool")
         self._packet = packet
         self._admission = admission
         self._policy = active_policy
         self._withdrawal_reserve_fraction = reserve
         self._limit_price_collar_bps = limit_price_collar_bps
+        self._allow_fractional_shares = allow_fractional_shares
 
     @property
     def packet(self) -> OperationalDualBasisPacket:
@@ -3497,6 +3646,10 @@ class LowTurnDualTrendShadowStrategyPipeline:
     def limit_price_collar_bps(self) -> int:
         return self._limit_price_collar_bps
 
+    @property
+    def allow_fractional_shares(self) -> bool:
+        return self._allow_fractional_shares
+
     def preview(
         self,
         shadow_snapshot: ShadowPortfolioSnapshot,
@@ -3511,6 +3664,7 @@ class LowTurnDualTrendShadowStrategyPipeline:
             policy=self._policy,
             withdrawal_reserve_fraction=self._withdrawal_reserve_fraction,
             limit_price_collar_bps=self._limit_price_collar_bps,
+            allow_fractional_shares=self._allow_fractional_shares,
         )
 
     def __call__(
@@ -3602,6 +3756,7 @@ class LowTurnDualTrendShadowEvaluationPipeline:
             signal_date=allocation.signal_date,
             strategy_label="Low-Turn Dual Trend",
             limit_price_collar_bps=self._shadow_pipeline.limit_price_collar_bps,
+            allow_fractional_shares=self._shadow_pipeline.allow_fractional_shares,
         )
         return _shadow_preview_to_pipeline_evaluation(
             observation=observation,
@@ -3626,6 +3781,7 @@ def build_strategy_k_shadow_preview(
     rank_buffer: int = 2,
     withdrawal_reserve_fraction: Decimal = _ZERO,
     limit_price_collar_bps: int = 0,
+    allow_fractional_shares: bool = False,
 ) -> tuple[ShadowRiskPreview, ShadowStrategyLineage]:
     """Evaluate Strategy K on an admitted packet and shadow snapshot."""
     reserve = _validate_withdrawal_reserve_fraction(withdrawal_reserve_fraction)
@@ -3661,6 +3817,7 @@ def build_strategy_k_shadow_preview(
         signal_date=allocation.signal_date,
         strategy_label="Strategy K Dual-Sleeve",
         limit_price_collar_bps=limit_price_collar_bps,
+        allow_fractional_shares=allow_fractional_shares,
     )
     try:
         preview = evaluate_shadow_recommendations(
@@ -3719,6 +3876,7 @@ class StrategyKShadowStrategyPipeline:
         "_rank_buffer",
         "_withdrawal_reserve_fraction",
         "_limit_price_collar_bps",
+        "_allow_fractional_shares",
     )
 
     def __init__(
@@ -3730,6 +3888,7 @@ class StrategyKShadowStrategyPipeline:
         rank_buffer: int = 2,
         withdrawal_reserve_fraction: Decimal = _ZERO,
         limit_price_collar_bps: int = 0,
+        allow_fractional_shares: bool = False,
     ) -> None:
         _validate_packet_and_admission(packet, admission)
         reserve = _validate_withdrawal_reserve_fraction(withdrawal_reserve_fraction)
@@ -3747,12 +3906,15 @@ class StrategyKShadowStrategyPipeline:
                 f"limit_price_collar_bps must be an int from 0 to "
                 f"{_MAX_LIMIT_COLLAR_BPS}"
             )
+        if not isinstance(allow_fractional_shares, bool):
+            raise ShadowStrategyError("allow_fractional_shares must be a bool")
         self._packet = packet
         self._admission = admission
         self._policy = active_policy
         self._rank_buffer = rank_buffer
         self._withdrawal_reserve_fraction = reserve
         self._limit_price_collar_bps = limit_price_collar_bps
+        self._allow_fractional_shares = allow_fractional_shares
 
     @property
     def packet(self) -> OperationalDualBasisPacket:
@@ -3778,6 +3940,10 @@ class StrategyKShadowStrategyPipeline:
     def limit_price_collar_bps(self) -> int:
         return self._limit_price_collar_bps
 
+    @property
+    def allow_fractional_shares(self) -> bool:
+        return self._allow_fractional_shares
+
     def preview(
         self,
         shadow_snapshot: ShadowPortfolioSnapshot,
@@ -3793,6 +3959,7 @@ class StrategyKShadowStrategyPipeline:
             rank_buffer=self._rank_buffer,
             withdrawal_reserve_fraction=self._withdrawal_reserve_fraction,
             limit_price_collar_bps=self._limit_price_collar_bps,
+            allow_fractional_shares=self._allow_fractional_shares,
         )
 
     def __call__(
@@ -3892,6 +4059,7 @@ class StrategyKShadowEvaluationPipeline:
             signal_date=allocation.signal_date,
             strategy_label="Strategy K Dual-Sleeve",
             limit_price_collar_bps=self._shadow_pipeline.limit_price_collar_bps,
+            allow_fractional_shares=self._shadow_pipeline.allow_fractional_shares,
         )
         return _shadow_preview_to_pipeline_evaluation(
             observation=observation,

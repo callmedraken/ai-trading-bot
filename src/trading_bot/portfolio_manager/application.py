@@ -194,6 +194,15 @@ def _parser() -> argparse.ArgumentParser:
             "before the trading window closes."
         ),
     )
+    parser.add_argument(
+        "--whole-shares-only",
+        action="store_true",
+        default=False,
+        help=(
+            "Restrict shadow sizing for non-A149 strategies to whole shares only "
+            "(default allows Robinhood fractional shares)."
+        ),
+    )
     return parser
 
 
@@ -214,6 +223,7 @@ def build_application_service(
     shadow_observation_json = getattr(arguments, "shadow_observation_json", None)
     shadow_strategy = getattr(arguments, "shadow_strategy", "a149")
     universe = getattr(arguments, "universe", None)
+    whole_shares_only = bool(getattr(arguments, "whole_shares_only", False))
     raw_open_buffer = getattr(arguments, "open_buffer_minutes", 0)
     raw_close_buffer = getattr(arguments, "close_buffer_minutes", 0)
     open_buffer_minutes = 0 if raw_open_buffer is None else raw_open_buffer
@@ -250,6 +260,8 @@ def build_application_service(
             )
     if mode != "shadow" and universe is not None:
         raise ValueError("--universe requires --mode shadow")
+    if mode != "shadow" and whole_shares_only:
+        raise ValueError("--whole-shares-only requires --mode shadow")
     if mode != "shadow" and (
         market_inputs_dir is not None
         or shadow_observation_json is not None
@@ -296,6 +308,7 @@ def build_application_service(
                 shadow_strategy=shadow_strategy,
                 universe=universe,
                 withdrawal_reserve_pct=withdrawal_reserve_pct,
+                whole_shares_only=whole_shares_only,
                 shadow_clock=shadow_clock,
                 shadow_max_age_sessions=shadow_max_age_sessions,
                 shadow_policy=shadow_policy,
@@ -388,6 +401,7 @@ def _build_operational_shadow_service(
     shadow_strategy: str,
     universe: str | None = None,
     withdrawal_reserve_pct: Decimal = Decimal("0"),
+    whole_shares_only: bool = False,
     shadow_clock: Callable[[], datetime] | None,
     shadow_max_age_sessions: int,
     shadow_policy: RiskPolicy | None,
@@ -501,10 +515,14 @@ def _build_operational_shadow_service(
 
     if market_inputs_admitted and obs_attested:
         assert packet is not None and admission is not None
+        allow_fractional = not whole_shares_only
         if shadow_strategy == "balanced_top3":
             eval_pipeline = BalancedTop3ShadowEvaluationPipeline(
                 BalancedTop3ShadowStrategyPipeline(
-                    packet, admission, policy=shadow_policy
+                    packet,
+                    admission,
+                    policy=shadow_policy,
+                    allow_fractional_shares=allow_fractional,
                 ),
                 account_binding=binding,
                 attestation=attestation,
@@ -523,6 +541,7 @@ def _build_operational_shadow_service(
                     admission,
                     policy=effective_policy,
                     withdrawal_reserve_fraction=withdrawal_reserve_fraction,
+                    allow_fractional_shares=allow_fractional,
                 ),
                 account_binding=binding,
                 attestation=attestation,
@@ -541,6 +560,7 @@ def _build_operational_shadow_service(
                     admission,
                     policy=effective_policy,
                     withdrawal_reserve_fraction=withdrawal_reserve_fraction,
+                    allow_fractional_shares=allow_fractional,
                 ),
                 account_binding=binding,
                 attestation=attestation,

@@ -1632,3 +1632,209 @@ def test_application_main_rejects_invalid_trading_window_buffer_cli(capsys):
 
     assert result == 2
     assert "open_buffer_minutes" in capsys.readouterr().err
+
+
+def test_cli_parser_accepts_whole_shares_only_flag():
+    parser = _parser()
+
+    default_args = parser.parse_args([])
+    assert default_args.whole_shares_only is False
+
+    configured_args = parser.parse_args(["--whole-shares-only"])
+    assert configured_args.whole_shares_only is True
+
+
+@pytest.mark.parametrize("mode", [None, "research", "simulation", "supervised"])
+def test_build_application_service_rejects_whole_shares_only_outside_shadow(
+    tmp_path, mode
+):
+    parser = _parser()
+    argv = ["--whole-shares-only"]
+    if mode is not None:
+        argv = ["--mode", mode, *argv]
+    args = parser.parse_args(argv)
+
+    with pytest.raises(ValueError, match="--whole-shares-only requires --mode shadow"):
+        build_application_service(args, state_root_override=tmp_path)
+
+
+def test_application_main_rejects_whole_shares_only_outside_shadow_cli(capsys):
+    result = application_main(["--mode", "research", "--whole-shares-only"])
+
+    assert result == 2
+    assert "--whole-shares-only requires --mode shadow" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("strategy", "pipeline_attr", "eval_attr"),
+    [
+        (
+            "balanced_top3",
+            "BalancedTop3ShadowStrategyPipeline",
+            "BalancedTop3ShadowEvaluationPipeline",
+        ),
+        (
+            "low_turn_dual_trend",
+            "LowTurnDualTrendShadowStrategyPipeline",
+            "LowTurnDualTrendShadowEvaluationPipeline",
+        ),
+        (
+            "strategy_k",
+            "StrategyKShadowStrategyPipeline",
+            "StrategyKShadowEvaluationPipeline",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("whole_shares_only", "expected_allow_fractional"),
+    [
+        (False, True),
+        (True, False),
+    ],
+)
+def test_build_application_service_wires_fractional_shares_for_non_a149_shadow(
+    tmp_path,
+    monkeypatch,
+    strategy,
+    pipeline_attr,
+    eval_attr,
+    whole_shares_only,
+    expected_allow_fractional,
+):
+    import inspect
+
+    from trading_bot.portfolio_manager import (
+        operational_market_inputs,
+        pm_shadow_strategy,
+        shadow_preview,
+    )
+
+    real_pipeline_cls = getattr(pm_shadow_strategy, pipeline_attr)
+    assert (
+        "allow_fractional_shares"
+        in inspect.signature(real_pipeline_cls.__init__).parameters
+    )
+
+    captured: dict[str, object] = {}
+
+    class _FakeStrategyPipeline:
+        def __init__(self, *args, **kwargs):
+            captured["args"] = args
+            captured["kwargs"] = kwargs
+
+    class _FakeEvalPipeline:
+        def __init__(self, strategy_pipeline, *, account_binding, attestation):
+            self.strategy_pipeline = strategy_pipeline
+            self.account_binding = account_binding
+            self.attestation = attestation
+
+        def __call__(self, observation, *, decision_at):
+            raise NotImplementedError
+
+    monkeypatch.setattr(
+        operational_market_inputs,
+        "admit_operational_market_input_packet",
+        lambda *_args, **_kwargs: (object(), object()),
+    )
+    monkeypatch.setattr(
+        shadow_preview,
+        "load_shadow_observation_from_json",
+        lambda *_args, **_kwargs: object(),
+    )
+    monkeypatch.setattr(pm_shadow_strategy, pipeline_attr, _FakeStrategyPipeline)
+    monkeypatch.setattr(pm_shadow_strategy, eval_attr, _FakeEvalPipeline)
+
+    attestation = shadow_preview.q6_accepted_account_scope_attestation()
+    obs_json = tmp_path / "obs.json"
+    obs_json.write_text("{}", encoding="utf-8")
+
+    parser = _parser()
+    argv = [
+        "--mode",
+        "shadow",
+        "--shadow-strategy",
+        strategy,
+        "--market-inputs-dir",
+        str(tmp_path),
+        "--shadow-observation-json",
+        str(obs_json),
+    ]
+    if whole_shares_only:
+        argv.append("--whole-shares-only")
+    args = parser.parse_args(argv)
+
+    service = build_application_service(
+        args,
+        state_root_override=tmp_path / "state",
+        shadow_clock=lambda: datetime(2026, 6, 10, 15, 0, tzinfo=UTC),
+    )
+
+    assert isinstance(service._pipeline, _FakeEvalPipeline)
+    assert service._pipeline.attestation == attestation
+    assert captured["kwargs"]["allow_fractional_shares"] is expected_allow_fractional
+
+
+def test_build_application_service_leaves_a149_shadow_without_fractional_kwarg(
+    tmp_path, monkeypatch
+):
+    from trading_bot.portfolio_manager import (
+        operational_market_inputs,
+        pm_shadow_strategy,
+        shadow_preview,
+    )
+
+    captured: dict[str, object] = {}
+
+    class _FakeA149StrategyPipeline:
+        def __init__(self, *args, **kwargs):
+            captured["kwargs"] = kwargs
+
+    class _FakeA149EvalPipeline:
+        def __init__(self, strategy_pipeline, *, account_binding, attestation):
+            self.strategy_pipeline = strategy_pipeline
+
+        def __call__(self, observation, *, decision_at):
+            raise NotImplementedError
+
+    monkeypatch.setattr(
+        operational_market_inputs,
+        "admit_operational_market_input_packet",
+        lambda *_args, **_kwargs: (object(), object()),
+    )
+    monkeypatch.setattr(
+        shadow_preview,
+        "load_shadow_observation_from_json",
+        lambda *_args, **_kwargs: object(),
+    )
+    monkeypatch.setattr(
+        pm_shadow_strategy, "A149ShadowStrategyPipeline", _FakeA149StrategyPipeline
+    )
+    monkeypatch.setattr(
+        pm_shadow_strategy, "A149ShadowEvaluationPipeline", _FakeA149EvalPipeline
+    )
+
+    obs_json = tmp_path / "obs.json"
+    obs_json.write_text("{}", encoding="utf-8")
+
+    parser = _parser()
+    args = parser.parse_args(
+        [
+            "--mode",
+            "shadow",
+            "--shadow-strategy",
+            "a149",
+            "--market-inputs-dir",
+            str(tmp_path),
+            "--shadow-observation-json",
+            str(obs_json),
+        ]
+    )
+
+    service = build_application_service(
+        args,
+        state_root_override=tmp_path / "state",
+        shadow_clock=lambda: datetime(2026, 6, 10, 15, 0, tzinfo=UTC),
+    )
+
+    assert isinstance(service._pipeline, _FakeA149EvalPipeline)
+    assert "allow_fractional_shares" not in captured["kwargs"]

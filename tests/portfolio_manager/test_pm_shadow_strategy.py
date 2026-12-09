@@ -1980,3 +1980,209 @@ def test_strategy_k_bull_bear_guard_rank_buffer_reserve_and_pipeline() -> None:
     assert isinstance(evaluation, PipelineEvaluation)
     assert evaluation.presentation.strategy_id == pss.STRATEGY_K_STRATEGY_ID
     assert len(evaluation.presentation.preview_legs) == 4
+
+
+def test_fractional_shares_low_turn_dual_trend_small_account_and_min_notional() -> None:
+    valuation = date(2026, 12, 7)
+    observed_at = datetime(2026, 12, 7, 21, 1, 0, tzinfo=UTC)
+    decision_at = datetime(2026, 12, 7, 21, 2, 0, tzinfo=UTC)
+
+    # SPY > SMA200 (bullish), QQQ < SMA200 (defensive -> SHY) => 45% SPY / 45% SHY.
+    slopes = {
+        "SPY": Decimal("0.20"),
+        "QQQ": Decimal("-0.20"),
+        "SHY": Decimal("0.02"),
+        "IEF": Decimal("0.01"),
+    }
+    raw_closes = {
+        "SPY": Decimal("600.00"),
+        "QQQ": Decimal("500.00"),
+        "SHY": Decimal("82.00"),
+        "IEF": Decimal("95.00"),
+    }
+    admission, packet = _make_dual_basis_packet_and_admission(
+        valuation_session=valuation,
+        as_of_utc=observed_at,
+        slopes_by_symbol=slopes,
+        raw_close_by_symbol=raw_closes,
+        universe=pss.LOW_TURN_DUAL_TREND_UNIVERSE,
+    )
+    snap_100 = _make_q6_shadow_snapshot(
+        observed_at=observed_at,
+        cash=Decimal("100.00"),
+    )
+
+    # Default (allow_fractional_shares=False) emits NO_ORDER on $100 account.
+    whole_pipe = pss.LowTurnDualTrendShadowStrategyPipeline(
+        packet,
+        admission,
+        withdrawal_reserve_fraction=Decimal("0.10"),
+    )
+    assert whole_pipe.allow_fractional_shares is False
+    whole_preview, _ = whole_pipe.preview(snap_100, decision_at=decision_at)
+    assert whole_preview.order_plan.legs == ()
+    assert not whole_preview.order_plan.blocked
+    assert all(
+        e.disposition is RiskDisposition.NO_ORDER for e in whole_preview.evaluations
+    )
+
+    # allow_fractional_shares=True produces ~$45 SPY + ~$45 SHY fractional buys.
+    frac_pipe = pss.LowTurnDualTrendShadowStrategyPipeline(
+        packet,
+        admission,
+        withdrawal_reserve_fraction=Decimal("0.10"),
+        allow_fractional_shares=True,
+    )
+    assert frac_pipe.allow_fractional_shares is True
+    frac_preview, _ = frac_pipe.preview(snap_100, decision_at=decision_at)
+    assert not frac_preview.order_plan.blocked
+    assert len(frac_preview.order_plan.legs) == 2
+    legs_by_sym = {leg.symbol.value: leg for leg in frac_preview.order_plan.legs}
+    assert set(legs_by_sym) == {"SPY", "SHY"}
+    for sym, leg in legs_by_sym.items():
+        assert leg.side is PreviewSide.BUY
+        assert leg.quantity > Decimal("0")
+        assert leg.quantity == leg.quantity.quantize(Decimal("0.000001"))
+        notional = leg.quantity * raw_closes[sym]
+        assert Decimal("42.00") <= notional <= Decimal("45.00")
+    approved = [
+        e
+        for e in frac_preview.evaluations
+        if e.disposition is RiskDisposition.PREVIEW_APPROVED
+    ]
+    assert len(approved) == 2
+
+    # EvaluationPipeline adapter preserves allow_fractional_shares=True and rationale.
+    att = q6_accepted_account_scope_attestation()
+    eval_pipe = pss.LowTurnDualTrendShadowEvaluationPipeline(
+        frac_pipe,
+        account_binding=AccountBinding(att.account_fingerprint),
+    )
+    evaluation = eval_pipe(snap_100.observation, decision_at=decision_at)
+    assert len(evaluation.presentation.preview_legs) == 2
+    buy_decisions = [d for d in evaluation.presentation.decisions if d.action == "BUY"]
+    assert len(buy_decisions) == 2
+    for dec in buy_decisions:
+        assert "share(s)" in dec.rationale
+        assert "whole share(s)" not in dec.rationale
+
+    # Sub-$1.00 notional ($1.50 cash -> 45% = $0.675 < $1.00) produces NO_ORDER.
+    snap_tiny = _make_q6_shadow_snapshot(
+        observed_at=observed_at,
+        cash=Decimal("1.50"),
+    )
+    tiny_preview, _ = frac_pipe.preview(snap_tiny, decision_at=decision_at)
+    assert tiny_preview.order_plan.legs == ()
+    assert not tiny_preview.order_plan.blocked
+    assert all(
+        e.disposition is RiskDisposition.NO_ORDER for e in tiny_preview.evaluations
+    )
+
+    # Non-bool allow_fractional_shares fails closed.
+    with pytest.raises(pss.ShadowStrategyError, match="allow_fractional_shares"):
+        pss.LowTurnDualTrendShadowStrategyPipeline(
+            packet,
+            admission,
+            allow_fractional_shares="yes",  # type: ignore[arg-type]
+        )
+
+
+def test_fractional_shares_balanced_top3_and_strategy_k_small_account() -> None:
+    valuation = date(2026, 12, 7)
+    observed_at = datetime(2026, 12, 7, 21, 1, 0, tzinfo=UTC)
+    decision_at = datetime(2026, 12, 7, 21, 2, 0, tzinfo=UTC)
+    snap_100 = _make_q6_shadow_snapshot(
+        observed_at=observed_at,
+        cash=Decimal("100.00"),
+    )
+
+    # 1. BalancedTop3 on $100.00 account with $250 prices.
+    b3_slopes = {sym: Decimal("-0.05") for sym in omi.OPERATIONAL_UNIVERSE}
+    b3_slopes["SPY"] = Decimal("0.30")
+    b3_slopes["QQQ"] = Decimal("0.25")
+    b3_slopes["GLD"] = Decimal("0.20")
+    b3_raw = {sym: Decimal("250.00") for sym in omi.OPERATIONAL_UNIVERSE}
+    b3_adm, b3_pkt = _make_dual_basis_packet_and_admission(
+        valuation_session=valuation,
+        as_of_utc=observed_at,
+        slopes_by_symbol=b3_slopes,
+        raw_close_by_symbol=b3_raw,
+    )
+    b3_whole = pss.BalancedTop3ShadowStrategyPipeline(b3_pkt, b3_adm)
+    b3_whole_preview, _ = b3_whole.preview(snap_100, decision_at=decision_at)
+    assert b3_whole_preview.order_plan.legs == ()
+
+    b3_frac = pss.BalancedTop3ShadowStrategyPipeline(
+        b3_pkt,
+        b3_adm,
+        allow_fractional_shares=True,
+    )
+    assert b3_frac.allow_fractional_shares is True
+    b3_frac_preview, _ = b3_frac.preview(snap_100, decision_at=decision_at)
+    assert not b3_frac_preview.order_plan.blocked
+    assert {leg.symbol.value for leg in b3_frac_preview.order_plan.legs} == {
+        "SPY",
+        "QQQ",
+        "GLD",
+    }
+    for leg in b3_frac_preview.order_plan.legs:
+        assert leg.quantity > Decimal("0")
+        assert leg.quantity * Decimal("250.00") >= Decimal("1.00")
+
+    with pytest.raises(pss.ShadowStrategyError, match="allow_fractional_shares"):
+        pss.BalancedTop3ShadowStrategyPipeline(
+            b3_pkt,
+            b3_adm,
+            allow_fractional_shares=1,  # type: ignore[arg-type]
+        )
+
+    # 2. StrategyK on $100.00 account with $200+ prices.
+    sk_slopes: dict[str, Decimal] = {
+        "SPY": Decimal("0.25"),
+        "QQQ": Decimal("0.30"),
+        "SHY": Decimal("0.01"),
+        "IEF": Decimal("0.02"),
+    }
+    for idx, sec in enumerate(pss.STRATEGY_K_SECTORS):
+        sk_slopes[sec] = Decimal("0.40") - Decimal(idx) * Decimal("0.03")
+    sk_raw = {sym: Decimal("250.00") for sym in pss.STRATEGY_K_UNIVERSE}
+    sk_adm, sk_pkt = _make_dual_basis_packet_and_admission(
+        valuation_session=valuation,
+        as_of_utc=observed_at,
+        slopes_by_symbol=sk_slopes,
+        raw_close_by_symbol=sk_raw,
+        universe=pss.STRATEGY_K_UNIVERSE,
+    )
+    sk_whole = pss.StrategyKShadowStrategyPipeline(
+        sk_pkt,
+        sk_adm,
+        withdrawal_reserve_fraction=Decimal("0.05"),
+    )
+    sk_whole_preview, _ = sk_whole.preview(snap_100, decision_at=decision_at)
+    assert sk_whole_preview.order_plan.legs == ()
+
+    sk_frac = pss.StrategyKShadowStrategyPipeline(
+        sk_pkt,
+        sk_adm,
+        withdrawal_reserve_fraction=Decimal("0.05"),
+        allow_fractional_shares=True,
+    )
+    assert sk_frac.allow_fractional_shares is True
+    sk_frac_preview, _ = sk_frac.preview(snap_100, decision_at=decision_at)
+    assert not sk_frac_preview.order_plan.blocked
+    assert {leg.symbol.value for leg in sk_frac_preview.order_plan.legs} == {
+        "QQQ",
+        "XLK",
+        "XLF",
+        "XLE",
+    }
+    for leg in sk_frac_preview.order_plan.legs:
+        assert leg.quantity > Decimal("0")
+        assert leg.quantity * Decimal("250.00") >= Decimal("1.00")
+
+    with pytest.raises(pss.ShadowStrategyError, match="allow_fractional_shares"):
+        pss.StrategyKShadowStrategyPipeline(
+            sk_pkt,
+            sk_adm,
+            allow_fractional_shares=0,  # type: ignore[arg-type]
+        )

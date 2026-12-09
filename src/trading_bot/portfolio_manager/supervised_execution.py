@@ -209,20 +209,21 @@ class SupervisedExecutionPolicy:
 
 @dataclass(frozen=True, slots=True)
 class SupervisedOrderIntent:
-    """Single-leg, whole-share, regular-hours GFD limit order intent."""
+    """Single-leg regular-hours GFD limit or fractional dollar-amount market intent."""
 
     intent_id: str
     leg_id: str
     account_fingerprint: str
     symbol: Symbol
     side: str
-    quantity: int
-    limit_price: Decimal
-    preview_digest: str
-    observation_snapshot_id: UUID
+    quantity: int | None = None
+    limit_price: Decimal | None = None
+    preview_digest: str = ""
+    observation_snapshot_id: UUID | None = None
     time_in_force: str = "gfd"
     market_hours: str = "regular_hours"
     order_type: str = "limit"
+    dollar_amount: Decimal | None = None
 
     def __post_init__(self) -> None:
         _require_nonblank(self.intent_id, "intent_id")
@@ -237,12 +238,6 @@ class SupervisedOrderIntent:
             raise TypeError("symbol must be a Symbol")
         if self.side not in {"BUY", "SELL"}:
             raise ValueError("side must be 'BUY' or 'SELL'")
-        _require_int(self.quantity, "quantity", minimum=1)
-        object.__setattr__(
-            self,
-            "limit_price",
-            _require_finite_decimal(self.limit_price, "limit_price", allow_zero=False),
-        )
         _require_hex64(self.preview_digest, "preview_digest")
         if not isinstance(self.observation_snapshot_id, UUID):
             raise TypeError("observation_snapshot_id must be a UUID")
@@ -250,12 +245,47 @@ class SupervisedOrderIntent:
             raise ValueError("time_in_force must be 'gfd'")
         if self.market_hours != "regular_hours":
             raise ValueError("market_hours must be 'regular_hours'")
-        if self.order_type != "limit":
-            raise ValueError("order_type must be 'limit'")
+        if self.order_type not in {"limit", "market"}:
+            raise ValueError("order_type must be 'limit' or 'market'")
+        if self.order_type == "limit":
+            if self.dollar_amount is not None:
+                raise ValueError("dollar_amount must be None for limit orders")
+            if self.quantity is None:
+                raise ValueError("quantity is required for limit orders")
+            _require_int(self.quantity, "quantity", minimum=1)
+            if self.limit_price is None:
+                raise ValueError("limit_price is required for limit orders")
+            object.__setattr__(
+                self,
+                "limit_price",
+                _require_finite_decimal(
+                    self.limit_price, "limit_price", allow_zero=False
+                ),
+            )
+        else:
+            if self.quantity is not None:
+                raise ValueError("quantity must be None for market orders")
+            if self.limit_price is not None:
+                raise ValueError("limit_price must be None for market orders")
+            if self.dollar_amount is None:
+                raise ValueError("dollar_amount is required for market orders")
+            validated_amount = _require_finite_decimal(
+                self.dollar_amount, "dollar_amount", allow_zero=False
+            )
+            if validated_amount < Decimal("1.00"):
+                raise ValueError("dollar_amount must be >= 1.00")
+            exp = validated_amount.as_tuple().exponent
+            if isinstance(exp, int) and exp < -2:
+                raise ValueError("dollar_amount must have at most 2 decimal places")
+            object.__setattr__(self, "dollar_amount", validated_amount)
 
     @property
     def order_notional(self) -> Decimal:
         """Exact order notional computed without consulting ambient Decimal context."""
+        if self.order_type == "market":
+            assert self.dollar_amount is not None
+            return self.dollar_amount
+        assert self.quantity is not None and self.limit_price is not None
         return decimal_multiply(Decimal(self.quantity), self.limit_price)
 
     @property
@@ -400,8 +430,8 @@ class StoredExecutionIntent:
     ref_id: str
     symbol: Symbol
     side: str
-    quantity: int
-    limit_price: Decimal
+    quantity: int | None
+    limit_price: Decimal | None
     order_notional: Decimal
     preview_digest: str
     observation_snapshot_id: UUID
@@ -413,6 +443,18 @@ class StoredExecutionIntent:
     created_at: datetime
     updated_at: datetime
 
+    @property
+    def order_type(self) -> str:
+        """Infer order type from persisted quantity/limit_price fields."""
+        return (
+            "market" if self.quantity is None and self.limit_price is None else "limit"
+        )
+
+    @property
+    def dollar_amount(self) -> Decimal | None:
+        """Return dollar_amount for fractional market orders, else None."""
+        return self.order_notional if self.order_type == "market" else None
+
 
 class BrokerExecutionTransport(Protocol):
     """Injected broker transport boundary (fake in tests; no real credentials)."""
@@ -423,10 +465,12 @@ class BrokerExecutionTransport(Protocol):
         account_fingerprint: str,
         symbol: str,
         side: str,
-        quantity: int,
-        limit_price: Decimal,
+        quantity: int | None = None,
+        limit_price: Decimal | None = None,
         time_in_force: str,
         market_hours: str,
+        order_type: str = "limit",
+        dollar_amount: Decimal | None = None,
     ) -> Mapping[str, object]: ...
 
     def place_equity_order(
@@ -435,11 +479,13 @@ class BrokerExecutionTransport(Protocol):
         account_fingerprint: str,
         symbol: str,
         side: str,
-        quantity: int,
-        limit_price: Decimal,
+        quantity: int | None = None,
+        limit_price: Decimal | None = None,
         time_in_force: str,
         market_hours: str,
         ref_id: str,
+        order_type: str = "limit",
+        dollar_amount: Decimal | None = None,
     ) -> Mapping[str, object]: ...
 
     def cancel_equity_order(
@@ -534,8 +580,8 @@ def _initialize_schema(
             "ref_id TEXT NOT NULL UNIQUE, "
             "symbol TEXT NOT NULL, "
             "side TEXT NOT NULL CHECK(side IN ('BUY', 'SELL')), "
-            "quantity INTEGER NOT NULL CHECK(quantity > 0), "
-            "limit_price TEXT NOT NULL, "
+            "quantity INTEGER CHECK(quantity IS NULL OR quantity > 0), "
+            "limit_price TEXT, "
             "order_notional TEXT NOT NULL, "
             "preview_digest TEXT NOT NULL, "
             "observation_snapshot_id TEXT NOT NULL, "
@@ -707,9 +753,16 @@ def _row_to_stored_intent(row: tuple[object, ...]) -> StoredExecutionIntent:
         created_at_raw,
         updated_at_raw,
     ) = row
-    if type(quantity) is not int or quantity <= 0:
-        raise SupervisedExecutionError("stored intent quantity is malformed")
-    if type(filled_quantity) is not int or not 0 <= filled_quantity <= quantity:
+    if (quantity is None) != (limit_price_raw is None):
+        raise SupervisedExecutionError(
+            "stored intent quantity/limit_price is malformed"
+        )
+    if quantity is not None:
+        if type(quantity) is not int or quantity <= 0:
+            raise SupervisedExecutionError("stored intent quantity is malformed")
+        if type(filled_quantity) is not int or not 0 <= filled_quantity <= quantity:
+            raise SupervisedExecutionError("stored intent filled_quantity is malformed")
+    elif type(filled_quantity) is not int or filled_quantity < 0:
         raise SupervisedExecutionError("stored intent filled_quantity is malformed")
     if type(ambiguous_hold_raw) is not int or ambiguous_hold_raw not in (0, 1):
         raise SupervisedExecutionError("stored intent ambiguous_hold flag is malformed")
@@ -721,7 +774,9 @@ def _row_to_stored_intent(row: tuple[object, ...]) -> StoredExecutionIntent:
             symbol=Symbol(str(symbol_raw)),
             side=str(side),
             quantity=quantity,
-            limit_price=Decimal(str(limit_price_raw)),
+            limit_price=(
+                None if limit_price_raw is None else Decimal(str(limit_price_raw))
+            ),
             order_notional=Decimal(str(order_notional_raw)),
             preview_digest=str(preview_digest),
             observation_snapshot_id=UUID(str(snapshot_id_raw)),
@@ -881,7 +936,11 @@ class SupervisedExecutionStore:
                     str(intent.symbol),
                     intent.side,
                     intent.quantity,
-                    canonical_decimal(intent.limit_price),
+                    (
+                        None
+                        if intent.limit_price is None
+                        else canonical_decimal(intent.limit_price)
+                    ),
                     canonical_decimal(intent.order_notional),
                     intent.preview_digest,
                     str(intent.observation_snapshot_id),
@@ -899,8 +958,18 @@ class SupervisedExecutionStore:
                     "ref_id": intent.ref_id,
                     "symbol": str(intent.symbol),
                     "side": intent.side,
+                    "order_type": intent.order_type,
                     "quantity": intent.quantity,
-                    "limit_price": canonical_decimal(intent.limit_price),
+                    "limit_price": (
+                        None
+                        if intent.limit_price is None
+                        else canonical_decimal(intent.limit_price)
+                    ),
+                    "dollar_amount": (
+                        None
+                        if intent.dollar_amount is None
+                        else canonical_decimal(intent.dollar_amount)
+                    ),
                 },
                 occurred_at=at_utc,
             )
@@ -1085,18 +1154,20 @@ class SupervisedExecutionStore:
                 )
             if filled_quantity < stored.filled_quantity:
                 raise SupervisedExecutionError("FILL_PROGRESS_NON_MONOTONIC")
-            if filled_quantity > stored.quantity:
-                raise SupervisedExecutionError("FILL_QUANTITY_EXCEEDS_REQUESTED")
-            if normalized_status == "FILLED" and filled_quantity != stored.quantity:
-                raise SupervisedExecutionError(
-                    "FILLED status requires filled_quantity == requested quantity"
-                )
-            if normalized_status == "PARTIALLY_FILLED" and (
-                filled_quantity <= 0 or filled_quantity >= stored.quantity
-            ):
-                raise SupervisedExecutionError(
-                    "PARTIALLY_FILLED requires 0 < filled_quantity < requested quantity"
-                )
+            if stored.quantity is not None:
+                if filled_quantity > stored.quantity:
+                    raise SupervisedExecutionError("FILL_QUANTITY_EXCEEDS_REQUESTED")
+                if normalized_status == "FILLED" and filled_quantity != stored.quantity:
+                    raise SupervisedExecutionError(
+                        "FILLED status requires filled_quantity == requested quantity"
+                    )
+                if normalized_status == "PARTIALLY_FILLED" and (
+                    filled_quantity <= 0 or filled_quantity >= stored.quantity
+                ):
+                    raise SupervisedExecutionError(
+                        "PARTIALLY_FILLED requires 0 < filled_quantity < "
+                        "requested quantity"
+                    )
             connection.execute(
                 "UPDATE broker_execution_intents "
                 "SET filled_quantity = ?, status = ?, updated_at = ? "
@@ -1534,14 +1605,21 @@ class SupervisedExecutionCoordinator:
         if intent.side == "BUY":
             committed_buy = decimal_sum(
                 [
-                    decimal_multiply(
-                        Decimal(existing.quantity - existing.filled_quantity),
-                        existing.limit_price,
+                    (
+                        existing.order_notional
+                        if existing.quantity is None or existing.limit_price is None
+                        else decimal_multiply(
+                            Decimal(existing.quantity - existing.filled_quantity),
+                            existing.limit_price,
+                        )
                     )
                     for existing in existing_intents
                     if existing.side == "BUY"
                     and existing.status in open_statuses
-                    and existing.quantity > existing.filled_quantity
+                    and (
+                        existing.quantity is None
+                        or existing.quantity > existing.filled_quantity
+                    )
                 ]
             )
             available_bp = (
@@ -1555,9 +1633,11 @@ class SupervisedExecutionCoordinator:
                 return _rejected("INSUFFICIENT_UNLEVERAGED_BUYING_POWER")
         else:
             available = _ZERO
+            position_price: Decimal | None = None
             for position in observation.positions:
                 if position.symbol == intent.symbol:
                     available = position.available_to_sell
+                    position_price = position.current_price
                     break
             committed_sell = sum(
                 (
@@ -1566,24 +1646,48 @@ class SupervisedExecutionCoordinator:
                     if existing.side == "SELL"
                     and existing.symbol == intent.symbol
                     and existing.status in open_statuses
+                    and existing.quantity is not None
                     and existing.quantity > existing.filled_quantity
                 ),
                 start=0,
             )
             effective_available = decimal_subtract(available, Decimal(committed_sell))
-            if effective_available < Decimal(intent.quantity):
-                return _rejected("INSUFFICIENT_AVAILABLE_TO_SELL")
+            if intent.order_type == "market":
+                available_notional = (
+                    _ZERO
+                    if position_price is None
+                    else decimal_multiply(effective_available, position_price)
+                )
+                if available_notional < intent.order_notional:
+                    return _rejected("INSUFFICIENT_AVAILABLE_TO_SELL")
+            else:
+                assert intent.quantity is not None
+                if effective_available < Decimal(intent.quantity):
+                    return _rejected("INSUFFICIENT_AVAILABLE_TO_SELL")
 
         try:
-            review_response = self._transport.review_equity_order(
-                account_fingerprint=self._account_binding.fingerprint,
-                symbol=str(intent.symbol),
-                side=intent.side,
-                quantity=intent.quantity,
-                limit_price=intent.limit_price,
-                time_in_force=intent.time_in_force,
-                market_hours=intent.market_hours,
-            )
+            if intent.order_type == "market":
+                review_response = self._transport.review_equity_order(
+                    account_fingerprint=self._account_binding.fingerprint,
+                    symbol=str(intent.symbol),
+                    side=intent.side,
+                    quantity=None,
+                    limit_price=None,
+                    time_in_force=intent.time_in_force,
+                    market_hours=intent.market_hours,
+                    order_type="market",
+                    dollar_amount=intent.dollar_amount,
+                )
+            else:
+                review_response = self._transport.review_equity_order(
+                    account_fingerprint=self._account_binding.fingerprint,
+                    symbol=str(intent.symbol),
+                    side=intent.side,
+                    quantity=intent.quantity,
+                    limit_price=intent.limit_price,
+                    time_in_force=intent.time_in_force,
+                    market_hours=intent.market_hours,
+                )
         except Exception as exc:
             return _rejected(f"ORDER_REVIEW_FAILED:{type(exc).__name__}")
         if not isinstance(review_response, Mapping):
@@ -1597,16 +1701,30 @@ class SupervisedExecutionCoordinator:
             return _rejected(str(exc))
 
         try:
-            response = self._transport.place_equity_order(
-                account_fingerprint=self._account_binding.fingerprint,
-                symbol=str(intent.symbol),
-                side=intent.side,
-                quantity=intent.quantity,
-                limit_price=intent.limit_price,
-                time_in_force=intent.time_in_force,
-                market_hours=intent.market_hours,
-                ref_id=intent.ref_id,
-            )
+            if intent.order_type == "market":
+                response = self._transport.place_equity_order(
+                    account_fingerprint=self._account_binding.fingerprint,
+                    symbol=str(intent.symbol),
+                    side=intent.side,
+                    quantity=None,
+                    limit_price=None,
+                    time_in_force=intent.time_in_force,
+                    market_hours=intent.market_hours,
+                    ref_id=intent.ref_id,
+                    order_type="market",
+                    dollar_amount=intent.dollar_amount,
+                )
+            else:
+                response = self._transport.place_equity_order(
+                    account_fingerprint=self._account_binding.fingerprint,
+                    symbol=str(intent.symbol),
+                    side=intent.side,
+                    quantity=intent.quantity,
+                    limit_price=intent.limit_price,
+                    time_in_force=intent.time_in_force,
+                    market_hours=intent.market_hours,
+                    ref_id=intent.ref_id,
+                )
         except Exception as exc:
             reason = f"TRANSPORT_ERROR:{type(exc).__name__}"
             self._store.mark_ambiguous_hold(

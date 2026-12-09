@@ -73,10 +73,12 @@ class FakeExecutionTransport:
         account_fingerprint: str,
         symbol: str,
         side: str,
-        quantity: int,
-        limit_price: Decimal,
+        quantity: int | None = None,
+        limit_price: Decimal | None = None,
         time_in_force: str,
         market_hours: str,
+        order_type: str = "limit",
+        dollar_amount: Decimal | None = None,
     ) -> Mapping[str, object]:
         payload: dict[str, object] = {
             "account_fingerprint": account_fingerprint,
@@ -86,6 +88,8 @@ class FakeExecutionTransport:
             "limit_price": limit_price,
             "time_in_force": time_in_force,
             "market_hours": market_hours,
+            "order_type": order_type,
+            "dollar_amount": dollar_amount,
         }
         self.review_calls.append(payload)
         if self.review_error is not None:
@@ -98,11 +102,13 @@ class FakeExecutionTransport:
         account_fingerprint: str,
         symbol: str,
         side: str,
-        quantity: int,
-        limit_price: Decimal,
+        quantity: int | None = None,
+        limit_price: Decimal | None = None,
         time_in_force: str,
         market_hours: str,
         ref_id: str,
+        order_type: str = "limit",
+        dollar_amount: Decimal | None = None,
     ) -> Mapping[str, object]:
         payload: dict[str, object] = {
             "account_fingerprint": account_fingerprint,
@@ -113,6 +119,8 @@ class FakeExecutionTransport:
             "time_in_force": time_in_force,
             "market_hours": market_hours,
             "ref_id": ref_id,
+            "order_type": order_type,
+            "dollar_amount": dollar_amount,
         }
         self.place_calls.append(payload)
         if self.place_error is not None:
@@ -327,7 +335,7 @@ def test_policy_and_intent_validation_and_ambient_decimal_independence() -> None
 
     with pytest.raises(ValueError, match="order_type"):
         SupervisedOrderIntent(
-            intent_id=str(uuid5(NAMESPACE_URL, "intent:mkt")),
+            intent_id=str(uuid5(NAMESPACE_URL, "intent:stop")),
             leg_id="leg-1",
             account_fingerprint=_ACCOUNT,
             symbol=Symbol("SPY"),
@@ -336,7 +344,7 @@ def test_policy_and_intent_validation_and_ambient_decimal_independence() -> None
             limit_price=Decimal("100"),
             preview_digest=hashlib.sha256(b"p").hexdigest(),
             observation_snapshot_id=_SNAPSHOT_ID,
-            order_type="market",
+            order_type="stop",
         )
     with pytest.raises(ValueError, match="time_in_force"):
         SupervisedOrderIntent(
@@ -1346,3 +1354,187 @@ def test_trading_window_gate_allows_regular_nyse_hours_and_fails_closed_on_error
     assert err_transport.review_calls == []
     assert err_transport.place_calls == []
     assert err_store.list_intents() == ()
+
+
+def test_fractional_dollar_amount_market_order_intent_validation_and_notional() -> None:
+    snapshot_id = _observation().snapshot_id
+    digest = hashlib.sha256(b"preview:frac:1").hexdigest()
+
+    intent = SupervisedOrderIntent(
+        intent_id=str(uuid5(NAMESPACE_URL, "intent:frac:45")),
+        leg_id="leg-frac-1",
+        account_fingerprint=_ACCOUNT,
+        symbol=_SPY,
+        side="BUY",
+        preview_digest=digest,
+        observation_snapshot_id=snapshot_id,
+        order_type="market",
+        dollar_amount=Decimal("45.00"),
+    )
+    assert intent.order_type == "market"
+    assert intent.quantity is None
+    assert intent.limit_price is None
+    assert intent.dollar_amount == Decimal("45.00")
+    with decimal.localcontext() as ctx:
+        ctx.prec = 2
+        assert intent.order_notional == Decimal("45.00")
+
+    # Reject < $1.00, >2 decimal places, non-finite
+    for bad_amount in (
+        Decimal("0.99"),
+        Decimal("0"),
+        Decimal("-10.00"),
+        Decimal("45.001"),
+        Decimal("NaN"),
+        Decimal("Inf"),
+    ):
+        with pytest.raises(ValueError):
+            SupervisedOrderIntent(
+                intent_id=str(uuid5(NAMESPACE_URL, "intent:frac:bad")),
+                leg_id="leg-1",
+                account_fingerprint=_ACCOUNT,
+                symbol=_SPY,
+                side="BUY",
+                preview_digest=digest,
+                observation_snapshot_id=snapshot_id,
+                order_type="market",
+                dollar_amount=bad_amount,
+            )
+
+    # Reject mixed/missing fields for market orders
+    with pytest.raises(ValueError, match="quantity"):
+        SupervisedOrderIntent(
+            intent_id=str(uuid5(NAMESPACE_URL, "intent:frac:mix-qty")),
+            leg_id="leg-1",
+            account_fingerprint=_ACCOUNT,
+            symbol=_SPY,
+            side="BUY",
+            quantity=1,
+            preview_digest=digest,
+            observation_snapshot_id=snapshot_id,
+            order_type="market",
+            dollar_amount=Decimal("45.00"),
+        )
+    with pytest.raises(ValueError, match="limit_price"):
+        SupervisedOrderIntent(
+            intent_id=str(uuid5(NAMESPACE_URL, "intent:frac:mix-price")),
+            leg_id="leg-1",
+            account_fingerprint=_ACCOUNT,
+            symbol=_SPY,
+            side="BUY",
+            limit_price=Decimal("500.00"),
+            preview_digest=digest,
+            observation_snapshot_id=snapshot_id,
+            order_type="market",
+            dollar_amount=Decimal("45.00"),
+        )
+    with pytest.raises(ValueError, match="dollar_amount"):
+        SupervisedOrderIntent(
+            intent_id=str(uuid5(NAMESPACE_URL, "intent:frac:no-amt")),
+            leg_id="leg-1",
+            account_fingerprint=_ACCOUNT,
+            symbol=_SPY,
+            side="BUY",
+            preview_digest=digest,
+            observation_snapshot_id=snapshot_id,
+            order_type="market",
+        )
+
+    # Reject mixed/missing fields for limit orders
+    with pytest.raises(ValueError, match="dollar_amount"):
+        SupervisedOrderIntent(
+            intent_id=str(uuid5(NAMESPACE_URL, "intent:lim:mix-amt")),
+            leg_id="leg-1",
+            account_fingerprint=_ACCOUNT,
+            symbol=_SPY,
+            side="BUY",
+            quantity=1,
+            limit_price=Decimal("500.00"),
+            preview_digest=digest,
+            observation_snapshot_id=snapshot_id,
+            order_type="limit",
+            dollar_amount=Decimal("45.00"),
+        )
+    with pytest.raises(ValueError, match="quantity"):
+        SupervisedOrderIntent(
+            intent_id=str(uuid5(NAMESPACE_URL, "intent:lim:no-qty")),
+            leg_id="leg-1",
+            account_fingerprint=_ACCOUNT,
+            symbol=_SPY,
+            side="BUY",
+            limit_price=Decimal("500.00"),
+            preview_digest=digest,
+            observation_snapshot_id=snapshot_id,
+            order_type="limit",
+        )
+
+
+def test_fractional_market_order_coordinator_dispatch_store_and_restart(
+    tmp_path: Path,
+) -> None:
+    coordinator, store, transport = _coordinator(tmp_path)
+    obs = _observation()
+    intent = SupervisedOrderIntent(
+        intent_id=str(uuid5(NAMESPACE_URL, "intent:frac:buy45")),
+        leg_id="leg-frac-buy",
+        account_fingerprint=_ACCOUNT,
+        symbol=_SPY,
+        side="BUY",
+        preview_digest=hashlib.sha256(b"preview:frac:buy45").hexdigest(),
+        observation_snapshot_id=obs.snapshot_id,
+        order_type="market",
+        dollar_amount=Decimal("45.00"),
+    )
+    approval = coordinator.authorize_order(
+        intent,
+        approved_by="operator",
+        approved_at=_NOW,
+        approved_monotonic_ns=1_000,
+    )
+    result = coordinator.dispatch_order(
+        approval,
+        obs,
+        now_utc=_NOW,
+        now_monotonic_ns=2_000,
+    )
+    assert result.status == "SUBMITTED"
+    assert result.provider_order_id == "rh-order-001"
+    assert result.dispatched is True
+    assert len(transport.review_calls) == 1
+    assert transport.review_calls[0]["order_type"] == "market"
+    assert transport.review_calls[0]["dollar_amount"] == Decimal("45.00")
+    assert transport.review_calls[0]["quantity"] is None
+    assert transport.review_calls[0]["limit_price"] is None
+    assert len(transport.place_calls) == 1
+    assert transport.place_calls[0]["order_type"] == "market"
+    assert transport.place_calls[0]["dollar_amount"] == Decimal("45.00")
+    assert transport.place_calls[0]["quantity"] is None
+    assert transport.place_calls[0]["limit_price"] is None
+    assert transport.place_calls[0]["ref_id"] == intent.ref_id
+
+    restarted_store = SupervisedExecutionStore(tmp_path / "exec-state", _ACCOUNT)
+    stored = restarted_store.get_intent(intent.intent_id, intent.leg_id)
+    assert stored is not None
+    assert stored.order_type == "market"
+    assert stored.quantity is None
+    assert stored.limit_price is None
+    assert stored.dollar_amount == Decimal("45")
+    assert stored.order_notional == Decimal("45")
+    assert stored.status == "SUBMITTED"
+
+    # Duplicate fractional dispatch fails closed
+    restarted_coord = SupervisedExecutionCoordinator(
+        account_binding=AccountBinding(_ACCOUNT),
+        policy=_policy(),
+        store=restarted_store,
+        transport=transport,
+    )
+    dup = restarted_coord.dispatch_order(
+        approval,
+        obs,
+        now_utc=_NOW + timedelta(seconds=1),
+        now_monotonic_ns=3_000,
+    )
+    assert dup.status == "REJECTED"
+    assert dup.reason == "DUPLICATE_ORDER_INTENT"
+    assert len(transport.place_calls) == 1

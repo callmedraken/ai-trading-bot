@@ -10,6 +10,11 @@ from pathlib import Path
 import pytest
 
 from trading_bot.portfolio_manager.application import build_synthetic_service
+from trading_bot.portfolio_manager.build_standalone import (
+    DEFAULT_STANDALONE_OUTPUT_DIR,
+    build_pyinstaller_command,
+    write_quick_start_readme,
+)
 from trading_bot.portfolio_manager.gui_preferences import (
     PortfolioManagerPreferences,
     save_preferences,
@@ -99,6 +104,26 @@ def test_launcher_build_argv_defaults_to_read_only_shadow_and_persisted_theme(
     assert argv_light[-2:] == ["--theme", "light"]
     argv_override = build_launcher_argv(data_root=tmp_path, theme_override="dark")
     assert argv_override[-2:] == ["--theme", "dark"]
+
+
+def test_build_standalone_command_and_readme(tmp_path: Path) -> None:
+    assert DEFAULT_STANDALONE_OUTPUT_DIR == Path(r"F:\AI\PortfolioManager")
+    cmd = build_pyinstaller_command(
+        python_exe=tmp_path / "python.exe",
+        src_root=tmp_path / "src",
+        launcher_script=tmp_path / "src" / "launcher.py",
+        icon_path=tmp_path / "PortfolioManager.ico",
+        dist_temp=tmp_path / "dist",
+        work_temp=tmp_path / "build",
+        spec_temp=tmp_path,
+    )
+    assert "--onedir" in cmd
+    assert "--windowed" in cmd
+    assert "PortfolioManager" in cmd
+    readme = write_quick_start_readme(tmp_path, Path(r"F:\AI\PortfolioManagerData"))
+    text = readme.read_text(encoding="utf-8")
+    assert "PortfolioManager.exe" in text
+    assert r"F:\AI\PortfolioManagerData" in text
 
 
 def test_operational_window_supervised_controls_modal_kill_switch_and_cancel(

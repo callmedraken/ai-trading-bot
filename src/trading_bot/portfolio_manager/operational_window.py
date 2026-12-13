@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -69,6 +70,17 @@ from trading_bot.portfolio_manager.gui_preferences import (
     PortfolioManagerPreferences,
     parse_universe_text,
     save_preferences,
+)
+from trading_bot.portfolio_manager.gui_supervised_controls import (
+    PILOT_HARD_MAX_ORDER_NOTIONAL,
+    PILOT_HARD_MAX_ORDERS_PER_SESSION,
+    PILOT_HARD_MAX_SESSION_NOTIONAL,
+    GuiSupervisedControlError,
+    SupervisedPilotGuiConfig,
+    cancel_pilot_open_orders,
+    compute_prime_live_confirmation,
+    engage_pilot_kill_switch,
+    execute_pilot_prime_live,
 )
 from trading_bot.portfolio_manager.models import (
     ObservationProvenance,
@@ -428,6 +440,13 @@ class PortfolioManagerWindow(QMainWindow):
             Callable[[PortfolioManagerPreferences], dict[str, object]] | None
         ) = None,
         standby_clock: Callable[[], datetime] | None = None,
+        pilot_kill_switch_fn: Callable[[str], dict[str, object]] | None = None,
+        pilot_cancel_orders_fn: Callable[[], dict[str, object]] | None = None,
+        pilot_prime_live_fn: (
+            Callable[[SupervisedPilotGuiConfig, str], dict[str, object]] | None
+        ) = None,
+        confirm_phrase_fn: Callable[[str, str], tuple[str, bool]] | None = None,
+        confirm_cancel_fn: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__()
         if not isinstance(service, PortfolioManagerApplicationService):
@@ -450,6 +469,11 @@ class PortfolioManagerWindow(QMainWindow):
         self._auto_refresh_fn = auto_refresh_fn
         self._oauth_reconnect_fn = oauth_reconnect_fn
         self._standby_clock = standby_clock
+        self._pilot_kill_switch_fn = pilot_kill_switch_fn
+        self._pilot_cancel_orders_fn = pilot_cancel_orders_fn
+        self._pilot_prime_live_fn = pilot_prime_live_fn
+        self._confirm_phrase_fn = confirm_phrase_fn
+        self._confirm_cancel_fn = confirm_cancel_fn
         self._auto_refresh_enabled = (
             self._data_root is not None or self._auto_refresh_fn is not None
         )
@@ -627,6 +651,29 @@ class PortfolioManagerWindow(QMainWindow):
             )
             self._prime_dry_run_button.clicked.connect(self._toggle_prime_dry_run)
             actions.addWidget(self._prime_dry_run_button)
+
+            self._header_kill_switch_button = QPushButton(
+                "Kill switch", self._status_frame
+            )
+            self._header_kill_switch_button.setObjectName("pmHeaderKillSwitch")
+            self._header_kill_switch_button.setAccessibleName(
+                "Emergency engage durable kill switch"
+            )
+            self._header_kill_switch_button.setToolTip(
+                "Immediately persist durable kill switch and halt all standby "
+                "or live execution (zero broker calls)."
+            )
+            self._header_kill_switch_button.setStyleSheet(
+                "QPushButton { background: #B91C1C; color: #FFFFFF; "
+                "border: 1px solid #991B1B; font-weight: 700; }"
+                "QPushButton:hover { background: #DC2626; }"
+            )
+            self._header_kill_switch_button.clicked.connect(
+                self._trigger_emergency_kill_switch
+            )
+            actions.addWidget(self._header_kill_switch_button)
+        else:
+            self._header_kill_switch_button = None
         top_status_row.addLayout(actions)
         status_layout.addLayout(top_status_row)
         self._safety = QLabel(self._status_frame)
@@ -1154,6 +1201,109 @@ class PortfolioManagerWindow(QMainWindow):
         kill_switch_row.addWidget(self._kill_switch_button)
         risk_layout.addLayout(kill_switch_row)
         layout.addWidget(risk_card)
+        if self._auto_refresh_enabled:
+            pilot_card, pilot_layout = self._card(
+                "Supervised live pilot (bounded)", self._pages[4]
+            )
+            pilot_note = QLabel(
+                "Real-money execution remains fail-closed. Priming live execution "
+                "requires explicit hard caps, NYSE trading-window validation, "
+                "clear kill switch, and an exact typed confirmation phrase.",
+                pilot_card,
+            )
+            pilot_note.setWordWrap(True)
+            pilot_layout.addWidget(pilot_note)
+            pilot_grid = QGridLayout()
+            pilot_grid.setHorizontalSpacing(10)
+            pilot_grid.setVerticalSpacing(6)
+
+            pilot_grid.addWidget(QLabel("Pilot strategy", pilot_card), 0, 0)
+            self._pilot_strategy = QComboBox(pilot_card)
+            self._pilot_strategy.setObjectName("pmPilotStrategy")
+            for strat in ("low_turn_dual_trend", "strategy_k", "balanced_top3"):
+                self._pilot_strategy.addItem(strat, strat)
+            pidx = self._pilot_strategy.findData(self._preferences.shadow_strategy)
+            if pidx >= 0:
+                self._pilot_strategy.setCurrentIndex(pidx)
+            pilot_grid.addWidget(self._pilot_strategy, 0, 1)
+
+            pilot_grid.addWidget(
+                QLabel(
+                    f"Per-order cap (max ${PILOT_HARD_MAX_ORDER_NOTIONAL:.0f})",
+                    pilot_card,
+                ),
+                1,
+                0,
+            )
+            self._pilot_max_order = QDoubleSpinBox(pilot_card)
+            self._pilot_max_order.setObjectName("pmPilotMaxOrder")
+            self._pilot_max_order.setRange(1.0, float(PILOT_HARD_MAX_ORDER_NOTIONAL))
+            self._pilot_max_order.setDecimals(2)
+            self._pilot_max_order.setPrefix("$")
+            self._pilot_max_order.setValue(50.0)
+            pilot_grid.addWidget(self._pilot_max_order, 1, 1)
+
+            pilot_grid.addWidget(
+                QLabel(
+                    f"Per-session cap (max ${PILOT_HARD_MAX_SESSION_NOTIONAL:.0f})",
+                    pilot_card,
+                ),
+                2,
+                0,
+            )
+            self._pilot_max_session = QDoubleSpinBox(pilot_card)
+            self._pilot_max_session.setObjectName("pmPilotMaxSession")
+            self._pilot_max_session.setRange(
+                1.0, float(PILOT_HARD_MAX_SESSION_NOTIONAL)
+            )
+            self._pilot_max_session.setDecimals(2)
+            self._pilot_max_session.setPrefix("$")
+            self._pilot_max_session.setValue(100.0)
+            pilot_grid.addWidget(self._pilot_max_session, 2, 1)
+
+            pilot_grid.addWidget(
+                QLabel(
+                    f"Max orders/session (max {PILOT_HARD_MAX_ORDERS_PER_SESSION})",
+                    pilot_card,
+                ),
+                3,
+                0,
+            )
+            self._pilot_max_orders = QSpinBox(pilot_card)
+            self._pilot_max_orders.setObjectName("pmPilotMaxOrders")
+            self._pilot_max_orders.setRange(1, PILOT_HARD_MAX_ORDERS_PER_SESSION)
+            self._pilot_max_orders.setValue(2)
+            pilot_grid.addWidget(self._pilot_max_orders, 3, 1)
+
+            pilot_layout.addLayout(pilot_grid)
+            pilot_btn_row = QHBoxLayout()
+            pilot_btn_row.setSpacing(8)
+            self._pilot_prime_live_button = QPushButton(
+                "Prime live (next open)", pilot_card
+            )
+            self._pilot_prime_live_button.setObjectName("pmPilotPrimeLive")
+            self._pilot_prime_live_button.clicked.connect(
+                self._trigger_pilot_prime_live
+            )
+            pilot_btn_row.addWidget(self._pilot_prime_live_button)
+
+            self._pilot_cancel_orders_button = QPushButton(
+                "Cancel open bot orders", pilot_card
+            )
+            self._pilot_cancel_orders_button.setObjectName("pmPilotCancelOrders")
+            self._pilot_cancel_orders_button.clicked.connect(
+                self._trigger_pilot_cancel_orders
+            )
+            pilot_btn_row.addWidget(self._pilot_cancel_orders_button)
+            pilot_btn_row.addStretch(1)
+            pilot_layout.addLayout(pilot_btn_row)
+
+            self._pilot_status_label = self._label("pmPilotStatus", pilot_card)
+            self._pilot_status_label.setText(
+                "Supervised live pilot disarmed (0 orders placed)."
+            )
+            pilot_layout.addWidget(self._pilot_status_label)
+            layout.addWidget(pilot_card)
         qualification_card, qualification_layout = self._card(
             "Operating composition and qualification", self._pages[4]
         )
@@ -1608,6 +1758,124 @@ class PortfolioManagerWindow(QMainWindow):
             )
 
         self._submit_background("oauth-reconnect", _do_reconnect)
+
+    def _build_pilot_gui_config(self) -> SupervisedPilotGuiConfig:
+        prefs = self._current_preferences_from_ui()
+        return SupervisedPilotGuiConfig(
+            strategy=str(self._pilot_strategy.currentData()),
+            max_order_notional=Decimal(f"{self._pilot_max_order.value():.2f}"),
+            max_session_notional=Decimal(f"{self._pilot_max_session.value():.2f}"),
+            max_orders_per_session=int(self._pilot_max_orders.value()),
+            whole_shares_only=prefs.whole_shares_only,
+            open_buffer_minutes=prefs.open_buffer_minutes,
+            close_buffer_minutes=prefs.close_buffer_minutes,
+            poll_interval_seconds=prefs.poll_interval_seconds,
+        )
+
+    def _trigger_emergency_kill_switch(self) -> None:
+        if self._standby_controller is not None:
+            self._standby_controller.cancel()
+        self._engage_kill_switch()
+        reason = "Desktop operator emergency kill switch"
+        try:
+            if self._pilot_kill_switch_fn is not None:
+                self._pilot_kill_switch_fn(reason)
+            elif self._data_root is not None:
+                engage_pilot_kill_switch(self._data_root, reason=reason)
+        except Exception as exc:  # noqa: BLE001
+            self._set_standby_status(f"Kill switch persistence error: {exc}")
+            return
+        self._set_standby_status(
+            "EMERGENCY KILL SWITCH ENGAGED — durable halt persisted (0 orders)."
+        )
+        if hasattr(self, "_pilot_status_label"):
+            self._pilot_status_label.setText(
+                "Kill switch engaged: supervised live execution halted."
+            )
+
+    def _trigger_pilot_prime_live(self) -> None:
+        if not self._auto_refresh_enabled or "pilot-prime-live" in self._busy:
+            return
+        try:
+            config = self._build_pilot_gui_config()
+            now_utc = None if self._standby_clock is None else self._standby_clock()
+            target_session, required_phrase = compute_prime_live_confirmation(
+                config, now_utc=now_utc
+            )
+        except (GuiSupervisedControlError, GuiPreferencesError) as exc:
+            self._pilot_status_label.setText(f"Prime live held: {exc}")
+            return
+
+        prompt = (
+            f"REAL-MONEY BOUNDED LIVE PRIMING for NYSE session "
+            f"{target_session.isoformat()}.\n\n"
+            f"Type this exact confirmation phrase to arm standby:\n"
+            f"{required_phrase}"
+        )
+        if self._confirm_phrase_fn is not None:
+            typed, accepted = self._confirm_phrase_fn(
+                "Confirm Supervised Live Priming", prompt
+            )
+        else:
+            typed, accepted = QInputDialog.getText(
+                self, "Confirm Supervised Live Priming", prompt
+            )
+        if not accepted or typed.strip() != required_phrase:
+            self._pilot_status_label.setText(
+                "Prime live aborted: confirmation phrase not matched (0 orders)."
+            )
+            return
+
+        self._pilot_status_label.setText(
+            f"Primed live standby armed for {target_session.isoformat()} "
+            "(waiting for NYSE open; kill switch active)..."
+        )
+        self._set_standby_status(
+            f"Supervised live standby active for {target_session.isoformat()}."
+        )
+
+        def _run_prime() -> dict[str, object]:
+            if self._pilot_prime_live_fn is not None:
+                return self._pilot_prime_live_fn(config, typed.strip())
+            if self._data_root is None:
+                raise RuntimeError("DATA_ROOT_NOT_CONFIGURED")
+            return execute_pilot_prime_live(
+                self._data_root,
+                config,
+                confirmed_phrase=typed.strip(),
+                clock=self._standby_clock,
+            )
+
+        self._submit_background("pilot-prime-live", _run_prime)
+
+    def _trigger_pilot_cancel_orders(self) -> None:
+        if not self._auto_refresh_enabled or "pilot-cancel-orders" in self._busy:
+            return
+        if self._confirm_cancel_fn is not None:
+            confirmed = self._confirm_cancel_fn()
+        else:
+            reply = QMessageBox.question(
+                self,
+                "Cancel open bot orders",
+                "Cancel all open bot-placed orders on Robinhood?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            confirmed = reply is QMessageBox.StandardButton.Yes
+        if not confirmed:
+            self._pilot_status_label.setText("Cancel open bot orders aborted.")
+            return
+
+        self._pilot_status_label.setText("Cancelling open bot orders on Robinhood...")
+
+        def _do_cancel() -> dict[str, object]:
+            if self._pilot_cancel_orders_fn is not None:
+                return self._pilot_cancel_orders_fn()
+            if self._data_root is None:
+                raise RuntimeError("DATA_ROOT_NOT_CONFIGURED")
+            return cancel_pilot_open_orders(self._data_root)
+
+        self._submit_background("pilot-cancel-orders", _do_cancel)
 
     def _refresh_now(self) -> None:
         self._service.refresh()
@@ -2808,6 +3076,36 @@ class PortfolioManagerWindow(QMainWindow):
                     self._oauth_reconnect_label.setText(
                         f"Robinhood read-only OAuth verified ({quotes} quote(s), "
                         "0 orders placed)."
+                    )
+            self._refresh()
+            return
+        if task.label == "pilot-prime-live":
+            if hasattr(self, "_pilot_status_label"):
+                if error is not None:
+                    self._pilot_status_label.setText(f"Prime live halted: {error}")
+                elif isinstance(result, dict):
+                    placed = result.get("orders_placed", 0)
+                    halt = result.get("halt_reason")
+                    if halt:
+                        self._pilot_status_label.setText(
+                            f"Prime live halted: {halt} ({placed} order(s) placed)."
+                        )
+                    else:
+                        self._pilot_status_label.setText(
+                            f"Prime live finished ({placed} order(s) placed)."
+                        )
+            self._refresh()
+            return
+        if task.label == "pilot-cancel-orders":
+            if hasattr(self, "_pilot_status_label"):
+                if error is not None:
+                    self._pilot_status_label.setText(
+                        f"Cancel open bot orders failed: {error}"
+                    )
+                elif isinstance(result, dict):
+                    cancelled = result.get("cancelled_count", 0)
+                    self._pilot_status_label.setText(
+                        f"Cancel open bot orders complete ({cancelled} cancelled)."
                     )
             self._refresh()
             return

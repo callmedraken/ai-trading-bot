@@ -1,6 +1,6 @@
 """Strictly bounded, fail-closed supervised live-pilot operator CLI.
 
-Supports four explicit operator actions:
+Supports six explicit operator actions:
 - ``review-only`` (default): offline packet admission, shadow observation and
   live quote loading, strategy preview, pilot intent construction, trading
   window / kill-switch / reconciliation checks, and optional read-only
@@ -10,6 +10,13 @@ Supports four explicit operator actions:
   ``--live-order-dispatch-enabled``), active NYSE trading window, disarmed kill
   switch, clean reconciliation, hard micro-pilot notional/order ceilings, and
   per-order exact interactive confirmation phrase all pass.
+- ``prime-review``: off-hours standby loop that wakes on the next NYSE trading
+  window, refreshes fresh market inputs and quotes, and executes read-only
+  broker review with zero live orders.
+- ``prime-live``: off-hours pre-authorized standby loop that validates all
+  three consent flags, hard caps, and exact priming confirmation phrase before
+  entering standby, checks the kill switch on every poll tick, fails closed if
+  the primed session expires, and executes bounded live orders on wake.
 - ``engage-kill-switch``: persists the durable kill switch in
   ``SupervisedExecutionStore`` with zero broker calls.
 - ``cancel-open-bot-orders``: cancels only tracked bot orders via
@@ -21,15 +28,18 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 from typing import Final
 from uuid import UUID, uuid5
+from zoneinfo import ZoneInfo
 
 from trading_bot.domain import Symbol
 from trading_bot.domain._validation import normalize_utc
@@ -74,8 +84,10 @@ from trading_bot.portfolio_manager.supervised_robinhood_adapter import (
     RobinhoodLimitOrderLiveTransport,
 )
 from trading_bot.portfolio_manager.trading_window import (
+    TradingWindowAssessment,
     TradingWindowError,
     TradingWindowEvaluator,
+    TradingWindowState,
 )
 
 PILOT_HARD_MAX_ORDER_NOTIONAL: Final[Decimal] = Decimal("250.00")
@@ -87,12 +99,17 @@ DEFAULT_MAX_SESSION_NOTIONAL: Final[Decimal] = Decimal("100.00")
 DEFAULT_MAX_ORDERS_PER_SESSION: Final[int] = 2
 DEFAULT_OPEN_BUFFER_MINUTES: Final[int] = 5
 DEFAULT_CLOSE_BUFFER_MINUTES: Final[int] = 5
+DEFAULT_POLL_INTERVAL_SECONDS: Final[float] = 30.0
 DEFAULT_REDIRECT_URI: Final[str] = "http://127.0.0.1:8765/robinhood/callback"
+
+_NEW_YORK: Final[ZoneInfo] = ZoneInfo("America/New_York")
 
 VALID_ACTIONS: Final[frozenset[str]] = frozenset(
     {
         "review-only",
         "execute-live",
+        "prime-review",
+        "prime-live",
         "engage-kill-switch",
         "cancel-open-bot-orders",
     }
@@ -166,6 +183,50 @@ def expected_confirmation_phrase(intent: SupervisedOrderIntent) -> str:
         f"APPROVE LIVE ORDER {intent.symbol.value} "
         f"{intent.quantity}@${intent.limit_price:.2f}"
     )
+
+
+def expected_prime_live_phrase(
+    strategy: str,
+    *,
+    max_order_notional: Decimal,
+    max_session_notional: Decimal,
+    target_session_date: date,
+) -> str:
+    """Return the exact priming confirmation phrase required for prime-live."""
+    if strategy not in VALID_STRATEGIES:
+        raise SupervisedPilotCliError(f"UNSUPPORTED_STRATEGY:{strategy}")
+    order_cap = _validate_positive_decimal(
+        max_order_notional,
+        "max_order_notional",
+        hard_max=PILOT_HARD_MAX_ORDER_NOTIONAL,
+    )
+    session_cap = _validate_positive_decimal(
+        max_session_notional,
+        "max_session_notional",
+        hard_max=PILOT_HARD_MAX_SESSION_NOTIONAL,
+    )
+    if not isinstance(target_session_date, date) or isinstance(
+        target_session_date, datetime
+    ):
+        raise SupervisedPilotCliError("INVALID_TARGET_SESSION_DATE")
+    return (
+        f"PRIME LIVE PILOT {strategy} "
+        f"MAX_ORDER=${order_cap:.2f} "
+        f"MAX_SESSION=${session_cap:.2f} "
+        f"SESSION={target_session_date.isoformat()}"
+    )
+
+
+def _resolve_target_session_date(assessment: TradingWindowAssessment) -> date:
+    if (
+        assessment.state
+        in {TradingWindowState.PRE_MARKET, TradingWindowState.OPEN_TRADING_WINDOW}
+        and assessment.session_date is not None
+    ):
+        return assessment.session_date
+    if assessment.next_window_open_utc is not None:
+        return assessment.next_window_open_utc.astimezone(_NEW_YORK).date()
+    raise SupervisedPilotCliError("UNABLE_TO_RESOLVE_TARGET_SESSION")
 
 
 def build_pilot_intents_from_preview(
@@ -374,6 +435,97 @@ def _default_interactive_confirm(
     )
 
 
+def _default_interactive_prime_confirm(
+    required_phrase: str,
+    context: Mapping[str, object],
+) -> str:
+    print(
+        json.dumps(
+            {
+                "prime_live_confirmation_required": True,
+                "context": dict(context),
+                "required_phrase": required_phrase,
+            },
+            indent=2,
+            sort_keys=True,
+        ),
+        file=sys.stderr,
+    )
+    return input(
+        f"Type exact phrase [{required_phrase}] to arm prime-live standby, "
+        "or anything else to abort: "
+    )
+
+
+def _default_refresh_inputs(
+    *,
+    now_utc: datetime,
+    work_dir: Path,
+    strategy: str,
+    redirect_uri: str,
+    timeout_seconds: float,
+) -> tuple[Path, Path]:
+    """Acquire a fresh Alpaca packet and live Robinhood observation + quotes."""
+    stamp = now_utc.strftime("%Y%m%dT%H%M%SZ")
+    run_dir = work_dir / f"primed-{strategy}-{stamp}"
+    packet_dir = run_dir / "packet"
+    obs_file = run_dir / "observation.json"
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    if strategy == "low_turn_dual_trend":
+        symbols = LOW_TURN_DUAL_TREND_UNIVERSE
+    elif strategy == "strategy_k":
+        symbols = STRATEGY_K_UNIVERSE
+    else:
+        symbols = LOW_TURN_DUAL_TREND_UNIVERSE
+
+    alpaca_cmd = [
+        sys.executable,
+        "-m",
+        "trading_bot.portfolio_manager.operational_market_inputs_cli",
+        "--output-dir",
+        str(packet_dir),
+        "--valuation-session",
+        "auto",
+        "--symbols",
+        ",".join(symbols),
+    ]
+    alpaca_proc = subprocess.run(
+        alpaca_cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if alpaca_proc.returncode != 0:
+        detail = alpaca_proc.stderr.strip() or alpaca_proc.returncode
+        raise SupervisedPilotCliError(f"REFRESH_ALPACA_PACKET_FAILED:{detail}")
+
+    rh_cmd = [
+        sys.executable,
+        "-m",
+        "trading_bot.portfolio_manager.live_shadow_capture_cli",
+        "--output-file",
+        str(obs_file),
+        "--symbols",
+        ",".join(symbols),
+        "--redirect-uri",
+        redirect_uri,
+        "--timeout-seconds",
+        str(timeout_seconds),
+    ]
+    rh_proc = subprocess.run(
+        rh_cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if rh_proc.returncode != 0:
+        detail = rh_proc.stderr.strip() or rh_proc.returncode
+        raise SupervisedPilotCliError(f"REFRESH_ROBINHOOD_OBSERVATION_FAILED:{detail}")
+
+    return packet_dir, obs_file
+
+
 def run_supervised_pilot(
     *,
     action: str = "review-only",
@@ -401,6 +553,16 @@ def run_supervised_pilot(
     confirm_order_fn: (
         Callable[[SupervisedOrderIntent, Mapping[str, object] | None], str] | None
     ) = None,
+    confirm_prime_fn: (Callable[[str, Mapping[str, object]], str] | None) = None,
+    poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
+    work_dir: str | Path | None = None,
+    clock: Callable[[], datetime] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    refresh_inputs_fn: (
+        Callable[[datetime], tuple[str | Path, str | Path]] | None
+    ) = None,
+    redirect_uri: str = DEFAULT_REDIRECT_URI,
+    timeout_seconds: float = 120.0,
     max_observation_age: timedelta = timedelta(minutes=5),
     max_packet_age_sessions: int = 1,
     max_equity_drift_usd: Decimal = Decimal("1.00"),
@@ -410,6 +572,13 @@ def run_supervised_pilot(
         raise SupervisedPilotCliError(f"UNSUPPORTED_ACTION:{action}")
     if strategy not in VALID_STRATEGIES:
         raise SupervisedPilotCliError(f"UNSUPPORTED_STRATEGY:{strategy}")
+    if (
+        isinstance(poll_interval_seconds, bool)
+        or not isinstance(poll_interval_seconds, (int, float))
+        or not math.isfinite(poll_interval_seconds)
+        or poll_interval_seconds <= 0
+    ):
+        raise SupervisedPilotCliError("INVALID_POLL_INTERVAL_SECONDS")
 
     order_cap = _validate_positive_decimal(
         max_order_notional,
@@ -433,7 +602,15 @@ def run_supervised_pilot(
     )
     account_binding = AccountBinding(active_attestation.account_fingerprint)
     store = SupervisedExecutionStore(state_root, account_binding.fingerprint)
-    now = datetime.now(UTC) if now_utc is None else normalize_utc(now_utc, "now_utc")
+
+    def _read_now() -> datetime:
+        if clock is not None:
+            return normalize_utc(clock(), "clock")
+        if now_utc is not None:
+            return normalize_utc(now_utc, "now_utc")
+        return datetime.now(UTC)
+
+    now = _read_now()
 
     if action == "engage-kill-switch":
         reason = (
@@ -497,6 +674,137 @@ def run_supervised_pilot(
         raise SupervisedPilotCliError(f"TRADING_WINDOW_ERROR:{exc}") from None
 
     ks_state = store.kill_switch_state()
+
+    is_primed = action in {"prime-review", "prime-live"}
+    target_session_date: date | None = None
+    waited_cycles = 0
+
+    if action == "prime-live":
+        if not execute_live_orders:
+            raise SupervisedPilotCliError("MISSING_EXECUTE_LIVE_ORDERS_FLAG")
+        if not owner_live_consent:
+            raise SupervisedPilotCliError("MISSING_OWNER_LIVE_CONSENT_FLAG")
+        if not live_order_dispatch_enabled:
+            raise SupervisedPilotCliError("LIVE_ORDER_DISPATCH_DISABLED")
+        if ks_state.engaged:
+            raise SupervisedPilotCliError("KILL_SWITCH_ENGAGED")
+        if transport is None:
+            raise SupervisedPilotCliError("BROKER_TRANSPORT_REQUIRED")
+        target_session_date = _resolve_target_session_date(window)
+        expected_prime = expected_prime_live_phrase(
+            strategy,
+            max_order_notional=order_cap,
+            max_session_notional=session_cap,
+            target_session_date=target_session_date,
+        )
+        prime_confirmer = (
+            _default_interactive_prime_confirm
+            if confirm_prime_fn is None
+            else confirm_prime_fn
+        )
+        prime_reply = prime_confirmer(
+            expected_prime,
+            {
+                "action": "prime-live",
+                "strategy": strategy,
+                "target_session_date": target_session_date.isoformat(),
+                "max_order_notional": format(order_cap, "f"),
+                "max_session_notional": format(session_cap, "f"),
+                "max_orders_per_session": max_orders_per_session,
+            },
+        )
+        if not isinstance(prime_reply, str) or prime_reply.strip() != expected_prime:
+            raise SupervisedPilotCliError("PRIME_CONFIRMATION_PHRASE_MISMATCH")
+    elif action == "prime-review":
+        target_session_date = _resolve_target_session_date(window)
+
+    if is_primed:
+        assert target_session_date is not None
+        while True:
+            ks_state = store.kill_switch_state()
+            if ks_state.engaged:
+                return {
+                    "ok": False,
+                    "action": action,
+                    "status": "HALT_KILL_SWITCH",
+                    "reason": ks_state.reason,
+                    "account_fingerprint": account_binding.fingerprint,
+                    "strategy": strategy,
+                    "primed_target_session": target_session_date.isoformat(),
+                    "evaluated_at_utc": now.isoformat(),
+                    "waited_cycles": waited_cycles,
+                    "kill_switch_engaged": True,
+                    "orders_placed": 0,
+                    "live_order_dispatch_enabled": False,
+                }
+            if window.is_within_trading_window:
+                break
+            if action == "prime-live":
+                current_ny_date = now.astimezone(_NEW_YORK).date()
+                if current_ny_date > target_session_date:
+                    raise SupervisedPilotCliError("PRIMED_SESSION_EXPIRED")
+            print(
+                json.dumps(
+                    {
+                        "status": "STANDBY_OUTSIDE_TRADING_WINDOW",
+                        "action": action,
+                        "strategy": strategy,
+                        "evaluated_at_utc": now.isoformat(),
+                        "trading_window_state": window.state.value,
+                        "next_window_open_utc": (
+                            None
+                            if window.next_window_open_utc is None
+                            else window.next_window_open_utc.isoformat()
+                        ),
+                        "primed_target_session": target_session_date.isoformat(),
+                        "waited_cycles": waited_cycles,
+                        "poll_interval_seconds": poll_interval_seconds,
+                    },
+                    sort_keys=True,
+                ),
+                file=sys.stderr,
+            )
+            sleep_fn(poll_interval_seconds)
+            waited_cycles += 1
+            now = _read_now()
+            try:
+                window = window_evaluator.evaluate(now)
+            except TradingWindowError as exc:
+                raise SupervisedPilotCliError(f"TRADING_WINDOW_ERROR:{exc}") from None
+
+        if action == "prime-live" and window.session_date != target_session_date:
+            raise SupervisedPilotCliError("PRIMED_SESSION_EXPIRED")
+
+        resolved_work_dir = (
+            Path(state_root) / "primed-runs" if work_dir is None else Path(work_dir)
+        )
+        if refresh_inputs_fn is not None:
+            packet_dir, observation_file = refresh_inputs_fn(now)
+        else:
+            packet_dir, observation_file = _default_refresh_inputs(
+                now_utc=now,
+                work_dir=resolved_work_dir,
+                strategy=strategy,
+                redirect_uri=redirect_uri,
+                timeout_seconds=timeout_seconds,
+            )
+
+        ks_state = store.kill_switch_state()
+        if ks_state.engaged:
+            return {
+                "ok": False,
+                "action": action,
+                "status": "HALT_KILL_SWITCH",
+                "reason": ks_state.reason,
+                "account_fingerprint": account_binding.fingerprint,
+                "strategy": strategy,
+                "primed_target_session": target_session_date.isoformat(),
+                "evaluated_at_utc": now.isoformat(),
+                "waited_cycles": waited_cycles,
+                "kill_switch_engaged": True,
+                "orders_placed": 0,
+                "live_order_dispatch_enabled": False,
+            }
 
     if action == "execute-live":
         if not execute_live_orders:
@@ -614,7 +922,7 @@ def run_supervised_pilot(
     approved_symbols = frozenset(Symbol(sym) for sym in packet_universe)
     exec_policy = SupervisedExecutionPolicy(
         live_order_dispatch_enabled=(
-            action == "execute-live" and live_order_dispatch_enabled
+            action in {"execute-live", "prime-live"} and live_order_dispatch_enabled
         ),
         max_order_notional_usd=order_cap,
         max_equity_drift_usd=max_equity_drift_usd,
@@ -634,9 +942,10 @@ def run_supervised_pilot(
     )
     reconciliation = coordinator.reconcile_broker_state(observation, as_of=now)
 
-    if action == "review-only":
+    if action in {"review-only", "prime-review"}:
         broker_reviews: list[dict[str, object]] = []
-        if broker_review:
+        do_broker_review = broker_review or action == "prime-review"
+        if do_broker_review:
             if transport is None:
                 raise SupervisedPilotCliError("BROKER_TRANSPORT_REQUIRED")
             for intent in intents:
@@ -650,9 +959,9 @@ def run_supervised_pilot(
                         "review": review_payload,
                     }
                 )
-        return {
+        review_result: dict[str, object] = {
             "ok": True,
-            "action": "review-only",
+            "action": action,
             "account_fingerprint": account_binding.fingerprint,
             "strategy": strategy,
             "evaluated_at_utc": now.isoformat(),
@@ -666,36 +975,50 @@ def run_supervised_pilot(
             "orders_placed": 0,
             "live_order_dispatch_enabled": False,
         }
+        if action == "prime-review":
+            assert target_session_date is not None
+            review_result["primed_target_session"] = target_session_date.isoformat()
+            review_result["waited_cycles"] = waited_cycles
+        return review_result
 
-    # action == "execute-live"
+    # action in {"execute-live", "prime-live"}
     assert transport is not None
     confirmer = (
         _default_interactive_confirm if confirm_order_fn is None else confirm_order_fn
     )
+    broker_reviews_live: list[dict[str, object]] = []
     dispatch_results: list[dict[str, object]] = []
     orders_placed = 0
     for intent in intents:
         review_payload = _call_broker_review(
             transport, account_binding.fingerprint, intent
         )
-        expected_phrase = expected_confirmation_phrase(intent)
-        operator_reply = confirmer(intent, review_payload)
-        if (
-            not isinstance(operator_reply, str)
-            or operator_reply.strip() != expected_phrase
-        ):
-            dispatch_results.append(
-                {
-                    "intent_id": intent.intent_id,
-                    "leg_id": intent.leg_id,
-                    "symbol": intent.symbol.value,
-                    "status": "ABORTED_BY_OPERATOR",
-                    "reason": "CONFIRMATION_PHRASE_MISMATCH",
-                    "dispatched": False,
-                    "provider_order_id": None,
-                }
-            )
-            break
+        broker_reviews_live.append(
+            {
+                "intent_id": intent.intent_id,
+                "symbol": intent.symbol.value,
+                "review": review_payload,
+            }
+        )
+        if action == "execute-live":
+            expected_phrase = expected_confirmation_phrase(intent)
+            operator_reply = confirmer(intent, review_payload)
+            if (
+                not isinstance(operator_reply, str)
+                or operator_reply.strip() != expected_phrase
+            ):
+                dispatch_results.append(
+                    {
+                        "intent_id": intent.intent_id,
+                        "leg_id": intent.leg_id,
+                        "symbol": intent.symbol.value,
+                        "status": "ABORTED_BY_OPERATOR",
+                        "reason": "CONFIRMATION_PHRASE_MISMATCH",
+                        "dispatched": False,
+                        "provider_order_id": None,
+                    }
+                )
+                break
 
         try:
             approval = coordinator.authorize_order(
@@ -740,9 +1063,9 @@ def run_supervised_pilot(
             }
         )
 
-    return {
+    live_result: dict[str, object] = {
         "ok": True,
-        "action": "execute-live",
+        "action": action,
         "account_fingerprint": account_binding.fingerprint,
         "strategy": strategy,
         "evaluated_at_utc": now.isoformat(),
@@ -756,6 +1079,12 @@ def run_supervised_pilot(
         "orders_placed": orders_placed,
         "live_order_dispatch_enabled": True,
     }
+    if action == "prime-live":
+        assert target_session_date is not None
+        live_result["primed_target_session"] = target_session_date.isoformat()
+        live_result["waited_cycles"] = waited_cycles
+        live_result["broker_reviews"] = broker_reviews_live
+    return live_result
 
 
 def _build_default_windows_adapter(
@@ -917,6 +1246,24 @@ def _build_parser() -> argparse.ArgumentParser:
         default=120.0,
         help="OAuth loopback callback timeout in seconds (default: 120.0).",
     )
+    parser.add_argument(
+        "--poll-interval-seconds",
+        type=float,
+        default=DEFAULT_POLL_INTERVAL_SECONDS,
+        help=(
+            "Standby polling interval in seconds for prime-review / prime-live "
+            f"(default: {DEFAULT_POLL_INTERVAL_SECONDS})."
+        ),
+    )
+    parser.add_argument(
+        "--work-dir",
+        type=str,
+        default=None,
+        help=(
+            "Directory for primed run refreshed artifacts "
+            "(default: <state-root>/primed-runs)."
+        ),
+    )
     return parser
 
 
@@ -927,17 +1274,24 @@ def main(
     confirm_order_fn: (
         Callable[[SupervisedOrderIntent, Mapping[str, object] | None], str] | None
     ) = None,
+    confirm_prime_fn: (Callable[[str, Mapping[str, object]], str] | None) = None,
     now_utc: datetime | None = None,
+    clock: Callable[[], datetime] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    refresh_inputs_fn: (
+        Callable[[datetime], tuple[str | Path, str | Path]] | None
+    ) = None,
 ) -> int:
     """CLI entrypoint for supervised live-pilot operations."""
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
-    needs_transport = (
-        args.action == "execute-live"
-        or args.action == "cancel-open-bot-orders"
-        or (args.action == "review-only" and args.broker_review)
-    )
+    needs_transport = args.action in {
+        "execute-live",
+        "cancel-open-bot-orders",
+        "prime-review",
+        "prime-live",
+    } or (args.action == "review-only" and args.broker_review)
     try:
         max_order_notional = Decimal(args.max_order_notional)
         max_session_notional = Decimal(args.max_session_notional)
@@ -1018,6 +1372,14 @@ def main(
             now_utc=now_utc,
             transport=transport,
             confirm_order_fn=confirm_order_fn,
+            confirm_prime_fn=confirm_prime_fn,
+            poll_interval_seconds=args.poll_interval_seconds,
+            work_dir=args.work_dir,
+            clock=clock,
+            sleep_fn=sleep_fn,
+            refresh_inputs_fn=refresh_inputs_fn,
+            redirect_uri=args.redirect_uri,
+            timeout_seconds=args.timeout_seconds,
         )
     except (SupervisedPilotCliError, SupervisedExecutionError) as error:
         print(
@@ -1044,6 +1406,7 @@ __all__ = [
     "DEFAULT_MAX_ORDER_NOTIONAL",
     "DEFAULT_MAX_SESSION_NOTIONAL",
     "DEFAULT_OPEN_BUFFER_MINUTES",
+    "DEFAULT_POLL_INTERVAL_SECONDS",
     "DEFAULT_REDIRECT_URI",
     "PILOT_HARD_MAX_ORDERS_PER_SESSION",
     "PILOT_HARD_MAX_ORDER_NOTIONAL",
@@ -1053,6 +1416,7 @@ __all__ = [
     "SupervisedPilotCliError",
     "build_pilot_intents_from_preview",
     "expected_confirmation_phrase",
+    "expected_prime_live_phrase",
     "main",
     "run_supervised_pilot",
 ]

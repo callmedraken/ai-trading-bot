@@ -650,3 +650,431 @@ def test_cli_main_review_only_outputs_redacted_json(
     assert payload["orders_placed"] == 0
     assert payload["live_order_dispatch_enabled"] is False
     assert payload["account_fingerprint"] == _ACCOUNT_FINGERPRINT
+
+
+# Saturday 2026-04-11 22:00 ET (Sunday 2026-04-12 02:00 UTC) — weekend off-hours.
+_SATURDAY_NIGHT_UTC = datetime(2026, 4, 12, 2, 0, tzinfo=UTC)
+# Monday 2026-04-13 09:35 ET (13:35 UTC) — open NYSE trading window (5m buffer).
+_MONDAY_OPEN_UTC = datetime(2026, 4, 13, 13, 35, tzinfo=UTC)
+# Tuesday 2026-04-14 09:35 ET (13:35 UTC) — past primed Monday session.
+_TUESDAY_OPEN_UTC = datetime(2026, 4, 14, 13, 35, tzinfo=UTC)
+_FRIDAY_VALUATION_SESSION = date(2026, 4, 10)
+
+
+class _FakeClock:
+    """Deterministic step-wise UTC clock for standby tests (zero real sleeping)."""
+
+    def __init__(self, timestamps: list[datetime]) -> None:
+        self._timestamps = list(timestamps)
+        self._index = 0
+
+    def __call__(self) -> datetime:
+        current = self._timestamps[min(self._index, len(self._timestamps) - 1)]
+        if self._index < len(self._timestamps) - 1:
+            self._index += 1
+        return current
+
+
+def test_prime_review_weekend_standby_wakes_monday_and_reviews_with_zero_orders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    admission, packet = _make_low_turn_packet_and_admission(
+        valuation_session=_FRIDAY_VALUATION_SESSION,
+        as_of_utc=_MONDAY_OPEN_UTC,
+    )
+    monkeypatch.setattr(
+        pilot,
+        "admit_operational_market_input_packet",
+        lambda *args, **kwargs: (admission, packet),
+    )
+    monkeypatch.setattr(
+        pilot,
+        "q6_accepted_account_scope_attestation",
+        lambda: _TEST_ATTESTATION,
+    )
+
+    clock = _FakeClock(
+        [
+            _SATURDAY_NIGHT_UTC,
+            datetime(2026, 4, 13, 13, 0, tzinfo=UTC),  # Monday 09:00 ET pre-market
+            _MONDAY_OPEN_UTC,  # Monday 09:35 ET open trading window
+        ]
+    )
+    slept: list[float] = []
+    refreshed_at: list[datetime] = []
+
+    def _refresh(now: datetime) -> tuple[Path, Path]:
+        refreshed_at.append(now)
+        obs = _write_shadow_observation_json(
+            tmp_path / "refreshed_obs.json", observed_at=now, cash="100.00"
+        )
+        return tmp_path / "refreshed_packet", obs
+
+    fake_transport = FakeBrokerTransport()
+    result = pilot.run_supervised_pilot(
+        action="prime-review",
+        state_root=tmp_path / "state",
+        strategy="low_turn_dual_trend",
+        allow_fractional_shares=True,
+        poll_interval_seconds=15.0,
+        clock=clock,
+        sleep_fn=slept.append,
+        refresh_inputs_fn=_refresh,
+        transport=fake_transport,
+    )
+
+    assert result["ok"] is True
+    assert result["action"] == "prime-review"
+    assert result["primed_target_session"] == "2026-04-13"
+    assert result["waited_cycles"] == 2
+    assert slept == [15.0, 15.0]
+    assert refreshed_at == [_MONDAY_OPEN_UTC]
+    assert result["orders_placed"] == 0
+    assert result["live_order_dispatch_enabled"] is False
+    assert len(fake_transport.review_calls) == 2
+    assert len(fake_transport.place_calls) == 0
+
+    intents = result["intents"]
+    assert isinstance(intents, list)
+    by_symbol = {item["symbol"]: item for item in intents}
+    assert set(by_symbol) == {"SPY", "SHY"}
+    assert by_symbol["SPY"]["order_type"] == "market"
+    assert by_symbol["SHY"]["order_type"] == "market"
+    assert isinstance(result["broker_reviews"], list)
+    assert len(result["broker_reviews"]) == 2
+
+
+def test_prime_review_halts_cleanly_on_kill_switch_during_standby(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        pilot,
+        "q6_accepted_account_scope_attestation",
+        lambda: _TEST_ATTESTATION,
+    )
+    state_root = tmp_path / "state"
+    store = SupervisedExecutionStore(state_root, _TEST_ATTESTATION.account_fingerprint)
+    clock = _FakeClock(
+        [
+            _SATURDAY_NIGHT_UTC,
+            datetime(2026, 4, 12, 12, 0, tzinfo=UTC),
+            _MONDAY_OPEN_UTC,
+        ]
+    )
+    fake_transport = FakeBrokerTransport()
+    refresh_calls = 0
+
+    def _sleep_and_engage_kill_switch(seconds: float) -> None:
+        assert seconds == 30.0
+        store.engage_kill_switch(
+            "WEEKEND_OPERATOR_STOP",
+            actor="owner",
+            at=datetime(2026, 4, 12, 12, 0, tzinfo=UTC),
+        )
+
+    def _refresh(now: datetime) -> tuple[Path, Path]:
+        nonlocal refresh_calls
+        refresh_calls += 1
+        return tmp_path / "pkt", tmp_path / "obs.json"
+
+    result = pilot.run_supervised_pilot(
+        action="prime-review",
+        state_root=state_root,
+        clock=clock,
+        sleep_fn=_sleep_and_engage_kill_switch,
+        refresh_inputs_fn=_refresh,
+        transport=fake_transport,
+    )
+
+    assert result["ok"] is False
+    assert result["action"] == "prime-review"
+    assert result["status"] == "HALT_KILL_SWITCH"
+    assert result["reason"] == "WEEKEND_OPERATOR_STOP"
+    assert result["kill_switch_engaged"] is True
+    assert result["waited_cycles"] == 1
+    assert result["orders_placed"] == 0
+    assert refresh_calls == 0
+    assert len(fake_transport.review_calls) == 0
+    assert len(fake_transport.place_calls) == 0
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected_error"),
+    [
+        (
+            {
+                "execute_live_orders": False,
+                "owner_live_consent": True,
+                "live_order_dispatch_enabled": True,
+            },
+            "MISSING_EXECUTE_LIVE_ORDERS_FLAG",
+        ),
+        (
+            {
+                "execute_live_orders": True,
+                "owner_live_consent": False,
+                "live_order_dispatch_enabled": True,
+            },
+            "MISSING_OWNER_LIVE_CONSENT_FLAG",
+        ),
+        (
+            {
+                "execute_live_orders": True,
+                "owner_live_consent": True,
+                "live_order_dispatch_enabled": False,
+            },
+            "LIVE_ORDER_DISPATCH_DISABLED",
+        ),
+    ],
+)
+def test_prime_live_fails_closed_without_all_three_consent_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flags: dict[str, bool],
+    expected_error: str,
+) -> None:
+    monkeypatch.setattr(
+        pilot,
+        "q6_accepted_account_scope_attestation",
+        lambda: _TEST_ATTESTATION,
+    )
+    slept: list[float] = []
+    fake_transport = FakeBrokerTransport()
+
+    with pytest.raises(pilot.SupervisedPilotCliError, match=expected_error):
+        pilot.run_supervised_pilot(
+            action="prime-live",
+            state_root=tmp_path / "state",
+            clock=_FakeClock([_SATURDAY_NIGHT_UTC]),
+            sleep_fn=slept.append,
+            transport=fake_transport,
+            confirm_prime_fn=lambda phrase, ctx: phrase,
+            **flags,
+        )
+
+    assert slept == []
+    assert len(fake_transport.review_calls) == 0
+    assert len(fake_transport.place_calls) == 0
+
+
+def test_prime_live_fails_closed_on_wrong_priming_phrase_before_standby(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        pilot,
+        "q6_accepted_account_scope_attestation",
+        lambda: _TEST_ATTESTATION,
+    )
+    slept: list[float] = []
+    fake_transport = FakeBrokerTransport()
+
+    with pytest.raises(
+        pilot.SupervisedPilotCliError, match="PRIME_CONFIRMATION_PHRASE_MISMATCH"
+    ):
+        pilot.run_supervised_pilot(
+            action="prime-live",
+            state_root=tmp_path / "state",
+            execute_live_orders=True,
+            owner_live_consent=True,
+            live_order_dispatch_enabled=True,
+            clock=_FakeClock([_SATURDAY_NIGHT_UTC]),
+            sleep_fn=slept.append,
+            transport=fake_transport,
+            confirm_prime_fn=lambda phrase, ctx: "YES ARM IT",
+        )
+
+    assert slept == []
+    assert len(fake_transport.review_calls) == 0
+    assert len(fake_transport.place_calls) == 0
+
+
+def test_prime_live_weekend_standby_executes_once_and_deduplicates_on_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    admission, packet = _make_low_turn_packet_and_admission(
+        valuation_session=_FRIDAY_VALUATION_SESSION,
+        as_of_utc=_MONDAY_OPEN_UTC,
+    )
+    monkeypatch.setattr(
+        pilot,
+        "admit_operational_market_input_packet",
+        lambda *args, **kwargs: (admission, packet),
+    )
+    monkeypatch.setattr(
+        pilot,
+        "q6_accepted_account_scope_attestation",
+        lambda: _TEST_ATTESTATION,
+    )
+
+    state_root = tmp_path / "state"
+    fake_transport = FakeBrokerTransport()
+    seen_prime_phrases: list[str] = []
+
+    def _confirm_prime(phrase: str, ctx: Mapping[str, object]) -> str:
+        seen_prime_phrases.append(phrase)
+        return phrase
+
+    def _refresh(now: datetime) -> tuple[Path, Path]:
+        obs = _write_shadow_observation_json(
+            tmp_path / "refreshed_live_obs.json", observed_at=now, cash="100.00"
+        )
+        return tmp_path / "refreshed_live_packet", obs
+
+    slept: list[float] = []
+    first = pilot.run_supervised_pilot(
+        action="prime-live",
+        state_root=state_root,
+        strategy="low_turn_dual_trend",
+        execute_live_orders=True,
+        owner_live_consent=True,
+        live_order_dispatch_enabled=True,
+        clock=_FakeClock([_SATURDAY_NIGHT_UTC, _MONDAY_OPEN_UTC]),
+        sleep_fn=slept.append,
+        refresh_inputs_fn=_refresh,
+        transport=fake_transport,
+        confirm_prime_fn=_confirm_prime,
+    )
+
+    expected_phrase = (
+        "PRIME LIVE PILOT low_turn_dual_trend "
+        "MAX_ORDER=$50.00 MAX_SESSION=$100.00 SESSION=2026-04-13"
+    )
+    assert seen_prime_phrases == [expected_phrase]
+    assert first["ok"] is True
+    assert first["action"] == "prime-live"
+    assert first["primed_target_session"] == "2026-04-13"
+    assert first["waited_cycles"] == 1
+    assert slept == [30.0]
+    assert first["orders_placed"] == 2
+    assert first["live_order_dispatch_enabled"] is True
+    assert len(fake_transport.place_calls) == 2
+
+    # Replay for the exact same refreshed Monday open deduplicates cleanly.
+    replay = pilot.run_supervised_pilot(
+        action="prime-live",
+        state_root=state_root,
+        strategy="low_turn_dual_trend",
+        execute_live_orders=True,
+        owner_live_consent=True,
+        live_order_dispatch_enabled=True,
+        clock=_FakeClock([_MONDAY_OPEN_UTC]),
+        sleep_fn=slept.append,
+        refresh_inputs_fn=_refresh,
+        transport=fake_transport,
+        confirm_prime_fn=_confirm_prime,
+    )
+    assert replay["orders_placed"] == 0
+    assert len(fake_transport.place_calls) == 2
+    dispatch_results = replay["dispatch_results"]
+    assert isinstance(dispatch_results, list)
+    assert all(item["reason"] == "DUPLICATE_ORDER_INTENT" for item in dispatch_results)
+
+
+def test_prime_live_fails_closed_if_primed_session_expired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        pilot,
+        "q6_accepted_account_scope_attestation",
+        lambda: _TEST_ATTESTATION,
+    )
+    fake_transport = FakeBrokerTransport()
+    refresh_calls = 0
+
+    def _refresh(now: datetime) -> tuple[Path, Path]:
+        nonlocal refresh_calls
+        refresh_calls += 1
+        return tmp_path / "pkt", tmp_path / "obs.json"
+
+    with pytest.raises(pilot.SupervisedPilotCliError, match="PRIMED_SESSION_EXPIRED"):
+        pilot.run_supervised_pilot(
+            action="prime-live",
+            state_root=tmp_path / "state",
+            execute_live_orders=True,
+            owner_live_consent=True,
+            live_order_dispatch_enabled=True,
+            clock=_FakeClock([_SATURDAY_NIGHT_UTC, _TUESDAY_OPEN_UTC]),
+            sleep_fn=lambda _: None,
+            refresh_inputs_fn=_refresh,
+            transport=fake_transport,
+            confirm_prime_fn=lambda phrase, ctx: phrase,
+        )
+
+    assert refresh_calls == 0
+    assert len(fake_transport.review_calls) == 0
+    assert len(fake_transport.place_calls) == 0
+
+
+def test_prime_live_halts_cleanly_on_kill_switch_during_standby(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        pilot,
+        "q6_accepted_account_scope_attestation",
+        lambda: _TEST_ATTESTATION,
+    )
+    state_root = tmp_path / "state"
+    store = SupervisedExecutionStore(state_root, _TEST_ATTESTATION.account_fingerprint)
+    fake_transport = FakeBrokerTransport()
+    refresh_calls = 0
+
+    def _sleep_and_engage_kill_switch(_seconds: float) -> None:
+        store.engage_kill_switch(
+            "LIVE_STANDBY_ABORT",
+            actor="owner",
+            at=datetime(2026, 4, 12, 12, 0, tzinfo=UTC),
+        )
+
+    def _refresh(now: datetime) -> tuple[Path, Path]:
+        nonlocal refresh_calls
+        refresh_calls += 1
+        return tmp_path / "pkt", tmp_path / "obs.json"
+
+    result = pilot.run_supervised_pilot(
+        action="prime-live",
+        state_root=state_root,
+        execute_live_orders=True,
+        owner_live_consent=True,
+        live_order_dispatch_enabled=True,
+        clock=_FakeClock(
+            [
+                _SATURDAY_NIGHT_UTC,
+                datetime(2026, 4, 12, 12, 0, tzinfo=UTC),
+                _MONDAY_OPEN_UTC,
+            ]
+        ),
+        sleep_fn=_sleep_and_engage_kill_switch,
+        refresh_inputs_fn=_refresh,
+        transport=fake_transport,
+        confirm_prime_fn=lambda phrase, ctx: phrase,
+    )
+
+    assert result["ok"] is False
+    assert result["action"] == "prime-live"
+    assert result["status"] == "HALT_KILL_SWITCH"
+    assert result["reason"] == "LIVE_STANDBY_ABORT"
+    assert result["kill_switch_engaged"] is True
+    assert result["waited_cycles"] == 1
+    assert result["orders_placed"] == 0
+    assert refresh_calls == 0
+    assert len(fake_transport.review_calls) == 0
+    assert len(fake_transport.place_calls) == 0
+
+
+def test_poll_interval_seconds_must_be_positive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        pilot,
+        "q6_accepted_account_scope_attestation",
+        lambda: _TEST_ATTESTATION,
+    )
+    with pytest.raises(
+        pilot.SupervisedPilotCliError, match="INVALID_POLL_INTERVAL_SECONDS"
+    ):
+        pilot.run_supervised_pilot(
+            action="prime-review",
+            state_root=tmp_path / "state",
+            poll_interval_seconds=0.0,
+            clock=_FakeClock([_SATURDAY_NIGHT_UTC]),
+        )

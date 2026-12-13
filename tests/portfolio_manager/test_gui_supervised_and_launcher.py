@@ -119,6 +119,8 @@ def test_build_standalone_command_and_readme(tmp_path: Path) -> None:
     )
     assert "--onedir" in cmd
     assert "--windowed" in cmd
+    assert "--collect-data" in cmd
+    assert "trading_bot" in cmd
     assert "PortfolioManager" in cmd
     readme = write_quick_start_readme(tmp_path, Path(r"F:\AI\PortfolioManagerData"))
     text = readme.read_text(encoding="utf-8")

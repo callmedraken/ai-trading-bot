@@ -114,10 +114,14 @@ def _default_acquire_alpaca(
     from trading_bot.portfolio_manager.operational_market_inputs import (
         acquire_operational_dual_basis_market_inputs,
     )
+    from trading_bot.portfolio_manager.trading_window import (
+        resolve_latest_settled_session,
+    )
 
+    valuation_session = resolve_latest_settled_session(as_of_utc)
     return acquire_operational_dual_basis_market_inputs(
         output_dir=output_dir,
-        valuation_session="auto",
+        valuation_session=valuation_session,
         as_of_utc=as_of_utc,
         owner_consent=True,
         agreement_acknowledged=True,
@@ -135,16 +139,16 @@ def _default_admit_alpaca(
         admit_operational_market_input_packet,
     )
 
-    admitted = admit_operational_market_input_packet(
+    admission, _packet = admit_operational_market_input_packet(
         packet_dir,
         as_of_utc=as_of_utc,
         max_age_sessions=1,
-        universe=universe,
+        expected_universe=universe,
         allow_custom_universe=True,
     )
     return {
         "shadow_market_inputs_admitted": True,
-        "valuation_session": admitted.valuation_session.isoformat(),
+        "valuation_session": admission.valuation_session.isoformat(),
     }
 
 
@@ -156,17 +160,29 @@ def _default_capture_robinhood(
     timeout_seconds: float,
 ) -> dict[str, object]:
     from trading_bot.portfolio_manager.live_shadow_capture import (
-        capture_live_shadow_observation,
+        _build_default_windows_transport,
+        capture_live_shadow_observation_json,
     )
 
-    return capture_live_shadow_observation(
-        output_file=output_file,
-        owner_consent=True,
-        execute_read_only_capture=True,
-        symbols=symbols,
+    transport = _build_default_windows_transport(
         redirect_uri=redirect_uri,
         timeout_seconds=timeout_seconds,
     )
+    summary = capture_live_shadow_observation_json(
+        output_file=output_file,
+        transport=transport,
+        symbols=symbols,
+    )
+    return {
+        "account_fingerprint": summary.account_fingerprint,
+        "observed_at": summary.observed_at,
+        "positions_count": summary.positions_count,
+        "orders_count": summary.orders_count,
+        "quotes_count": summary.quotes_count,
+        "orders_placed": summary.orders_placed,
+        "read_only": summary.read_only,
+        "validated": summary.validated,
+    }
 
 
 def refresh_live_shadow_inputs(

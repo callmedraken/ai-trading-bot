@@ -104,6 +104,8 @@ def build_pyinstaller_command(
         str(work_temp),
         "--specpath",
         str(spec_temp),
+        "--collect-data",
+        "trading_bot",
         "--collect-submodules",
         "trading_bot.portfolio_manager",
         "--collect-submodules",

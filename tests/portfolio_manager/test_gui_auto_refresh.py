@@ -326,3 +326,87 @@ def test_cli_parser_accepts_data_root() -> None:
         ["--mode", "shadow", "--data-root", r"F:\AI\PortfolioManagerData"]
     )
     assert parsed.data_root == Path(r"F:\AI\PortfolioManagerData")
+
+
+def test_default_adapters_match_real_function_signatures(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from datetime import date
+    from types import SimpleNamespace
+
+    from trading_bot.portfolio_manager import (
+        gui_auto_refresh,
+        live_shadow_capture,
+        operational_market_inputs,
+    )
+
+    seen: dict[str, object] = {}
+
+    def fake_acquire(**kwargs):
+        seen["acquire"] = kwargs
+        return {"valuation_session": kwargs["valuation_session"].isoformat()}
+
+    def fake_admit(packet_dir, **kwargs):
+        seen["admit"] = (packet_dir, kwargs)
+        return SimpleNamespace(valuation_session=date(2026, 12, 11)), object()
+
+    def fake_capture(**kwargs):
+        seen["capture"] = kwargs
+        return SimpleNamespace(
+            account_fingerprint="a" * 64,
+            observed_at="2026-12-13T20:00:00Z",
+            positions_count=0,
+            orders_count=0,
+            quotes_count=4,
+            orders_placed=0,
+            read_only=True,
+            validated=True,
+        )
+
+    monkeypatch.setattr(
+        operational_market_inputs,
+        "acquire_operational_dual_basis_market_inputs",
+        fake_acquire,
+    )
+    monkeypatch.setattr(
+        operational_market_inputs,
+        "admit_operational_market_input_packet",
+        fake_admit,
+    )
+    monkeypatch.setattr(
+        live_shadow_capture,
+        "_build_default_windows_transport",
+        lambda **_kw: "FAKE_TRANSPORT",
+    )
+    monkeypatch.setattr(
+        live_shadow_capture,
+        "capture_live_shadow_observation_json",
+        fake_capture,
+    )
+
+    as_of = datetime(2026, 12, 13, 22, 0, tzinfo=UTC)
+    acq = gui_auto_refresh._default_acquire_alpaca(
+        output_dir=tmp_path / "pkt",
+        as_of_utc=as_of,
+        universe=("SPY", "QQQ", "SHY", "IEF"),
+    )
+    assert isinstance(seen["acquire"]["valuation_session"], date)
+    assert acq["valuation_session"] == "2026-12-11"
+
+    adm = gui_auto_refresh._default_admit_alpaca(
+        packet_dir=tmp_path / "pkt",
+        as_of_utc=as_of,
+        universe=("SPY", "QQQ", "SHY", "IEF"),
+    )
+    assert seen["admit"][1]["expected_universe"] == ("SPY", "QQQ", "SHY", "IEF")
+    assert adm["valuation_session"] == "2026-12-11"
+
+    cap = gui_auto_refresh._default_capture_robinhood(
+        output_file=tmp_path / "obs.json",
+        symbols=("SPY", "QQQ", "SHY", "IEF"),
+        redirect_uri="http://127.0.0.1:8765/robinhood/callback",
+        timeout_seconds=120.0,
+    )
+    assert seen["capture"]["transport"] == "FAKE_TRANSPORT"
+    assert cap["orders_placed"] == 0
+    assert cap["quotes_count"] == 4

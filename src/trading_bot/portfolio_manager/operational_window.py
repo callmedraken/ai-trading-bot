@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 
 from PySide6.QtCore import (
     QItemSelectionModel,
@@ -23,6 +26,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -31,11 +35,13 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSpinBox,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -49,6 +55,20 @@ from trading_bot.portfolio_manager.application_service import (
     PortfolioManagerApplicationService,
     PortfolioManagerSnapshot,
     ServiceLifecycle,
+)
+from trading_bot.portfolio_manager.gui_auto_refresh import (
+    AutoRefreshResult,
+    PrimeReviewController,
+    StandbyPrimeSnapshot,
+    StandbyPrimeState,
+    reconnect_robinhood_read_only,
+    refresh_live_shadow_inputs,
+)
+from trading_bot.portfolio_manager.gui_preferences import (
+    GuiPreferencesError,
+    PortfolioManagerPreferences,
+    parse_universe_text,
+    save_preferences,
 )
 from trading_bot.portfolio_manager.models import (
     ObservationProvenance,
@@ -399,6 +419,15 @@ class PortfolioManagerWindow(QMainWindow):
         refresh_ms: int = 250,
         demo_mode: str = "pm1",
         theme: str = "light",
+        data_root: str | Path | None = None,
+        preferences: PortfolioManagerPreferences | None = None,
+        auto_refresh_fn: (
+            Callable[[PortfolioManagerPreferences], AutoRefreshResult] | None
+        ) = None,
+        oauth_reconnect_fn: (
+            Callable[[PortfolioManagerPreferences], dict[str, object]] | None
+        ) = None,
+        standby_clock: Callable[[], datetime] | None = None,
     ) -> None:
         super().__init__()
         if not isinstance(service, PortfolioManagerApplicationService):
@@ -412,6 +441,22 @@ class PortfolioManagerWindow(QMainWindow):
         self._service = service
         self._demo_mode = demo_mode
         self._theme = theme
+        self._data_root = None if data_root is None else Path(data_root)
+        self._preferences = (
+            preferences
+            if preferences is not None
+            else PortfolioManagerPreferences(theme=theme)
+        )
+        self._auto_refresh_fn = auto_refresh_fn
+        self._oauth_reconnect_fn = oauth_reconnect_fn
+        self._standby_clock = standby_clock
+        self._auto_refresh_enabled = (
+            self._data_root is not None or self._auto_refresh_fn is not None
+        )
+        self._standby_controller: PrimeReviewController | None = None
+        self._standby_snapshot: StandbyPrimeSnapshot | None = None
+        self._live_refresh_status = ""
+        self._oauth_reconnect_status = ""
         self._closing = False
         self._busy: set[str] = set()
         self._passive_busy: set[str] = set()
@@ -552,6 +597,36 @@ class PortfolioManagerWindow(QMainWindow):
         actions.addWidget(self._start)
         actions.addWidget(self._stop)
         actions.addWidget(self._refresh_button)
+        self._auto_refresh_button: QPushButton | None = None
+        self._prime_dry_run_button: QPushButton | None = None
+        if self._auto_refresh_enabled:
+            self._auto_refresh_button = QPushButton(
+                "Refresh live data", self._status_frame
+            )
+            self._auto_refresh_button.setObjectName("pmAutoRefreshLive")
+            self._auto_refresh_button.setAccessibleName(
+                "Refresh live Alpaca and Robinhood shadow data"
+            )
+            self._auto_refresh_button.setToolTip(
+                "Download settled Alpaca bars and strictly read-only Robinhood "
+                "balances/quotes (zero orders)."
+            )
+            self._auto_refresh_button.clicked.connect(self._trigger_auto_refresh)
+            actions.addWidget(self._auto_refresh_button)
+
+            self._prime_dry_run_button = QPushButton(
+                "Prime dry-run", self._status_frame
+            )
+            self._prime_dry_run_button.setObjectName("pmPrimeDryRun")
+            self._prime_dry_run_button.setAccessibleName(
+                "Prime off-hours read-only dry-run for next NYSE open"
+            )
+            self._prime_dry_run_button.setToolTip(
+                "Wait in standby until NYSE open, then refresh live read-only "
+                "shadow data (zero orders)."
+            )
+            self._prime_dry_run_button.clicked.connect(self._toggle_prime_dry_run)
+            actions.addWidget(self._prime_dry_run_button)
         top_status_row.addLayout(actions)
         status_layout.addLayout(top_status_row)
         self._safety = QLabel(self._status_frame)
@@ -560,6 +635,12 @@ class PortfolioManagerWindow(QMainWindow):
         self._safety.setTextFormat(Qt.TextFormat.PlainText)
         self._safety.setAccessibleName("Safety and effect boundary")
         status_layout.addWidget(self._safety)
+        self._standby_status_label = QLabel(self._status_frame)
+        self._standby_status_label.setObjectName("pmStandbyStatus")
+        self._standby_status_label.setWordWrap(True)
+        self._standby_status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._standby_status_label.setVisible(False)
+        status_layout.addWidget(self._standby_status_label)
         content_layout.addWidget(self._status_frame)
 
         self._stack = QStackedWidget(content)
@@ -1137,6 +1218,74 @@ class PortfolioManagerWindow(QMainWindow):
         self._settings_theme_button.clicked.connect(self._toggle_theme)
         theme_layout.addWidget(self._settings_theme_button)
         layout.addWidget(theme_card)
+        if self._auto_refresh_enabled:
+            pref_card, pref_layout = self._card(
+                "Strategy and live-refresh defaults", self._pages[5]
+            )
+            pref_grid = QGridLayout()
+            pref_grid.setHorizontalSpacing(10)
+            pref_grid.setVerticalSpacing(6)
+            pref_grid.addWidget(QLabel("Shadow strategy", pref_card), 0, 0)
+            self._pref_strategy = QComboBox(pref_card)
+            self._pref_strategy.setObjectName("pmPrefStrategy")
+            for strat in (
+                "low_turn_dual_trend",
+                "strategy_k",
+                "balanced_top3",
+                "a149",
+            ):
+                self._pref_strategy.addItem(strat, strat)
+            strat_idx = self._pref_strategy.findData(self._preferences.shadow_strategy)
+            if strat_idx >= 0:
+                self._pref_strategy.setCurrentIndex(strat_idx)
+            pref_grid.addWidget(self._pref_strategy, 0, 1)
+
+            pref_grid.addWidget(QLabel("ETF universe", pref_card), 1, 0)
+            self._pref_universe = QLineEdit(self._preferences.universe_csv, pref_card)
+            self._pref_universe.setObjectName("pmPrefUniverse")
+            pref_grid.addWidget(self._pref_universe, 1, 1)
+
+            pref_grid.addWidget(QLabel("Withdrawal reserve (%)", pref_card), 2, 0)
+            self._pref_reserve = QDoubleSpinBox(pref_card)
+            self._pref_reserve.setObjectName("pmPrefReservePct")
+            self._pref_reserve.setRange(0.0, 50.0)
+            self._pref_reserve.setDecimals(1)
+            self._pref_reserve.setSingleStep(1.0)
+            self._pref_reserve.setSuffix(" %")
+            self._pref_reserve.setValue(float(self._preferences.withdrawal_reserve_pct))
+            pref_grid.addWidget(self._pref_reserve, 2, 1)
+
+            pref_grid.addWidget(QLabel("NYSE open buffer (min)", pref_card), 3, 0)
+            self._pref_open_buffer = QSpinBox(pref_card)
+            self._pref_open_buffer.setObjectName("pmPrefOpenBuffer")
+            self._pref_open_buffer.setRange(0, 179)
+            self._pref_open_buffer.setValue(self._preferences.open_buffer_minutes)
+            pref_grid.addWidget(self._pref_open_buffer, 3, 1)
+
+            pref_grid.addWidget(QLabel("NYSE close buffer (min)", pref_card), 4, 0)
+            self._pref_close_buffer = QSpinBox(pref_card)
+            self._pref_close_buffer.setObjectName("pmPrefCloseBuffer")
+            self._pref_close_buffer.setRange(0, 179)
+            self._pref_close_buffer.setValue(self._preferences.close_buffer_minutes)
+            pref_grid.addWidget(self._pref_close_buffer, 4, 1)
+
+            self._pref_whole_shares = QCheckBox(
+                "Whole shares only (disable fractional shares)", pref_card
+            )
+            self._pref_whole_shares.setObjectName("pmPrefWholeSharesOnly")
+            self._pref_whole_shares.setChecked(self._preferences.whole_shares_only)
+            pref_grid.addWidget(self._pref_whole_shares, 5, 0, 1, 2)
+
+            pref_layout.addLayout(pref_grid)
+            self._save_preferences_button = QPushButton("Save preferences", pref_card)
+            self._save_preferences_button.setObjectName("pmSavePreferences")
+            self._save_preferences_button.clicked.connect(
+                self._save_preferences_clicked
+            )
+            pref_layout.addWidget(self._save_preferences_button)
+            self._preferences_status = self._label("pmPreferencesStatus", pref_card)
+            pref_layout.addWidget(self._preferences_status)
+            layout.addWidget(pref_card)
         layout.addStretch(1)
 
     def _build_diagnostics_page(self) -> None:
@@ -1154,6 +1303,21 @@ class PortfolioManagerWindow(QMainWindow):
         sources_layout.addWidget(self._oauth_expiry_label)
         self._trading_window_label = self._label("pmTradingWindowStatus", sources_card)
         sources_layout.addWidget(self._trading_window_label)
+        self._reconnect_robinhood_button: QPushButton | None = None
+        self._oauth_reconnect_label: QLabel | None = None
+        if self._auto_refresh_enabled or self._oauth_reconnect_fn is not None:
+            self._reconnect_robinhood_button = QPushButton(
+                "Reconnect Robinhood (read-only)", sources_card
+            )
+            self._reconnect_robinhood_button.setObjectName("pmReconnectRobinhood")
+            self._reconnect_robinhood_button.clicked.connect(
+                self._trigger_oauth_reconnect
+            )
+            sources_layout.addWidget(self._reconnect_robinhood_button)
+            self._oauth_reconnect_label = self._label(
+                "pmOAuthReconnectStatus", sources_card
+            )
+            sources_layout.addWidget(self._oauth_reconnect_label)
         layout.addWidget(sources_card)
         layout.addStretch(1)
 
@@ -1177,6 +1341,12 @@ class PortfolioManagerWindow(QMainWindow):
 
     def _toggle_theme(self) -> None:
         self._theme = "dark" if self._theme == "light" else "light"
+        self._preferences = replace(self._preferences, theme=self._theme)
+        if self._data_root is not None:
+            try:
+                save_preferences(self._preferences, self._data_root)
+            except (OSError, GuiPreferencesError):
+                pass
         self._update_theme_labels()
         self._apply_theme()
 
@@ -1288,10 +1458,156 @@ class PortfolioManagerWindow(QMainWindow):
             self._load_simulation_status_async()
 
     def _stop_workers(self) -> None:
+        if self._standby_controller is not None:
+            self._standby_controller.cancel()
         self._service.stop()
         self._synthetic_authorization = None
         self._owner_action_message = ""
         self._refresh()
+
+    def replace_service(
+        self,
+        new_service: PortfolioManagerApplicationService,
+        *,
+        start_immediately: bool = False,
+    ) -> None:
+        """Stop the active service cleanly and swap in a freshly built service."""
+        if not isinstance(new_service, PortfolioManagerApplicationService):
+            raise TypeError("PortfolioManagerApplicationService required")
+        self._service.stop()
+        self._service = new_service
+        self._last_render_state = None
+        self._last_allocation_key = None
+        self._last_performance_key = None
+        if start_immediately:
+            self._service.start()
+        self._refresh()
+
+    def _current_preferences_from_ui(self) -> PortfolioManagerPreferences:
+        if not hasattr(self, "_pref_strategy"):
+            return self._preferences
+        universe = parse_universe_text(self._pref_universe.text())
+        return PortfolioManagerPreferences(
+            theme=self._theme,
+            shadow_strategy=str(self._pref_strategy.currentData()),
+            universe=universe,
+            withdrawal_reserve_pct=Decimal(f"{self._pref_reserve.value():.1f}"),
+            open_buffer_minutes=int(self._pref_open_buffer.value()),
+            close_buffer_minutes=int(self._pref_close_buffer.value()),
+            whole_shares_only=bool(self._pref_whole_shares.isChecked()),
+            poll_interval_seconds=self._preferences.poll_interval_seconds,
+        )
+
+    def _save_preferences_clicked(self) -> None:
+        try:
+            updated = self._current_preferences_from_ui()
+            self._preferences = updated
+            if self._data_root is not None:
+                saved_path = save_preferences(updated, self._data_root)
+                self._preferences_status.setText(f"Preferences saved: {saved_path}")
+            else:
+                self._preferences_status.setText(
+                    "Preferences applied for this session."
+                )
+        except (GuiPreferencesError, OSError) as exc:
+            self._preferences_status.setText(f"Preferences rejected: {exc}")
+
+    def _run_live_shadow_refresh(
+        self, prefs: PortfolioManagerPreferences
+    ) -> AutoRefreshResult:
+        if self._auto_refresh_fn is not None:
+            return self._auto_refresh_fn(prefs)
+        if self._data_root is None:
+            raise RuntimeError("DATA_ROOT_NOT_CONFIGURED")
+        return refresh_live_shadow_inputs(
+            data_root=self._data_root,
+            preferences=prefs,
+        )
+
+    def _set_standby_status(self, message: str) -> None:
+        self._live_refresh_status = message
+        self._standby_status_label.setText(message)
+        self._standby_status_label.setVisible(bool(message))
+
+    def _trigger_auto_refresh(self) -> None:
+        if not self._auto_refresh_enabled or "live-shadow-refresh" in self._busy:
+            return
+        try:
+            prefs = self._current_preferences_from_ui()
+            self._preferences = prefs
+        except GuiPreferencesError as exc:
+            self._set_standby_status(f"Live refresh held: {exc}")
+            return
+        self._set_standby_status(
+            "Refreshing settled Alpaca bars and read-only Robinhood "
+            "quotes (0 orders)..."
+        )
+        self._submit_background(
+            "live-shadow-refresh",
+            lambda: self._run_live_shadow_refresh(prefs),
+        )
+
+    def _toggle_prime_dry_run(self) -> None:
+        if not self._auto_refresh_enabled:
+            return
+        if self._standby_controller is not None:
+            self._standby_controller.cancel()
+            self._set_standby_status("Cancelling off-hours standby dry-run...")
+            return
+        if "prime-dry-run" in self._busy:
+            return
+        try:
+            prefs = self._current_preferences_from_ui()
+            self._preferences = prefs
+        except GuiPreferencesError as exc:
+            self._set_standby_status(f"Prime dry-run held: {exc}")
+            return
+
+        def _on_standby_update(snapshot: StandbyPrimeSnapshot) -> None:
+            self._standby_snapshot = snapshot
+
+        controller = PrimeReviewController(
+            refresh_fn=lambda: self._run_live_shadow_refresh(prefs),
+            open_buffer_minutes=prefs.open_buffer_minutes,
+            close_buffer_minutes=prefs.close_buffer_minutes,
+            poll_interval_seconds=prefs.poll_interval_seconds,
+            clock=self._standby_clock,
+            on_update=_on_standby_update,
+        )
+        self._standby_controller = controller
+        if self._prime_dry_run_button is not None:
+            self._prime_dry_run_button.setText("Cancel standby")
+        self._set_standby_status(
+            "Primed dry-run active: checking NYSE trading window (zero orders)..."
+        )
+        self._submit_background("prime-dry-run", controller.run_until_open)
+
+    def _trigger_oauth_reconnect(self) -> None:
+        if "oauth-reconnect" in self._busy:
+            return
+        try:
+            prefs = self._current_preferences_from_ui()
+            self._preferences = prefs
+        except GuiPreferencesError as exc:
+            if self._oauth_reconnect_label is not None:
+                self._oauth_reconnect_label.setText(f"Reconnect held: {exc}")
+            return
+        if self._oauth_reconnect_label is not None:
+            self._oauth_reconnect_label.setText(
+                "Connecting to Robinhood MCP (read-only, 0 orders)..."
+            )
+
+        def _do_reconnect() -> dict[str, object]:
+            if self._oauth_reconnect_fn is not None:
+                return self._oauth_reconnect_fn(prefs)
+            if self._data_root is None:
+                raise RuntimeError("DATA_ROOT_NOT_CONFIGURED")
+            return reconnect_robinhood_read_only(
+                data_root=self._data_root,
+                symbols=prefs.universe,
+            )
+
+        self._submit_background("oauth-reconnect", _do_reconnect)
 
     def _refresh_now(self) -> None:
         self._service.refresh()
@@ -1334,6 +1650,12 @@ class PortfolioManagerWindow(QMainWindow):
             self._last_render_state = render_state
             self._restore_page_scroll_positions(scroll_positions)
         self._render_simulation_actions(snapshot)
+        if (
+            self._standby_controller is not None
+            and self._standby_snapshot is not None
+            and self._standby_snapshot.message != self._live_refresh_status
+        ):
+            self._set_standby_status(self._standby_snapshot.message)
         if self._closing and self._service.shutdown_complete():
             self._timer.stop()
             self.close()
@@ -2444,6 +2766,51 @@ class PortfolioManagerWindow(QMainWindow):
             return
 
         self._busy.discard(task.label)
+        if task.label == "live-shadow-refresh":
+            if error is not None:
+                self._set_standby_status(f"Live shadow refresh failed: {error}")
+            elif isinstance(result, AutoRefreshResult):
+                self.replace_service(result.service, start_immediately=True)
+                self._set_standby_status(
+                    f"Live data refreshed (session {result.valuation_session}, "
+                    f"{result.quotes_count} quote(s), 0 orders placed)."
+                )
+            self._refresh()
+            return
+        if task.label == "prime-dry-run":
+            self._standby_controller = None
+            if self._prime_dry_run_button is not None:
+                self._prime_dry_run_button.setText("Prime dry-run")
+            if error is not None:
+                self._set_standby_status(f"Prime dry-run failed: {error}")
+            elif isinstance(result, StandbyPrimeSnapshot):
+                self._standby_snapshot = result
+                if (
+                    result.state is StandbyPrimeState.COMPLETED
+                    and result.refresh_result is not None
+                ):
+                    self.replace_service(
+                        result.refresh_result.service, start_immediately=True
+                    )
+                self._set_standby_status(result.message)
+            self._refresh()
+            return
+        if task.label == "oauth-reconnect":
+            if self._oauth_reconnect_label is not None:
+                if error is not None:
+                    self._oauth_reconnect_label.setText(
+                        f"Robinhood reconnect failed: {error}"
+                    )
+                else:
+                    quotes = (
+                        result.get("quotes_count", 0) if isinstance(result, dict) else 0
+                    )
+                    self._oauth_reconnect_label.setText(
+                        f"Robinhood read-only OAuth verified ({quotes} quote(s), "
+                        "0 orders placed)."
+                    )
+            self._refresh()
+            return
         if error is not None:
             self._set_action_message(_sanitize_action_error(task.label, error))
         elif task.label == "preview":
@@ -2553,6 +2920,8 @@ class PortfolioManagerWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         if not self._closing:
             self._closing = True
+            if self._standby_controller is not None:
+                self._standby_controller.cancel()
             self._service.stop()
         if self._service.shutdown_complete():
             self._timer.stop()

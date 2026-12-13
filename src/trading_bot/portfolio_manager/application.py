@@ -214,6 +214,16 @@ def _parser() -> argparse.ArgumentParser:
             "(schema pm-strategy-pivot-evidence/v1)."
         ),
     )
+    parser.add_argument(
+        "--data-root",
+        type=Path,
+        default=None,
+        help=(
+            "Optional durable F: data root (e.g. F:\\AI\\PortfolioManagerData) "
+            "enabling persisted GUI preferences, one-click live shadow refresh, "
+            "and in-app off-hours dry-run priming."
+        ),
+    )
     return parser
 
 
@@ -666,6 +676,11 @@ def build_application_window(
     *,
     demo_mode: str | None = None,
     theme: str = "light",
+    data_root: str | Path | None = None,
+    preferences=None,  # noqa: ANN001
+    auto_refresh_fn=None,  # noqa: ANN001
+    oauth_reconnect_fn=None,  # noqa: ANN001
+    standby_clock=None,  # noqa: ANN001
 ) -> PortfolioManagerWindow:
     """Choose the operating desktop or an explicit compatibility diagnostic."""
     if theme not in {"light", "dark"}:
@@ -675,7 +690,15 @@ def build_application_window(
             PortfolioManagerWindow as OperationalWindow,
         )
 
-        return OperationalWindow(service, theme=theme)
+        return OperationalWindow(
+            service,
+            theme=theme,
+            data_root=data_root,
+            preferences=preferences,
+            auto_refresh_fn=auto_refresh_fn,
+            oauth_reconnect_fn=oauth_reconnect_fn,
+            standby_clock=standby_clock,
+        )
     from trading_bot.portfolio_manager.window import PortfolioManagerWindow
 
     return PortfolioManagerWindow(service, demo_mode=demo_mode)
@@ -760,6 +783,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
 
+    from trading_bot.portfolio_manager.gui_preferences import (
+        GuiPreferencesError,
+        load_preferences,
+    )
     from trading_bot.portfolio_manager.live_shadow_capture import (
         LiveShadowCaptureError,
     )
@@ -768,6 +795,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     from trading_bot.portfolio_manager.pm_shadow_strategy import ShadowStrategyError
     from trading_bot.portfolio_manager.shadow_preview import ShadowPreviewError
+
+    data_root = getattr(arguments, "data_root", None)
+    loaded_preferences = None
+    effective_theme = arguments.theme
+    if data_root is not None:
+        if not data_root.is_absolute() or data_root.drive.casefold() != "f:":
+            print(
+                "Portfolio Manager --data-root must be an absolute path on F:",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            loaded_preferences = load_preferences(data_root)
+        except GuiPreferencesError as error:
+            print(str(error), file=sys.stderr)
+            return 2
+        if argv is None or "--theme" not in argv:
+            effective_theme = loaded_preferences.theme
 
     try:
         service = build_application_service(arguments, state_root_override=state_root)
@@ -787,7 +832,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             window = build_application_window(
                 service,
                 demo_mode=arguments.demo if arguments.mode is None else None,
-                theme=arguments.theme,
+                theme=effective_theme,
+                data_root=data_root,
+                preferences=loaded_preferences,
             )
             window.show()
             try:

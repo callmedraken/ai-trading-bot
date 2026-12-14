@@ -99,6 +99,13 @@ from trading_bot.portfolio_manager.gui_supervised_controls import (
     engage_pilot_kill_switch,
     execute_pilot_prime_live,
 )
+from trading_bot.portfolio_manager.live_graduation_policy import (
+    LiveGraduationPolicy,
+    LiveGraduationPolicyError,
+    LivePolicyTier,
+    load_graduation_policy,
+    save_graduation_policy,
+)
 from trading_bot.portfolio_manager.live_order_lifecycle import (
     load_supervised_execution_history,
 )
@@ -1430,6 +1437,80 @@ class PortfolioManagerWindow(QMainWindow):
         )
         reconciliation_layout.addWidget(self._reconciliation_summary)
         layout.addWidget(reconciliation_card)
+
+        if self._auto_refresh_enabled and self._data_root is not None:
+            try:
+                grad_policy = load_graduation_policy(self._data_root)
+            except LiveGraduationPolicyError:
+                grad_policy = LiveGraduationPolicy()
+            grad_card, grad_layout = self._card(
+                "Live graduation policy & circuit breaker", self._pages[4]
+            )
+            grad_card.setObjectName("pmGraduationPolicyCard")
+            grad_grid = QGridLayout()
+            grad_grid.setHorizontalSpacing(12)
+            grad_grid.setVerticalSpacing(6)
+
+            grad_grid.addWidget(QLabel("Risk tier", grad_card), 0, 0)
+            self._grad_tier_combo = QComboBox(grad_card)
+            self._grad_tier_combo.setObjectName("pmGradTierCombo")
+            self._grad_tier_combo.addItem(
+                "Micro-Pilot ($50/$100 default, $250/$500 max)",
+                LivePolicyTier.MICRO_PILOT.value,
+            )
+            self._grad_tier_combo.addItem(
+                "Scaled Portfolio (% of equity + dollar ceiling)",
+                LivePolicyTier.SCALED_PORTFOLIO.value,
+            )
+            tier_idx = self._grad_tier_combo.findData(grad_policy.tier.value)
+            if tier_idx >= 0:
+                self._grad_tier_combo.setCurrentIndex(tier_idx)
+            grad_grid.addWidget(self._grad_tier_combo, 0, 1)
+
+            grad_grid.addWidget(QLabel("Drawdown breaker (%)", grad_card), 1, 0)
+            self._grad_breaker_spin = QDoubleSpinBox(grad_card)
+            self._grad_breaker_spin.setObjectName("pmGradBreakerSpin")
+            self._grad_breaker_spin.setRange(1.0, 30.0)
+            self._grad_breaker_spin.setDecimals(1)
+            self._grad_breaker_spin.setSingleStep(1.0)
+            self._grad_breaker_spin.setValue(
+                float(grad_policy.drawdown_circuit_breaker_pct)
+            )
+            grad_grid.addWidget(self._grad_breaker_spin, 1, 1)
+
+            grad_grid.addWidget(QLabel("Arming validity (days)", grad_card), 2, 0)
+            self._grad_arming_days_spin = QSpinBox(grad_card)
+            self._grad_arming_days_spin.setObjectName("pmGradArmingDaysSpin")
+            self._grad_arming_days_spin.setRange(1, 30)
+            self._grad_arming_days_spin.setValue(grad_policy.arming_validity_days)
+            grad_grid.addWidget(self._grad_arming_days_spin, 2, 1)
+
+            grad_grid.addWidget(QLabel("Max order (% equity)", grad_card), 3, 0)
+            self._grad_order_pct_spin = QDoubleSpinBox(grad_card)
+            self._grad_order_pct_spin.setObjectName("pmGradOrderPctSpin")
+            self._grad_order_pct_spin.setRange(1.0, 50.0)
+            self._grad_order_pct_spin.setDecimals(1)
+            self._grad_order_pct_spin.setValue(float(grad_policy.max_order_equity_pct))
+            grad_grid.addWidget(self._grad_order_pct_spin, 3, 1)
+
+            grad_layout.addLayout(grad_grid)
+            self._save_grad_policy_button = QPushButton(
+                "Save graduation policy", grad_card
+            )
+            self._save_grad_policy_button.setObjectName("pmSaveGraduationPolicy")
+            self._save_grad_policy_button.clicked.connect(
+                self._save_graduation_policy_clicked
+            )
+            grad_layout.addWidget(self._save_grad_policy_button)
+            self._grad_policy_status = self._label("pmGradPolicyStatus", grad_card)
+            self._grad_policy_status.setText(
+                f"Active policy: {grad_policy.tier.value} · breaker "
+                f"{grad_policy.drawdown_circuit_breaker_pct}% · arming "
+                f"{grad_policy.arming_validity_days}d (config only, disarmed)."
+            )
+            grad_layout.addWidget(self._grad_policy_status)
+            layout.addWidget(grad_card)
+
         layout.addStretch(1)
 
     def _build_settings_page(self) -> None:
@@ -1643,6 +1724,51 @@ class PortfolioManagerWindow(QMainWindow):
     def _open_data_folder(self) -> None:
         if self._data_root is not None:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._data_root)))
+
+    def _save_graduation_policy_clicked(self) -> None:
+        if self._data_root is None:
+            return
+        try:
+            tier = LivePolicyTier(str(self._grad_tier_combo.currentData()))
+            order_cap = (
+                Decimal("50.00")
+                if tier is LivePolicyTier.MICRO_PILOT
+                else Decimal("5000.00")
+            )
+            session_cap = (
+                Decimal("100.00")
+                if tier is LivePolicyTier.MICRO_PILOT
+                else Decimal("10000.00")
+            )
+            policy = LiveGraduationPolicy(
+                tier=tier,
+                max_order_notional_usd=order_cap,
+                max_session_notional_usd=session_cap,
+                max_orders_per_session=2 if tier is LivePolicyTier.MICRO_PILOT else 4,
+                max_order_equity_pct=Decimal(
+                    f"{self._grad_order_pct_spin.value():.1f}"
+                ),
+                drawdown_circuit_breaker_pct=Decimal(
+                    f"{self._grad_breaker_spin.value():.1f}"
+                ),
+                arming_validity_days=int(self._grad_arming_days_spin.value()),
+            )
+            save_graduation_policy(policy, self._data_root)
+        except (LiveGraduationPolicyError, OSError) as exc:
+            self._grad_policy_status.setText(f"Policy rejected: {exc}")
+            return
+        self._grad_policy_status.setText(
+            f"Saved: {policy.tier.value} · breaker "
+            f"{policy.drawdown_circuit_breaker_pct}% · arming "
+            f"{policy.arming_validity_days}d (disarmed until primed)."
+        )
+        if self._ops_logger is not None:
+            self._ops_logger.log(
+                "POLICY_SAVED",
+                f"Saved graduation policy tier={policy.tier.value} "
+                f"breaker={policy.drawdown_circuit_breaker_pct}% "
+                f"arming_days={policy.arming_validity_days}.",
+            )
 
     def _trigger_after_hours_research(self) -> None:
         if self._data_root is None or "after-hours-research" in self._busy:

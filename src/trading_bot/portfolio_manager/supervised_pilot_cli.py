@@ -794,6 +794,14 @@ def run_supervised_pilot(
                 timeout_seconds=timeout_seconds,
             )
 
+        # Refresh ``now`` after network I/O completes so fresh Robinhood
+        # captures are never rejected as OBSERVATION_FROM_FUTURE.
+        now = _read_now()
+        try:
+            window = window_evaluator.evaluate(now)
+        except TradingWindowError as exc:
+            raise SupervisedPilotCliError(f"TRADING_WINDOW_ERROR:{exc}") from None
+
         ks_state = store.kill_switch_state()
         if ks_state.engaged:
             return {

@@ -2093,6 +2093,7 @@ class PortfolioManagerWindow(QMainWindow):
             poll_interval_seconds=prefs.poll_interval_seconds,
             clock=self._standby_clock,
             on_update=_on_continuous_update,
+            active_strategy=prefs.shadow_strategy,
         )
         self._continuous_controller = controller
         self._last_applied_continuous_refresh = None
@@ -3708,6 +3709,7 @@ class PortfolioManagerWindow(QMainWindow):
             self._refresh()
             return
         if task.label == "pilot-prime-live":
+            self._set_standby_status("")
             if hasattr(self, "_pilot_status_label"):
                 if error is not None:
                     self._pilot_status_label.setText(f"Prime live halted: {error}")

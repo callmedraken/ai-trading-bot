@@ -354,8 +354,10 @@ class ContinuousShadowController:
         kill_switch_checker: Callable[[], tuple[bool, str | None]] | None = None,
         on_update: Callable[[ContinuousLoopSnapshot], None] | None = None,
         max_sessions: int | None = None,
+        active_strategy: str = "low_turn_dual_trend",
     ) -> None:
         self._data_root = Path(data_root)
+        self._active_strategy = str(active_strategy)
         self._refresh_fn = refresh_fn
         self._evaluator = TradingWindowEvaluator(
             open_buffer_minutes=open_buffer_minutes,
@@ -649,6 +651,7 @@ class ContinuousShadowController:
                     run_after_hours_research(
                         self._data_root,
                         packet_dir=result.packet_dir,
+                        active_strategy=self._active_strategy,
                     )
                 except ResearchDaemonError:
                     # Skip advisory research if packet lacks sufficient bars.

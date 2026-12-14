@@ -1130,10 +1130,20 @@ class SupervisedExecutionStore:
         filled_quantity: int,
         status: str,
         at: datetime,
+        filled_shares: Decimal | None = None,
     ) -> StoredExecutionIntent:
         _require_nonblank(intent_id, "intent_id")
         _require_nonblank(leg_id, "leg_id")
         _require_int(filled_quantity, "filled_quantity", minimum=0)
+        if filled_shares is not None:
+            if (
+                not isinstance(filled_shares, Decimal)
+                or not filled_shares.is_finite()
+                or filled_shares < _ZERO
+            ):
+                raise SupervisedExecutionError(
+                    "filled_shares must be a finite non-negative Decimal"
+                )
         normalized_status = _require_nonblank(status, "status").strip().upper()
         if normalized_status not in _FILL_STATUSES:
             raise SupervisedExecutionError(
@@ -1180,17 +1190,20 @@ class SupervisedExecutionStore:
                     leg_id,
                 ),
             )
+            event_detail: dict[str, object] = {
+                "previous_filled_quantity": stored.filled_quantity,
+                "filled_quantity": filled_quantity,
+                "status": normalized_status,
+            }
+            if filled_shares is not None:
+                event_detail["filled_shares"] = canonical_decimal(filled_shares)
             _append_event(
                 connection,
                 event_type="FILL_PROGRESS",
                 intent_id=intent_id,
                 leg_id=leg_id,
                 actor="reconciler",
-                detail={
-                    "previous_filled_quantity": stored.filled_quantity,
-                    "filled_quantity": filled_quantity,
-                    "status": normalized_status,
-                },
+                detail=event_detail,
                 occurred_at=at_utc,
             )
             updated = connection.execute(
@@ -1651,18 +1664,45 @@ class SupervisedExecutionCoordinator:
                 ),
                 start=0,
             )
+            committed_sell_notional = decimal_sum(
+                [
+                    existing.order_notional
+                    for existing in existing_intents
+                    if existing.side == "SELL"
+                    and existing.symbol == intent.symbol
+                    and existing.status in open_statuses
+                    and existing.quantity is None
+                ]
+            )
             effective_available = decimal_subtract(available, Decimal(committed_sell))
             if intent.order_type == "market":
                 available_notional = (
                     _ZERO
                     if position_price is None
-                    else decimal_multiply(effective_available, position_price)
+                    else decimal_subtract(
+                        decimal_multiply(effective_available, position_price),
+                        committed_sell_notional,
+                    )
                 )
                 if available_notional < intent.order_notional:
                     return _rejected("INSUFFICIENT_AVAILABLE_TO_SELL")
             else:
                 assert intent.quantity is not None
-                if effective_available < Decimal(intent.quantity):
+                if (
+                    committed_sell_notional > _ZERO
+                    and position_price is not None
+                    and position_price > _ZERO
+                ):
+                    available_notional = decimal_subtract(
+                        decimal_multiply(effective_available, position_price),
+                        committed_sell_notional,
+                    )
+                    required_notional = decimal_multiply(
+                        Decimal(intent.quantity), position_price
+                    )
+                    if available_notional < required_notional:
+                        return _rejected("INSUFFICIENT_AVAILABLE_TO_SELL")
+                elif effective_available < Decimal(intent.quantity):
                     return _rejected("INSUFFICIENT_AVAILABLE_TO_SELL")
 
         try:

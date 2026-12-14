@@ -1078,3 +1078,65 @@ def test_poll_interval_seconds_must_be_positive(
             poll_interval_seconds=0.0,
             clock=_FakeClock([_SATURDAY_NIGHT_UTC]),
         )
+
+
+def test_prime_live_refreshes_clock_after_input_refresh_avoiding_future_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Observation stamped during refresh_inputs_fn must not fail as future."""
+    from datetime import timedelta
+
+    admission, packet = _make_low_turn_packet_and_admission(
+        valuation_session=_FRIDAY_VALUATION_SESSION,
+        as_of_utc=_MONDAY_OPEN_UTC,
+    )
+    monkeypatch.setattr(
+        pilot,
+        "admit_operational_market_input_packet",
+        lambda *args, **kwargs: (admission, packet),
+    )
+    monkeypatch.setattr(
+        pilot,
+        "q6_accepted_account_scope_attestation",
+        lambda: _TEST_ATTESTATION,
+    )
+    t_wake = _MONDAY_OPEN_UTC
+    t_obs = t_wake + timedelta(seconds=18)
+    t_after_refresh = t_wake + timedelta(seconds=20)
+    clock = _FakeClock([t_wake, t_after_refresh])
+
+    def _refresh(_now: datetime) -> tuple[Path, Path]:
+        obs = _write_shadow_observation_json(
+            tmp_path / "refreshed_future_obs.json",
+            observed_at=t_obs,
+            cash="100.00",
+        )
+        return tmp_path / "refreshed_future_packet", obs
+
+    target_session = t_wake.astimezone(ZoneInfo("America/New_York")).date()
+    phrase = pilot.expected_prime_live_phrase(
+        "low_turn_dual_trend",
+        max_order_notional=Decimal("50.00"),
+        max_session_notional=Decimal("100.00"),
+        target_session_date=target_session,
+    )
+    transport = FakeBrokerTransport()
+    result = pilot.run_supervised_pilot(
+        action="prime-live",
+        state_root=tmp_path / "state",
+        strategy="low_turn_dual_trend",
+        allow_fractional_shares=True,
+        max_order_notional=Decimal("50.00"),
+        max_session_notional=Decimal("100.00"),
+        max_orders_per_session=2,
+        execute_live_orders=True,
+        owner_live_consent=True,
+        live_order_dispatch_enabled=True,
+        transport=transport,
+        confirm_prime_fn=lambda _req, _ctx: phrase,
+        clock=clock,
+        sleep_fn=lambda _s: None,
+        refresh_inputs_fn=_refresh,
+    )
+    assert result["ok"] is True
+    assert result["orders_placed"] == 2

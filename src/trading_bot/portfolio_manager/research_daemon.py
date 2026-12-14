@@ -90,25 +90,46 @@ def load_daily_close_series_from_packet(
         raise ResearchDaemonError(f"INVALID_SIGNAL_DATASET:{exc}") from exc
 
     raw_bars = payload.get("bars") if isinstance(payload, dict) else None
-    if not isinstance(raw_bars, list):
+    raw_series = payload.get("series") if isinstance(payload, dict) else None
+    if not isinstance(raw_bars, list) and not isinstance(raw_series, list):
         raise ResearchDaemonError("SIGNAL_DATASET_MISSING_BARS")
 
     by_symbol: dict[str, dict[date, Decimal]] = defaultdict(dict)
-    for bar in raw_bars:
-        if not isinstance(bar, dict):
-            continue
-        sym = str(bar.get("symbol", "")).strip().upper()
-        raw_date = bar.get("session_date") or bar.get("date")
+
+    def _ingest_bar(sym: str, bar: object) -> None:
+        if not isinstance(bar, dict) or not sym:
+            return
+        raw_date = bar.get("session_date") or bar.get("date") or bar.get("d")
         raw_close = bar.get("close")
-        if not sym or not raw_date or raw_close is None:
-            continue
+        if raw_close is None:
+            raw_close = bar.get("c")
+        if not raw_date or raw_close is None:
+            return
         try:
             session_dt = date.fromisoformat(str(raw_date)[:10])
             close_dec = Decimal(str(raw_close))
         except (ValueError, InvalidOperation):
-            continue
+            return
         if close_dec.is_finite() and close_dec > _ZERO:
             by_symbol[sym][session_dt] = close_dec
+
+    if isinstance(raw_bars, list):
+        for bar in raw_bars:
+            if not isinstance(bar, dict):
+                continue
+            sym = str(bar.get("symbol", "")).strip().upper()
+            _ingest_bar(sym, bar)
+
+    if isinstance(raw_series, list):
+        for entry in raw_series:
+            if not isinstance(entry, dict):
+                continue
+            sym = str(entry.get("symbol", "")).strip().upper()
+            entry_bars = entry.get("bars")
+            if not sym or not isinstance(entry_bars, list):
+                continue
+            for bar in entry_bars:
+                _ingest_bar(sym, bar)
 
     if not by_symbol:
         raise ResearchDaemonError("SIGNAL_DATASET_NO_VALID_CLOSES")
@@ -202,10 +223,20 @@ def _select_weights(
                 r3 = _trailing_return(aligned[sym], idx, min(126, idx))
                 return (r1 + r2 + r3) / Decimal("3")
 
+        def_set = set(def_syms)
+        k_risk_syms = [s for s in symbols if s not in def_set] or risk_syms
         cash_score = _blend_score("SHY") if "SHY" in aligned else _ZERO
-        best_risk = max(risk_syms, key=lambda s: (_blend_score(s), s))
-        if _blend_score(best_risk) > cash_score:
-            return {best_risk: _ONE}
+        positive_risk = sorted(
+            ((_blend_score(s), s) for s in k_risk_syms if _blend_score(s) > cash_score),
+            key=lambda pair: (-pair[0], pair[1]),
+        )
+        if positive_risk:
+            top_n = 3 if len(k_risk_syms) > 3 else 1
+            chosen = [sym for _score, sym in positive_risk[:top_n]]
+            with localcontext() as ctx:
+                ctx.prec = 28
+                w = _ONE / Decimal(len(chosen))
+            return {sym: w for sym in chosen}
         best_def = max(def_syms, key=lambda s: (_blend_score(s), s))
         return {best_def: _ONE}
 

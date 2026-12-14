@@ -14,13 +14,23 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
+from uuid import uuid4
 
 from trading_bot.domain._validation import normalize_utc
 from trading_bot.portfolio_manager.gui_preferences import resolve_data_dirs
 from trading_bot.portfolio_manager.live_shadow_capture import (
+    _build_default_windows_transport,
+    capture_live_shadow_observation_json,
     q6_accepted_account_scope_attestation,
 )
-from trading_bot.portfolio_manager.models import AccountBinding
+from trading_bot.portfolio_manager.models import AccountBinding, PortfolioObservation
+from trading_bot.portfolio_manager.pm_shadow_strategy import (
+    LOW_TURN_DUAL_TREND_UNIVERSE,
+    STRATEGY_K_UNIVERSE,
+)
+from trading_bot.portfolio_manager.shadow_preview import (
+    load_shadow_observation_from_json,
+)
 from trading_bot.portfolio_manager.supervised_execution import (
     KillSwitchState,
     SupervisedExecutionError,
@@ -232,6 +242,39 @@ def _build_gui_windows_transport(runs_dir: Path):  # noqa: ANN202
     )
 
 
+def _build_gui_readonly_observer(
+    *,
+    runs_dir: Path,
+    strategy: str,
+) -> Callable[[], PortfolioObservation]:
+    """Build a strictly read-only Robinhood observer for post-dispatch polling."""
+    attestation = q6_accepted_account_scope_attestation()
+    binding = AccountBinding(attestation.account_fingerprint)
+    symbols: tuple[str, ...] = (
+        STRATEGY_K_UNIVERSE
+        if strategy == "strategy_k"
+        else LOW_TURN_DUAL_TREND_UNIVERSE
+    )
+    poll_dir = runs_dir / "primed-live" / "lifecycle-polls"
+
+    def _observe() -> PortfolioObservation:
+        poll_dir.mkdir(parents=True, exist_ok=True)
+        out_file = poll_dir / f"poll-{uuid4().hex}.json"
+        ro_transport = _build_default_windows_transport()
+        capture_live_shadow_observation_json(
+            output_file=out_file,
+            transport=ro_transport,
+            symbols=symbols,
+        )
+        return load_shadow_observation_from_json(
+            out_file,
+            account_binding=binding,
+            attestation=attestation,
+        )
+
+    return _observe
+
+
 def cancel_pilot_open_orders(
     data_root: str | Path,
     *,
@@ -270,6 +313,8 @@ def execute_pilot_prime_live(
     clock: Callable[[], datetime] | None = None,
     sleep_fn: Callable[[float], None] | None = None,
     refresh_inputs_fn=None,  # noqa: ANN001
+    observe_after_dispatch_fn: Callable[[], PortfolioObservation] | None = None,
+    monitor_lifecycle: bool | None = None,
 ) -> dict[str, object]:
     """Run ``prime-live`` only after verifying the operator's exact phrase."""
     if not isinstance(config, SupervisedPilotGuiConfig):
@@ -285,10 +330,22 @@ def execute_pilot_prime_live(
 
     dirs = resolve_data_dirs(data_root)
     dirs.ensure_exists()
+    using_live_transport = transport is None
     active_transport = (
-        transport
-        if transport is not None
-        else _build_gui_windows_transport(dirs.runs_dir)
+        _build_gui_windows_transport(dirs.runs_dir)
+        if using_live_transport
+        else transport
+    )
+    effective_observer = observe_after_dispatch_fn
+    if effective_observer is None and using_live_transport:
+        effective_observer = _build_gui_readonly_observer(
+            runs_dir=dirs.runs_dir,
+            strategy=config.strategy,
+        )
+    effective_monitor = (
+        effective_observer is not None
+        if monitor_lifecycle is None
+        else bool(monitor_lifecycle)
     )
     try:
         return run_supervised_pilot(
@@ -312,6 +369,8 @@ def execute_pilot_prime_live(
             poll_interval_seconds=config.poll_interval_seconds,
             work_dir=dirs.runs_dir / "primed-live",
             refresh_inputs_fn=refresh_inputs_fn,
+            monitor_lifecycle=effective_monitor,
+            observe_after_dispatch_fn=effective_observer,
         )
     except SupervisedPilotCliError as exc:
         raise GuiSupervisedControlError(str(exc)) from exc

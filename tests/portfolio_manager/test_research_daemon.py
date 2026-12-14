@@ -143,3 +143,63 @@ def test_ai_research_tab_loads_persisted_pivot_evidence_and_shows_button(
     finally:
         window.close()
         app.processEvents()
+
+
+def test_research_daemon_parses_real_alpaca_series_schema_and_strategy_k(
+    tmp_path: Path,
+) -> None:
+    """Real Alpaca signal-dataset.json uses series -> [{symbol, bars: [{d, c}]}]."""
+    import json
+    from datetime import date, timedelta
+
+    from trading_bot.portfolio_manager.research_daemon import (
+        load_daily_close_series_from_packet,
+    )
+
+    packet_dir = tmp_path / "alpaca-packet"
+    packet_dir.mkdir(parents=True, exist_ok=True)
+
+    symbols = ("SPY", "QQQ", "SHY", "IEF", "XLK", "XLF", "SMH")
+    rates = {
+        "SPY": Decimal("1.0005"),
+        "QQQ": Decimal("1.0007"),
+        "SHY": Decimal("1.0001"),
+        "IEF": Decimal("1.0002"),
+        "XLK": Decimal("1.0012"),
+        "XLF": Decimal("1.0009"),
+        "SMH": Decimal("1.0018"),
+    }
+    start = date(2026, 1, 2)
+    dates: list[date] = []
+    cur = start
+    while len(dates) < 90:
+        if cur.weekday() < 5:
+            dates.append(cur)
+        cur += timedelta(days=1)
+
+    series_payload = []
+    for sym in symbols:
+        price = Decimal("100.00")
+        bars = []
+        for dt in dates:
+            price = (price * rates[sym]).quantize(Decimal("0.01"))
+            bars.append({"d": dt.isoformat(), "c": str(price)})
+        series_payload.append({"symbol": sym, "bars": bars})
+
+    (packet_dir / "signal-dataset.json").write_text(
+        json.dumps({"schema": "arch152/v1", "series": series_payload}),
+        encoding="utf-8",
+    )
+
+    loaded = load_daily_close_series_from_packet(packet_dir)
+    assert set(loaded.keys()) == set(symbols)
+    assert len(loaded["SMH"]) == 90
+
+    result = run_after_hours_research(
+        tmp_path,
+        packet_dir=packet_dir,
+        active_strategy="strategy_k",
+    )
+    assert result.advisory_only is True
+    assert result.assessment.active.strategy_id == "strategy_k"
+    assert result.evidence_file.is_file()

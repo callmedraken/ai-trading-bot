@@ -240,6 +240,14 @@ def refresh_live_shadow_inputs(
     if int(capture_summary.get("orders_placed", 0)) != 0:
         raise GuiAutoRefreshError("READ_ONLY_CAPTURE_REPORTED_NONZERO_ORDERS")
 
+    # Re-read the clock after Alpaca + Robinhood network I/O completes so
+    # ``shadow_clock`` is never frozen behind ``observation.observed_at``
+    # (which would otherwise fail research with OBSERVATION_FROM_FUTURE).
+    refreshed_utc = normalize_utc(
+        datetime.now(UTC) if clock is None else clock(),
+        field_name="refreshed_utc",
+    )
+
     effective_reserve = (
         preferences.withdrawal_reserve_pct
         if preferences.shadow_strategy in ("low_turn_dual_trend", "strategy_k")
@@ -263,7 +271,7 @@ def refresh_live_shadow_inputs(
     )
     service = builder(
         args,
-        shadow_clock=lambda: now_utc,
+        shadow_clock=clock,
     )
     valuation_session = str(
         admit_summary.get("valuation_session")
@@ -276,7 +284,7 @@ def refresh_live_shadow_inputs(
     return AutoRefreshResult(
         packet_dir=packet_dir,
         observation_file=observation_file,
-        refreshed_at_utc=now_utc,
+        refreshed_at_utc=refreshed_utc,
         valuation_session=valuation_session,
         account_fingerprint=account_fingerprint,
         quotes_count=quotes_count,

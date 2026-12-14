@@ -450,6 +450,110 @@ def test_qmessagebox_int_yes_works_for_reset_prime_and_cancel(
         assert QThreadPool.globalInstance().waitForDone(5000)
         app.processEvents()
         assert len(cancel_calls) == 1
+        # Standby banner must be cleared after pilot-prime-live completes.
+        assert window._standby_status_label.text() == ""
+    finally:
+        window.close()
+        app.processEvents()
+        service.stop()
+
+
+def test_gui_auto_refresh_uses_live_clock_not_frozen_pre_capture_timestamp(
+    tmp_path: Path,
+) -> None:
+    """refresh_live_shadow_inputs must not freeze shadow_clock behind capture time."""
+    from trading_bot.portfolio_manager.gui_auto_refresh import (
+        refresh_live_shadow_inputs,
+    )
+    from trading_bot.portfolio_manager.gui_preferences import (
+        PortfolioManagerPreferences,
+    )
+
+    captured_shadow_clocks: list[object] = []
+
+    class _FakeService:
+        pass
+
+    def _fake_builder(_args, *, shadow_clock=None):  # noqa: ANN001, ANN202
+        captured_shadow_clocks.append(shadow_clock)
+        return _FakeService()
+
+    t_before = datetime(2026, 12, 14, 14, 35, 0, tzinfo=UTC)
+    t_after = datetime(2026, 12, 14, 14, 35, 22, tzinfo=UTC)
+    ticks = iter([t_before, t_after])
+
+    res = refresh_live_shadow_inputs(
+        data_root=tmp_path,
+        preferences=PortfolioManagerPreferences(),
+        clock=lambda: next(ticks),
+        acquire_fn=lambda **_kw: {"valuation_session": "2026-12-11"},
+        admit_fn=lambda **_kw: {"valuation_session": "2026-12-11"},
+        capture_fn=lambda **_kw: {
+            "account_fingerprint": "a" * 64,
+            "quotes_count": 4,
+            "orders_placed": 0,
+        },
+        service_builder=_fake_builder,
+    )
+    assert res.refreshed_at_utc == t_after
+    assert len(captured_shadow_clocks) == 1
+    assert captured_shadow_clocks[0] is not None
+
+    # When clock=None (real desktop app), shadow_clock passed to builder must be None
+    # so the service reads live wall-clock UTC instead of a stale pre-capture value.
+    captured_shadow_clocks.clear()
+    refresh_live_shadow_inputs(
+        data_root=tmp_path,
+        preferences=PortfolioManagerPreferences(),
+        clock=None,
+        acquire_fn=lambda **_kw: {"valuation_session": "2026-12-11"},
+        admit_fn=lambda **_kw: {"valuation_session": "2026-12-11"},
+        capture_fn=lambda **_kw: {
+            "account_fingerprint": "a" * 64,
+            "quotes_count": 4,
+            "orders_placed": 0,
+        },
+        service_builder=_fake_builder,
+    )
+    assert captured_shadow_clocks == [None]
+
+
+def test_prime_live_clears_standby_banner_on_halt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Halted pilot-prime-live must clear the top standby banner."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QThreadPool
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    from trading_bot.portfolio_manager.operational_window import PortfolioManagerWindow
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        staticmethod(lambda *_a, **_kw: QMessageBox.StandardButton.Yes),
+    )
+
+    def _failing_prime(_cfg, _phrase):  # noqa: ANN001, ANN202
+        raise RuntimeError("OBSERVATION_LOAD_FAILED:OBSERVATION_FROM_FUTURE")
+
+    service = build_synthetic_service(state_root=tmp_path / "svc")
+    window = PortfolioManagerWindow(
+        service,
+        theme="dark",
+        data_root=tmp_path,
+        standby_clock=lambda: datetime(2026, 12, 13, 20, 0, tzinfo=UTC),
+        pilot_prime_live_fn=_failing_prime,
+    )
+    try:
+        window._pilot_prime_live_button.click()
+        assert QThreadPool.globalInstance().waitForDone(5000)
+        app.processEvents()
+        assert "OBSERVATION_FROM_FUTURE" in window._pilot_status_label.text()
+        assert window._standby_status_label.text() == ""
     finally:
         window.close()
         app.processEvents()

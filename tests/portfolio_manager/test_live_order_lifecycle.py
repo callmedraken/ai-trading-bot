@@ -463,3 +463,107 @@ def test_activity_tab_renders_supervised_live_bot_orders(tmp_path: Path) -> None
     finally:
         window.close()
         app.processEvents()
+
+
+def test_lifecycle_monitor_tracks_fractional_fills_and_persists_decimal_shares(
+    tmp_path: Path,
+) -> None:
+    """Fractional dollar orders (quantity=None) preserve exact Decimal filled_shares."""
+    t0 = datetime(2026, 12, 14, 15, 0, tzinfo=UTC)
+    store = SupervisedExecutionStore(tmp_path / "state", _FP)
+    transport = _FakeBrokerTransport()
+    policy = SupervisedExecutionPolicy(
+        live_order_dispatch_enabled=True,
+        max_order_notional_usd=Decimal("100.00"),
+        approved_symbols=frozenset({Symbol("SPY")}),
+        maximum_observation_age=timedelta(minutes=5),
+    )
+    coordinator = SupervisedExecutionCoordinator(
+        account_binding=AccountBinding(_FP),
+        policy=policy,
+        store=store,
+        transport=transport,
+        enforce_trading_window=False,
+    )
+    obs_init = _make_observation(observed_at=t0)
+    intent = SupervisedOrderIntent(
+        intent_id="11111111-1111-5111-8111-111111111111",
+        leg_id="22222222-2222-5222-8222-222222222222",
+        account_fingerprint=_FP,
+        symbol=Symbol("SPY"),
+        side="BUY",
+        quantity=None,
+        limit_price=None,
+        preview_digest="a" * 64,
+        observation_snapshot_id=obs_init.snapshot_id,
+        order_type="market",
+        dollar_amount=Decimal("45.00"),
+    )
+    approval = coordinator.authorize_order(
+        intent, approved_by="owner", approved_at=t0, approved_monotonic_ns=100
+    )
+    res = coordinator.dispatch_order(
+        approval, obs_init, now_utc=t0, now_monotonic_ns=200
+    )
+    assert res.status == "SUBMITTED"
+    stored = store.get_intent(intent.intent_id, intent.leg_id)
+    assert stored is not None
+
+    obs_seq = iter(
+        [
+            _make_observation(
+                observed_at=t0 + timedelta(seconds=5),
+                orders=(
+                    OrderObservation(
+                        order_id="rh-ord-001",
+                        symbol=Symbol("SPY"),
+                        side="BUY",
+                        state="partially_filled",
+                        quantity=None,
+                        filled_quantity=Decimal("0.03124"),
+                        created_at=t0,
+                    ),
+                ),
+            ),
+            _make_observation(
+                observed_at=t0 + timedelta(seconds=10),
+                orders=(
+                    OrderObservation(
+                        order_id="rh-ord-001",
+                        symbol=Symbol("SPY"),
+                        side="BUY",
+                        state="filled",
+                        quantity=None,
+                        filled_quantity=Decimal("0.06248"),
+                        created_at=t0,
+                    ),
+                ),
+            ),
+            _make_observation(observed_at=t0 + timedelta(seconds=12), orders=()),
+        ]
+    )
+
+    monitor = LiveOrderLifecycleMonitor(
+        coordinator=coordinator,
+        observe_fn=lambda: next(obs_seq),
+        policy=LiveOrderLifecyclePolicy(poll_interval_seconds=1.0),
+        clock=lambda: t0 + timedelta(seconds=15),
+        sleep_fn=lambda _s: None,
+    )
+    report = monitor.monitor_and_reconcile([stored])
+    assert report.outcome is OrderLifecycleOutcome.ALL_FILLED
+    assert report.reconciliation_clean is True
+
+    import json
+    import sqlite3
+
+    db_path = tmp_path / "state" / _FP / "supervised-execution.sqlite3"
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT detail_json FROM broker_execution_events "
+            "WHERE event_type = 'FILL_PROGRESS' ORDER BY sequence ASC"
+        ).fetchall()
+    fill_details = [json.loads(r[0]) for r in rows]
+    assert len(fill_details) == 2
+    assert Decimal(fill_details[0]["filled_shares"]) == Decimal("0.03124")
+    assert Decimal(fill_details[1]["filled_shares"]) == Decimal("0.06248")

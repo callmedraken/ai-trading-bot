@@ -172,11 +172,13 @@ def _match_observed_order(
 def _map_broker_status(
     observed: OrderObservation,
     stored: StoredExecutionIntent,
-) -> tuple[str, int] | None:
-    """Translate a broker ``OrderObservation`` into ``(status, filled_qty)``."""
+) -> tuple[str, int, Decimal | None] | None:
+    """Translate ``OrderObservation`` into ``(status, filled_qty, filled_shares)``."""
     raw = observed.state.strip().upper()
     filled_raw = observed.filled_quantity
-    if filled_raw is not None and filled_raw >= Decimal("0"):
+    filled_shares: Decimal | None = None
+    if filled_raw is not None and filled_raw.is_finite() and filled_raw >= Decimal("0"):
+        filled_shares = filled_raw
         filled_int = int(filled_raw)
     else:
         filled_int = stored.filled_quantity
@@ -187,19 +189,31 @@ def _map_broker_status(
 
     if raw in {"FILLED", "EXECUTED", "COMPLETE", "COMPLETED"}:
         final_qty = stored.quantity if stored.quantity is not None else filled_int
-        return "FILLED", final_qty
+        return "FILLED", final_qty, filled_shares
     if raw in {"CANCELLED", "CANCELED", "EXPIRED"}:
-        return "CANCELLED", filled_int
+        return "CANCELLED", filled_int, filled_shares
     if raw in {"REJECTED", "FAILED", "DENIED"}:
-        return "REJECTED", filled_int
-    if raw in {"PARTIALLY_FILLED", "PARTIAL"} or (
-        stored.quantity is not None and 0 < filled_int < stored.quantity
+        return "REJECTED", filled_int, filled_shares
+    if (
+        raw in {"PARTIALLY_FILLED", "PARTIAL"}
+        or (stored.quantity is not None and 0 < filled_int < stored.quantity)
+        or (
+            stored.quantity is None
+            and filled_shares is not None
+            and filled_shares > Decimal("0")
+        )
     ):
-        return "PARTIALLY_FILLED", filled_int
+        return "PARTIALLY_FILLED", filled_int, filled_shares
     if not observed.pending and not observed.state_uncertain:
         if stored.quantity is not None and filled_int == stored.quantity:
-            return "FILLED", filled_int
-        return "CANCELLED", filled_int
+            return "FILLED", filled_int, filled_shares
+        if (
+            stored.quantity is None
+            and filled_shares is not None
+            and filled_shares > Decimal("0")
+        ):
+            return "FILLED", filled_int, filled_shares
+        return "CANCELLED", filled_int, filled_shares
     return None
 
 
@@ -223,6 +237,7 @@ class LiveOrderLifecycleMonitor:
         self._coordinator = coordinator
         self._observe_fn = observe_fn
         self._policy = LiveOrderLifecyclePolicy() if policy is None else policy
+        self._uses_wall_clock = clock is None
         self._clock = (lambda: datetime.now(UTC)) if clock is None else clock
         self._sleep_fn = time.sleep if sleep_fn is None else sleep_fn
         self._calendar = NYSEMarketCalendar() if calendar is None else calendar
@@ -335,6 +350,8 @@ class LiveOrderLifecycleMonitor:
                     completed_at_utc=now_utc,
                     summary=f"Fill monitoring halted on observation error: {exc}",
                 )
+            if self._uses_wall_clock:
+                now_utc = normalize_utc(self._clock(), field_name="now_utc")
 
             if observation.account_fingerprint != (
                 self._coordinator.account_binding.fingerprint
@@ -366,12 +383,13 @@ class LiveOrderLifecycleMonitor:
                 mapped = _map_broker_status(observed_order, item)
                 if mapped is None:
                     continue
-                new_status, new_filled = mapped
+                new_status, new_filled, new_filled_shares = mapped
                 if new_status != item.status or new_filled != item.filled_quantity:
                     self._coordinator.store.record_fill_progress(
                         item.intent_id,
                         item.leg_id,
                         filled_quantity=new_filled,
+                        filled_shares=new_filled_shares,
                         status=new_status,
                         at=now_utc,
                     )
@@ -412,6 +430,8 @@ class LiveOrderLifecycleMonitor:
         # Post-trade reconciliation against fresh broker observation.
         try:
             final_obs = self._observe_fn()
+            if self._uses_wall_clock:
+                now_utc = normalize_utc(self._clock(), field_name="now_utc")
             recon = self._coordinator.reconcile_broker_state(final_obs, as_of=now_utc)
         except Exception as exc:  # noqa: BLE001
             self._coordinator.engage_kill_switch(

@@ -2970,7 +2970,7 @@ class PortfolioManagerWindow(QMainWindow):
         elif kill_state is not None or pilot_kill_state is not None:
             _set_label_text(
                 self._kill_switch_status,
-                "Kill switch: READY (clear)",
+                "Kill switch: READY (standby)",
                 tooltip=True,
             )
             _set_enabled(

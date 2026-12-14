@@ -15,10 +15,13 @@ from PySide6.QtCore import (
     Qt,
     QThreadPool,
     QTimer,
+    QUrl,
     Signal,
 )
 from PySide6.QtGui import (
+    QAction,
     QCloseEvent,
+    QDesktopServices,
     QFontMetrics,
     QKeySequence,
     QShortcut,
@@ -38,12 +41,16 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QSpinBox,
     QStackedWidget,
+    QStyle,
+    QSystemTrayIcon,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -70,6 +77,10 @@ from trading_bot.portfolio_manager.gui_autonomous_loop import (
     ContinuousShadowController,
     load_persisted_equity_curve,
     record_shadow_equity_point,
+)
+from trading_bot.portfolio_manager.gui_desktop_ops import (
+    DesktopOperationalLogger,
+    read_recent_log_lines,
 )
 from trading_bot.portfolio_manager.gui_preferences import (
     GuiPreferencesError,
@@ -491,6 +502,12 @@ class PortfolioManagerWindow(QMainWindow):
         self._continuous_controller: ContinuousShadowController | None = None
         self._continuous_snapshot: ContinuousLoopSnapshot | None = None
         self._last_applied_continuous_refresh: AutoRefreshResult | None = None
+        self._ops_logger: DesktopOperationalLogger | None = (
+            DesktopOperationalLogger(self._data_root)
+            if self._data_root is not None
+            else None
+        )
+        self._tray_icon: QSystemTrayIcon | None = None
         self._live_refresh_status = ""
         self._oauth_reconnect_status = ""
         self._closing = False
@@ -750,6 +767,13 @@ class PortfolioManagerWindow(QMainWindow):
         self._timer = QTimer(self)
         self._timer.setInterval(refresh_ms)
         self._timer.timeout.connect(self._refresh)
+        self._init_system_tray()
+        if self._ops_logger is not None:
+            mode_val = self._service.snapshot().operating_mode.value
+            self._ops_logger.log(
+                "APP_START",
+                f"Portfolio Manager window opened (mode={mode_val}).",
+            )
         self._refresh()
         self._timer.start()
         if (
@@ -1529,7 +1553,76 @@ class PortfolioManagerWindow(QMainWindow):
             )
             sources_layout.addWidget(self._oauth_reconnect_label)
         layout.addWidget(sources_card)
+
+        logs_card, logs_layout = self._card(
+            "Operational logs & data folder", self._pages[6]
+        )
+        logs_card.setObjectName("pmLogsCard")
+        logs_actions = QHBoxLayout()
+        logs_actions.setSpacing(8)
+        self._open_data_folder_button = QPushButton("Open Data Folder", logs_card)
+        self._open_data_folder_button.setObjectName("pmOpenDataFolder")
+        self._open_data_folder_button.setEnabled(self._data_root is not None)
+        self._open_data_folder_button.clicked.connect(self._open_data_folder)
+        logs_actions.addWidget(self._open_data_folder_button)
+        logs_actions.addStretch(1)
+        logs_layout.addLayout(logs_actions)
+        self._recent_logs_viewer = QPlainTextEdit(logs_card)
+        self._recent_logs_viewer.setObjectName("pmRecentLogsViewer")
+        self._recent_logs_viewer.setReadOnly(True)
+        self._recent_logs_viewer.setMaximumBlockCount(200)
+        self._recent_logs_viewer.setMinimumHeight(140)
+        self._recent_logs_viewer.setPlaceholderText(
+            "No operational log entries recorded yet."
+        )
+        logs_layout.addWidget(self._recent_logs_viewer)
+        layout.addWidget(logs_card)
         layout.addStretch(1)
+
+    def _init_system_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(self)
+        tray.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon))
+        tray.setToolTip("Portfolio Manager (Read-Only Shadow)")
+        menu = QMenu(self)
+        show_action = QAction("Show Window", self)
+        show_action.triggered.connect(self._restore_from_tray)
+        menu.addAction(show_action)
+        kill_action = QAction("Engage Kill Switch", self)
+        kill_action.triggered.connect(self._trigger_emergency_kill_switch)
+        menu.addAction(kill_action)
+        menu.addSeparator()
+        quit_action = QAction("Quit Safely", self)
+        quit_action.triggered.connect(self.close)
+        menu.addAction(quit_action)
+        tray.setContextMenu(menu)
+        tray.show()
+        self._tray_icon = tray
+
+    def _restore_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _notify_tray(self, title: str, message: str, *, critical: bool = False) -> None:
+        if self._ops_logger is not None:
+            self._ops_logger.log(
+                "ALERT" if critical else "NOTIFY",
+                f"{title}: {message}",
+                level="WARNING" if critical else "INFO",
+            )
+        if self._tray_icon is not None and self._tray_icon.isVisible():
+            icon = (
+                QSystemTrayIcon.MessageIcon.Critical
+                if critical
+                else QSystemTrayIcon.MessageIcon.Information
+            )
+            self._tray_icon.showMessage(title, message, icon, 6000)
+
+    def _open_data_folder(self) -> None:
+        if self._data_root is not None:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._data_root)))
 
     def _show_page(self, index: int) -> None:
         self._stack.setCurrentIndex(index)
@@ -1895,6 +1988,11 @@ class PortfolioManagerWindow(QMainWindow):
             return
         self._set_standby_status(
             "EMERGENCY KILL SWITCH ENGAGED — durable halt persisted (0 orders)."
+        )
+        self._notify_tray(
+            "Kill Switch Engaged",
+            "Durable halt persisted; all standby and live execution stopped.",
+            critical=True,
         )
         if hasattr(self, "_pilot_status_label"):
             self._pilot_status_label.setText(
@@ -2723,6 +2821,11 @@ class PortfolioManagerWindow(QMainWindow):
                 f"— next open {next_open_text}"
             )
         _set_label_text(self._trading_window_label, window_text, tooltip=True)
+        if self._data_root is not None and hasattr(self, "_recent_logs_viewer"):
+            recent_lines = read_recent_log_lines(self._data_root, max_lines=60)
+            joined = "\n".join(recent_lines)
+            if joined != self._recent_logs_viewer.toPlainText():
+                self._recent_logs_viewer.setPlainText(joined)
 
     def _render_simulation_actions(self, snapshot: PortfolioManagerSnapshot) -> None:
         is_simulation = snapshot.operating_mode is OperatingMode.SYNTHETIC_SIMULATION
@@ -3467,6 +3570,12 @@ class PortfolioManagerWindow(QMainWindow):
             self._service.stop()
         if self._service.shutdown_complete():
             self._timer.stop()
+            if self._ops_logger is not None:
+                self._ops_logger.log("APP_CLOSE", "Portfolio Manager closed cleanly.")
+                self._ops_logger.close()
+                self._ops_logger = None
+            if self._tray_icon is not None:
+                self._tray_icon.hide()
             event.accept()
         else:
             self._lifecycle.setText(

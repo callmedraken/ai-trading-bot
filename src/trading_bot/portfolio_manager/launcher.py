@@ -12,6 +12,10 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from trading_bot.portfolio_manager.gui_desktop_ops import (
+    SingleInstanceLock,
+    SingleInstanceLockError,
+)
 from trading_bot.portfolio_manager.gui_preferences import (
     DEFAULT_PM_DATA_ROOT,
     GuiPreferencesError,
@@ -72,7 +76,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     from trading_bot.portfolio_manager.application import main as application_main
 
-    return application_main(app_argv)
+    try:
+        with SingleInstanceLock(parsed.data_root):
+            return application_main(app_argv)
+    except SingleInstanceLockError:
+        print(
+            "Portfolio Manager is already running for this data folder.",
+            file=sys.stderr,
+        )
+        return 3
 
 
 if __name__ == "__main__":

@@ -1140,3 +1140,676 @@ def test_prime_live_refreshes_clock_after_input_refresh_avoiding_future_error(
     )
     assert result["ok"] is True
     assert result["orders_placed"] == 2
+
+
+def _make_pm_observation(
+    *,
+    observed_at: datetime,
+    cash: Decimal,
+    unleveraged_buying_power: Decimal,
+    broker_equity: Decimal,
+    positions: tuple[object, ...] = (),
+    orders: tuple[object, ...] = (),
+):
+    from trading_bot.portfolio_manager.models import (
+        ObservationCoverage,
+        ObservationProvenance,
+        OrderCoverage,
+        PortfolioObservation,
+    )
+
+    return PortfolioObservation(
+        account_fingerprint=_TEST_ATTESTATION.account_fingerprint,
+        provenance=ObservationProvenance.ROBINHOOD_READ_ONLY,
+        observed_at=observed_at,
+        cash=cash,
+        buying_power=unleveraged_buying_power,
+        unleveraged_buying_power=unleveraged_buying_power,
+        broker_reported_equity=broker_equity,
+        positions=positions,  # type: ignore[arg-type]
+        orders=orders,  # type: ignore[arg-type]
+        coverage=ObservationCoverage(
+            account_bound=True,
+            portfolio_complete=True,
+            positions_complete=True,
+            quotes_complete=True,
+            pagination_complete=True,
+            order_scope=OrderCoverage.ROBINHOOD_AGENTIC_BOUNDED,
+        ),
+    )
+
+
+def test_build_pilot_intents_sell_first_min_trade_and_dust_control() -> None:
+    from uuid import uuid4
+
+    from trading_bot.domain import Symbol
+    from trading_bot.portfolio_manager.models import PositionObservation
+    from trading_bot.portfolio_manager.risk import RiskDisposition, RiskEvaluation
+    from trading_bot.portfolio_manager.shadow_preview import (
+        ShadowPortfolioSnapshot,
+        ShadowRiskPreview,
+    )
+
+    obs = _make_pm_observation(
+        observed_at=_IN_WINDOW_UTC,
+        cash=Decimal("50.00"),
+        unleveraged_buying_power=Decimal("50.00"),
+        broker_equity=Decimal("63.00"),
+        positions=(
+            PositionObservation(
+                symbol=Symbol("QQQ"),
+                quantity=Decimal("0.010000"),
+                available_to_sell=Decimal("0.010000"),
+                average_cost=Decimal("300.00"),
+                current_price=Decimal("300.00"),
+                price_observed_at=_IN_WINDOW_UTC,
+            ),
+            PositionObservation(
+                symbol=Symbol("IEF"),
+                quantity=Decimal("0.100000"),
+                available_to_sell=Decimal("0.100000"),
+                average_cost=Decimal("100.00"),
+                current_price=Decimal("100.00"),
+                price_observed_at=_IN_WINDOW_UTC,
+            ),
+        ),
+    )
+    shadow_snapshot = object.__new__(ShadowPortfolioSnapshot)
+    object.__setattr__(shadow_snapshot, "observation", obs)
+
+    evaluations = (
+        # Small drift BUY ($3.00 < $5.00 min_trade_notional) -> skipped
+        RiskEvaluation(
+            recommendation_id=uuid4(),
+            symbol=Symbol("SHY"),
+            disposition=RiskDisposition.PREVIEW_APPROVED,
+            codes=(),
+            price=Decimal("80.00"),
+            order_side="BUY",
+            order_quantity=Decimal("0.0375"),
+            estimated_gross_notional=Decimal("3.00"),
+            estimated_slippage=Decimal("0"),
+            estimated_commission=Decimal("0"),
+        ),
+        # Normal BUY ($20.00) -> emitted AFTER sells
+        RiskEvaluation(
+            recommendation_id=uuid4(),
+            symbol=Symbol("SPY"),
+            disposition=RiskDisposition.PREVIEW_APPROVED,
+            codes=(),
+            price=Decimal("500.00"),
+            order_side="BUY",
+            order_quantity=Decimal("0.04"),
+            estimated_gross_notional=Decimal("20.00"),
+            estimated_slippage=Decimal("0"),
+            estimated_commission=Decimal("0"),
+        ),
+        # Full-exit SELL ($3.00 < $5.00 min_trade_notional) -> STILL emitted
+        RiskEvaluation(
+            recommendation_id=uuid4(),
+            symbol=Symbol("QQQ"),
+            disposition=RiskDisposition.PREVIEW_APPROVED,
+            codes=(),
+            price=Decimal("300.00"),
+            order_side="SELL",
+            order_quantity=Decimal("0.010000"),
+            estimated_gross_notional=Decimal("3.00"),
+            estimated_slippage=Decimal("0"),
+            estimated_commission=Decimal("0"),
+        ),
+        # Partial SELL ($9.40 of $10.00 -> $0.60 dust < $1.00) -> bumped to $10.00
+        RiskEvaluation(
+            recommendation_id=uuid4(),
+            symbol=Symbol("IEF"),
+            disposition=RiskDisposition.PREVIEW_APPROVED,
+            codes=(),
+            price=Decimal("100.00"),
+            order_side="SELL",
+            order_quantity=Decimal("0.094000"),
+            estimated_gross_notional=Decimal("9.40"),
+            estimated_slippage=Decimal("0"),
+            estimated_commission=Decimal("0"),
+        ),
+    )
+    preview = object.__new__(ShadowRiskPreview)
+    object.__setattr__(preview, "preview_id", str(uuid4()))
+    object.__setattr__(preview, "decision_batch_id", str(uuid4()))
+    object.__setattr__(preview, "shadow_snapshot", shadow_snapshot)
+    object.__setattr__(preview, "evaluations", evaluations)
+
+    intents = pilot.build_pilot_intents_from_preview(
+        preview,
+        account_fingerprint=_TEST_ATTESTATION.account_fingerprint,
+        allow_fractional_shares=True,
+        max_order_notional=Decimal("50.00"),
+        min_trade_notional=Decimal("5.00"),
+    )
+    assert [(i.side, i.symbol.value, i.dollar_amount) for i in intents] == [
+        ("SELL", "QQQ", Decimal("3.00")),
+        ("SELL", "IEF", Decimal("10.00")),
+        ("BUY", "SPY", Decimal("20.00")),
+    ]
+
+
+def _patch_two_phase_rotation_preview(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    sell_notional: Decimal = Decimal("45.00"),
+    buy_notional: Decimal = Decimal("45.00"),
+    include_sell: bool = True,
+) -> None:
+    from uuid import uuid4
+
+    from trading_bot.domain import Symbol
+    from trading_bot.portfolio_manager.risk import RiskDisposition, RiskEvaluation
+    from trading_bot.portfolio_manager.shadow_preview import ShadowRiskPreview
+
+    class _RotationPipeline:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            del args, kwargs
+
+        def preview(self, shadow_snapshot, *, decision_at):  # noqa: ANN001, ANN202
+            del decision_at
+            evals: list[RiskEvaluation] = [
+                RiskEvaluation(
+                    recommendation_id=uuid4(),
+                    symbol=Symbol("SPY"),
+                    disposition=RiskDisposition.PREVIEW_APPROVED,
+                    codes=(),
+                    price=Decimal("500.00"),
+                    order_side="BUY",
+                    order_quantity=(buy_notional / Decimal("500.00")),
+                    estimated_gross_notional=buy_notional,
+                    estimated_slippage=Decimal("0"),
+                    estimated_commission=Decimal("0"),
+                ),
+            ]
+            if include_sell:
+                evals.append(
+                    RiskEvaluation(
+                        recommendation_id=uuid4(),
+                        symbol=Symbol("QQQ"),
+                        disposition=RiskDisposition.PREVIEW_APPROVED,
+                        codes=(),
+                        price=Decimal("450.00"),
+                        order_side="SELL",
+                        order_quantity=(sell_notional / Decimal("450.00")),
+                        estimated_gross_notional=sell_notional,
+                        estimated_slippage=Decimal("0"),
+                        estimated_commission=Decimal("0"),
+                    )
+                )
+            preview = object.__new__(ShadowRiskPreview)
+            object.__setattr__(preview, "preview_id", str(uuid4()))
+            object.__setattr__(preview, "decision_batch_id", str(uuid4()))
+            object.__setattr__(preview, "shadow_snapshot", shadow_snapshot)
+            object.__setattr__(preview, "evaluations", tuple(evals))
+            return preview, None
+
+    monkeypatch.setattr(
+        pilot, "LowTurnDualTrendShadowStrategyPipeline", _RotationPipeline
+    )
+
+
+def _write_invested_qqq_observation_json(
+    path: Path,
+    *,
+    observed_at: datetime = _IN_WINDOW_UTC,
+    cash: str = "0.00",
+    unleveraged_bp: str = "0.00",
+) -> Path:
+    _write_shadow_observation_json(path, observed_at=observed_at, cash=cash)
+    artifact = json.loads(path.read_text(encoding="utf-8"))
+    observed_iso = observed_at.isoformat().replace("+00:00", "Z")
+    artifact["portfolio_payload"]["data"]["total_value"] = "100.00"
+    artifact["portfolio_payload"]["data"]["cash"] = cash
+    artifact["portfolio_payload"]["data"]["equity_value"] = "100.00"
+    artifact["portfolio_payload"]["data"]["buying_power"]["buying_power"] = (
+        unleveraged_bp
+    )
+    artifact["portfolio_payload"]["data"]["buying_power"][
+        "unleveraged_buying_power"
+    ] = unleveraged_bp
+    artifact["position_pages"] = [
+        {
+            "data": {
+                "positions": [
+                    {
+                        "symbol": "QQQ",
+                        "type": "long",
+                        "asset_type": "etf",
+                        "quantity": "0.250000",
+                        "shares_available_for_sells": "0.250000",
+                        "average_buy_price": "400.00",
+                        "updated_at": observed_iso,
+                    }
+                ]
+            }
+        }
+    ]
+    artifact["quote_payloads"] = [
+        {
+            "data": {
+                "results": [
+                    {
+                        "quote": {
+                            "symbol": "QQQ",
+                            "instrument_id": "inst-QQQ",
+                            "last_trade_price": "400.00",
+                            "last_trade_price_source": "consolidated",
+                            "bid_price": "400.00",
+                            "bid_size": 100,
+                            "ask_price": "400.00",
+                            "ask_size": 100,
+                            "previous_close": "400.00",
+                            "adjusted_previous_close": "400.00",
+                            "previous_close_date": "2026-04-07",
+                            "has_traded": True,
+                            "trading_halted": False,
+                            "state": "active",
+                            "venue_ask_time": observed_iso,
+                            "venue_bid_time": observed_iso,
+                            "venue_last_trade_time": observed_iso,
+                            "updated_at": observed_iso,
+                        }
+                    }
+                ]
+            }
+        }
+    ]
+    path.write_text(json.dumps(artifact), encoding="utf-8")
+    return path
+
+
+def test_two_phase_rebalance_sells_confirm_reobserve_then_buys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two-phase rebalance: SELL -> confirm -> re-observe -> BUY."""
+    from datetime import timedelta
+
+    from trading_bot.domain import Symbol
+    from trading_bot.portfolio_manager.live_order_lifecycle import (
+        LiveOrderLifecyclePolicy,
+    )
+    from trading_bot.portfolio_manager.models import (
+        OrderObservation,
+        PortfolioObservation,
+        PositionObservation,
+    )
+
+    _patch_packet_admission(monkeypatch)
+    _patch_two_phase_rotation_preview(monkeypatch)
+    obs_file = _write_invested_qqq_observation_json(tmp_path / "obs.json")
+    transport = FakeBrokerTransport()
+    t0 = _IN_WINDOW_UTC
+
+    def _obs(
+        *,
+        at: datetime,
+        cash: str,
+        unlev_bp: str,
+        orders: tuple[OrderObservation, ...] = (),
+        qqq_qty: str = "0.122222",
+        qqq_val: str = "55.00",
+        spy_qty: str = "0",
+        spy_val: str = "0",
+    ) -> PortfolioObservation:
+        positions = [
+            PositionObservation(
+                symbol=Symbol("QQQ"),
+                quantity=Decimal(qqq_qty),
+                available_to_sell=Decimal(qqq_qty),
+                average_cost=Decimal("450.00"),
+                current_price=Decimal("450.00"),
+                price_observed_at=at,
+            )
+        ]
+        if Decimal(spy_qty) > 0:
+            positions.append(
+                PositionObservation(
+                    symbol=Symbol("SPY"),
+                    quantity=Decimal(spy_qty),
+                    available_to_sell=Decimal(spy_qty),
+                    average_cost=Decimal("500.00"),
+                    current_price=Decimal("500.00"),
+                    price_observed_at=at,
+                )
+            )
+        return _make_pm_observation(
+            observed_at=at,
+            cash=Decimal(cash),
+            unleveraged_buying_power=Decimal(unlev_bp),
+            broker_equity=Decimal("100.00"),
+            positions=tuple(positions),
+            orders=orders,
+        )
+
+    obs_iter = iter(
+        [
+            # Phase 1 SELL lifecycle poll -> filled
+            _obs(
+                at=t0 + timedelta(seconds=2),
+                cash="45.00",
+                unlev_bp="45.00",
+                orders=(
+                    OrderObservation(
+                        order_id="rh-pilot-order-1",
+                        symbol=Symbol("QQQ"),
+                        side="SELL",
+                        state="filled",
+                        quantity=None,
+                        filled_quantity=Decimal("0.100000"),
+                        created_at=t0,
+                    ),
+                ),
+            ),
+            # Phase 1 SELL post-trade reconciliation observation
+            _obs(at=t0 + timedelta(seconds=3), cash="45.00", unlev_bp="45.00"),
+            # Inter-phase fresh re-observation before Phase 2 BUY
+            _obs(at=t0 + timedelta(seconds=4), cash="45.00", unlev_bp="45.00"),
+            # Phase 2 BUY lifecycle poll -> filled
+            _obs(
+                at=t0 + timedelta(seconds=6),
+                cash="0.00",
+                unlev_bp="0.00",
+                spy_qty="0.090000",
+                spy_val="45.00",
+                orders=(
+                    OrderObservation(
+                        order_id="rh-pilot-order-2",
+                        symbol=Symbol("SPY"),
+                        side="BUY",
+                        state="filled",
+                        quantity=None,
+                        filled_quantity=Decimal("0.090000"),
+                        created_at=t0,
+                    ),
+                ),
+            ),
+            # Phase 2 BUY post-trade reconciliation observation
+            _obs(
+                at=t0 + timedelta(seconds=7),
+                cash="0.00",
+                unlev_bp="0.00",
+                spy_qty="0.090000",
+                spy_val="45.00",
+            ),
+        ]
+    )
+
+    result = pilot.run_supervised_pilot(
+        action="execute-live",
+        state_root=tmp_path / "state",
+        packet_dir=tmp_path / "packet",
+        observation_file=obs_file,
+        execute_live_orders=True,
+        owner_live_consent=True,
+        live_order_dispatch_enabled=True,
+        now_utc=t0,
+        clock=lambda: t0 + timedelta(seconds=10),
+        sleep_fn=lambda _s: None,
+        transport=transport,
+        confirm_order_fn=lambda intent, _rev: pilot.expected_confirmation_phrase(
+            intent
+        ),
+        monitor_lifecycle=True,
+        observe_after_dispatch_fn=lambda: next(obs_iter),
+        lifecycle_policy=LiveOrderLifecyclePolicy(poll_interval_seconds=1.0),
+    )
+
+    assert result["ok"] is True
+    assert result["two_phase_rebalance"] is True
+    assert result["orders_placed"] == 2
+    assert result["deferred_buy_count"] == 0
+    assert result["kill_switch_engaged"] is False
+    assert result["reconciliation_clean"] is True
+    assert [(c["side"], c["symbol"]) for c in transport.place_calls] == [
+        ("SELL", "QQQ"),
+        ("BUY", "SPY"),
+    ]
+    assert result["sell_lifecycle_report"]["outcome"] == "ALL_FILLED"
+    assert result["buy_lifecycle_report"]["outcome"] == "ALL_FILLED"
+
+
+def test_two_phase_rebalance_defers_buys_cleanly_on_unsettled_sell_proceeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unsettled SELL proceeds defer Phase 2 BUYs cleanly with zero kill switch."""
+    from datetime import timedelta
+
+    from trading_bot.domain import Symbol
+    from trading_bot.portfolio_manager.live_order_lifecycle import (
+        LiveOrderLifecyclePolicy,
+    )
+    from trading_bot.portfolio_manager.models import (
+        OrderObservation,
+        PortfolioObservation,
+        PositionObservation,
+    )
+
+    _patch_packet_admission(monkeypatch)
+    _patch_two_phase_rotation_preview(monkeypatch)
+    obs_file = _write_invested_qqq_observation_json(tmp_path / "obs.json")
+    transport = FakeBrokerTransport()
+    t0 = _IN_WINDOW_UTC
+
+    def _unsettled_obs(
+        at: datetime, orders: tuple[OrderObservation, ...] = ()
+    ) -> PortfolioObservation:
+        return _make_pm_observation(
+            observed_at=at,
+            cash=Decimal("45.00"),
+            unleveraged_buying_power=Decimal("0.00"),
+            broker_equity=Decimal("100.00"),
+            positions=(
+                PositionObservation(
+                    symbol=Symbol("QQQ"),
+                    quantity=Decimal("0.122222"),
+                    available_to_sell=Decimal("0.122222"),
+                    average_cost=Decimal("450.00"),
+                    current_price=Decimal("450.00"),
+                    price_observed_at=at,
+                ),
+            ),
+            orders=orders,
+        )
+
+    obs_iter = iter(
+        [
+            _unsettled_obs(
+                t0 + timedelta(seconds=2),
+                orders=(
+                    OrderObservation(
+                        order_id="rh-pilot-order-1",
+                        symbol=Symbol("QQQ"),
+                        side="SELL",
+                        state="filled",
+                        quantity=None,
+                        filled_quantity=Decimal("0.100000"),
+                        created_at=t0,
+                    ),
+                ),
+            ),
+            _unsettled_obs(t0 + timedelta(seconds=3)),
+        ]
+    )
+
+    result = pilot.run_supervised_pilot(
+        action="execute-live",
+        state_root=tmp_path / "state",
+        packet_dir=tmp_path / "packet",
+        observation_file=obs_file,
+        execute_live_orders=True,
+        owner_live_consent=True,
+        live_order_dispatch_enabled=True,
+        now_utc=t0,
+        clock=lambda: t0 + timedelta(seconds=5),
+        sleep_fn=lambda _s: None,
+        transport=transport,
+        confirm_order_fn=lambda intent, _rev: pilot.expected_confirmation_phrase(
+            intent
+        ),
+        monitor_lifecycle=True,
+        observe_after_dispatch_fn=lambda: next(obs_iter),
+        lifecycle_policy=LiveOrderLifecyclePolicy(poll_interval_seconds=1.0),
+    )
+
+    assert result["ok"] is True
+    assert result["orders_placed"] == 1
+    assert result["deferred_buy_count"] == 1
+    assert result["kill_switch_engaged"] is False
+    assert [(c["side"], c["symbol"]) for c in transport.place_calls] == [
+        ("SELL", "QQQ")
+    ]
+    deferred = [
+        r
+        for r in result["dispatch_results"]
+        if r["status"] == "DEFERRED_UNSETTLED_PROCEEDS"
+    ]
+    assert len(deferred) == 1
+    assert deferred[0]["symbol"] == "SPY"
+
+
+def test_phase_2_defers_buy_cleanly_when_unleveraged_buying_power_insufficient(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Insufficient unleveraged buying power defers BUY with zero broker calls."""
+    _patch_packet_admission(monkeypatch)
+    _patch_two_phase_rotation_preview(
+        monkeypatch, buy_notional=Decimal("45.00"), include_sell=False
+    )
+    obs_file = _write_shadow_observation_json(tmp_path / "obs.json", cash="20.00")
+    transport = FakeBrokerTransport()
+
+    result = pilot.run_supervised_pilot(
+        action="execute-live",
+        state_root=tmp_path / "state",
+        packet_dir=tmp_path / "packet",
+        observation_file=obs_file,
+        execute_live_orders=True,
+        owner_live_consent=True,
+        live_order_dispatch_enabled=True,
+        now_utc=_IN_WINDOW_UTC,
+        transport=transport,
+        confirm_order_fn=lambda intent, _rev: pilot.expected_confirmation_phrase(
+            intent
+        ),
+    )
+
+    assert result["ok"] is True
+    assert result["orders_placed"] == 0
+    assert result["deferred_buy_count"] == 1
+    assert result["kill_switch_engaged"] is False
+    assert transport.place_calls == []
+    assert result["dispatch_results"][0]["status"] == (
+        "DEFERRED_INSUFFICIENT_BUYING_POWER"
+    )
+
+
+def test_two_phase_rebalance_halts_phase_2_on_sell_reconciliation_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SELL-phase reconciliation mismatch engages kill switch and halts Phase 2."""
+    from datetime import timedelta
+
+    from trading_bot.domain import Symbol
+    from trading_bot.portfolio_manager.live_order_lifecycle import (
+        LiveOrderLifecyclePolicy,
+    )
+    from trading_bot.portfolio_manager.models import (
+        OrderObservation,
+        PositionObservation,
+    )
+
+    _patch_packet_admission(monkeypatch)
+    _patch_two_phase_rotation_preview(monkeypatch)
+    obs_file = _write_invested_qqq_observation_json(tmp_path / "obs.json")
+    transport = FakeBrokerTransport()
+    t0 = _IN_WINDOW_UTC
+
+    obs_iter = iter(
+        [
+            _make_pm_observation(
+                observed_at=t0 + timedelta(seconds=2),
+                cash=Decimal("45.00"),
+                unleveraged_buying_power=Decimal("45.00"),
+                broker_equity=Decimal("100.00"),
+                positions=(
+                    PositionObservation(
+                        symbol=Symbol("QQQ"),
+                        quantity=Decimal("0.122222"),
+                        available_to_sell=Decimal("0.122222"),
+                        average_cost=Decimal("450.00"),
+                        current_price=Decimal("450.00"),
+                        price_observed_at=t0 + timedelta(seconds=2),
+                    ),
+                ),
+                orders=(
+                    OrderObservation(
+                        order_id="rh-pilot-order-1",
+                        symbol=Symbol("QQQ"),
+                        side="SELL",
+                        state="filled",
+                        quantity=None,
+                        filled_quantity=Decimal("0.100000"),
+                        created_at=t0,
+                    ),
+                ),
+            ),
+            _make_pm_observation(
+                observed_at=t0 + timedelta(seconds=3),
+                cash=Decimal("45.00"),
+                unleveraged_buying_power=Decimal("45.00"),
+                broker_equity=Decimal("100.00"),
+                positions=(
+                    PositionObservation(
+                        symbol=Symbol("QQQ"),
+                        quantity=Decimal("0.122222"),
+                        available_to_sell=Decimal("0.122222"),
+                        average_cost=Decimal("450.00"),
+                        current_price=Decimal("450.00"),
+                        price_observed_at=t0 + timedelta(seconds=2),
+                    ),
+                ),
+                orders=(
+                    OrderObservation(
+                        order_id="unknown-manual-order-999",
+                        symbol=Symbol("SPY"),
+                        side="BUY",
+                        state="queued",
+                        quantity=Decimal("1"),
+                        filled_quantity=Decimal("0"),
+                        created_at=t0,
+                    ),
+                ),
+            ),
+        ]
+    )
+
+    result = pilot.run_supervised_pilot(
+        action="execute-live",
+        state_root=tmp_path / "state",
+        packet_dir=tmp_path / "packet",
+        observation_file=obs_file,
+        execute_live_orders=True,
+        owner_live_consent=True,
+        live_order_dispatch_enabled=True,
+        now_utc=t0,
+        clock=lambda: t0 + timedelta(seconds=5),
+        sleep_fn=lambda _s: None,
+        transport=transport,
+        confirm_order_fn=lambda intent, _rev: pilot.expected_confirmation_phrase(
+            intent
+        ),
+        monitor_lifecycle=True,
+        observe_after_dispatch_fn=lambda: next(obs_iter),
+        lifecycle_policy=LiveOrderLifecyclePolicy(poll_interval_seconds=1.0),
+    )
+
+    assert result["ok"] is True
+    assert result["orders_placed"] == 1
+    assert result["kill_switch_engaged"] is True
+    assert result["phase_2_halted_reason"] == "SELL_PHASE_KILL_SWITCH_OR_AMBIGUOUS_HOLD"
+    assert [(c["side"], c["symbol"]) for c in transport.place_calls] == [
+        ("SELL", "QQQ")
+    ]

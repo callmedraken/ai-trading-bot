@@ -567,3 +567,137 @@ def test_lifecycle_monitor_tracks_fractional_fills_and_persists_decimal_shares(
     assert len(fill_details) == 2
     assert Decimal(fill_details[0]["filled_shares"]) == Decimal("0.03124")
     assert Decimal(fill_details[1]["filled_shares"]) == Decimal("0.06248")
+
+
+def test_lifecycle_monitor_unsettled_sell_proceeds_does_not_engage_kill_switch(
+    tmp_path: Path,
+) -> None:
+    """Normal post-SELL unsettled proceeds must not trip a false kill switch."""
+    t0 = datetime(2026, 4, 13, 14, 0, tzinfo=UTC)
+    store = SupervisedExecutionStore(tmp_path / "state", _FP)
+    transport = _FakeBrokerTransport()
+    policy = SupervisedExecutionPolicy(
+        live_order_dispatch_enabled=True,
+        max_order_notional_usd=Decimal("100.00"),
+        approved_symbols=frozenset({Symbol("SPY")}),
+        maximum_observation_age=timedelta(minutes=5),
+    )
+    coordinator = SupervisedExecutionCoordinator(
+        account_binding=AccountBinding(_FP),
+        policy=policy,
+        store=store,
+        transport=transport,
+        enforce_trading_window=False,
+    )
+    from trading_bot.portfolio_manager.models import PositionObservation
+
+    coverage = ObservationCoverage(
+        account_bound=True,
+        portfolio_complete=True,
+        positions_complete=True,
+        quotes_complete=True,
+        pagination_complete=True,
+        order_scope=OrderCoverage.ROBINHOOD_AGENTIC_BOUNDED,
+    )
+    sell_obs = PortfolioObservation(
+        account_fingerprint=_FP,
+        provenance=ObservationProvenance.ROBINHOOD_READ_ONLY,
+        observed_at=t0,
+        cash=Decimal("0.00"),
+        buying_power=Decimal("0.00"),
+        unleveraged_buying_power=Decimal("0.00"),
+        broker_reported_equity=Decimal("100.00"),
+        positions=(
+            PositionObservation(
+                symbol=Symbol("SPY"),
+                quantity=Decimal("0.200000"),
+                available_to_sell=Decimal("0.200000"),
+                average_cost=Decimal("500.00"),
+                current_price=Decimal("500.00"),
+                price_observed_at=t0,
+            ),
+        ),
+        orders=(),
+        coverage=coverage,
+    )
+    intent = SupervisedOrderIntent(
+        intent_id=str(uuid4()),
+        leg_id=str(uuid4()),
+        account_fingerprint=_FP,
+        symbol=Symbol("SPY"),
+        side="SELL",
+        quantity=None,
+        limit_price=None,
+        order_type="market",
+        dollar_amount=Decimal("50.00"),
+        preview_digest="c" * 64,
+        observation_snapshot_id=sell_obs.snapshot_id,
+    )
+    approval = coordinator.authorize_order(
+        intent, approved_by="owner", approved_at=t0, approved_monotonic_ns=100
+    )
+    dispatch = coordinator.dispatch_order(
+        approval, sell_obs, now_utc=t0, now_monotonic_ns=200
+    )
+    assert dispatch.status == "SUBMITTED"
+    stored = coordinator.store.get_intent(intent.intent_id, intent.leg_id)
+    assert stored is not None
+
+    # After SELL fills, cash rises to $50 while unleveraged_buying_power is still $0.
+    filled_obs = PortfolioObservation(
+        account_fingerprint=_FP,
+        provenance=ObservationProvenance.ROBINHOOD_READ_ONLY,
+        observed_at=t0 + timedelta(seconds=5),
+        cash=Decimal("50.00"),
+        buying_power=Decimal("0.00"),
+        unleveraged_buying_power=Decimal("0.00"),
+        broker_reported_equity=Decimal("100.00"),
+        positions=(
+            PositionObservation(
+                symbol=Symbol("SPY"),
+                quantity=Decimal("0.100000"),
+                available_to_sell=Decimal("0.100000"),
+                average_cost=Decimal("500.00"),
+                current_price=Decimal("500.00"),
+                price_observed_at=t0 + timedelta(seconds=5),
+            ),
+        ),
+        orders=(
+            OrderObservation(
+                order_id="rh-ord-001",
+                symbol=Symbol("SPY"),
+                side="SELL",
+                state="filled",
+                quantity=None,
+                filled_quantity=Decimal("0.100000"),
+                created_at=t0,
+            ),
+        ),
+        coverage=coverage,
+    )
+    final_obs = PortfolioObservation(
+        account_fingerprint=_FP,
+        provenance=ObservationProvenance.ROBINHOOD_READ_ONLY,
+        observed_at=t0 + timedelta(seconds=8),
+        cash=Decimal("50.00"),
+        buying_power=Decimal("0.00"),
+        unleveraged_buying_power=Decimal("0.00"),
+        broker_reported_equity=Decimal("100.00"),
+        positions=filled_obs.positions,
+        orders=(),
+        coverage=coverage,
+    )
+    obs_seq = iter([filled_obs, final_obs])
+    monitor = LiveOrderLifecycleMonitor(
+        coordinator=coordinator,
+        observe_fn=lambda: next(obs_seq),
+        policy=LiveOrderLifecyclePolicy(poll_interval_seconds=1.0),
+        clock=lambda: t0 + timedelta(seconds=10),
+        sleep_fn=lambda _s: None,
+    )
+    report = monitor.monitor_and_reconcile([stored])
+    assert report.outcome is OrderLifecycleOutcome.ALL_FILLED
+    assert report.kill_switch_engaged is False
+    assert report.reconciliation_clean is False
+    assert report.reconciliation_blockers == ("UNSETTLED_SELL_PROCEEDS_RISK",)
+    assert coordinator.store.kill_switch_state().engaged is False

@@ -37,6 +37,7 @@ from trading_bot.portfolio_manager.supervised_execution import (
     SupervisedExecutionStore,
 )
 from trading_bot.portfolio_manager.supervised_pilot_cli import (
+    DEFAULT_MIN_TRADE_NOTIONAL,
     PILOT_HARD_MAX_ORDER_NOTIONAL,
     PILOT_HARD_MAX_ORDERS_PER_SESSION,
     PILOT_HARD_MAX_SESSION_NOTIONAL,
@@ -62,6 +63,7 @@ class SupervisedPilotGuiConfig:
     max_session_notional: Decimal = Decimal("100.00")
     max_orders_per_session: int = 2
     whole_shares_only: bool = False
+    min_trade_notional: Decimal = DEFAULT_MIN_TRADE_NOTIONAL
     open_buffer_minutes: int = 5
     close_buffer_minutes: int = 5
     poll_interval_seconds: float = 30.0
@@ -91,6 +93,13 @@ class SupervisedPilotGuiConfig:
             raise GuiSupervisedControlError("MAX_ORDERS_PER_SESSION_OUT_OF_BOUNDS")
         if type(self.whole_shares_only) is not bool:
             raise GuiSupervisedControlError("INVALID_WHOLE_SHARES_ONLY")
+        if (
+            not isinstance(self.min_trade_notional, Decimal)
+            or not self.min_trade_notional.is_finite()
+            or self.min_trade_notional < Decimal("1.00")
+            or self.min_trade_notional > self.max_order_notional
+        ):
+            raise GuiSupervisedControlError("MIN_TRADE_NOTIONAL_OUT_OF_BOUNDS")
         if type(self.open_buffer_minutes) is not int or not (
             0 <= self.open_buffer_minutes <= 179
         ):
@@ -356,6 +365,7 @@ def execute_pilot_prime_live(
             max_order_notional=config.max_order_notional,
             max_session_notional=config.max_session_notional,
             max_orders_per_session=config.max_orders_per_session,
+            min_trade_notional=config.min_trade_notional,
             open_buffer_minutes=config.open_buffer_minutes,
             close_buffer_minutes=config.close_buffer_minutes,
             execute_live_orders=True,

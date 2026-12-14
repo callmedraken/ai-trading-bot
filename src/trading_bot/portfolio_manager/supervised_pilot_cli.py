@@ -100,6 +100,7 @@ PILOT_HARD_MAX_ORDERS_PER_SESSION: Final[int] = 4
 DEFAULT_MAX_ORDER_NOTIONAL: Final[Decimal] = Decimal("50.00")
 DEFAULT_MAX_SESSION_NOTIONAL: Final[Decimal] = Decimal("100.00")
 DEFAULT_MAX_ORDERS_PER_SESSION: Final[int] = 2
+DEFAULT_MIN_TRADE_NOTIONAL: Final[Decimal] = Decimal("1.00")
 DEFAULT_OPEN_BUFFER_MINUTES: Final[int] = 5
 DEFAULT_CLOSE_BUFFER_MINUTES: Final[int] = 5
 DEFAULT_POLL_INTERVAL_SECONDS: Final[float] = 30.0
@@ -238,9 +239,15 @@ def build_pilot_intents_from_preview(
     account_fingerprint: str,
     allow_fractional_shares: bool = True,
     max_order_notional: Decimal = DEFAULT_MAX_ORDER_NOTIONAL,
+    min_trade_notional: Decimal = DEFAULT_MIN_TRADE_NOTIONAL,
     limit_price_collar_bps: int = 25,
 ) -> tuple[SupervisedOrderIntent, ...]:
-    """Convert PREVIEW_APPROVED evaluations into deterministic supervised intents."""
+    """Convert PREVIEW_APPROVED evaluations into deterministic supervised intents.
+
+    Orders SELL intents before BUY intents, skips sub-threshold drift orders
+    (while still permitting clean full-position exits down to $1.00), and avoids
+    leaving stranded sub-$1.00 fractional dust on partial sells.
+    """
     if not isinstance(preview, ShadowRiskPreview):
         raise SupervisedPilotCliError("INVALID_SHADOW_RISK_PREVIEW")
     fingerprint = _require_hex64(account_fingerprint, "account_fingerprint")
@@ -252,6 +259,13 @@ def build_pilot_intents_from_preview(
         hard_max=PILOT_HARD_MAX_ORDER_NOTIONAL,
     )
     if (
+        not isinstance(min_trade_notional, Decimal)
+        or not min_trade_notional.is_finite()
+        or min_trade_notional < _MIN_FRACTIONAL_DOLLAR
+        or min_trade_notional > cap
+    ):
+        raise SupervisedPilotCliError("INVALID_MIN_TRADE_NOTIONAL")
+    if (
         type(limit_price_collar_bps) is not int
         or limit_price_collar_bps < 0
         or limit_price_collar_bps > 500
@@ -262,8 +276,12 @@ def build_pilot_intents_from_preview(
         f"{preview.preview_id}:{preview.decision_batch_id}".encode()
     ).hexdigest()
     snapshot_id = preview.shadow_snapshot.observation.snapshot_id
+    positions_by_symbol = {
+        pos.symbol: pos for pos in preview.shadow_snapshot.observation.positions
+    }
 
-    intents: list[SupervisedOrderIntent] = []
+    sell_intents: list[SupervisedOrderIntent] = []
+    buy_intents: list[SupervisedOrderIntent] = []
     for evaluation in preview.evaluations:
         if evaluation.disposition is not RiskDisposition.PREVIEW_APPROVED:
             continue
@@ -274,11 +292,45 @@ def build_pilot_intents_from_preview(
         if side not in {"BUY", "SELL"}:
             raise SupervisedPilotCliError("UNSUPPORTED_ORDER_SIDE")
 
+        position = positions_by_symbol.get(evaluation.symbol)
+        is_full_exit = (
+            side == "SELL"
+            and position is not None
+            and position.available_to_sell > _ZERO
+            and evaluation.order_quantity >= position.available_to_sell
+        )
+
         if allow_fractional_shares:
             dollar_amount = evaluation.estimated_gross_notional.quantize(
                 _CENT, rounding=ROUND_DOWN
             )
+            if (
+                side == "SELL"
+                and position is not None
+                and position.available_to_sell > _ZERO
+            ):
+                pos_price = (
+                    position.current_price
+                    if position.current_price is not None
+                    and position.current_price > _ZERO
+                    else evaluation.price
+                )
+                if pos_price is not None and pos_price > _ZERO:
+                    position_value_cents = (
+                        position.available_to_sell * pos_price
+                    ).quantize(_CENT, rounding=ROUND_DOWN)
+                    if not is_full_exit and position_value_cents > dollar_amount:
+                        remaining_value = position_value_cents - dollar_amount
+                        if (
+                            remaining_value < _MIN_FRACTIONAL_DOLLAR
+                            and position_value_cents <= cap
+                            and position_value_cents <= PILOT_HARD_MAX_ORDER_NOTIONAL
+                        ):
+                            dollar_amount = position_value_cents
+                            is_full_exit = True
             if dollar_amount < _MIN_FRACTIONAL_DOLLAR:
+                continue
+            if not is_full_exit and dollar_amount < min_trade_notional:
                 continue
             if dollar_amount > cap or dollar_amount > PILOT_HARD_MAX_ORDER_NOTIONAL:
                 raise SupervisedPilotCliError("ORDER_NOTIONAL_EXCEEDS_PILOT_CAP")
@@ -292,23 +344,25 @@ def build_pilot_intents_from_preview(
             )
             intent_id = _pilot_uuid5("pilot-intent", material)
             leg_id = _pilot_uuid5("pilot-leg", material)
-            intents.append(
-                SupervisedOrderIntent(
-                    intent_id=intent_id,
-                    leg_id=leg_id,
-                    account_fingerprint=fingerprint,
-                    symbol=evaluation.symbol,
-                    side=side,
-                    quantity=None,
-                    limit_price=None,
-                    preview_digest=preview_digest,
-                    observation_snapshot_id=snapshot_id,
-                    time_in_force="gfd",
-                    market_hours="regular_hours",
-                    order_type="market",
-                    dollar_amount=dollar_amount,
-                )
+            intent = SupervisedOrderIntent(
+                intent_id=intent_id,
+                leg_id=leg_id,
+                account_fingerprint=fingerprint,
+                symbol=evaluation.symbol,
+                side=side,
+                quantity=None,
+                limit_price=None,
+                preview_digest=preview_digest,
+                observation_snapshot_id=snapshot_id,
+                time_in_force="gfd",
+                market_hours="regular_hours",
+                order_type="market",
+                dollar_amount=dollar_amount,
             )
+            if side == "SELL":
+                sell_intents.append(intent)
+            else:
+                buy_intents.append(intent)
         else:
             quantity = int(
                 evaluation.order_quantity.to_integral_value(rounding=ROUND_DOWN)
@@ -327,6 +381,8 @@ def build_pilot_intents_from_preview(
             if limit_price <= _ZERO:
                 raise SupervisedPilotCliError("INVALID_COLLARED_LIMIT_PRICE")
             notional = Decimal(quantity) * limit_price
+            if not is_full_exit and notional < min_trade_notional:
+                continue
             if notional > cap or notional > PILOT_HARD_MAX_ORDER_NOTIONAL:
                 raise SupervisedPilotCliError("ORDER_NOTIONAL_EXCEEDS_PILOT_CAP")
             material = (
@@ -340,25 +396,70 @@ def build_pilot_intents_from_preview(
             )
             intent_id = _pilot_uuid5("pilot-intent", material)
             leg_id = _pilot_uuid5("pilot-leg", material)
-            intents.append(
-                SupervisedOrderIntent(
-                    intent_id=intent_id,
-                    leg_id=leg_id,
-                    account_fingerprint=fingerprint,
-                    symbol=evaluation.symbol,
-                    side=side,
-                    quantity=quantity,
-                    limit_price=limit_price,
-                    preview_digest=preview_digest,
-                    observation_snapshot_id=snapshot_id,
-                    time_in_force="gfd",
-                    market_hours="regular_hours",
-                    order_type="limit",
-                    dollar_amount=None,
-                )
+            intent = SupervisedOrderIntent(
+                intent_id=intent_id,
+                leg_id=leg_id,
+                account_fingerprint=fingerprint,
+                symbol=evaluation.symbol,
+                side=side,
+                quantity=quantity,
+                limit_price=limit_price,
+                preview_digest=preview_digest,
+                observation_snapshot_id=snapshot_id,
+                time_in_force="gfd",
+                market_hours="regular_hours",
+                order_type="limit",
+                dollar_amount=None,
             )
+            if side == "SELL":
+                sell_intents.append(intent)
+            else:
+                buy_intents.append(intent)
 
-    return tuple(intents)
+    return tuple(sell_intents + buy_intents)
+
+
+def _rebind_intent_observation(
+    intent: SupervisedOrderIntent,
+    snapshot_id: UUID,
+) -> SupervisedOrderIntent:
+    """Bind a Phase-2 intent to a fresh post-SELL observation snapshot ID."""
+    return SupervisedOrderIntent(
+        intent_id=intent.intent_id,
+        leg_id=intent.leg_id,
+        account_fingerprint=intent.account_fingerprint,
+        symbol=intent.symbol,
+        side=intent.side,
+        quantity=intent.quantity,
+        limit_price=intent.limit_price,
+        preview_digest=intent.preview_digest,
+        observation_snapshot_id=snapshot_id,
+        time_in_force=intent.time_in_force,
+        market_hours=intent.market_hours,
+        order_type=intent.order_type,
+        dollar_amount=intent.dollar_amount,
+    )
+
+
+def _available_unleveraged_buying_power(
+    observation: PortfolioObservation,
+    store: SupervisedExecutionStore,
+) -> Decimal | None:
+    """Return unleveraged buying power net of currently open bot BUY intents."""
+    if observation.unleveraged_buying_power is None:
+        return None
+    open_statuses = {"RESERVED", "SUBMITTED", "PARTIALLY_FILLED"}
+    committed_buy = _ZERO
+    for existing in store.list_intents():
+        if existing.side != "BUY" or existing.status not in open_statuses:
+            continue
+        if existing.quantity is None or existing.limit_price is None:
+            committed_buy += existing.order_notional
+        elif existing.quantity > existing.filled_quantity:
+            committed_buy += Decimal(existing.quantity - existing.filled_quantity) * (
+                existing.limit_price
+            )
+    return observation.unleveraged_buying_power - committed_buy
 
 
 def _intent_summary_dict(intent: SupervisedOrderIntent) -> dict[str, object]:
@@ -539,6 +640,7 @@ def run_supervised_pilot(
     max_order_notional: Decimal = DEFAULT_MAX_ORDER_NOTIONAL,
     max_session_notional: Decimal = DEFAULT_MAX_SESSION_NOTIONAL,
     max_orders_per_session: int = DEFAULT_MAX_ORDERS_PER_SESSION,
+    min_trade_notional: Decimal = DEFAULT_MIN_TRADE_NOTIONAL,
     open_buffer_minutes: int = DEFAULT_OPEN_BUFFER_MINUTES,
     close_buffer_minutes: int = DEFAULT_CLOSE_BUFFER_MINUTES,
     limit_price_collar_bps: int = 25,
@@ -921,6 +1023,7 @@ def run_supervised_pilot(
         account_fingerprint=account_binding.fingerprint,
         allow_fractional_shares=allow_fractional_shares,
         max_order_notional=order_cap,
+        min_trade_notional=min_trade_notional,
         limit_price_collar_bps=limit_price_collar_bps,
     )
 
@@ -1002,79 +1105,263 @@ def run_supervised_pilot(
     broker_reviews_live: list[dict[str, object]] = []
     dispatch_results: list[dict[str, object]] = []
     orders_placed = 0
-    for intent in intents:
-        review_payload = _call_broker_review(
-            transport, account_binding.fingerprint, intent
-        )
-        broker_reviews_live.append(
-            {
-                "intent_id": intent.intent_id,
-                "symbol": intent.symbol.value,
-                "review": review_payload,
-            }
-        )
-        if action == "execute-live":
-            expected_phrase = expected_confirmation_phrase(intent)
-            operator_reply = confirmer(intent, review_payload)
-            if (
-                not isinstance(operator_reply, str)
-                or operator_reply.strip() != expected_phrase
-            ):
+    deferred_buy_count = 0
+    sell_intents = [intent for intent in intents if intent.side == "SELL"]
+    buy_intents = [intent for intent in intents if intent.side == "BUY"]
+    two_phase_rebalance = bool(sell_intents and buy_intents)
+    uses_wall_clock = clock is None and now_utc is None
+
+    def _dispatch_phase(
+        phase_intents: Sequence[SupervisedOrderIntent],
+        phase_observation: PortfolioObservation,
+        *,
+        check_buying_power: bool,
+    ) -> tuple[int, list[tuple[str, str]], bool]:
+        nonlocal orders_placed, deferred_buy_count
+        phase_placed = 0
+        submitted_keys: list[tuple[str, str]] = []
+        halted = False
+        for intent in phase_intents:
+            if check_buying_power and intent.side == "BUY":
+                existing_intents = coordinator.store.list_intents()
+                is_duplicate = any(
+                    (
+                        existing.intent_id == intent.intent_id
+                        and existing.leg_id == intent.leg_id
+                    )
+                    or existing.ref_id == intent.ref_id
+                    for existing in existing_intents
+                )
+                if not is_duplicate:
+                    available_bp = _available_unleveraged_buying_power(
+                        phase_observation, coordinator.store
+                    )
+                    if available_bp is None or available_bp < intent.order_notional:
+                        deferred_buy_count += 1
+                        dispatch_results.append(
+                            {
+                                "intent_id": intent.intent_id,
+                                "leg_id": intent.leg_id,
+                                "ref_id": intent.ref_id,
+                                "symbol": intent.symbol.value,
+                                "status": "DEFERRED_INSUFFICIENT_BUYING_POWER",
+                                "reason": "INSUFFICIENT_UNLEVERAGED_BUYING_POWER",
+                                "dispatched": False,
+                                "provider_order_id": None,
+                                "ambiguous_hold_latched": False,
+                            }
+                        )
+                        continue
+
+            review_payload = _call_broker_review(
+                transport, account_binding.fingerprint, intent
+            )
+            broker_reviews_live.append(
+                {
+                    "intent_id": intent.intent_id,
+                    "symbol": intent.symbol.value,
+                    "review": review_payload,
+                }
+            )
+            if action == "execute-live":
+                expected_phrase = expected_confirmation_phrase(intent)
+                operator_reply = confirmer(intent, review_payload)
+                if (
+                    not isinstance(operator_reply, str)
+                    or operator_reply.strip() != expected_phrase
+                ):
+                    dispatch_results.append(
+                        {
+                            "intent_id": intent.intent_id,
+                            "leg_id": intent.leg_id,
+                            "symbol": intent.symbol.value,
+                            "status": "ABORTED_BY_OPERATOR",
+                            "reason": "CONFIRMATION_PHRASE_MISMATCH",
+                            "dispatched": False,
+                            "provider_order_id": None,
+                        }
+                    )
+                    halted = True
+                    break
+
+            try:
+                approval = coordinator.authorize_order(
+                    intent,
+                    approved_by=actor,
+                    approved_at=now,
+                    approved_monotonic_ns=now_monotonic_ns_fn(),
+                )
+            except SupervisedExecutionError as exc:
                 dispatch_results.append(
                     {
                         "intent_id": intent.intent_id,
                         "leg_id": intent.leg_id,
                         "symbol": intent.symbol.value,
-                        "status": "ABORTED_BY_OPERATOR",
-                        "reason": "CONFIRMATION_PHRASE_MISMATCH",
+                        "status": "REJECTED",
+                        "reason": str(exc),
                         "dispatched": False,
                         "provider_order_id": None,
                     }
                 )
+                halted = True
                 break
 
-        try:
-            approval = coordinator.authorize_order(
-                intent,
-                approved_by=actor,
-                approved_at=now,
-                approved_monotonic_ns=now_monotonic_ns_fn(),
+            result = coordinator.dispatch_order(
+                approval,
+                phase_observation,
+                now_utc=now,
+                now_monotonic_ns=now_monotonic_ns_fn(),
             )
-        except SupervisedExecutionError as exc:
+            if result.status == "SUBMITTED":
+                orders_placed += 1
+                phase_placed += 1
+                submitted_keys.append((result.intent_id, result.leg_id))
+            dispatch_results.append(
+                {
+                    "intent_id": result.intent_id,
+                    "leg_id": result.leg_id,
+                    "ref_id": result.ref_id,
+                    "symbol": intent.symbol.value,
+                    "status": result.status,
+                    "reason": result.reason,
+                    "dispatched": result.dispatched,
+                    "provider_order_id": result.provider_order_id,
+                    "ambiguous_hold_latched": result.ambiguous_hold_latched,
+                }
+            )
+            if result.ambiguous_hold_latched or coordinator.store.has_ambiguous_hold():
+                halted = True
+                break
+        return phase_placed, submitted_keys, halted
+
+    def _run_lifecycle_for_keys(
+        submitted_keys: Sequence[tuple[str, str]],
+    ):
+        assert observe_after_dispatch_fn is not None
+        records = [
+            stored
+            for intent_id, leg_id in submitted_keys
+            for stored in (coordinator.store.get_intent(intent_id, leg_id),)
+            if stored is not None
+        ]
+        if not records:
+            return None
+        monitor = LiveOrderLifecycleMonitor(
+            coordinator=coordinator,
+            observe_fn=observe_after_dispatch_fn,
+            policy=lifecycle_policy,
+            clock=clock,
+            sleep_fn=sleep_fn,
+        )
+        return monitor.monitor_and_reconcile(records, actor=actor)
+
+    def _defer_buys_unsettled(target_buys: Sequence[SupervisedOrderIntent]) -> None:
+        nonlocal deferred_buy_count
+        for intent in target_buys:
+            deferred_buy_count += 1
             dispatch_results.append(
                 {
                     "intent_id": intent.intent_id,
                     "leg_id": intent.leg_id,
+                    "ref_id": intent.ref_id,
                     "symbol": intent.symbol.value,
-                    "status": "REJECTED",
-                    "reason": str(exc),
+                    "status": "DEFERRED_UNSETTLED_PROCEEDS",
+                    "reason": "UNSETTLED_SELL_PROCEEDS_RISK",
                     "dispatched": False,
                     "provider_order_id": None,
+                    "ambiguous_hold_latched": False,
                 }
             )
-            break
 
-        result = coordinator.dispatch_order(
-            approval,
-            observation,
-            now_utc=now,
-            now_monotonic_ns=now_monotonic_ns_fn(),
+    active_observation = observation
+    sell_orders_placed = 0
+    sell_submitted_keys: list[tuple[str, str]] = []
+    sell_halted = False
+    sell_lifecycle_report = None
+    buy_lifecycle_report = None
+    phase_2_halted_reason: str | None = None
+    buys_deferred_unsettled = False
+
+    # Phase 1: SELL legs first.
+    if sell_intents:
+        sell_orders_placed, sell_submitted_keys, sell_halted = _dispatch_phase(
+            sell_intents, active_observation, check_buying_power=False
         )
-        if result.status == "SUBMITTED":
-            orders_placed += 1
-        dispatch_results.append(
-            {
-                "intent_id": result.intent_id,
-                "leg_id": result.leg_id,
-                "ref_id": result.ref_id,
-                "symbol": intent.symbol.value,
-                "status": result.status,
-                "reason": result.reason,
-                "dispatched": result.dispatched,
-                "provider_order_id": result.provider_order_id,
-                "ambiguous_hold_latched": result.ambiguous_hold_latched,
-            }
+
+    # Inter-phase confirmation & fresh re-observation before Phase 2 BUY legs.
+    if (
+        sell_orders_placed > 0
+        and buy_intents
+        and not sell_halted
+        and monitor_lifecycle
+        and observe_after_dispatch_fn is not None
+    ):
+        sell_lifecycle_report = _run_lifecycle_for_keys(sell_submitted_keys)
+        if sell_lifecycle_report is not None:
+            if (
+                sell_lifecycle_report.kill_switch_engaged
+                or coordinator.store.has_ambiguous_hold()
+            ):
+                phase_2_halted_reason = "SELL_PHASE_KILL_SWITCH_OR_AMBIGUOUS_HOLD"
+            elif not sell_lifecycle_report.reconciliation_clean:
+                if sell_lifecycle_report.reconciliation_blockers == (
+                    "UNSETTLED_SELL_PROCEEDS_RISK",
+                ):
+                    _defer_buys_unsettled(buy_intents)
+                    buys_deferred_unsettled = True
+                else:
+                    phase_2_halted_reason = "SELL_PHASE_RECONCILIATION_BLOCKED"
+            else:
+                try:
+                    fresh_observation = observe_after_dispatch_fn()
+                    if uses_wall_clock:
+                        now = _read_now()
+                    post_sell_recon = coordinator.reconcile_broker_state(
+                        fresh_observation, as_of=now
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    phase_2_halted_reason = f"POST_SELL_REOBSERVE_FAILED:{exc}"
+                else:
+                    if not post_sell_recon.clean:
+                        if post_sell_recon.blockers == (
+                            "UNSETTLED_SELL_PROCEEDS_RISK",
+                        ):
+                            _defer_buys_unsettled(buy_intents)
+                            buys_deferred_unsettled = True
+                        else:
+                            phase_2_halted_reason = "POST_SELL_RECONCILIATION_BLOCKED"
+                    else:
+                        active_observation = fresh_observation
+                        reconciliation = post_sell_recon
+                        buy_intents = [
+                            _rebind_intent_observation(
+                                intent, fresh_observation.snapshot_id
+                            )
+                            for intent in buy_intents
+                        ]
+
+    # Phase 2: BUY legs against confirmed unleveraged buying power.
+    buy_orders_placed = 0
+    buy_submitted_keys: list[tuple[str, str]] = []
+    if (
+        buy_intents
+        and not sell_halted
+        and phase_2_halted_reason is None
+        and not buys_deferred_unsettled
+    ):
+        buy_orders_placed, buy_submitted_keys, _buy_halted = _dispatch_phase(
+            buy_intents, active_observation, check_buying_power=True
         )
+
+    final_lifecycle_report = None
+    if monitor_lifecycle and observe_after_dispatch_fn is not None:
+        if buy_orders_placed > 0:
+            buy_lifecycle_report = _run_lifecycle_for_keys(buy_submitted_keys)
+            final_lifecycle_report = buy_lifecycle_report
+        elif sell_orders_placed > 0:
+            if sell_lifecycle_report is None:
+                sell_lifecycle_report = _run_lifecycle_for_keys(sell_submitted_keys)
+            final_lifecycle_report = sell_lifecycle_report
 
     live_result: dict[str, object] = {
         "ok": True,
@@ -1090,41 +1377,25 @@ def run_supervised_pilot(
         "intents": [_intent_summary_dict(intent) for intent in intents],
         "dispatch_results": dispatch_results,
         "orders_placed": orders_placed,
+        "two_phase_rebalance": two_phase_rebalance,
+        "deferred_buy_count": deferred_buy_count,
         "live_order_dispatch_enabled": True,
     }
-    if (
-        monitor_lifecycle
-        and orders_placed > 0
-        and observe_after_dispatch_fn is not None
-    ):
-        submitted_records = [
-            stored
-            for item in dispatch_results
-            if item.get("status") == "SUBMITTED"
-            for stored in (
-                coordinator.store.get_intent(
-                    str(item["intent_id"]), str(item["leg_id"])
-                ),
-            )
-            if stored is not None
-        ]
-        if submitted_records:
-            monitor = LiveOrderLifecycleMonitor(
-                coordinator=coordinator,
-                observe_fn=observe_after_dispatch_fn,
-                policy=lifecycle_policy,
-                clock=clock,
-                sleep_fn=sleep_fn,
-            )
-            lifecycle_report = monitor.monitor_and_reconcile(
-                submitted_records, actor=actor
-            )
-            live_result["lifecycle_report"] = lifecycle_report.to_dict()
-            live_result["kill_switch_engaged"] = lifecycle_report.kill_switch_engaged
-            live_result["reconciliation_clean"] = lifecycle_report.reconciliation_clean
-            live_result["reconciliation_blockers"] = list(
-                lifecycle_report.reconciliation_blockers
-            )
+    if phase_2_halted_reason is not None:
+        live_result["phase_2_halted_reason"] = phase_2_halted_reason
+    if sell_lifecycle_report is not None:
+        live_result["sell_lifecycle_report"] = sell_lifecycle_report.to_dict()
+    if buy_lifecycle_report is not None:
+        live_result["buy_lifecycle_report"] = buy_lifecycle_report.to_dict()
+    if final_lifecycle_report is not None:
+        live_result["lifecycle_report"] = final_lifecycle_report.to_dict()
+        live_result["kill_switch_engaged"] = final_lifecycle_report.kill_switch_engaged
+        live_result["reconciliation_clean"] = (
+            final_lifecycle_report.reconciliation_clean
+        )
+        live_result["reconciliation_blockers"] = list(
+            final_lifecycle_report.reconciliation_blockers
+        )
     if action == "prime-live":
         assert target_session_date is not None
         live_result["primed_target_session"] = target_session_date.isoformat()
@@ -1227,6 +1498,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             f"Max orders per session (default: {DEFAULT_MAX_ORDERS_PER_SESSION}, "
             f"hard max: {PILOT_HARD_MAX_ORDERS_PER_SESSION})."
+        ),
+    )
+    parser.add_argument(
+        "--min-trade-notional",
+        type=str,
+        default=str(DEFAULT_MIN_TRADE_NOTIONAL),
+        help=(
+            "Minimum USD notional for non-full-exit rebalance trades "
+            f"(default: {DEFAULT_MIN_TRADE_NOTIONAL})."
         ),
     )
     parser.add_argument(
@@ -1341,6 +1621,7 @@ def main(
     try:
         max_order_notional = Decimal(args.max_order_notional)
         max_session_notional = Decimal(args.max_session_notional)
+        min_trade_notional = Decimal(args.min_trade_notional)
     except Exception:
         print(
             json.dumps(
@@ -1407,6 +1688,7 @@ def main(
             max_order_notional=max_order_notional,
             max_session_notional=max_session_notional,
             max_orders_per_session=args.max_orders_per_session,
+            min_trade_notional=min_trade_notional,
             open_buffer_minutes=args.open_buffer_minutes,
             close_buffer_minutes=args.close_buffer_minutes,
             broker_review=args.broker_review,
@@ -1451,6 +1733,7 @@ __all__ = [
     "DEFAULT_MAX_ORDERS_PER_SESSION",
     "DEFAULT_MAX_ORDER_NOTIONAL",
     "DEFAULT_MAX_SESSION_NOTIONAL",
+    "DEFAULT_MIN_TRADE_NOTIONAL",
     "DEFAULT_OPEN_BUFFER_MINUTES",
     "DEFAULT_POLL_INTERVAL_SECONDS",
     "DEFAULT_REDIRECT_URI",

@@ -452,33 +452,45 @@ class LiveOrderLifecycleMonitor:
             )
 
         if not recon.clean:
-            blockers_text = ", ".join(recon.blockers) or "UNSPECIFIED"
-            self._coordinator.engage_kill_switch(
-                reason=f"POST_TRADE_RECONCILIATION_MISMATCH: {blockers_text}",
-                actor=actor,
-                at=now_utc,
+            unsettled_sell_only = recon.blockers == (
+                "UNSETTLED_SELL_PROCEEDS_RISK",
+            ) and any(
+                item.side == "SELL" and item.status in {"FILLED", "PARTIALLY_FILLED"}
+                for item in tracked
             )
-            return self._build_report(
-                outcome=OrderLifecycleOutcome.HALTED_RECONCILIATION_MISMATCH,
-                intents=tracked,
-                reconciliation_clean=False,
-                reconciliation_blockers=recon.blockers,
-                kill_switch_engaged=True,
-                poll_cycles=poll_cycles,
-                started_at_utc=started_at,
-                completed_at_utc=now_utc,
-                summary=(
-                    "Post-trade reconciliation blocked; durable kill switch "
-                    f"engaged ({blockers_text})."
-                ),
-            )
+            if not unsettled_sell_only:
+                blockers_text = ", ".join(recon.blockers) or "UNSPECIFIED"
+                self._coordinator.engage_kill_switch(
+                    reason=f"POST_TRADE_RECONCILIATION_MISMATCH: {blockers_text}",
+                    actor=actor,
+                    at=now_utc,
+                )
+                return self._build_report(
+                    outcome=OrderLifecycleOutcome.HALTED_RECONCILIATION_MISMATCH,
+                    intents=tracked,
+                    reconciliation_clean=False,
+                    reconciliation_blockers=recon.blockers,
+                    kill_switch_engaged=True,
+                    poll_cycles=poll_cycles,
+                    started_at_utc=started_at,
+                    completed_at_utc=now_utc,
+                    summary=(
+                        "Post-trade reconciliation blocked; durable kill switch "
+                        f"engaged ({blockers_text})."
+                    ),
+                )
 
         # Determine clean terminal outcome.
         if tracked and all(item.status == "FILLED" for item in tracked):
             outcome = OrderLifecycleOutcome.ALL_FILLED
             summary = (
-                f"All {len(tracked)} live bot order(s) filled and post-trade "
-                "reconciliation passed."
+                f"All {len(tracked)} live bot order(s) filled; sell proceeds "
+                "awaiting settlement (kill switch not engaged)."
+                if not recon.clean
+                else (
+                    f"All {len(tracked)} live bot order(s) filled and post-trade "
+                    "reconciliation passed."
+                )
             )
         elif cancel_reason is OrderLifecycleOutcome.CANCELLED_PRE_CLOSE:
             outcome = OrderLifecycleOutcome.CANCELLED_PRE_CLOSE
@@ -509,8 +521,8 @@ class LiveOrderLifecycleMonitor:
         return self._build_report(
             outcome=outcome,
             intents=tracked,
-            reconciliation_clean=True,
-            reconciliation_blockers=(),
+            reconciliation_clean=recon.clean,
+            reconciliation_blockers=recon.blockers,
             kill_switch_engaged=False,
             poll_cycles=poll_cycles,
             started_at_utc=started_at,

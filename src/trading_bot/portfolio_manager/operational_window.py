@@ -118,6 +118,11 @@ from trading_bot.portfolio_manager.operational_presentation import (
     EvidenceLineChart,
 )
 from trading_bot.portfolio_manager.planning import PreviewSide
+from trading_bot.portfolio_manager.research_daemon import (
+    AfterHoursResearchResult,
+    load_latest_pivot_assessment,
+    run_after_hours_research,
+)
 from trading_bot.portfolio_manager.strategy_pivot import (
     PivotAssessment,
     format_fixed_decimal,
@@ -508,6 +513,7 @@ class PortfolioManagerWindow(QMainWindow):
             else None
         )
         self._tray_icon: QSystemTrayIcon | None = None
+        self._notified_pivot_assessment_id: str | None = None
         self._live_refresh_status = ""
         self._oauth_reconnect_status = ""
         self._closing = False
@@ -927,6 +933,20 @@ class PortfolioManagerWindow(QMainWindow):
         research_layout.addWidget(self._progress)
         research_layout.addWidget(self._lineage_summary)
         research_layout.addWidget(self._strategy_pivot_advisory)
+        self._run_research_now_button: QPushButton | None = None
+        if self._auto_refresh_enabled and self._data_root is not None:
+            self._run_research_now_button = QPushButton(
+                "Run research evaluation", research_card
+            )
+            self._run_research_now_button.setObjectName("pmRunResearchNow")
+            self._run_research_now_button.setToolTip(
+                "Evaluate active vs. challenger strategies offline using "
+                "admitted Alpaca bars (advisory only, zero orders)."
+            )
+            self._run_research_now_button.clicked.connect(
+                self._trigger_after_hours_research
+            )
+            research_layout.addWidget(self._run_research_now_button)
         research_layout.addWidget(self._research_lineage_table)
         research_layout.addWidget(self._research_lineage_empty)
         layout.addWidget(research_card)
@@ -1623,6 +1643,21 @@ class PortfolioManagerWindow(QMainWindow):
     def _open_data_folder(self) -> None:
         if self._data_root is not None:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._data_root)))
+
+    def _trigger_after_hours_research(self) -> None:
+        if self._data_root is None or "after-hours-research" in self._busy:
+            return
+        active_strategy = self._preferences.shadow_strategy
+        self._set_standby_status(
+            "Running offline deterministic strategy pivot evaluation (0 orders)..."
+        )
+        self._submit_background(
+            "after-hours-research",
+            lambda: run_after_hours_research(
+                self._data_root,
+                active_strategy=active_strategy,
+            ),
+        )
 
     def _show_page(self, index: int) -> None:
         self._stack.setCurrentIndex(index)
@@ -2581,6 +2616,8 @@ class PortfolioManagerWindow(QMainWindow):
         )
 
     def _render_strategy_pivot(self, assessment: PivotAssessment | None) -> None:
+        if assessment is None and self._data_root is not None:
+            assessment = load_latest_pivot_assessment(self._data_root)
         if assessment is None:
             _set_label_text(
                 self._strategy_pivot_advisory,
@@ -2588,6 +2625,13 @@ class PortfolioManagerWindow(QMainWindow):
             )
             return
         if assessment.pivot_advisory and assessment.recommended_evaluation is not None:
+            if assessment.assessment_id != self._notified_pivot_assessment_id:
+                self._notified_pivot_assessment_id = assessment.assessment_id
+                self._notify_tray(
+                    "Strategy Pivot Candidate (Advisory)",
+                    assessment.headline,
+                    critical=False,
+                )
             ev = assessment.recommended_evaluation
             sharpe_delta = format_fixed_decimal(ev.sharpe_delta, 2, signed=True)
             cagr_delta_pp = format_fixed_decimal(
@@ -3406,6 +3450,16 @@ class PortfolioManagerWindow(QMainWindow):
                         result.latest_refresh.service, start_immediately=True
                     )
                 self._set_standby_status(result.message)
+            self._refresh()
+            return
+        if task.label == "after-hours-research":
+            if error is not None:
+                self._set_standby_status(f"Research evaluation skipped: {error}")
+            elif isinstance(result, AfterHoursResearchResult):
+                self._set_standby_status(
+                    f"Research evaluation complete (advisory only): "
+                    f"{result.assessment.headline}"
+                )
             self._refresh()
             return
         if task.label == "oauth-reconnect":

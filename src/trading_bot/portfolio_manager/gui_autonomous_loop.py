@@ -41,6 +41,10 @@ from trading_bot.portfolio_manager.gui_auto_refresh import (
     format_countdown,
 )
 from trading_bot.portfolio_manager.gui_preferences import resolve_data_dirs
+from trading_bot.portfolio_manager.research_daemon import (
+    ResearchDaemonError,
+    run_after_hours_research,
+)
 from trading_bot.portfolio_manager.supervised_execution import SupervisedExecutionStore
 from trading_bot.portfolio_manager.trading_window import (
     TradingWindowAssessment,
@@ -641,6 +645,14 @@ class ContinuousShadowController:
                 )
                 last_backup_files = maint["backup_file_count"]
                 last_pruned_runs = maint["pruned_run_dirs"]
+                try:
+                    run_after_hours_research(
+                        self._data_root,
+                        packet_dir=result.packet_dir,
+                    )
+                except ResearchDaemonError:
+                    # Skip advisory research if packet lacks sufficient bars.
+                    pass
             except Exception as exc:  # noqa: BLE001
                 return self._publish(
                     ContinuousLoopSnapshot(

@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from threading import Event
 
 from PySide6.QtCore import (
     QItemSelectionModel,
@@ -37,7 +38,6 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -98,6 +98,8 @@ from trading_bot.portfolio_manager.gui_supervised_controls import (
     compute_prime_live_confirmation,
     engage_pilot_kill_switch,
     execute_pilot_prime_live,
+    read_pilot_kill_switch_state,
+    reset_pilot_kill_switch,
 )
 from trading_bot.portfolio_manager.live_graduation_policy import (
     LiveGraduationPolicy,
@@ -511,6 +513,7 @@ class PortfolioManagerWindow(QMainWindow):
         )
         self._standby_controller: PrimeReviewController | None = None
         self._standby_snapshot: StandbyPrimeSnapshot | None = None
+        self._prime_live_cancel_event = Event()
         self._continuous_controller: ContinuousShadowController | None = None
         self._continuous_snapshot: ContinuousLoopSnapshot | None = None
         self._last_applied_continuous_refresh: AutoRefreshResult | None = None
@@ -1308,8 +1311,17 @@ class PortfolioManagerWindow(QMainWindow):
         )
         self._kill_switch_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._kill_switch_button.clicked.connect(self._engage_kill_switch)
+        self._reset_kill_switch_button = QPushButton("Reset kill switch", risk_card)
+        self._reset_kill_switch_button.setObjectName("pmResetKillSwitchButton")
+        self._reset_kill_switch_button.setAccessibleName(
+            "Reset durable supervised execution kill switch"
+        )
+        self._reset_kill_switch_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._reset_kill_switch_button.clicked.connect(self._reset_kill_switch)
+        self._reset_kill_switch_button.setEnabled(False)
         kill_switch_row.addWidget(self._kill_switch_status, 1)
         kill_switch_row.addWidget(self._kill_switch_button)
+        kill_switch_row.addWidget(self._reset_kill_switch_button)
         risk_layout.addLayout(kill_switch_row)
         layout.addWidget(risk_card)
         if self._auto_refresh_enabled:
@@ -1319,7 +1331,7 @@ class PortfolioManagerWindow(QMainWindow):
             pilot_note = QLabel(
                 "Real-money execution remains fail-closed. Priming live execution "
                 "requires explicit hard caps, NYSE trading-window validation, "
-                "clear kill switch, and an exact typed confirmation phrase.",
+                "clear kill switch, and confirmation before arming.",
                 pilot_card,
             )
             pilot_note.setWordWrap(True)
@@ -2133,6 +2145,7 @@ class PortfolioManagerWindow(QMainWindow):
         )
 
     def _trigger_emergency_kill_switch(self) -> None:
+        self._prime_live_cancel_event.set()
         if self._standby_controller is not None:
             self._standby_controller.cancel()
         if self._continuous_controller is not None:
@@ -2159,10 +2172,51 @@ class PortfolioManagerWindow(QMainWindow):
             self._pilot_status_label.setText(
                 "Kill switch engaged: supervised live execution halted."
             )
+        self._refresh()
+
+    def _reset_kill_switch(self) -> None:
+        if self._closing or self._data_root is None:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Reset kill switch",
+            "Clear the durable kill switch so supervised live priming can be "
+            "armed again?\n\n(No orders will be placed by resetting.)",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply is not QMessageBox.StandardButton.Yes:
+            return
+        try:
+            reset_pilot_kill_switch(self._data_root, actor="owner")
+        except Exception as exc:  # noqa: BLE001
+            self._set_standby_status(f"Kill switch reset blocked: {exc}")
+            if hasattr(self, "_pilot_status_label"):
+                self._pilot_status_label.setText(f"Kill switch reset blocked: {exc}")
+            return
+        if self._ops_logger is not None:
+            self._ops_logger.log("KILL_SWITCH_RESET", "Durable kill switch cleared.")
+        self._set_standby_status("Kill switch cleared — ready.")
+        if hasattr(self, "_pilot_status_label"):
+            self._pilot_status_label.setText(
+                "Kill switch cleared. You may now arm Prime live (next open)."
+            )
+        self._refresh()
 
     def _trigger_pilot_prime_live(self) -> None:
         if not self._auto_refresh_enabled or "pilot-prime-live" in self._busy:
             return
+        if self._data_root is not None and self._pilot_prime_live_fn is None:
+            try:
+                ks_state = read_pilot_kill_switch_state(self._data_root)
+                if ks_state.engaged:
+                    self._pilot_status_label.setText(
+                        "Prime live blocked: Kill switch is engaged. "
+                        "Click 'Reset kill switch' above to clear it first."
+                    )
+                    return
+            except Exception:  # noqa: BLE001
+                pass
         try:
             config = self._build_pilot_gui_config()
             now_utc = None if self._standby_clock is None else self._standby_clock()
@@ -2173,26 +2227,49 @@ class PortfolioManagerWindow(QMainWindow):
             self._pilot_status_label.setText(f"Prime live held: {exc}")
             return
 
-        prompt = (
-            f"REAL-MONEY BOUNDED LIVE PRIMING for NYSE session "
-            f"{target_session.isoformat()}.\n\n"
-            f"Type this exact confirmation phrase to arm standby:\n"
-            f"{required_phrase}"
-        )
         if self._confirm_phrase_fn is not None:
+            prompt = (
+                f"REAL-MONEY BOUNDED LIVE PRIMING for NYSE session "
+                f"{target_session.isoformat()}.\n\n"
+                f"Type this exact confirmation phrase to arm standby:\n"
+                f"{required_phrase}"
+            )
             typed, accepted = self._confirm_phrase_fn(
                 "Confirm Supervised Live Priming", prompt
             )
+            confirmed_phrase = typed.strip()
+            if not accepted or confirmed_phrase != required_phrase:
+                self._pilot_status_label.setText(
+                    "Prime live aborted: confirmation not matched (0 orders)."
+                )
+                return
         else:
-            typed, accepted = QInputDialog.getText(
-                self, "Confirm Supervised Live Priming", prompt
+            summary = (
+                f"Arm bounded live pilot for NYSE session "
+                f"{target_session.isoformat()}?\n\n"
+                f"  • Strategy: {config.strategy}\n"
+                f"  • Max per order: ${config.max_order_notional:.2f}\n"
+                f"  • Max per session: ${config.max_session_notional:.2f}\n"
+                f"  • Max orders/session: {config.max_orders_per_session}\n\n"
+                f"The bot will wait in standby until the NYSE trading window "
+                f"opens (9:35 AM – 3:55 PM ET). You can click Kill switch at "
+                f"any time to halt immediately."
             )
-        if not accepted or typed.strip() != required_phrase:
-            self._pilot_status_label.setText(
-                "Prime live aborted: confirmation phrase not matched (0 orders)."
+            reply = QMessageBox.question(
+                self,
+                "Confirm Supervised Live Priming",
+                summary,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
             )
-            return
+            if reply is not QMessageBox.StandardButton.Yes:
+                self._pilot_status_label.setText(
+                    "Prime live aborted by operator (0 orders)."
+                )
+                return
+            confirmed_phrase = required_phrase
 
+        self._prime_live_cancel_event.clear()
         self._pilot_status_label.setText(
             f"Primed live standby armed for {target_session.isoformat()} "
             "(waiting for NYSE open; kill switch active)..."
@@ -2203,14 +2280,15 @@ class PortfolioManagerWindow(QMainWindow):
 
         def _run_prime() -> dict[str, object]:
             if self._pilot_prime_live_fn is not None:
-                return self._pilot_prime_live_fn(config, typed.strip())
+                return self._pilot_prime_live_fn(config, confirmed_phrase)
             if self._data_root is None:
                 raise RuntimeError("DATA_ROOT_NOT_CONFIGURED")
             return execute_pilot_prime_live(
                 self._data_root,
                 config,
-                confirmed_phrase=typed.strip(),
+                confirmed_phrase=confirmed_phrase,
                 clock=self._standby_clock,
+                sleep_fn=self._prime_live_cancel_event.wait,
             )
 
         self._submit_background("pilot-prime-live", _run_prime)
@@ -2861,21 +2939,45 @@ class PortfolioManagerWindow(QMainWindow):
             f"{'yes' if auth.authorized else 'no'} · {auth.reason}"
         )
         kill_state = self._service.kill_switch_state()
-        if snapshot.kill_switch_engaged:
-            reason_text = snapshot.kill_switch_reason or "unspecified"
+        pilot_kill_state = None
+        if self._data_root is not None:
+            try:
+                pilot_kill_state = read_pilot_kill_switch_state(self._data_root)
+            except Exception:  # noqa: BLE001
+                pilot_kill_state = None
+        if snapshot.kill_switch_engaged or (
+            pilot_kill_state is not None and pilot_kill_state.engaged
+        ):
+            reason_text = (
+                snapshot.kill_switch_reason
+                if snapshot.kill_switch_engaged
+                else (
+                    pilot_kill_state.reason
+                    if pilot_kill_state is not None
+                    else "unspecified"
+                )
+            ) or "unspecified"
             _set_label_text(
                 self._kill_switch_status,
                 f"KILL SWITCH ENGAGED — ALL DISPATCH HALTED ({reason_text})",
                 tooltip=True,
             )
             _set_enabled(self._kill_switch_button, False)
-        elif kill_state is not None:
+            _set_enabled(
+                self._reset_kill_switch_button,
+                not self._closing and pilot_kill_state is not None,
+            )
+        elif kill_state is not None or pilot_kill_state is not None:
             _set_label_text(
                 self._kill_switch_status,
-                "Kill switch: READY (standby)",
+                "Kill switch: READY (clear)",
                 tooltip=True,
             )
-            _set_enabled(self._kill_switch_button, not self._closing)
+            _set_enabled(
+                self._kill_switch_button,
+                not self._closing and kill_state is not None,
+            )
+            _set_enabled(self._reset_kill_switch_button, False)
         else:
             _set_label_text(
                 self._kill_switch_status,
@@ -2883,6 +2985,7 @@ class PortfolioManagerWindow(QMainWindow):
                 tooltip=True,
             )
             _set_enabled(self._kill_switch_button, False)
+            _set_enabled(self._reset_kill_switch_button, False)
         _set_rows(
             self._qualification_table,
             [
@@ -3608,17 +3711,28 @@ class PortfolioManagerWindow(QMainWindow):
             if hasattr(self, "_pilot_status_label"):
                 if error is not None:
                     self._pilot_status_label.setText(f"Prime live halted: {error}")
+                    if self._ops_logger is not None:
+                        self._ops_logger.log(
+                            "PRIME_LIVE_HALT", str(error), level="WARNING"
+                        )
                 elif isinstance(result, dict):
                     placed = result.get("orders_placed", 0)
-                    halt = result.get("halt_reason")
+                    halt = result.get("halt_reason") or (
+                        result.get("status") if result.get("ok") is False else None
+                    )
                     if halt:
-                        self._pilot_status_label.setText(
-                            f"Prime live halted: {halt} ({placed} order(s) placed)."
-                        )
+                        msg = f"Prime live halted: {halt} ({placed} order(s) placed)."
+                        self._pilot_status_label.setText(msg)
+                        if self._ops_logger is not None:
+                            self._ops_logger.log(
+                                "PRIME_LIVE_HALT", msg, level="WARNING"
+                            )
                     else:
-                        self._pilot_status_label.setText(
-                            f"Prime live finished ({placed} order(s) placed)."
-                        )
+                        msg = f"Prime live finished ({placed} order(s) placed)."
+                        self._pilot_status_label.setText(msg)
+                        if self._ops_logger is not None:
+                            self._ops_logger.log("PRIME_LIVE_DONE", msg)
+                        self._notify_tray("Live Pilot Completed", msg)
             self._refresh()
             return
         if task.label == "pilot-cancel-orders":
@@ -3743,6 +3857,7 @@ class PortfolioManagerWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         if not self._closing:
             self._closing = True
+            self._prime_live_cancel_event.set()
             if self._standby_controller is not None:
                 self._standby_controller.cancel()
             if self._continuous_controller is not None:

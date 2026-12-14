@@ -21,6 +21,11 @@ from trading_bot.portfolio_manager.live_shadow_capture import (
     q6_accepted_account_scope_attestation,
 )
 from trading_bot.portfolio_manager.models import AccountBinding
+from trading_bot.portfolio_manager.supervised_execution import (
+    KillSwitchState,
+    SupervisedExecutionError,
+    SupervisedExecutionStore,
+)
 from trading_bot.portfolio_manager.supervised_pilot_cli import (
     PILOT_HARD_MAX_ORDER_NOTIONAL,
     PILOT_HARD_MAX_ORDERS_PER_SESSION,
@@ -145,6 +150,35 @@ def engage_pilot_kill_switch(
         actor=actor,
         now_utc=now_utc,
     )
+
+
+def read_pilot_kill_switch_state(data_root: str | Path) -> KillSwitchState:
+    """Read the durable pilot kill-switch state from ``data_root/state``."""
+    dirs = resolve_data_dirs(data_root)
+    attestation = q6_accepted_account_scope_attestation()
+    store = SupervisedExecutionStore(dirs.state_dir, attestation.account_fingerprint)
+    return store.kill_switch_state()
+
+
+def reset_pilot_kill_switch(
+    data_root: str | Path,
+    *,
+    actor: str = "owner",
+    now_utc: datetime | None = None,
+) -> KillSwitchState:
+    """Clear the durable pilot kill switch (fail-closed if ambiguous hold active)."""
+    dirs = resolve_data_dirs(data_root)
+    dirs.ensure_exists()
+    attestation = q6_accepted_account_scope_attestation()
+    store = SupervisedExecutionStore(dirs.state_dir, attestation.account_fingerprint)
+    at_utc = normalize_utc(
+        datetime.now(UTC) if now_utc is None else now_utc,
+        field_name="now_utc",
+    )
+    try:
+        return store.reset_kill_switch(actor=actor, at=at_utc)
+    except SupervisedExecutionError as exc:
+        raise GuiSupervisedControlError(str(exc)) from exc
 
 
 def _extract_verified_account_number(
@@ -293,4 +327,6 @@ __all__ = [
     "compute_prime_live_confirmation",
     "engage_pilot_kill_switch",
     "execute_pilot_prime_live",
+    "read_pilot_kill_switch_state",
+    "reset_pilot_kill_switch",
 ]

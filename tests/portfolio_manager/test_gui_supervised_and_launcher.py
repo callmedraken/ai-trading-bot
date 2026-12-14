@@ -338,3 +338,57 @@ def test_default_refresh_inputs_runs_in_process_for_strategy_k(
     assert obs.is_file()
     assert captured_alpaca["universe"] == STRATEGY_K_UNIVERSE
     assert captured_rh["symbols"] == STRATEGY_K_UNIVERSE
+
+
+def test_read_and_reset_pilot_kill_switch_roundtrip(tmp_path: Path) -> None:
+    from trading_bot.portfolio_manager.gui_supervised_controls import (
+        read_pilot_kill_switch_state,
+        reset_pilot_kill_switch,
+    )
+
+    assert read_pilot_kill_switch_state(tmp_path).engaged is False
+    engage_pilot_kill_switch(
+        tmp_path,
+        reason="Accidental click",
+        now_utc=datetime(2026, 12, 14, 9, 0, tzinfo=UTC),
+    )
+    engaged = read_pilot_kill_switch_state(tmp_path)
+    assert engaged.engaged is True
+    assert engaged.reason == "Accidental click"
+
+    cleared = reset_pilot_kill_switch(
+        tmp_path,
+        actor="owner",
+        now_utc=datetime(2026, 12, 14, 9, 5, tzinfo=UTC),
+    )
+    assert cleared.engaged is False
+    assert read_pilot_kill_switch_state(tmp_path).engaged is False
+
+
+def test_operational_window_shows_durable_kill_switch_and_blocks_prime_until_reset(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    from trading_bot.portfolio_manager.operational_window import (
+        PortfolioManagerWindow,
+    )
+
+    app = QApplication.instance() or QApplication([])
+    engage_pilot_kill_switch(
+        tmp_path,
+        reason="Pre-existing halt",
+        now_utc=datetime(2026, 12, 14, 9, 0, tzinfo=UTC),
+    )
+    service = build_synthetic_service(state_root=tmp_path / "svc")
+    window = PortfolioManagerWindow(service, theme="dark", data_root=tmp_path)
+    try:
+        assert "KILL SWITCH ENGAGED" in window._kill_switch_status.text()
+        assert window._reset_kill_switch_button.isEnabled() is True
+        window._pilot_prime_live_button.click()
+        assert "Reset kill switch" in window._pilot_status_label.text()
+    finally:
+        window.close()
+        app.processEvents()
+        service.stop()

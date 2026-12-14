@@ -38,6 +38,7 @@ class PortfolioManagerDataDirs:
     state_dir: Path
     runs_dir: Path
     logs_dir: Path
+    backups_dir: Path
 
     @property
     def preferences_file(self) -> Path:
@@ -50,6 +51,7 @@ class PortfolioManagerDataDirs:
             self.state_dir,
             self.runs_dir,
             self.logs_dir,
+            self.backups_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
 
@@ -65,6 +67,7 @@ def resolve_data_dirs(
         state_dir=root / "state",
         runs_dir=root / "runs",
         logs_dir=root / "logs",
+        backups_dir=root / "backups",
     )
 
 

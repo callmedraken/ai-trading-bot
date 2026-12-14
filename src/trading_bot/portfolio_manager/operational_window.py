@@ -65,6 +65,12 @@ from trading_bot.portfolio_manager.gui_auto_refresh import (
     reconnect_robinhood_read_only,
     refresh_live_shadow_inputs,
 )
+from trading_bot.portfolio_manager.gui_autonomous_loop import (
+    ContinuousLoopSnapshot,
+    ContinuousShadowController,
+    load_persisted_equity_curve,
+    record_shadow_equity_point,
+)
 from trading_bot.portfolio_manager.gui_preferences import (
     GuiPreferencesError,
     PortfolioManagerPreferences,
@@ -479,6 +485,9 @@ class PortfolioManagerWindow(QMainWindow):
         )
         self._standby_controller: PrimeReviewController | None = None
         self._standby_snapshot: StandbyPrimeSnapshot | None = None
+        self._continuous_controller: ContinuousShadowController | None = None
+        self._continuous_snapshot: ContinuousLoopSnapshot | None = None
+        self._last_applied_continuous_refresh: AutoRefreshResult | None = None
         self._live_refresh_status = ""
         self._oauth_reconnect_status = ""
         self._closing = False
@@ -623,6 +632,7 @@ class PortfolioManagerWindow(QMainWindow):
         actions.addWidget(self._refresh_button)
         self._auto_refresh_button: QPushButton | None = None
         self._prime_dry_run_button: QPushButton | None = None
+        self._continuous_shadow_button: QPushButton | None = None
         if self._auto_refresh_enabled:
             self._auto_refresh_button = QPushButton(
                 "Refresh live data", self._status_frame
@@ -651,6 +661,22 @@ class PortfolioManagerWindow(QMainWindow):
             )
             self._prime_dry_run_button.clicked.connect(self._toggle_prime_dry_run)
             actions.addWidget(self._prime_dry_run_button)
+
+            self._continuous_shadow_button = QPushButton(
+                "Start continuous shadow", self._status_frame
+            )
+            self._continuous_shadow_button.setObjectName("pmContinuousShadow")
+            self._continuous_shadow_button.setAccessibleName(
+                "Start or stop continuous multi-session shadow supervisor"
+            )
+            self._continuous_shadow_button.setToolTip(
+                "Run unattended across NYSE sessions: refreshes at each open, "
+                "records equity curve, and backs up state after close (0 orders)."
+            )
+            self._continuous_shadow_button.clicked.connect(
+                self._toggle_continuous_shadow
+            )
+            actions.addWidget(self._continuous_shadow_button)
 
             self._header_kill_switch_button = QPushButton(
                 "Kill switch", self._status_frame
@@ -1732,6 +1758,52 @@ class PortfolioManagerWindow(QMainWindow):
         )
         self._submit_background("prime-dry-run", controller.run_until_open)
 
+    def _toggle_continuous_shadow(self) -> None:
+        if not self._auto_refresh_enabled:
+            return
+        if self._continuous_controller is not None:
+            self._continuous_controller.stop()
+            self._set_standby_status("Stopping continuous shadow supervisor...")
+            return
+        if "continuous-shadow" in self._busy:
+            return
+        if self._data_root is None:
+            self._set_standby_status(
+                "Continuous shadow held: data root is not configured."
+            )
+            return
+        try:
+            prefs = self._current_preferences_from_ui()
+            self._preferences = prefs
+        except GuiPreferencesError as exc:
+            self._set_standby_status(f"Continuous shadow held: {exc}")
+            return
+
+        if self._standby_controller is not None:
+            self._standby_controller.cancel()
+
+        def _on_continuous_update(snapshot: ContinuousLoopSnapshot) -> None:
+            self._continuous_snapshot = snapshot
+
+        controller = ContinuousShadowController(
+            data_root=self._data_root,
+            refresh_fn=lambda: self._run_live_shadow_refresh(prefs),
+            open_buffer_minutes=prefs.open_buffer_minutes,
+            close_buffer_minutes=prefs.close_buffer_minutes,
+            poll_interval_seconds=prefs.poll_interval_seconds,
+            clock=self._standby_clock,
+            on_update=_on_continuous_update,
+        )
+        self._continuous_controller = controller
+        self._last_applied_continuous_refresh = None
+        if self._continuous_shadow_button is not None:
+            self._continuous_shadow_button.setText("Stop continuous")
+        self._set_standby_status(
+            "Continuous shadow supervisor started: monitoring NYSE calendar "
+            "(0 orders)..."
+        )
+        self._submit_background("continuous-shadow", controller.run_forever)
+
     def _trigger_oauth_reconnect(self) -> None:
         if "oauth-reconnect" in self._busy:
             return
@@ -1775,6 +1847,8 @@ class PortfolioManagerWindow(QMainWindow):
     def _trigger_emergency_kill_switch(self) -> None:
         if self._standby_controller is not None:
             self._standby_controller.cancel()
+        if self._continuous_controller is not None:
+            self._continuous_controller.stop()
         self._engage_kill_switch()
         reason = "Desktop operator emergency kill switch"
         try:
@@ -1924,6 +1998,19 @@ class PortfolioManagerWindow(QMainWindow):
             and self._standby_snapshot.message != self._live_refresh_status
         ):
             self._set_standby_status(self._standby_snapshot.message)
+        if (
+            self._continuous_controller is not None
+            and self._continuous_snapshot is not None
+        ):
+            latest = self._continuous_snapshot.latest_refresh
+            if (
+                latest is not None
+                and latest is not self._last_applied_continuous_refresh
+            ):
+                self._last_applied_continuous_refresh = latest
+                self.replace_service(latest.service, start_immediately=True)
+            if self._continuous_snapshot.message != self._live_refresh_status:
+                self._set_standby_status(self._continuous_snapshot.message)
         if self._closing and self._service.shutdown_complete():
             self._timer.stop()
             self.close()
@@ -2126,6 +2213,24 @@ class PortfolioManagerWindow(QMainWindow):
             for entry in snapshot.history
             if entry.performance is not None
         )
+        persisted_points = ()
+        if not samples and self._data_root is not None:
+            persisted_points = load_persisted_equity_curve(
+                self._data_root, snapshot.account_fingerprint
+            )
+            if persisted_points:
+                samples = tuple(
+                    (
+                        pt.session_date.isoformat(),
+                        f"{pt.portfolio_return_pct:+.2f}%"
+                        if pt.portfolio_return_pct is not None
+                        else "+0.00%",
+                        f"{pt.benchmark_return_pct:+.2f}%"
+                        if pt.benchmark_return_pct is not None
+                        else "+0.00%",
+                    )
+                    for pt in persisted_points
+                )
         if samples != self._last_performance_key:
             self._performance_chart.set_samples(
                 samples,
@@ -2137,10 +2242,30 @@ class PortfolioManagerWindow(QMainWindow):
             self._last_performance_key = samples
         _set_visible(self._performance_chart, self._performance_chart.available)
         if snapshot.performance is None:
-            self._performance_summary.setText(
-                "Performance and benchmark values unavailable · no admitted series "
-                "was supplied."
-            )
+            if persisted_points:
+                latest_pt = persisted_points[-1]
+                port_ret = (
+                    f"{latest_pt.portfolio_return_pct:+.2f}%"
+                    if latest_pt.portfolio_return_pct is not None
+                    else "+0.00%"
+                )
+                bench_text = (
+                    f"{latest_pt.benchmark_symbol} "
+                    f"{latest_pt.benchmark_return_pct:+.2f}%"
+                    if latest_pt.benchmark_symbol is not None
+                    and latest_pt.benchmark_return_pct is not None
+                    else "benchmark unavailable"
+                )
+                self._performance_summary.setText(
+                    f"Persisted live shadow · portfolio {port_ret} "
+                    f"(${latest_pt.portfolio_equity:.2f}) · {bench_text} · "
+                    f"{len(persisted_points)} session(s) recorded"
+                )
+            else:
+                self._performance_summary.setText(
+                    "Performance and benchmark values unavailable · no admitted series "
+                    "was supplied."
+                )
         else:
             performance = snapshot.performance
             self._performance_summary.setText(
@@ -3038,6 +3163,11 @@ class PortfolioManagerWindow(QMainWindow):
             if error is not None:
                 self._set_standby_status(f"Live shadow refresh failed: {error}")
             elif isinstance(result, AutoRefreshResult):
+                if self._data_root is not None:
+                    try:
+                        record_shadow_equity_point(self._data_root, result)
+                    except Exception:  # noqa: BLE001
+                        pass
                 self.replace_service(result.service, start_immediately=True)
                 self._set_standby_status(
                     f"Live data refreshed (session {result.valuation_session}, "
@@ -3057,8 +3187,35 @@ class PortfolioManagerWindow(QMainWindow):
                     result.state is StandbyPrimeState.COMPLETED
                     and result.refresh_result is not None
                 ):
+                    if self._data_root is not None:
+                        try:
+                            record_shadow_equity_point(
+                                self._data_root, result.refresh_result
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
                     self.replace_service(
                         result.refresh_result.service, start_immediately=True
+                    )
+                self._set_standby_status(result.message)
+            self._refresh()
+            return
+        if task.label == "continuous-shadow":
+            self._continuous_controller = None
+            if self._continuous_shadow_button is not None:
+                self._continuous_shadow_button.setText("Start continuous shadow")
+            if error is not None:
+                self._set_standby_status(f"Continuous shadow failed: {error}")
+            elif isinstance(result, ContinuousLoopSnapshot):
+                self._continuous_snapshot = result
+                if (
+                    result.latest_refresh is not None
+                    and result.latest_refresh
+                    is not self._last_applied_continuous_refresh
+                ):
+                    self._last_applied_continuous_refresh = result.latest_refresh
+                    self.replace_service(
+                        result.latest_refresh.service, start_immediately=True
                     )
                 self._set_standby_status(result.message)
             self._refresh()
@@ -3220,6 +3377,8 @@ class PortfolioManagerWindow(QMainWindow):
             self._closing = True
             if self._standby_controller is not None:
                 self._standby_controller.cancel()
+            if self._continuous_controller is not None:
+                self._continuous_controller.stop()
             self._service.stop()
         if self._service.shutdown_complete():
             self._timer.stop()

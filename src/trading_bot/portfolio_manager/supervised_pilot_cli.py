@@ -43,11 +43,15 @@ from zoneinfo import ZoneInfo
 
 from trading_bot.domain import Symbol
 from trading_bot.domain._validation import normalize_utc
+from trading_bot.portfolio_manager.live_order_lifecycle import (
+    LiveOrderLifecycleMonitor,
+    LiveOrderLifecyclePolicy,
+)
 from trading_bot.portfolio_manager.live_shadow_capture import (
     LiveShadowCaptureError,
     load_market_quotes_from_capture_json,
 )
-from trading_bot.portfolio_manager.models import AccountBinding
+from trading_bot.portfolio_manager.models import AccountBinding, PortfolioObservation
 from trading_bot.portfolio_manager.operational_market_inputs import (
     OperationalMarketInputError,
     admit_operational_market_input_packet,
@@ -566,6 +570,9 @@ def run_supervised_pilot(
     max_observation_age: timedelta = timedelta(minutes=5),
     max_packet_age_sessions: int = 1,
     max_equity_drift_usd: Decimal = Decimal("1.00"),
+    monitor_lifecycle: bool = False,
+    observe_after_dispatch_fn: Callable[[], PortfolioObservation] | None = None,
+    lifecycle_policy: LiveOrderLifecyclePolicy | None = None,
 ) -> dict[str, object]:
     """Execute one bounded, fail-closed supervised live-pilot operator action."""
     if action not in VALID_ACTIONS:
@@ -1079,6 +1086,39 @@ def run_supervised_pilot(
         "orders_placed": orders_placed,
         "live_order_dispatch_enabled": True,
     }
+    if (
+        monitor_lifecycle
+        and orders_placed > 0
+        and observe_after_dispatch_fn is not None
+    ):
+        submitted_records = [
+            stored
+            for item in dispatch_results
+            if item.get("status") == "SUBMITTED"
+            for stored in (
+                coordinator.store.get_intent(
+                    str(item["intent_id"]), str(item["leg_id"])
+                ),
+            )
+            if stored is not None
+        ]
+        if submitted_records:
+            monitor = LiveOrderLifecycleMonitor(
+                coordinator=coordinator,
+                observe_fn=observe_after_dispatch_fn,
+                policy=lifecycle_policy,
+                clock=clock,
+                sleep_fn=sleep_fn,
+            )
+            lifecycle_report = monitor.monitor_and_reconcile(
+                submitted_records, actor=actor
+            )
+            live_result["lifecycle_report"] = lifecycle_report.to_dict()
+            live_result["kill_switch_engaged"] = lifecycle_report.kill_switch_engaged
+            live_result["reconciliation_clean"] = lifecycle_report.reconciliation_clean
+            live_result["reconciliation_blockers"] = list(
+                lifecycle_report.reconciliation_blockers
+            )
     if action == "prime-live":
         assert target_session_date is not None
         live_result["primed_target_session"] = target_session_date.isoformat()

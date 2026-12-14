@@ -88,6 +88,9 @@ from trading_bot.portfolio_manager.gui_supervised_controls import (
     engage_pilot_kill_switch,
     execute_pilot_prime_live,
 )
+from trading_bot.portfolio_manager.live_order_lifecycle import (
+    load_supervised_execution_history,
+)
 from trading_bot.portfolio_manager.models import (
     ObservationProvenance,
     OrderCoverage,
@@ -1201,6 +1204,37 @@ class PortfolioManagerWindow(QMainWindow):
         order_layout.addWidget(self._observed_orders)
         order_layout.addWidget(self._observed_orders_empty)
         layout.addWidget(order_card)
+
+        supervised_card, supervised_layout = self._card(
+            "Supervised live bot orders", self._pages[3]
+        )
+        supervised_card.setObjectName("pmSupervisedOrdersCard")
+        self._supervised_orders_summary = self._label(
+            "pmSupervisedOrdersSummary", supervised_card
+        )
+        self._supervised_orders = _table(
+            (
+                "Updated UTC",
+                "Symbol",
+                "Side",
+                "Type",
+                "Qty / Filled",
+                "Notional",
+                "Status",
+                "Reason / Broker ID",
+            ),
+            supervised_card,
+        )
+        self._supervised_orders.setObjectName("pmSupervisedOrdersTable")
+        self._supervised_orders_empty = self._empty_label(
+            "pmSupervisedOrdersEmpty",
+            "No supervised live bot orders recorded for this account.",
+            supervised_card,
+        )
+        supervised_layout.addWidget(self._supervised_orders_summary)
+        supervised_layout.addWidget(self._supervised_orders)
+        supervised_layout.addWidget(self._supervised_orders_empty)
+        layout.addWidget(supervised_card)
         layout.addStretch(1)
 
     def _build_risk_page(self) -> None:
@@ -2493,7 +2527,58 @@ class PortfolioManagerWindow(QMainWindow):
         )
         self._render_history(snapshot.history)
         self._render_observed_orders(snapshot.observation)
+        self._render_supervised_orders(snapshot.account_fingerprint)
         self._render_simulation_records(self._simulation_records)
+
+    def _render_supervised_orders(self, account_fingerprint: str) -> None:
+        intents = (
+            load_supervised_execution_history(self._data_root, account_fingerprint)
+            if self._data_root is not None
+            else ()
+        )
+        has_rows = bool(intents)
+        _set_visible(self._supervised_orders, has_rows)
+        _set_visible(self._supervised_orders_empty, not has_rows)
+        if not has_rows:
+            _set_label_text(
+                self._supervised_orders_summary,
+                "Audit trail for bounded supervised live orders (0 recorded).",
+            )
+            self._supervised_orders.setRowCount(0)
+            return
+        filled = sum(1 for item in intents if item.status == "FILLED")
+        cancelled = sum(1 for item in intents if item.status == "CANCELLED")
+        open_count = sum(
+            1 for item in intents if item.status in {"SUBMITTED", "PARTIALLY_FILLED"}
+        )
+        _set_label_text(
+            self._supervised_orders_summary,
+            f"Recorded {len(intents)} supervised order(s) · filled {filled} · "
+            f"open {open_count} · cancelled {cancelled}.",
+        )
+        ordered = tuple(reversed(intents))
+        self._supervised_orders.setRowCount(len(ordered))
+        for row_idx, item in enumerate(ordered):
+            qty_text = (
+                f"{item.filled_quantity}/{item.quantity}"
+                if item.quantity is not None
+                else f"fractional (${item.order_notional:.2f})"
+            )
+            detail = item.reason or item.provider_order_id or "—"
+            cells = (
+                _format_timestamp(item.updated_at),
+                item.symbol.value,
+                item.side,
+                item.order_type.upper(),
+                qty_text,
+                f"${item.order_notional:.2f}",
+                item.status,
+                detail,
+            )
+            for col_idx, text in enumerate(cells):
+                self._supervised_orders.setItem(
+                    row_idx, col_idx, QTableWidgetItem(text)
+                )
 
     def _render_risk(self, snapshot: PortfolioManagerSnapshot) -> None:
         risk = snapshot.risk

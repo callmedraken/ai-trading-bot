@@ -30,7 +30,6 @@ import hashlib
 import json
 import math
 import re
-import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -469,7 +468,22 @@ def _default_refresh_inputs(
     redirect_uri: str,
     timeout_seconds: float,
 ) -> tuple[Path, Path]:
-    """Acquire a fresh Alpaca packet and live Robinhood observation + quotes."""
+    """Acquire a fresh Alpaca packet and live Robinhood observation in-process.
+
+    Runs in-process (no ``subprocess`` / ``sys.executable`` spawn) so both the
+    CLI and the frozen standalone ``PortfolioManager.exe`` behave identically.
+    """
+    from trading_bot.portfolio_manager.live_shadow_capture import (
+        _build_default_windows_transport,
+        capture_live_shadow_observation_json,
+    )
+    from trading_bot.portfolio_manager.operational_market_inputs import (
+        acquire_operational_dual_basis_market_inputs,
+    )
+    from trading_bot.portfolio_manager.trading_window import (
+        resolve_latest_settled_session,
+    )
+
     stamp = now_utc.strftime("%Y%m%dT%H%M%SZ")
     run_dir = work_dir / f"primed-{strategy}-{stamp}"
     packet_dir = run_dir / "packet"
@@ -483,49 +497,33 @@ def _default_refresh_inputs(
     else:
         symbols = LOW_TURN_DUAL_TREND_UNIVERSE
 
-    alpaca_cmd = [
-        sys.executable,
-        "-m",
-        "trading_bot.portfolio_manager.operational_market_inputs_cli",
-        "--output-dir",
-        str(packet_dir),
-        "--valuation-session",
-        "auto",
-        "--symbols",
-        ",".join(symbols),
-    ]
-    alpaca_proc = subprocess.run(
-        alpaca_cmd,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if alpaca_proc.returncode != 0:
-        detail = alpaca_proc.stderr.strip() or alpaca_proc.returncode
-        raise SupervisedPilotCliError(f"REFRESH_ALPACA_PACKET_FAILED:{detail}")
+    try:
+        valuation_session = resolve_latest_settled_session(now_utc)
+        acquire_operational_dual_basis_market_inputs(
+            output_dir=packet_dir,
+            valuation_session=valuation_session,
+            as_of_utc=now_utc,
+            owner_consent=True,
+            agreement_acknowledged=True,
+            universe=symbols,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise SupervisedPilotCliError(f"REFRESH_ALPACA_PACKET_FAILED:{exc}") from None
 
-    rh_cmd = [
-        sys.executable,
-        "-m",
-        "trading_bot.portfolio_manager.live_shadow_capture_cli",
-        "--output-file",
-        str(obs_file),
-        "--symbols",
-        ",".join(symbols),
-        "--redirect-uri",
-        redirect_uri,
-        "--timeout-seconds",
-        str(timeout_seconds),
-    ]
-    rh_proc = subprocess.run(
-        rh_cmd,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if rh_proc.returncode != 0:
-        detail = rh_proc.stderr.strip() or rh_proc.returncode
-        raise SupervisedPilotCliError(f"REFRESH_ROBINHOOD_OBSERVATION_FAILED:{detail}")
+    try:
+        transport = _build_default_windows_transport(
+            redirect_uri=redirect_uri,
+            timeout_seconds=timeout_seconds,
+        )
+        capture_live_shadow_observation_json(
+            output_file=obs_file,
+            transport=transport,
+            symbols=symbols,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise SupervisedPilotCliError(
+            f"REFRESH_ROBINHOOD_OBSERVATION_FAILED:{exc}"
+        ) from None
 
     return packet_dir, obs_file
 

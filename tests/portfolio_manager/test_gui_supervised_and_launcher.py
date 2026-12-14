@@ -213,3 +213,128 @@ def test_operational_window_supervised_controls_modal_kill_switch_and_cancel(
         window.close()
         app.processEvents()
         service.stop()
+
+
+def test_execute_pilot_prime_live_calls_real_run_supervised_pilot_without_kwarg_error(
+    tmp_path: Path,
+) -> None:
+    """Regression: execute_pilot_prime_live must pass allow_fractional_shares."""
+    cfg = SupervisedPilotGuiConfig(
+        strategy="strategy_k",
+        max_order_notional=Decimal("50.00"),
+        max_session_notional=Decimal("100.00"),
+        max_orders_per_session=2,
+        whole_shares_only=False,
+        poll_interval_seconds=1.0,
+    )
+    sunday_utc = datetime(2026, 12, 13, 20, 0, tzinfo=UTC)
+    _target, phrase = compute_prime_live_confirmation(cfg, now_utc=sunday_utc)
+
+    class _FakeTransport:
+        pass
+
+    # Engage kill switch during first standby sleep so real run_supervised_pilot
+    # exercises full argument validation, phrase check, and standby loop cleanly.
+    def _engage_on_sleep(_seconds: float) -> None:
+        engage_pilot_kill_switch(
+            tmp_path,
+            reason="Stop standby in test",
+            now_utc=sunday_utc,
+        )
+
+    result = execute_pilot_prime_live(
+        tmp_path,
+        cfg,
+        confirmed_phrase=phrase,
+        transport=_FakeTransport(),
+        clock=lambda: sunday_utc,
+        sleep_fn=_engage_on_sleep,
+    )
+    assert result["action"] == "prime-live"
+    assert result["status"] == "HALT_KILL_SWITCH"
+    assert result["orders_placed"] == 0
+
+
+def test_resolve_account_number_from_runs_dir_verifies_sha256_fingerprint(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+    import json
+
+    from trading_bot.portfolio_manager.gui_supervised_controls import (
+        _resolve_account_number_from_runs_dir,
+    )
+    from trading_bot.portfolio_manager.supervised_pilot_cli import (
+        SupervisedPilotCliError,
+    )
+
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    acct = "TEST-ACCT-998877"
+    fp = hashlib.sha256(acct.encode("utf-8")).hexdigest()
+
+    # Empty runs_dir fails closed
+    with pytest.raises(SupervisedPilotCliError, match="ACCOUNT_NUMBER_RESOLVER"):
+        _resolve_account_number_from_runs_dir(runs_dir, fp)
+
+    # Matching observation.json resolves cleanly
+    obs_dir = runs_dir / "shadow-refresh-1"
+    obs_dir.mkdir()
+    (obs_dir / "observation.json").write_text(
+        json.dumps({"account_payload": {"account_number": acct}}),
+        encoding="utf-8",
+    )
+    assert _resolve_account_number_from_runs_dir(runs_dir, fp) == acct
+
+    # Mismatched fingerprint fails closed
+    wrong_fp = hashlib.sha256(b"OTHER-ACCT").hexdigest()
+    with pytest.raises(SupervisedPilotCliError, match="ACCOUNT_NUMBER_RESOLVER"):
+        _resolve_account_number_from_runs_dir(runs_dir, wrong_fp)
+
+
+def test_default_refresh_inputs_runs_in_process_for_strategy_k(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    import trading_bot.portfolio_manager.live_shadow_capture as lsc
+    import trading_bot.portfolio_manager.operational_market_inputs as omi
+    from trading_bot.portfolio_manager.pm_shadow_strategy import STRATEGY_K_UNIVERSE
+    from trading_bot.portfolio_manager.supervised_pilot_cli import (
+        _default_refresh_inputs,
+    )
+
+    captured_alpaca: dict[str, object] = {}
+    captured_rh: dict[str, object] = {}
+
+    def _fake_acquire(**kwargs: object) -> dict[str, object]:
+        captured_alpaca.update(kwargs)
+        out = Path(str(kwargs["output_dir"]))
+        out.mkdir(parents=True, exist_ok=True)
+        return {"ok": True}
+
+    def _fake_build_transport(**kwargs: object) -> object:
+        return SimpleNamespace(**kwargs)
+
+    def _fake_capture(**kwargs: object) -> SimpleNamespace:
+        captured_rh.update(kwargs)
+        Path(str(kwargs["output_file"])).write_text("{}", encoding="utf-8")
+        return SimpleNamespace(orders_placed=0)
+
+    monkeypatch.setattr(
+        omi, "acquire_operational_dual_basis_market_inputs", _fake_acquire
+    )
+    monkeypatch.setattr(lsc, "_build_default_windows_transport", _fake_build_transport)
+    monkeypatch.setattr(lsc, "capture_live_shadow_observation_json", _fake_capture)
+
+    pkt, obs = _default_refresh_inputs(
+        now_utc=datetime(2026, 12, 14, 15, 0, tzinfo=UTC),
+        work_dir=tmp_path,
+        strategy="strategy_k",
+        redirect_uri="http://127.0.0.1:8765/robinhood/callback",
+        timeout_seconds=30.0,
+    )
+    assert pkt.is_dir()
+    assert obs.is_file()
+    assert captured_alpaca["universe"] == STRATEGY_K_UNIVERSE
+    assert captured_rh["symbols"] == STRATEGY_K_UNIVERSE

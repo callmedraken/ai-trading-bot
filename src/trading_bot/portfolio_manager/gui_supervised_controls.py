@@ -7,6 +7,8 @@ kill switch, and exact typed confirmation phrases as the CLI.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -15,12 +17,17 @@ from pathlib import Path
 
 from trading_bot.domain._validation import normalize_utc
 from trading_bot.portfolio_manager.gui_preferences import resolve_data_dirs
+from trading_bot.portfolio_manager.live_shadow_capture import (
+    q6_accepted_account_scope_attestation,
+)
+from trading_bot.portfolio_manager.models import AccountBinding
 from trading_bot.portfolio_manager.supervised_pilot_cli import (
     PILOT_HARD_MAX_ORDER_NOTIONAL,
     PILOT_HARD_MAX_ORDERS_PER_SESSION,
     PILOT_HARD_MAX_SESSION_NOTIONAL,
     VALID_STRATEGIES,
     SupervisedPilotCliError,
+    _build_default_windows_adapter,
     expected_prime_live_phrase,
     run_supervised_pilot,
 )
@@ -140,6 +147,57 @@ def engage_pilot_kill_switch(
     )
 
 
+def _extract_verified_account_number(
+    obs_path: Path, expected_fingerprint: str
+) -> str | None:
+    try:
+        payload = json.loads(obs_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    acct_payload = payload.get("account_payload", {})
+    if not isinstance(acct_payload, dict):
+        return None
+    raw = acct_payload.get("account_number")
+    if not isinstance(raw, str) or not raw.strip():
+        data = acct_payload.get("data", {})
+        accounts = data.get("accounts", []) if isinstance(data, dict) else []
+        if accounts and isinstance(accounts[0], dict):
+            raw = accounts[0].get("account_number")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    if hashlib.sha256(raw.encode("utf-8")).hexdigest() != expected_fingerprint:
+        return None
+    return raw
+
+
+def _resolve_account_number_from_runs_dir(runs_dir: Path, fingerprint: str) -> str:
+    if not runs_dir.is_dir():
+        raise SupervisedPilotCliError("ACCOUNT_NUMBER_RESOLVER_UNAVAILABLE")
+    candidates = sorted(
+        runs_dir.rglob("observation.json"),
+        key=lambda p: p.stat().st_mtime if p.is_file() else 0.0,
+        reverse=True,
+    )
+    for obs_path in candidates:
+        raw = _extract_verified_account_number(obs_path, fingerprint)
+        if raw is not None:
+            return raw
+    raise SupervisedPilotCliError("ACCOUNT_NUMBER_RESOLVER_UNAVAILABLE")
+
+
+def _build_gui_windows_transport(runs_dir: Path):  # noqa: ANN202
+    attestation = q6_accepted_account_scope_attestation()
+    binding = AccountBinding(attestation.account_fingerprint)
+    return _build_default_windows_adapter(
+        account_binding=binding,
+        account_number_resolver=lambda fp: _resolve_account_number_from_runs_dir(
+            runs_dir, fp
+        ),
+    )
+
+
 def cancel_pilot_open_orders(
     data_root: str | Path,
     *,
@@ -150,14 +208,22 @@ def cancel_pilot_open_orders(
     """Cancel open bot-placed orders under explicit owner consent."""
     dirs = resolve_data_dirs(data_root)
     dirs.ensure_exists()
-    return run_supervised_pilot(
-        action="cancel-open-bot-orders",
-        state_root=dirs.state_dir,
-        owner_live_consent=True,
-        actor=actor,
-        transport=transport,
-        now_utc=now_utc,
+    active_transport = (
+        transport
+        if transport is not None
+        else _build_gui_windows_transport(dirs.runs_dir)
     )
+    try:
+        return run_supervised_pilot(
+            action="cancel-open-bot-orders",
+            state_root=dirs.state_dir,
+            owner_live_consent=True,
+            actor=actor,
+            transport=active_transport,
+            now_utc=now_utc,
+        )
+    except SupervisedPilotCliError as exc:
+        raise GuiSupervisedControlError(str(exc)) from exc
 
 
 def execute_pilot_prime_live(
@@ -185,12 +251,17 @@ def execute_pilot_prime_live(
 
     dirs = resolve_data_dirs(data_root)
     dirs.ensure_exists()
+    active_transport = (
+        transport
+        if transport is not None
+        else _build_gui_windows_transport(dirs.runs_dir)
+    )
     try:
         return run_supervised_pilot(
             action="prime-live",
             state_root=dirs.state_dir,
             strategy=config.strategy,
-            whole_shares_only=config.whole_shares_only,
+            allow_fractional_shares=not config.whole_shares_only,
             max_order_notional=config.max_order_notional,
             max_session_notional=config.max_session_notional,
             max_orders_per_session=config.max_orders_per_session,
@@ -200,7 +271,7 @@ def execute_pilot_prime_live(
             owner_live_consent=True,
             live_order_dispatch_enabled=True,
             actor=actor,
-            transport=transport,
+            transport=active_transport,
             confirm_prime_fn=lambda _req, _ctx: confirmed_phrase.strip(),
             clock=clock,
             sleep_fn=sleep_fn,

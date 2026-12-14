@@ -2185,7 +2185,7 @@ class PortfolioManagerWindow(QMainWindow):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
-        if reply is not QMessageBox.StandardButton.Yes:
+        if reply != QMessageBox.StandardButton.Yes:
             return
         try:
             reset_pilot_kill_switch(self._data_root, actor="owner")
@@ -2262,7 +2262,7 @@ class PortfolioManagerWindow(QMainWindow):
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
-            if reply is not QMessageBox.StandardButton.Yes:
+            if reply != QMessageBox.StandardButton.Yes:
                 self._pilot_status_label.setText(
                     "Prime live aborted by operator (0 orders)."
                 )
@@ -2306,7 +2306,7 @@ class PortfolioManagerWindow(QMainWindow):
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
-            confirmed = reply is QMessageBox.StandardButton.Yes
+            confirmed = reply == QMessageBox.StandardButton.Yes
         if not confirmed:
             self._pilot_status_label.setText("Cancel open bot orders aborted.")
             return

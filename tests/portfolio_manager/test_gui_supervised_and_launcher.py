@@ -392,3 +392,65 @@ def test_operational_window_shows_durable_kill_switch_and_blocks_prime_until_res
         window.close()
         app.processEvents()
         service.stop()
+
+
+def test_qmessagebox_int_yes_works_for_reset_prime_and_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: PySide6 QMessageBox.question can return plain int 16384."""
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QThreadPool
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    from trading_bot.portfolio_manager.operational_window import (
+        PortfolioManagerWindow,
+    )
+
+    app = QApplication.instance() or QApplication([])
+    engage_pilot_kill_switch(
+        tmp_path,
+        reason="Pre-test halt",
+        now_utc=datetime(2026, 12, 14, 9, 0, tzinfo=UTC),
+    )
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        staticmethod(lambda *_a, **_kw: int(QMessageBox.StandardButton.Yes)),
+    )
+
+    prime_calls: list[str] = []
+    cancel_calls: list[int] = []
+    service = build_synthetic_service(state_root=tmp_path / "svc")
+    window = PortfolioManagerWindow(
+        service,
+        theme="dark",
+        data_root=tmp_path,
+        standby_clock=lambda: datetime(2026, 12, 13, 20, 0, tzinfo=UTC),
+        pilot_prime_live_fn=lambda _cfg, phrase: (
+            prime_calls.append(phrase) or {"ok": True, "orders_placed": 0}
+        ),
+        pilot_cancel_orders_fn=lambda: (
+            cancel_calls.append(1) or {"ok": True, "cancelled_count": 0}
+        ),
+    )
+    try:
+        # 1. Reset kill switch accepts int(Yes)
+        window._reset_kill_switch_button.click()
+        app.processEvents()
+        assert "READY (standby)" in window._kill_switch_status.text()
+
+        # 2. Prime live modal accepts int(Yes)
+        window._pilot_prime_live_button.click()
+        assert QThreadPool.globalInstance().waitForDone(5000)
+        app.processEvents()
+        assert len(prime_calls) == 1
+
+        # 3. Cancel open orders modal accepts int(Yes)
+        window._pilot_cancel_orders_button.click()
+        assert QThreadPool.globalInstance().waitForDone(5000)
+        app.processEvents()
+        assert len(cancel_calls) == 1
+    finally:
+        window.close()
+        app.processEvents()
+        service.stop()

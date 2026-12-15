@@ -1,6 +1,42 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — PM-LIVE-SCHEMA-FIX-Q1 live Robinhood MCP schema verification and Portfolio Manager limit-order live transport
+## Current transition — BOT2-ISOLATION-CORE-Q1 Bot 1 unattended sync and Bot 1 / Bot 2 multi-bot isolation contract
+
+Prior `develop` baseline `5659892bf855c943fc7f92dbe226919aa1cbd8d0` / tree
+`151e75a8b6d06ee4744ba69938dae5d101bee9b3` completed Bot 1's unattended desktop
+operational stack (`PM-UNATTENDED-1` through `PM-UNATTENDED-4`, plus
+`PM-RESEARCH-DAEMON-Q1`, `PM-LIVE-GRADUATION-Q1`, `PM-DESKTOP-OPS-Q1`,
+`PM-LIVE-LIFECYCLE-Q1`, `PM-AUTONOMOUS-LOOP-Q1`).
+
+This source-only Phase 0 milestone (`BOT2-ISOLATION-CORE-Q1`) delivers:
+- **`bot_isolation.py`:** `BotId`, `AccountMode` (`CASH` /
+  `LIMITED_MARGIN_NO_PDT`), fail-closed `BotCapitalSleevePolicy` (unleveraged
+  long-only `borrow_allowed=False`, `short_selling_allowed=False`, deterministic
+  `Decimal` sleeve budget & peer-cash-reserve calculation),
+  `INTRADAY_BOT2_DEFAULT_DATA_ROOT`, `SHARED_ORDER_REGISTRY_ROOT`, and
+  account-fingerprint-bound SQLite `SharedOrderOwnershipRegistry`.
+- **`supervised_execution.py`:** Opt-in `peer_bot_order_ids` support on
+  `SupervisedExecutionCoordinator.reconcile_broker_state()` and
+  `ReconciliationGateReport.peer_bot_order_ids` (default `None` / `()`,
+  backward-compatible; manual `EXTERNAL`, uncertain, and unknown orders still
+  fail closed).
+
+### Custody & worktree status
+
+All **79 immutable protected custody files**, 4 account-scope transcripts,
+17 canonical untracked artifacts, and **22 retained registered worktrees**
+remain untouched.
+
+### Next boundary
+
+After prepublication admission (`ops.ps1 admit`), hosted FULL certification,
+and exact-SHA `develop` fast-forward, proceed to **Phase 1
+(`ARCH153-DATA-ENGINE-Q1`)** to build the 28-symbol hybrid intraday sparse
+custody and fast-screen / exact-`Decimal` parity discovery engine. Bot 2 live
+trading remains NO-GO until holdout qualification, shadow burn-in, and separate
+owner authorization are complete.
+
+## Historical transition — PM-LIVE-SCHEMA-FIX-Q1 live Robinhood MCP schema verification and Portfolio Manager limit-order live transport
 
 Prior milestone `PM-INCOME-RECONCILE-Q1`
 (`d3c8e882aec44330e3ced5717a86379b1b8c325a` / tree

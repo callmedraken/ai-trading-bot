@@ -1,6 +1,56 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — PM-LIVE-SCHEMA-FIX-Q1 live Robinhood MCP schema verification and Portfolio Manager limit-order live transport
+## Current milestone — BOT2-ISOLATION-CORE-Q1 Bot 1 unattended baseline sync and Bot 1 / Bot 2 multi-bot isolation contract
+
+Bot 1 (`portfolio_manager`) has completed its unattended desktop operational
+series through `5659892bf855c943fc7f92dbe226919aa1cbd8d0` (`PM-RESEARCH-DAEMON-Q1`,
+`PM-LIVE-GRADUATION-Q1`, `PM-DESKTOP-OPS-Q1`, `PM-LIVE-LIFECYCLE-Q1`,
+`PM-AUTONOMOUS-LOOP-Q1`, and `PM-UNATTENDED-1` through `PM-UNATTENDED-4`:
+continuous armed live supervisor, two-phase rebalance, dust control, settlement
+guard, fractional fills, intraday fill monitor, drawdown circuit breaker,
+after-hours deterministic research daemon, 24/7 Windows resilience, secret-safe
+Discord alerts, redacted diagnostics bundle, and standalone Windows `.exe`
+packaging).
+
+This source-only Phase 0 milestone (`BOT2-ISOLATION-CORE-Q1`) synchronizes the
+coordination baseline and establishes the fail-closed multi-bot isolation
+foundation for **Bot 2 (Intraday Trading Bot — Arch 153+)** without weakening
+any Bot 1 or historical safety gate (`borrow_allowed=False`,
+`short_selling_allowed=False`, `max_gross_exposure_ratio <= 1.0`, zero live
+broker calls):
+
+- **Multi-Bot Sleeve & Isolation Contract (`bot_isolation.py`):**
+  - Adds `BotId` (`portfolio_manager_bot1`, `intraday_bot2`), `AccountMode`
+    (`CASH`, `LIMITED_MARGIN_NO_PDT`), `BotCapitalSleevePolicy` (enforcing
+    `borrow_allowed=False`, `short_selling_allowed=False`, unleveraged
+    `<= 1.0x` gross exposure, dedicated non-overlapping state roots, and
+    deterministic `Decimal` effective-sleeve & peer-cash-reserve calculation),
+    and `default_bot2_micro_pilot_sleeve()` (`F:\AI\intraday_bot_data`).
+  - Adds `SharedOrderOwnershipRegistry` (account-fingerprint-bound SQLite
+    `BEGIN IMMEDIATE` / `PRAGMA synchronous=FULL`, read-only query mode, strict
+    cross-bot ownership conflict rejection, zero raw account numbers) so Bot 1
+    and Bot 2 can coordinate broker order ownership safely.
+- **Peer-Bot Reconciliation Integration (`supervised_execution.py`):**
+  - Extends `SupervisedExecutionCoordinator.reconcile_broker_state()` with an
+    opt-in `peer_bot_order_ids` parameter (default `None`, preserving exact
+    existing behavior) and `ReconciliationGateReport.peer_bot_order_ids` so
+    verified peer-bot orders do not trigger false `OUT_OF_BAND_OR_UNKNOWN_ORDERS`
+    halts while manual (`EXTERNAL`), uncertain, and unverified orders still fail
+    closed.
+
+All 79 immutable protected custody files, 4 account-scope transcripts, and 22
+retained registered worktrees remain untouched.
+
+Next: after focused verification, prepublication admission (`ops.ps1 admit`),
+hosted FULL certification, and exact-SHA `develop` fast-forward, begin
+**Phase 1 (`ARCH153-DATA-ENGINE-Q1`)**: freeze the 28-symbol hybrid intraday
+discovery universe (12 sector/factor ETFs + 16 pre-2016 large-cap equities),
+sparse Parquet data custody (`2016–2023` development; `2024+` sealed), and
+two-stage fast-screen / exact-`Decimal` parity research engine. Live trading
+for Bot 2 remains NO-GO until holdout qualification, shadow burn-in, and
+separate owner authorization are complete.
+
+## Historical milestone — PM-LIVE-SCHEMA-FIX-Q1 live Robinhood MCP schema verification and Portfolio Manager limit-order live transport
 
 Building on accepted `PM-INCOME-RECONCILE-Q1`
 (`d3c8e882aec44330e3ced5717a86379b1b8c325a` / tree

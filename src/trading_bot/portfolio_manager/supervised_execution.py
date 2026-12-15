@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -357,16 +357,19 @@ class ReconciliationGateReport:
     unsettled_sell_proceeds_blocked: bool
     equity_drift_usd: Decimal
     checked_at: datetime
+    peer_bot_order_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _require_bool(self.clean, "clean")
         blockers = tuple(self.blockers)
         out_of_band = tuple(self.out_of_band_order_ids)
         working_partial = tuple(self.working_partial_order_ids)
+        peer_bot = tuple(self.peer_bot_order_ids)
         for label, group in (
             ("blockers", blockers),
             ("out_of_band_order_ids", out_of_band),
             ("working_partial_order_ids", working_partial),
+            ("peer_bot_order_ids", peer_bot),
         ):
             for item in group:
                 _require_nonblank(item, label)
@@ -393,6 +396,7 @@ class ReconciliationGateReport:
         object.__setattr__(self, "blockers", blockers)
         object.__setattr__(self, "out_of_band_order_ids", out_of_band)
         object.__setattr__(self, "working_partial_order_ids", working_partial)
+        object.__setattr__(self, "peer_bot_order_ids", peer_bot)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1420,7 +1424,11 @@ class SupervisedExecutionCoordinator:
         return self._store.reset_kill_switch(actor=actor, at=at)
 
     def reconcile_broker_state(
-        self, observation: PortfolioObservation, *, as_of: datetime
+        self,
+        observation: PortfolioObservation,
+        *,
+        as_of: datetime,
+        peer_bot_order_ids: Collection[str] | None = None,
     ) -> ReconciliationGateReport:
         if not isinstance(observation, PortfolioObservation):
             raise TypeError("observation must be a PortfolioObservation")
@@ -1460,13 +1468,31 @@ class SupervisedExecutionCoordinator:
             blockers.append("DUPLICATE_ORDER_ID")
 
         known_provider_ids, known_ref_ids = self._store.known_order_identities()
+        verified_peer_ids: frozenset[str] = (
+            frozenset(
+                _require_nonblank(item, "peer_bot_order_ids")
+                for item in peer_bot_order_ids
+            )
+            if peer_bot_order_ids is not None
+            else frozenset()
+        )
         out_of_band_ids: list[str] = []
         working_partial_ids: list[str] = []
+        recognized_peer_ids: list[str] = []
 
         for order in observation.orders:
             known_id = (
                 order.order_id in known_provider_ids or order.order_id in known_ref_ids
             )
+            is_verified_peer = (
+                not known_id
+                and order.order_id in verified_peer_ids
+                and order.ownership is not OrderOwnership.EXTERNAL
+                and not order.state_uncertain
+            )
+            if is_verified_peer:
+                recognized_peer_ids.append(order.order_id)
+                continue
             if (
                 not known_id
                 or order.ownership is not OrderOwnership.BOT
@@ -1478,6 +1504,7 @@ class SupervisedExecutionCoordinator:
 
         unique_out_of_band = tuple(dict.fromkeys(out_of_band_ids))
         unique_partials = tuple(dict.fromkeys(working_partial_ids))
+        unique_peers = tuple(dict.fromkeys(recognized_peer_ids))
         if unique_out_of_band:
             blockers.append("OUT_OF_BAND_OR_UNKNOWN_ORDERS")
         if unique_partials:
@@ -1509,6 +1536,7 @@ class SupervisedExecutionCoordinator:
             unsettled_sell_proceeds_blocked=unsettled_sell_proceeds_blocked,
             equity_drift_usd=equity_drift_usd,
             checked_at=checked_at,
+            peer_bot_order_ids=unique_peers,
         )
 
     def authorize_order(

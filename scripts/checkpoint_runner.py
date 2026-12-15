@@ -579,6 +579,18 @@ ARCH150_INTRADAY_AI_PATHS: Final = (
     "tests/experiments/test_arch150_g1_validation.py",
 )
 ARCH151_INTRADAY_WALKFORWARD_NAME: Final = "arch151-intraday-walkforward-foundation"
+ARCH153_INTRADAY_HYBRID_DISCOVERY_NAME: Final = "arch153-intraday-hybrid-discovery"
+ARCH153_INTRADAY_HYBRID_DISCOVERY_BRANCH: Final = (
+    "feature/research-arch153-intraday-discovery-current"
+)
+ARCH153_INTRADAY_HYBRID_DISCOVERY_TESTS: Final = (
+    "tests/experiments/test_arch153_intraday_engine.py",
+)
+ARCH153_INTRADAY_HYBRID_DISCOVERY_RUFF: Final = (
+    "src/trading_bot/experiments/arch153_intraday_universe.py",
+    "src/trading_bot/experiments/arch153_fast_engine.py",
+    "tests/experiments/test_arch153_intraday_engine.py",
+)
 ARCH151_INTRADAY_WALKFORWARD_BRANCH: Final = (
     "feature/research-arch151-intraday-walkforward-current"
 )
@@ -1290,6 +1302,7 @@ CURRENT_ACTIVE_CI_CHECKPOINTS: Final = (
     ARCH152_PM1_NAME,
     ARCH152_PM2D_B1_NAME,
     ARCH152_PM_PAR2_NAME,
+    ARCH153_INTRADAY_HYBRID_DISCOVERY_NAME,
     AI_STRATEGY_DISCOVERY_FOUNDATION_NAME,
     AI_STRATEGY_DISCOVERY_G1_ENGINE_NAME,
     *ACTIVE_CI_CHECKPOINTS[1:],
@@ -1314,6 +1327,7 @@ CI_CERTIFICATION_PROFILES: Final = {
     ARCH152_PM1_NAME: "full",
     ARCH152_PM2D_B1_NAME: "full",
     ARCH152_PM_PAR2_NAME: "full",
+    ARCH153_INTRADAY_HYBRID_DISCOVERY_NAME: "full",
     AI_STRATEGY_DISCOVERY_FOUNDATION_NAME: "full",
     AI_STRATEGY_DISCOVERY_G1_ENGINE_NAME: "full",
     ARCH147_P5A_NAME: "full",
@@ -29045,6 +29059,17 @@ def _readonly_checkpoint_specs() -> dict[str, CheckpointSpec]:
         remote_branch=ARCH151_INTRADAY_WALKFORWARD_BRANCH,
         remote_head_env=None,
     )
+    values[ARCH153_INTRADAY_HYBRID_DISCOVERY_NAME] = CheckpointSpec(
+        ARCH153_INTRADAY_HYBRID_DISCOVERY_NAME,
+        "Source-only Architecture 153 intraday hybrid universe and discovery engine",
+        ARCH153_INTRADAY_HYBRID_DISCOVERY_TESTS,
+        ARCH153_INTRADAY_HYBRID_DISCOVERY_RUFF,
+        _arch153_intraday_hybrid_discovery_authority_check,
+        preflight=None,
+        execute=None,
+        remote_branch=ARCH153_INTRADAY_HYBRID_DISCOVERY_BRANCH,
+        remote_head_env=None,
+    )
     values[ARCH151_INTRADAY_WALKFORWARD_EVALUATOR_NAME] = CheckpointSpec(
         ARCH151_INTRADAY_WALKFORWARD_EVALUATOR_NAME,
         "Source-only Architecture 151 offline walk-forward evaluator",
@@ -29949,6 +29974,7 @@ def _arch147_current_batch_workflow_is_reviewed(workflow: str) -> bool:
         ARCH152_PM1_NAME,
         ARCH152_PM2D_B1_NAME,
         ARCH152_PM_PAR2_NAME,
+        ARCH153_INTRADAY_HYBRID_DISCOVERY_NAME,
         AI_STRATEGY_DISCOVERY_FOUNDATION_NAME,
         AI_STRATEGY_DISCOVERY_G1_ENGINE_NAME,
         ARCH147_PROTOTYPE_NAME,
@@ -29997,6 +30023,7 @@ def _arch147_batch_workflow_is_reviewed(workflow: str) -> bool:
         ARCH152_PM1_NAME,
         ARCH152_PM2D_B1_NAME,
         ARCH152_PM_PAR2_NAME,
+        ARCH153_INTRADAY_HYBRID_DISCOVERY_NAME,
         AI_STRATEGY_DISCOVERY_FOUNDATION_NAME,
         AI_STRATEGY_DISCOVERY_G1_ENGINE_NAME,
         ARCH147_PROTOTYPE_NAME,
@@ -31382,6 +31409,62 @@ def _arch151_intraday_walkforward_authority_check(
         workflow
     ):
         failures.append("Architecture 151 active CI projection drift")
+    return tuple(failures)
+
+
+def _arch153_intraday_hybrid_discovery_authority_check(
+    repo_root: Path,
+) -> tuple[str, ...]:
+    """Register the source-only Architecture 153 foundation and FULL route."""
+    from scripts import run_test_certification as certification
+
+    specs = _checkpoint_specs()
+    spec = specs.get(ARCH153_INTRADAY_HYBRID_DISCOVERY_NAME)
+    failures: list[str] = []
+    if (
+        spec is None
+        or spec.tests != ARCH153_INTRADAY_HYBRID_DISCOVERY_TESTS
+        or spec.ruff_paths != ARCH153_INTRADAY_HYBRID_DISCOVERY_RUFF
+        or spec.authority_check
+        is not _arch153_intraday_hybrid_discovery_authority_check
+        or spec.remote_branch != ARCH153_INTRADAY_HYBRID_DISCOVERY_BRANCH
+        or spec.preflight is not None
+        or spec.execute is not None
+        or spec.remote_head_env is not None
+        or CI_CERTIFICATION_PROFILES.get(ARCH153_INTRADAY_HYBRID_DISCOVERY_NAME)
+        != "full"
+        or CURRENT_ACTIVE_CI_CHECKPOINTS.count(ARCH153_INTRADAY_HYBRID_DISCOVERY_NAME)
+        != 1
+        or ARCH153_INTRADAY_HYBRID_DISCOVERY_NAME in ACTIVE_CI_CHECKPOINTS
+        or resolve_ci_checkpoint(
+            specs, ARCH153_INTRADAY_HYBRID_DISCOVERY_BRANCH, "push"
+        )
+        != ARCH153_INTRADAY_HYBRID_DISCOVERY_NAME
+        or resolve_ci_checkpoint(
+            specs, ARCH153_INTRADAY_HYBRID_DISCOVERY_BRANCH, "pull_request"
+        )
+        is not None
+    ):
+        failures.append("Architecture 153 source-only registration drift")
+    if "tests/experiments" not in certification.FULL_DIRECTORIES:
+        failures.append("Architecture 153 experiment tests are not FULL-owned")
+    required_paths = (
+        "docs/architecture/153-intraday-hybrid-discovery-engine.md",
+        "src/trading_bot/experiments/arch153_intraday_universe.py",
+        "src/trading_bot/experiments/arch153_fast_engine.py",
+        "tests/experiments/test_arch153_intraday_engine.py",
+    )
+    for relative in required_paths:
+        if not (repo_root / relative).is_file():
+            failures.append("Architecture 153 source route is missing " + relative)
+    workflow = (repo_root / ".github/workflows/checkpoint-source-gates.yml").read_text(
+        encoding="utf-8"
+    )
+    row = f"              {ARCH153_INTRADAY_HYBRID_DISCOVERY_NAME} {chr(96)}\n"
+    if workflow.count(row) != 1 or not _arch147_current_batch_workflow_is_reviewed(
+        workflow
+    ):
+        failures.append("Architecture 153 active CI projection drift")
     return tuple(failures)
 
 

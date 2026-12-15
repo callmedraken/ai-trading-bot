@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import datetime
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from threading import Event
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from PySide6.QtCore import (
     QEvent,
@@ -82,6 +84,12 @@ from trading_bot.portfolio_manager.gui_auto_refresh import (
     reconnect_robinhood_read_only,
     refresh_live_shadow_inputs,
 )
+from trading_bot.portfolio_manager.gui_autonomous_live_loop import (
+    ContinuousLiveConfig,
+    ContinuousLiveController,
+    ContinuousLiveSnapshot,
+    ContinuousLiveState,
+)
 from trading_bot.portfolio_manager.gui_autonomous_loop import (
     ContinuousLoopSnapshot,
     ContinuousShadowController,
@@ -114,6 +122,10 @@ from trading_bot.portfolio_manager.gui_supervised_controls import (
     reset_pilot_kill_switch,
 )
 from trading_bot.portfolio_manager.live_graduation_policy import (
+    DEFAULT_WEEKLY_ARMING_VALIDITY_DAYS,
+    SCALED_HARD_MAX_ORDER_NOTIONAL,
+    SCALED_HARD_MAX_ORDERS_PER_SESSION,
+    SCALED_HARD_MAX_SESSION_NOTIONAL,
     LiveGraduationPolicy,
     LiveGraduationPolicyError,
     LivePolicyTier,
@@ -148,6 +160,7 @@ from trading_bot.portfolio_manager.strategy_pivot import (
     PivotAssessment,
     format_fixed_decimal,
 )
+from trading_bot.portfolio_manager.windows_resilience import WindowsSleepGuard
 
 _RECOMMENDED_ORDERS_BY_STRATEGY: dict[str, int] = {
     "strategy_k": 4,
@@ -155,6 +168,46 @@ _RECOMMENDED_ORDERS_BY_STRATEGY: dict[str, int] = {
     "low_turn_dual_trend": 2,
     "a149": 2,
 }
+
+_LOG_LINE_UTC_RE = re.compile(
+    r"^(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s+"
+    r"\[(?P<level>[A-Z]+)\]\s+\[(?P<event>[^\]]+)\]\s*(?P<msg>.*)$"
+)
+
+
+def _pacific_tz() -> tzinfo:
+    """Return America/Los_Angeles (PST/PDT) with a safe fixed PST fallback."""
+    try:
+        return ZoneInfo("America/Los_Angeles")
+    except ZoneInfoNotFoundError:
+        return timezone(timedelta(hours=-8), "PST")
+
+
+def _format_pacific_timestamp(dt: datetime, *, include_seconds: bool = False) -> str:
+    """Format a datetime in Pacific Time (PST/PDT) for Diagnostics display."""
+    aware = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
+    local_dt = aware.astimezone(_pacific_tz())
+    tz_abbr = local_dt.tzname() or "PST"
+    if include_seconds:
+        return f"{local_dt:%Y-%m-%d %I:%M:%S %p} {tz_abbr}"
+    return f"{local_dt:%Y-%m-%d %I:%M %p} {tz_abbr}"
+
+
+def _format_log_line_pacific(line: str) -> str:
+    """Format a UTC operational log line into clean, scannable Pacific Time."""
+    match = _LOG_LINE_UTC_RE.match(line.strip())
+    if not match:
+        return line
+    raw_ts = match.group("ts")
+    try:
+        parsed = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+    except ValueError:
+        return line
+    pst_ts = _format_pacific_timestamp(parsed, include_seconds=True)
+    level = match.group("level").ljust(7)
+    event = match.group("event").ljust(18)
+    msg = match.group("msg")
+    return f"{pst_ts}  |  {level}  |  {event}  |  {msg}"
 
 
 class _NoHoverWheelFilter(QObject):
@@ -513,6 +566,7 @@ class PortfolioManagerWindow(QMainWindow):
         ) = None,
         confirm_phrase_fn: Callable[[str, str], tuple[str, bool]] | None = None,
         confirm_cancel_fn: Callable[[], bool] | None = None,
+        continuous_live_factory: Callable[..., ContinuousLiveController] | None = None,
     ) -> None:
         super().__init__()
         if not isinstance(service, PortfolioManagerApplicationService):
@@ -540,14 +594,19 @@ class PortfolioManagerWindow(QMainWindow):
         self._pilot_prime_live_fn = pilot_prime_live_fn
         self._confirm_phrase_fn = confirm_phrase_fn
         self._confirm_cancel_fn = confirm_cancel_fn
+        self._continuous_live_factory = continuous_live_factory
         self._auto_refresh_enabled = (
             self._data_root is not None or self._auto_refresh_fn is not None
         )
         self._standby_controller: PrimeReviewController | None = None
         self._standby_snapshot: StandbyPrimeSnapshot | None = None
         self._prime_live_cancel_event = Event()
+        self._prime_live_armed_session: str | None = None
+        self._prime_live_armed_summary: str | None = None
         self._continuous_controller: ContinuousShadowController | None = None
         self._continuous_snapshot: ContinuousLoopSnapshot | None = None
+        self._continuous_live_controller: ContinuousLiveController | None = None
+        self._continuous_live_snapshot: ContinuousLiveSnapshot | None = None
         self._last_applied_continuous_refresh: AutoRefreshResult | None = None
         self._ops_logger: DesktopOperationalLogger | None = (
             DesktopOperationalLogger(self._data_root)
@@ -1397,14 +1456,11 @@ class PortfolioManagerWindow(QMainWindow):
                 self._pilot_strategy.setCurrentIndex(pidx)
             pilot_grid.addWidget(self._pilot_strategy, 0, 1)
 
-            pilot_grid.addWidget(
-                QLabel(
-                    f"Per-order cap (max ${PILOT_HARD_MAX_ORDER_NOTIONAL:.0f})",
-                    pilot_card,
-                ),
-                1,
-                0,
+            self._pilot_order_cap_label = QLabel(
+                f"Per-order cap (max ${PILOT_HARD_MAX_ORDER_NOTIONAL:.0f})",
+                pilot_card,
             )
+            pilot_grid.addWidget(self._pilot_order_cap_label, 1, 0)
             self._pilot_max_order = QDoubleSpinBox(pilot_card)
             self._pilot_max_order.setObjectName("pmPilotMaxOrder")
             self._pilot_max_order.setRange(1.0, float(PILOT_HARD_MAX_ORDER_NOTIONAL))
@@ -1413,14 +1469,11 @@ class PortfolioManagerWindow(QMainWindow):
             self._pilot_max_order.setValue(50.0)
             pilot_grid.addWidget(self._pilot_max_order, 1, 1)
 
-            pilot_grid.addWidget(
-                QLabel(
-                    f"Per-session cap (max ${PILOT_HARD_MAX_SESSION_NOTIONAL:.0f})",
-                    pilot_card,
-                ),
-                2,
-                0,
+            self._pilot_session_cap_label = QLabel(
+                f"Per-session cap (max ${PILOT_HARD_MAX_SESSION_NOTIONAL:.0f})",
+                pilot_card,
             )
+            pilot_grid.addWidget(self._pilot_session_cap_label, 2, 0)
             self._pilot_max_session = QDoubleSpinBox(pilot_card)
             self._pilot_max_session.setObjectName("pmPilotMaxSession")
             self._pilot_max_session.setRange(
@@ -1431,14 +1484,11 @@ class PortfolioManagerWindow(QMainWindow):
             self._pilot_max_session.setValue(100.0)
             pilot_grid.addWidget(self._pilot_max_session, 2, 1)
 
-            pilot_grid.addWidget(
-                QLabel(
-                    f"Max orders/session (max {PILOT_HARD_MAX_ORDERS_PER_SESSION})",
-                    pilot_card,
-                ),
-                3,
-                0,
+            self._pilot_max_orders_label = QLabel(
+                f"Max orders/session (max {PILOT_HARD_MAX_ORDERS_PER_SESSION})",
+                pilot_card,
             )
+            pilot_grid.addWidget(self._pilot_max_orders_label, 3, 0)
             self._pilot_max_orders = QSpinBox(pilot_card)
             self._pilot_max_orders.setObjectName("pmPilotMaxOrders")
             self._pilot_max_orders.setRange(1, PILOT_HARD_MAX_ORDERS_PER_SESSION)
@@ -1468,6 +1518,25 @@ class PortfolioManagerWindow(QMainWindow):
             )
             pilot_btn_row.addWidget(self._pilot_prime_live_button)
 
+            self._pilot_disarm_standby_button = QPushButton(
+                "Disarm standby", pilot_card
+            )
+            self._pilot_disarm_standby_button.setObjectName("pmPilotDisarmStandby")
+            self._pilot_disarm_standby_button.setEnabled(False)
+            self._pilot_disarm_standby_button.clicked.connect(
+                self._trigger_pilot_disarm_standby
+            )
+            pilot_btn_row.addWidget(self._pilot_disarm_standby_button)
+
+            days = DEFAULT_WEEKLY_ARMING_VALIDITY_DAYS
+            self._continuous_live_button = QPushButton(
+                f"Start continuous live ({days}-day check-in)",
+                pilot_card,
+            )
+            self._continuous_live_button.setObjectName("pmStartContinuousLive")
+            self._continuous_live_button.clicked.connect(self._toggle_continuous_live)
+            pilot_btn_row.addWidget(self._continuous_live_button)
+
             self._pilot_cancel_orders_button = QPushButton(
                 "Cancel open bot orders", pilot_card
             )
@@ -1484,6 +1553,13 @@ class PortfolioManagerWindow(QMainWindow):
                 "Supervised live pilot disarmed (0 orders placed)."
             )
             pilot_layout.addWidget(self._pilot_status_label)
+            self._continuous_live_status_label = self._label(
+                "pmContinuousLiveStatus", pilot_card
+            )
+            self._continuous_live_status_label.setText(
+                "Continuous live supervisor disarmed (weekly 7-day re-confirmation)."
+            )
+            pilot_layout.addWidget(self._continuous_live_status_label)
             layout.addWidget(pilot_card)
         qualification_card, qualification_layout = self._card(
             "Operating composition and qualification", self._pages[4]
@@ -1580,6 +1656,7 @@ class PortfolioManagerWindow(QMainWindow):
             )
             grad_layout.addWidget(self._grad_policy_status)
             layout.addWidget(grad_card)
+            self._apply_graduation_cap_ceilings(grad_policy)
 
         layout.addStretch(1)
 
@@ -1751,13 +1828,18 @@ class PortfolioManagerWindow(QMainWindow):
 
     def _build_diagnostics_page(self) -> None:
         layout = self._page_layout(6)
+        layout.setSpacing(14)
+
         worker_card, worker_layout = self._card("Worker health", self._pages[6])
+        worker_layout.setSpacing(8)
         self._worker_health = self._label("portfolioManagerWorkerHealth", worker_card)
         worker_layout.addWidget(self._worker_health)
         layout.addWidget(worker_card)
+
         sources_card, sources_layout = self._card(
             "Data and dependency diagnostics", self._pages[6]
         )
+        sources_layout.setSpacing(10)
         self._diagnostics_summary = self._label("pmDiagnosticsSummary", sources_card)
         sources_layout.addWidget(self._diagnostics_summary)
         self._oauth_expiry_label = self._label("pmOAuthExpiryStatus", sources_card)
@@ -1767,6 +1849,8 @@ class PortfolioManagerWindow(QMainWindow):
         self._reconnect_robinhood_button: QPushButton | None = None
         self._oauth_reconnect_label: QLabel | None = None
         if self._auto_refresh_enabled or self._oauth_reconnect_fn is not None:
+            reconnect_row = QHBoxLayout()
+            reconnect_row.setSpacing(10)
             self._reconnect_robinhood_button = QPushButton(
                 "Reconnect Robinhood (read-only)", sources_card
             )
@@ -1774,19 +1858,21 @@ class PortfolioManagerWindow(QMainWindow):
             self._reconnect_robinhood_button.clicked.connect(
                 self._trigger_oauth_reconnect
             )
-            sources_layout.addWidget(self._reconnect_robinhood_button)
+            reconnect_row.addWidget(self._reconnect_robinhood_button)
             self._oauth_reconnect_label = self._label(
                 "pmOAuthReconnectStatus", sources_card
             )
-            sources_layout.addWidget(self._oauth_reconnect_label)
+            reconnect_row.addWidget(self._oauth_reconnect_label, 1)
+            sources_layout.addLayout(reconnect_row)
         layout.addWidget(sources_card)
 
         logs_card, logs_layout = self._card(
-            "Operational logs & data folder", self._pages[6]
+            "Operational logs & data folder (Pacific Time)", self._pages[6]
         )
         logs_card.setObjectName("pmLogsCard")
+        logs_layout.setSpacing(10)
         logs_actions = QHBoxLayout()
-        logs_actions.setSpacing(8)
+        logs_actions.setSpacing(10)
         self._open_data_folder_button = QPushButton("Open Data Folder", logs_card)
         self._open_data_folder_button.setObjectName("pmOpenDataFolder")
         self._open_data_folder_button.setEnabled(self._data_root is not None)
@@ -1815,8 +1901,9 @@ class PortfolioManagerWindow(QMainWindow):
         self._recent_logs_viewer = QPlainTextEdit(logs_card)
         self._recent_logs_viewer.setObjectName("pmRecentLogsViewer")
         self._recent_logs_viewer.setReadOnly(True)
+        self._recent_logs_viewer.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self._recent_logs_viewer.setMaximumBlockCount(200)
-        self._recent_logs_viewer.setMinimumHeight(140)
+        self._recent_logs_viewer.setMinimumHeight(220)
         self._recent_logs_viewer.setPlaceholderText(
             "No operational log entries recorded yet."
         )
@@ -1949,6 +2036,45 @@ class PortfolioManagerWindow(QMainWindow):
             f"({len(result.included_entries)} file(s), {result.size_bytes} bytes)."
         )
 
+    def _apply_graduation_cap_ceilings(self, policy: LiveGraduationPolicy) -> None:
+        if not hasattr(self, "_pilot_max_order"):
+            return
+        if policy.tier is LivePolicyTier.SCALED_PORTFOLIO:
+            order_max = float(SCALED_HARD_MAX_ORDER_NOTIONAL)
+            session_max = float(SCALED_HARD_MAX_SESSION_NOTIONAL)
+            orders_max = SCALED_HARD_MAX_ORDERS_PER_SESSION
+            self._pilot_order_cap_label.setText(
+                f"Per-order cap (Scaled max ${SCALED_HARD_MAX_ORDER_NOTIONAL:,.0f})"
+            )
+            self._pilot_session_cap_label.setText(
+                f"Per-session cap (Scaled max ${SCALED_HARD_MAX_SESSION_NOTIONAL:,.0f})"
+            )
+            self._pilot_max_orders_label.setText(
+                f"Max orders/session (Scaled max {orders_max})"
+            )
+        else:
+            order_max = float(PILOT_HARD_MAX_ORDER_NOTIONAL)
+            session_max = float(PILOT_HARD_MAX_SESSION_NOTIONAL)
+            orders_max = PILOT_HARD_MAX_ORDERS_PER_SESSION
+            self._pilot_order_cap_label.setText(
+                f"Per-order cap (max ${PILOT_HARD_MAX_ORDER_NOTIONAL:.0f})"
+            )
+            self._pilot_session_cap_label.setText(
+                f"Per-session cap (max ${PILOT_HARD_MAX_SESSION_NOTIONAL:.0f})"
+            )
+            self._pilot_max_orders_label.setText(
+                f"Max orders/session (max {orders_max})"
+            )
+        self._pilot_max_order.setRange(1.0, order_max)
+        self._pilot_max_session.setRange(1.0, session_max)
+        self._pilot_max_orders.setRange(1, orders_max)
+        if hasattr(self, "_continuous_live_button") and (
+            self._continuous_live_controller is None
+        ):
+            self._continuous_live_button.setText(
+                f"Start continuous live ({policy.arming_validity_days}-day check-in)"
+            )
+
     def _save_graduation_policy_clicked(self) -> None:
         if self._data_root is None:
             return
@@ -1968,7 +2094,7 @@ class PortfolioManagerWindow(QMainWindow):
                 tier=tier,
                 max_order_notional_usd=order_cap,
                 max_session_notional_usd=session_cap,
-                max_orders_per_session=2 if tier is LivePolicyTier.MICRO_PILOT else 4,
+                max_orders_per_session=4 if tier is LivePolicyTier.MICRO_PILOT else 8,
                 max_order_equity_pct=Decimal(
                     f"{self._grad_order_pct_spin.value():.1f}"
                 ),
@@ -1981,6 +2107,7 @@ class PortfolioManagerWindow(QMainWindow):
         except (LiveGraduationPolicyError, OSError) as exc:
             self._grad_policy_status.setText(f"Policy rejected: {exc}")
             return
+        self._apply_graduation_cap_ceilings(policy)
         self._grad_policy_status.setText(
             f"Saved: {policy.tier.value} · breaker "
             f"{policy.drawdown_circuit_breaker_pct}% · arming "
@@ -2053,7 +2180,9 @@ class PortfolioManagerWindow(QMainWindow):
             f"QMainWindow, QWidget {{ background: {background}; color: {foreground}; }}"
             f"QFrame#pmSidebar {{ background: {surface}; border-right: 1px solid "
             f"{border}; }}"
-            f"QFrame#pmStatusPanel, QFrame#pmCard, QFrame#pmSyntheticSimulationCard "
+            f"QFrame#pmStatusPanel, QFrame#pmCard, QFrame#pmSyntheticSimulationCard, "
+            f"QFrame#pmLogsCard, QFrame#pmGraduationPolicyCard, "
+            f"QFrame#pmDiscordAlertCard, QFrame#pmPilotCard "
             f"{{ background: {surface}; border: 1px solid {border}; "
             f"border-radius: 12px; }}"
             f"QLabel#pmPageTitle {{ font-size: 24px; font-weight: 700; }}"
@@ -2064,6 +2193,14 @@ class PortfolioManagerWindow(QMainWindow):
             f"QLabel#pmCardTitle {{ font-size: 15px; font-weight: 650; }}"
             f"QLabel#portfolioManagerSafetyBanner {{ color: {muted}; font-weight: "
             f"600; }}"
+            "QLabel#portfolioManagerSafetyBanner[liveArmed='true'] "
+            "{ color: #0F6E43; font-weight: 700; }"
+            "QLabel#pmAuthorizationStatus[liveArmed='true'] "
+            "{ color: #0F6E43; font-weight: 700; }"
+            f"QPlainTextEdit#pmRecentLogsViewer {{ background: {background}; "
+            f"color: {foreground}; border: 1px solid {border}; border-radius: 8px; "
+            "padding: 10px 12px; font-family: 'Cascadia Mono', 'Consolas', "
+            "'Courier New', monospace; font-size: 12px; }}"
             f"QPushButton {{ background: {surface}; border: 1px solid {border}; "
             f"border-radius: 8px; padding: 7px 11px; }}"
             f"QPushButton:hover, QComboBox:hover {{ border-color: {accent}; }}"
@@ -2363,6 +2500,8 @@ class PortfolioManagerWindow(QMainWindow):
             self._standby_controller.cancel()
         if self._continuous_controller is not None:
             self._continuous_controller.stop()
+        if self._continuous_live_controller is not None:
+            self._continuous_live_controller.request_stop()
         self._engage_kill_switch()
         reason = "Desktop operator emergency kill switch"
         try:
@@ -2493,6 +2632,12 @@ class PortfolioManagerWindow(QMainWindow):
             confirmed_phrase = required_phrase
 
         self._prime_live_cancel_event.clear()
+        self._prime_live_armed_session = target_session.isoformat()
+        self._prime_live_armed_summary = (
+            f"{config.strategy} · caps ${config.max_order_notional:.0f}/order, "
+            f"${config.max_session_notional:.0f}/session, "
+            f"max {config.max_orders_per_session} orders"
+        )
         self._pilot_status_label.setText(
             f"Primed live standby armed for {target_session.isoformat()} "
             "(waiting for NYSE open; kill switch active)..."
@@ -2515,6 +2660,225 @@ class PortfolioManagerWindow(QMainWindow):
             )
 
         self._submit_background("pilot-prime-live", _run_prime)
+        self._refresh()
+
+    def _trigger_pilot_disarm_standby(self) -> None:
+        if "pilot-prime-live" not in self._busy:
+            return
+        self._prime_live_cancel_event.set()
+        self._prime_live_armed_session = None
+        self._prime_live_armed_summary = None
+        if hasattr(self, "_pilot_status_label"):
+            self._pilot_status_label.setText(
+                "Supervised live standby disarmed by operator (0 orders placed)."
+            )
+        self._set_standby_status("")
+        if self._ops_logger is not None:
+            self._ops_logger.log(
+                "PRIME_LIVE_DISARMED",
+                "Operator disarmed supervised live standby (kill switch untouched).",
+            )
+        self._refresh()
+
+    def _toggle_continuous_live(self) -> None:
+        if self._continuous_live_controller is not None:
+            self._continuous_live_controller.request_stop()
+            if hasattr(self, "_continuous_live_status_label"):
+                self._continuous_live_status_label.setText(
+                    "Disarming continuous live supervisor..."
+                )
+            if self._ops_logger is not None:
+                self._ops_logger.log(
+                    "CONTINUOUS_LIVE_DISARM",
+                    "Operator requested clean disarm of continuous live supervisor.",
+                )
+            return
+        if (
+            not self._auto_refresh_enabled
+            or self._data_root is None
+            or "continuous-live" in self._busy
+            or "pilot-prime-live" in self._busy
+        ):
+            return
+        kill_state = read_pilot_kill_switch_state(self._data_root)
+        if kill_state.engaged:
+            if hasattr(self, "_continuous_live_status_label"):
+                self._continuous_live_status_label.setText(
+                    "Continuous live blocked: Kill switch is engaged. Reset first."
+                )
+            return
+        try:
+            policy = load_graduation_policy(self._data_root)
+        except LiveGraduationPolicyError:
+            policy = LiveGraduationPolicy(
+                arming_validity_days=DEFAULT_WEEKLY_ARMING_VALIDITY_DAYS
+            )
+        strategy = (
+            str(self._pilot_strategy.currentData())
+            if hasattr(self, "_pilot_strategy")
+            else self._preferences.shadow_strategy
+        )
+        prefs = self._current_preferences_from_ui()
+        order_cap = (
+            Decimal(f"{self._pilot_max_order.value():.2f}")
+            if hasattr(self, "_pilot_max_order")
+            else policy.max_order_notional_usd
+        )
+        session_cap = (
+            Decimal(f"{self._pilot_max_session.value():.2f}")
+            if hasattr(self, "_pilot_max_session")
+            else policy.max_session_notional_usd
+        )
+        max_orders = (
+            int(self._pilot_max_orders.value())
+            if hasattr(self, "_pilot_max_orders")
+            else policy.max_orders_per_session
+        )
+        try:
+            effective_policy = LiveGraduationPolicy(
+                tier=policy.tier,
+                max_order_notional_usd=order_cap,
+                max_session_notional_usd=session_cap,
+                max_orders_per_session=max_orders,
+                max_order_equity_pct=policy.max_order_equity_pct,
+                max_daily_turnover_pct=policy.max_daily_turnover_pct,
+                drawdown_circuit_breaker_pct=policy.drawdown_circuit_breaker_pct,
+                arming_validity_days=policy.arming_validity_days,
+            )
+            live_config = ContinuousLiveConfig(
+                strategy=strategy,
+                graduation_policy=effective_policy,
+                whole_shares_only=prefs.whole_shares_only,
+                open_buffer_minutes=prefs.open_buffer_minutes,
+                close_buffer_minutes=prefs.close_buffer_minutes,
+                poll_interval_seconds=prefs.poll_interval_seconds,
+            )
+        except Exception as exc:  # noqa: BLE001
+            if hasattr(self, "_continuous_live_status_label"):
+                self._continuous_live_status_label.setText(
+                    f"Continuous live config rejected: {exc}"
+                )
+            return
+
+        if self._confirm_cancel_fn is not None:
+            confirmed = self._confirm_cancel_fn()
+        else:
+            summary = (
+                f"Arm unattended Continuous Live supervisor for "
+                f"{effective_policy.arming_validity_days} day(s)?\n\n"
+                f"  • Strategy: {live_config.strategy}\n"
+                f"  • Risk tier: {effective_policy.tier.value}\n"
+                f"  • Caps: ${effective_policy.max_order_notional_usd:,.2f}/order, "
+                f"${effective_policy.max_session_notional_usd:,.2f}/session, "
+                f"max {effective_policy.max_orders_per_session} orders/session\n"
+                f"  • Drawdown circuit breaker: "
+                f"{effective_policy.drawdown_circuit_breaker_pct}%\n"
+                f"  • Margin borrowing: $0 (strict unleveraged cash cap)\n\n"
+                f"Auto-disarms cleanly after "
+                f"{effective_policy.arming_validity_days} day(s) without tripping "
+                f"the kill switch. Click Disarm continuous live or Kill switch "
+                f"at any time to stop."
+            )
+            reply = QMessageBox.question(
+                self,
+                "Confirm Continuous Live Arming",
+                summary,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            confirmed = reply == QMessageBox.StandardButton.Yes
+        if not confirmed:
+            if hasattr(self, "_continuous_live_status_label"):
+                self._continuous_live_status_label.setText(
+                    "Continuous live arming aborted by operator (0 orders)."
+                )
+            return
+
+        account_fp = self._service.snapshot().account_fingerprint
+        now_utc = (
+            self._standby_clock()
+            if self._standby_clock is not None
+            else datetime.now(UTC)
+        )
+        notifier = DiscordAlertNotifier(
+            secret_store=getattr(
+                self, "_discord_secret_store", DiscordWebhookSecretStore()
+            )
+        )
+
+        def _on_live_update(snap: ContinuousLiveSnapshot) -> None:
+            self._continuous_live_snapshot = snap
+
+        def _execute_one_session(
+            session_date,  # noqa: ANN001
+            cfg: ContinuousLiveConfig,
+        ) -> dict[str, object]:
+            pilot_cfg = SupervisedPilotGuiConfig(
+                strategy=cfg.strategy,
+                max_order_notional=cfg.graduation_policy.max_order_notional_usd,
+                max_session_notional=cfg.graduation_policy.max_session_notional_usd,
+                max_orders_per_session=cfg.graduation_policy.max_orders_per_session,
+                whole_shares_only=cfg.whole_shares_only,
+                open_buffer_minutes=cfg.open_buffer_minutes,
+                close_buffer_minutes=cfg.close_buffer_minutes,
+                poll_interval_seconds=cfg.poll_interval_seconds,
+            )
+            phrase = compute_prime_live_confirmation(
+                session_date,
+                strategy=pilot_cfg.strategy,
+                max_order_notional=pilot_cfg.max_order_notional,
+                max_session_notional=pilot_cfg.max_session_notional,
+                max_orders_per_session=pilot_cfg.max_orders_per_session,
+            )
+            if self._pilot_prime_live_fn is not None:
+                return self._pilot_prime_live_fn(pilot_cfg, phrase)
+            assert self._data_root is not None
+            return execute_pilot_prime_live(
+                self._data_root,
+                pilot_cfg,
+                confirmed_phrase=phrase,
+                clock=self._standby_clock,
+            )
+
+        if self._continuous_live_factory is not None:
+            controller = self._continuous_live_factory(
+                self._data_root,
+                account_fingerprint=account_fp,
+                armed_at_utc=now_utc,
+                config=live_config,
+                execute_session_fn=_execute_one_session,
+                on_update=_on_live_update,
+            )
+        else:
+            controller = ContinuousLiveController(
+                self._data_root,
+                account_fingerprint=account_fp,
+                armed_at_utc=now_utc,
+                config=live_config,
+                execute_session_fn=_execute_one_session,
+                clock=self._standby_clock,
+                on_update=_on_live_update,
+                sleep_guard=WindowsSleepGuard(),
+                alert_notifier=notifier,
+            )
+        self._continuous_live_controller = controller
+        self._continuous_live_snapshot = controller.snapshot
+        if hasattr(self, "_continuous_live_button"):
+            self._continuous_live_button.setText("Disarm continuous live")
+        if hasattr(self, "_continuous_live_status_label"):
+            self._continuous_live_status_label.setText(
+                f"Continuous live armed ({live_config.strategy} · "
+                f"{effective_policy.arming_validity_days}-day check-in)..."
+            )
+        if self._ops_logger is not None:
+            self._ops_logger.log(
+                "CONTINUOUS_LIVE_ARMED",
+                f"Armed continuous live supervisor strategy={live_config.strategy} "
+                f"tier={effective_policy.tier.value} "
+                f"validity_days={effective_policy.arming_validity_days}.",
+            )
+        self._submit_background("continuous-live", controller.run_until_stopped)
+        self._refresh()
 
     def _trigger_pilot_cancel_orders(self) -> None:
         if not self._auto_refresh_enabled or "pilot-cancel-orders" in self._busy:
@@ -2573,6 +2937,8 @@ class PortfolioManagerWindow(QMainWindow):
             self._simulation_records,
             frozenset(self._busy),
             self._closing,
+            self._prime_live_armed_session,
+            self._continuous_live_snapshot,
         )
         if render_state != self._last_render_state:
             scroll_positions = self._capture_page_scroll_positions()
@@ -2609,6 +2975,57 @@ class PortfolioManagerWindow(QMainWindow):
             self._timer.stop()
             self.close()
 
+    def _armed_live_display(self) -> tuple[str, str, str] | None:
+        """Return (badge_status, safety_banner, risk_auth_line) when live is armed."""
+        if (
+            self._continuous_live_controller is not None
+            or "continuous-live" in self._busy
+        ):
+            snap = self._continuous_live_snapshot
+            exp_text = (
+                _format_pacific_timestamp(snap.arming_expires_at_utc)
+                if snap is not None and snap.arming_expires_at_utc is not None
+                else "active check-in window"
+            )
+            sessions = snap.sessions_completed if snap is not None else 0
+            detail = (
+                snap.message
+                if snap is not None and snap.message
+                else "Continuous live supervisor armed."
+            )
+            return (
+                "CONTINUOUS LIVE — ARMED",
+                f"CONTINUOUS LIVE — ARMED · expires {exp_text} · "
+                f"{sessions} session(s) completed · {detail}",
+                f"Authorization CONTINUOUS LIVE — ARMED · authorized yes · "
+                f"Multi-session live supervisor active (expires {exp_text}; "
+                f"kill switch ready).",
+            )
+        if "pilot-prime-live" in self._busy:
+            session_text = self._prime_live_armed_session or "next NYSE open"
+            caps_text = (
+                f" ({self._prime_live_armed_summary})"
+                if self._prime_live_armed_summary
+                else ""
+            )
+            return (
+                "SUPERVISED LIVE — ARMED (STANDBY)",
+                f"SUPERVISED LIVE STANDBY — ARMED for {session_text}{caps_text} · "
+                f"Waiting for NYSE open · Kill switch ready.",
+                f"Authorization SUPERVISED LIVE — ARMED (STANDBY) · authorized yes · "
+                f"Armed for {session_text} NYSE open{caps_text} (kill switch ready).",
+            )
+        return None
+
+    def _set_live_armed_style(self, widget: QWidget, armed: bool) -> None:
+        target = "true" if armed else "false"
+        if widget.property("liveArmed") != target:
+            widget.setProperty("liveArmed", target)
+            style = widget.style()
+            if style is not None:
+                style.unpolish(widget)
+                style.polish(widget)
+
     def _render_status(self, snapshot: PortfolioManagerSnapshot) -> None:
         _set_label_text(self._lifecycle, f"Lifecycle  {snapshot.lifecycle.value}")
         provenance = (
@@ -2635,9 +3052,18 @@ class PortfolioManagerWindow(QMainWindow):
             f"Risk  {snapshot.risk.blocked} blocked · {snapshot.risk.unavailable} "
             f"unavailable{hold}",
         )
+        armed_display = self._armed_live_display()
+        exec_status = (
+            armed_display[0]
+            if armed_display is not None
+            else snapshot.execution_authorization.status
+        )
         _set_label_text(
             self._authorization_indicator,
-            f"Execution  {snapshot.execution_authorization.status}",
+            f"Execution  {exec_status}",
+        )
+        self._set_live_armed_style(
+            self._authorization_indicator, armed_display is not None
         )
         running = snapshot.lifecycle in {
             ServiceLifecycle.STARTING,
@@ -2663,7 +3089,13 @@ class PortfolioManagerWindow(QMainWindow):
         _set_enabled(self._refresh_button, running and not self._closing)
         _set_enabled(self._mode_select, not running and not self._closing)
         _set_enabled(self._research_interval, not self._closing)
-        _set_label_text(self._safety, self._safety_text(snapshot))
+        _set_label_text(
+            self._safety,
+            armed_display[1]
+            if armed_display is not None
+            else self._safety_text(snapshot),
+        )
+        self._set_live_armed_style(self._safety, armed_display is not None)
         _set_label_text(
             self._mode_summary,
             f"Selected composition: "
@@ -3157,10 +3589,42 @@ class PortfolioManagerWindow(QMainWindow):
             f"reasons {_format_reason_codes(risk.reasons) or 'none'}"
         )
         auth = snapshot.execution_authorization
+        armed_display = self._armed_live_display()
         self._execution_authorization.setText(
-            f"Authorization {auth.status} · authorized "
-            f"{'yes' if auth.authorized else 'no'} · {auth.reason}"
+            armed_display[2]
+            if armed_display is not None
+            else (
+                f"Authorization {auth.status} · authorized "
+                f"{'yes' if auth.authorized else 'no'} · {auth.reason}"
+            )
         )
+        if hasattr(self, "_pilot_disarm_standby_button"):
+            _set_enabled(
+                self._pilot_disarm_standby_button,
+                "pilot-prime-live" in self._busy and not self._closing,
+            )
+        if hasattr(self, "_pilot_prime_live_button"):
+            _set_enabled(
+                self._pilot_prime_live_button,
+                "pilot-prime-live" not in self._busy
+                and "continuous-live" not in self._busy
+                and not self._closing,
+            )
+        if hasattr(self, "_continuous_live_status_label") and (
+            self._continuous_live_snapshot is not None
+        ):
+            cl_snap = self._continuous_live_snapshot
+            exp_ts = (
+                _format_pacific_timestamp(cl_snap.arming_expires_at_utc)
+                if cl_snap.arming_expires_at_utc is not None
+                else None
+            )
+            exp_note = f" · armed until {exp_ts}" if exp_ts is not None else ""
+            self._continuous_live_status_label.setText(
+                f"Continuous live [{cl_snap.state.value}]: {cl_snap.message}"
+                f"{exp_note} · sessions {cl_snap.sessions_completed} · "
+                f"orders {cl_snap.total_orders_placed}."
+            )
         kill_state = self._service.kill_switch_state()
         pilot_kill_state = None
         if self._data_root is not None:
@@ -3264,10 +3728,10 @@ class PortfolioManagerWindow(QMainWindow):
         )
         _set_label_text(
             self._worker_health,
-            f"Monitoring {snapshot.monitor_health.value} · research "
-            f"{snapshot.research_health.value} · "
-            f"lifecycle {snapshot.lifecycle.value} · diagnostic "
-            f"{diagnostic_text}",
+            f"Monitoring: {snapshot.monitor_health.value}   |   "
+            f"Research: {snapshot.research_health.value}   |   "
+            f"Lifecycle: {snapshot.lifecycle.value}\n"
+            f"Diagnostic: {diagnostic_text}",
             tooltip=True,
         )
         provenance = (
@@ -3277,11 +3741,11 @@ class PortfolioManagerWindow(QMainWindow):
         )
         _set_label_text(
             self._diagnostics_summary,
-            f"Mode {snapshot.operating_mode.value} · source "
-            f"{provenance} · "
-            f"freshness {snapshot.freshness.status} · account binding "
-            f"{snapshot.account_fingerprint[:12]}… · "
-            f"state {self._service.state_path.name}",
+            f"Mode: {snapshot.operating_mode.value}   |   "
+            f"Source: {provenance}   |   "
+            f"Freshness: {snapshot.freshness.status}\n"
+            f"Account binding: {snapshot.account_fingerprint[:12]}…   |   "
+            f"State DB: {self._service.state_path.name}",
             tooltip=True,
         )
         oauth_text = (
@@ -3302,7 +3766,7 @@ class PortfolioManagerWindow(QMainWindow):
             )
         elif trading_window.is_within_trading_window:
             closes_text = (
-                f"{trading_window.window_close_utc:%Y-%m-%d %H:%M UTC}"
+                _format_pacific_timestamp(trading_window.window_close_utc)
                 if trading_window.window_close_utc is not None
                 else "unknown"
             )
@@ -3312,7 +3776,7 @@ class PortfolioManagerWindow(QMainWindow):
             )
         else:
             next_open_text = (
-                f"{trading_window.next_window_open_utc:%Y-%m-%d %H:%M UTC}"
+                _format_pacific_timestamp(trading_window.next_window_open_utc)
                 if trading_window.next_window_open_utc is not None
                 else "unavailable"
             )
@@ -3323,7 +3787,8 @@ class PortfolioManagerWindow(QMainWindow):
         _set_label_text(self._trading_window_label, window_text, tooltip=True)
         if self._data_root is not None and hasattr(self, "_recent_logs_viewer"):
             recent_lines = read_recent_log_lines(self._data_root, max_lines=60)
-            joined = "\n".join(recent_lines)
+            formatted_lines = [_format_log_line_pacific(line) for line in recent_lines]
+            joined = "\n\n".join(formatted_lines)
             if joined != self._recent_logs_viewer.toPlainText():
                 self._recent_logs_viewer.setPlainText(joined)
 
@@ -3945,6 +4410,8 @@ class PortfolioManagerWindow(QMainWindow):
             self._refresh()
             return
         if task.label == "pilot-prime-live":
+            self._prime_live_armed_session = None
+            self._prime_live_armed_summary = None
             self._set_standby_status("")
             if hasattr(self, "_pilot_status_label"):
                 if error is not None:
@@ -3983,6 +4450,55 @@ class PortfolioManagerWindow(QMainWindow):
                     cancelled = result.get("cancelled_count", 0)
                     self._pilot_status_label.setText(
                         f"Cancel open bot orders complete ({cancelled} cancelled)."
+                    )
+            self._refresh()
+            return
+        if task.label == "continuous-live":
+            self._continuous_live_controller = None
+            if hasattr(self, "_continuous_live_button"):
+                days = DEFAULT_WEEKLY_ARMING_VALIDITY_DAYS
+                if self._data_root is not None:
+                    try:
+                        days = load_graduation_policy(
+                            self._data_root
+                        ).arming_validity_days
+                    except LiveGraduationPolicyError:
+                        days = DEFAULT_WEEKLY_ARMING_VALIDITY_DAYS
+                self._continuous_live_button.setText(
+                    f"Start continuous live ({days}-day check-in)"
+                )
+            if error is not None:
+                if hasattr(self, "_continuous_live_status_label"):
+                    self._continuous_live_status_label.setText(
+                        f"Continuous live halted: {error}"
+                    )
+                if self._ops_logger is not None:
+                    self._ops_logger.log(
+                        "CONTINUOUS_LIVE_HALT", str(error), level="WARNING"
+                    )
+            elif isinstance(result, ContinuousLiveSnapshot):
+                self._continuous_live_snapshot = result
+                if self._ops_logger is not None:
+                    self._ops_logger.log(
+                        "CONTINUOUS_LIVE_END",
+                        f"Continuous live ended state={result.state.value} "
+                        f"sessions={result.sessions_completed} "
+                        f"orders={result.total_orders_placed}: {result.message}",
+                        level=(
+                            "WARNING"
+                            if result.state
+                            in {
+                                ContinuousLiveState.HALTED_ERROR,
+                                ContinuousLiveState.HALTED_DRAWDOWN_BREAKER,
+                                ContinuousLiveState.HALTED_KILL_SWITCH,
+                            }
+                            else "INFO"
+                        ),
+                    )
+                if result.state is ContinuousLiveState.DISARMED_ARMING_EXPIRED:
+                    self._notify_tray(
+                        "Continuous Live Check-In Due",
+                        "Arming window expired cleanly; re-confirm when ready.",
                     )
             self._refresh()
             return
@@ -4100,6 +4616,8 @@ class PortfolioManagerWindow(QMainWindow):
                 self._standby_controller.cancel()
             if self._continuous_controller is not None:
                 self._continuous_controller.stop()
+            if self._continuous_live_controller is not None:
+                self._continuous_live_controller.request_stop()
             self._service.stop()
         if self._service.shutdown_complete():
             self._timer.stop()

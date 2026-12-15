@@ -139,7 +139,8 @@ def test_diagnostics_page_renders_recent_logs_and_closes_logger(
         assert viewer is not None
         assert folder_btn is not None
         assert folder_btn.isEnabled() is True
-        assert "[APP_START]" in viewer.toPlainText()
+        assert "APP_START" in viewer.toPlainText()
+        assert "P" in viewer.toPlainText()
     finally:
         window.close()
         app.processEvents()

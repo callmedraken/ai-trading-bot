@@ -605,7 +605,7 @@ def test_trading_window_status_badge_renders_open_closed_and_none(tmp_path):
         )
         assert (
             label.text()
-            == "NYSE trading window: OPEN (2026-06-15, closes 2026-06-15 19:55 UTC)"
+            == "NYSE trading window: OPEN (2026-06-15, closes 2026-06-15 12:55 PM PDT)"
         )
         assert label.toolTip() == label.text()
 
@@ -624,7 +624,7 @@ def test_trading_window_status_badge_renders_open_closed_and_none(tmp_path):
         )
         assert (
             label.text()
-            == "NYSE trading window: AFTER_HOURS — next open 2026-06-16 13:35 UTC"
+            == "NYSE trading window: AFTER_HOURS — next open 2026-06-16 06:35 AM PDT"
         )
         assert label.toolTip() == label.text()
 

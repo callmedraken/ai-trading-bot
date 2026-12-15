@@ -434,3 +434,126 @@ def test_no_hover_wheel_filter_and_strategy_recommended_orders() -> None:
         wheel_event.accept()
         assert wheel_filter.eventFilter(widget, wheel_event) is True
         assert wheel_event.isAccepted() is False
+
+
+def test_diagnostics_pacific_timestamp_and_log_formatting() -> None:
+    """Diagnostics timestamps and log lines render cleanly in Pacific Time."""
+    from trading_bot.portfolio_manager.operational_window import (
+        _format_log_line_pacific,
+        _format_pacific_timestamp,
+    )
+
+    dt = datetime(2026, 12, 16, 14, 35, 0, tzinfo=UTC)
+    formatted = _format_pacific_timestamp(dt)
+    assert "2026-12-16 06:35 AM" in formatted
+    assert "PST" in formatted
+
+    raw = (
+        "2026-12-15T14:35:16Z [WARNING] [PRIME_LIVE_HALT] "
+        "ORDER_COUNT_EXCEEDS_SESSION_CAP"
+    )
+    log_line = _format_log_line_pacific(raw)
+    assert "2026-12-15 06:35:16 AM PST" in log_line
+    assert "|  WARNING  |" in log_line
+    assert "PRIME_LIVE_HALT" in log_line
+    assert "ORDER_COUNT_EXCEEDS_SESSION_CAP" in log_line
+    assert _format_log_line_pacific("plain note") == "plain note"
+
+
+def test_strategy_k_display_weight_eliminates_repeating_decimal_tail() -> None:
+    """_display_weight formats repeating Decimal fractions cleanly."""
+    from trading_bot.portfolio_manager.pm_shadow_strategy import _display_weight
+
+    assert (
+        _display_weight(
+            Decimal("0.1499999999999999999999999999999999999999999999999999")
+        )
+        == "0.15"
+    )
+    assert _display_weight(Decimal("0.450000")) == "0.45"
+    assert _display_weight(Decimal("1") / Decimal("3")) == "0.3333"
+
+
+def test_armed_live_gui_chrome_disarm_and_scaled_cap_ceilings(
+    tmp_path: Path,
+) -> None:
+    """Armed standby updates header/Risk chrome and graduation unlocks scaled caps."""
+    from argparse import Namespace
+
+    from PySide6.QtWidgets import QApplication
+
+    from trading_bot.portfolio_manager.application import build_application_service
+    from trading_bot.portfolio_manager.live_graduation_policy import (
+        SCALED_HARD_MAX_ORDER_NOTIONAL,
+        SCALED_HARD_MAX_ORDERS_PER_SESSION,
+        SCALED_HARD_MAX_SESSION_NOTIONAL,
+        LiveGraduationPolicy,
+        LivePolicyTier,
+    )
+    from trading_bot.portfolio_manager.operational_window import (
+        PortfolioManagerWindow,
+    )
+
+    app = QApplication.instance() or QApplication([])
+    _ = app
+    args = Namespace(
+        demo="pm1",
+        mode="shadow",
+        state_root=tmp_path / "svc-state",
+        research_interval=0.0,
+        theme="light",
+        market_inputs_dir=None,
+        shadow_observation_json=None,
+        shadow_strategy="strategy_k",
+        withdrawal_reserve_pct=Decimal("10"),
+        universe="SPY,QQQ,SHY,IEF",
+        open_buffer_minutes=5,
+        close_buffer_minutes=5,
+        whole_shares_only=False,
+        pivot_evidence_json=None,
+    )
+    service = build_application_service(args)
+    win = PortfolioManagerWindow(service, data_root=tmp_path / "pm-data")
+    try:
+        # Initially disarmed
+        assert win._armed_live_display() is None
+        assert win._pilot_disarm_standby_button.isEnabled() is False
+
+        # Simulate active live standby
+        win._busy.add("pilot-prime-live")
+        win._prime_live_armed_session = "2026-12-16"
+        win._prime_live_armed_summary = (
+            "strategy_k · caps $50/order, $100/session, max 4 orders"
+        )
+        win._refresh()
+        assert "SUPERVISED LIVE — ARMED (STANDBY)" in (
+            win._authorization_indicator.text()
+        )
+        assert "SUPERVISED LIVE STANDBY — ARMED for 2026-12-16" in win._safety.text()
+        assert "authorized yes" in win._execution_authorization.text()
+        assert win._pilot_disarm_standby_button.isEnabled() is True
+
+        # Clean disarm clears armed state without engaging kill switch
+        win._trigger_pilot_disarm_standby()
+        win._busy.discard("pilot-prime-live")
+        win._refresh()
+        assert win._armed_live_display() is None
+        assert win._pilot_disarm_standby_button.isEnabled() is False
+
+        # Graduation policy unlocks scaled ceilings
+        scaled = LiveGraduationPolicy(
+            tier=LivePolicyTier.SCALED_PORTFOLIO,
+            max_order_notional_usd=Decimal("5000.00"),
+            max_session_notional_usd=Decimal("10000.00"),
+            max_orders_per_session=8,
+            arming_validity_days=7,
+        )
+        win._apply_graduation_cap_ceilings(scaled)
+        assert win._pilot_max_order.maximum() == float(SCALED_HARD_MAX_ORDER_NOTIONAL)
+        assert win._pilot_max_session.maximum() == float(
+            SCALED_HARD_MAX_SESSION_NOTIONAL
+        )
+        assert win._pilot_max_orders.maximum() == SCALED_HARD_MAX_ORDERS_PER_SESSION
+    finally:
+        win.close()
+        service.stop()

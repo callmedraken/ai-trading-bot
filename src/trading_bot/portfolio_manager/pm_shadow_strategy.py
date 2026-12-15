@@ -16,7 +16,14 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from decimal import ROUND_DOWN, ROUND_FLOOR, Context, Decimal, localcontext
+from decimal import (
+    ROUND_DOWN,
+    ROUND_FLOOR,
+    ROUND_HALF_UP,
+    Context,
+    Decimal,
+    localcontext,
+)
 from typing import Final
 from uuid import UUID, uuid5
 from zoneinfo import ZoneInfo
@@ -239,6 +246,13 @@ def _display_decimal(value: Decimal) -> str:
     if "." in text:
         text = text.rstrip("0").rstrip(".")
     return "0" if text in ("", "-0") else text
+
+
+def _display_weight(value: Decimal) -> str:
+    """Format a target portfolio weight cleanly to 4 decimal places."""
+    with localcontext(_FIXED_DECIMAL_CONTEXT):
+        quantized = value.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+    return _display_decimal(quantized)
 
 
 def _validate_market_quotes(
@@ -2355,7 +2369,7 @@ def _prepare_balanced_top3_inputs(
                 rationale = (
                     f"Exploratory Balanced Top-{max_positions} ({sig_date_iso}) "
                     f"selected {symbol} at target weight "
-                    f"{_display_decimal(target_weight)}; shadow preview for "
+                    f"{_display_weight(target_weight)}; shadow preview for "
                     f"{_display_decimal(computed_qty)} {share_unit} within "
                     f"cumulative budget and exposure limits ({price_source_note})."
                 )
@@ -3531,7 +3545,7 @@ def _prepare_target_weights_shadow_inputs(
                 share_unit = "share(s)" if allow_fractional_shares else "whole share(s)"
                 rationale = (
                     f"{strategy_label} ({sig_date_iso}) selected {symbol} at target "
-                    f"weight {_display_decimal(target_weight)}; shadow preview for "
+                    f"weight {_display_weight(target_weight)}; shadow preview for "
                     f"{_display_decimal(computed_qty)} {share_unit} within "
                     f"cumulative budget and exposure limits ({price_source_note})."
                 )

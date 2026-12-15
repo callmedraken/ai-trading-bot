@@ -146,6 +146,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.14"
+          cache: "pip"
+          cache-dependency-path: |
+            pyproject.toml
+            .github/workflows/checkpoint-source-gates.yml
 
       - name: Classify changed paths
         id: changes
@@ -305,6 +309,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.14"
+          cache: "pip"
+          cache-dependency-path: |
+            pyproject.toml
+            .github/workflows/checkpoint-source-gates.yml
 
       - name: Install source-gate dependencies
         shell: powershell
@@ -357,6 +365,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.14"
+          cache: "pip"
+          cache-dependency-path: |
+            pyproject.toml
+            .github/workflows/checkpoint-source-gates.yml
 
       - name: Install source-gate dependencies
         shell: powershell
@@ -432,6 +444,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.14"
+          cache: "pip"
+          cache-dependency-path: |
+            pyproject.toml
+            .github/workflows/checkpoint-source-gates.yml
 
       - name: Install certification dependencies
         shell: powershell
@@ -563,6 +579,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.14"
+          cache: "pip"
+          cache-dependency-path: |
+            pyproject.toml
+            .github/workflows/checkpoint-source-gates.yml
 
       - name: Install certification dependencies
         shell: powershell

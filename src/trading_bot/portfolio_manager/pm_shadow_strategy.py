@@ -2489,7 +2489,13 @@ def build_balanced_top3_shadow_preview(
         effective_session=allocation.valuation_session.isoformat(),
         market_input_binding_id=admission.manifest_identity,
         market_input_session=allocation.valuation_session.isoformat(),
-        sizing_policy=BALANCED_TOP3_SIZING_POLICY,
+        sizing_policy=(
+            BALANCED_TOP3_SIZING_POLICY.replace(
+                "whole-share target", "fractional-share target"
+            )
+            if allow_fractional_shares
+            else BALANCED_TOP3_SIZING_POLICY
+        ),
         order_authority=False,
         production_status=SHADOW_PRODUCTION_STATUS,
         ranked_scores=tuple(
@@ -3699,7 +3705,13 @@ def build_low_turn_dual_trend_shadow_preview(
         effective_session=allocation.valuation_session.isoformat(),
         market_input_binding_id=admission.manifest_identity,
         market_input_session=allocation.valuation_session.isoformat(),
-        sizing_policy=LOW_TURN_DUAL_TREND_SIZING_POLICY,
+        sizing_policy=(
+            LOW_TURN_DUAL_TREND_SIZING_POLICY.replace(
+                "whole-share target", "fractional-share target"
+            )
+            if allow_fractional_shares
+            else LOW_TURN_DUAL_TREND_SIZING_POLICY
+        ),
         order_authority=False,
         production_status=SHADOW_PRODUCTION_STATUS,
         ranked_scores=ranked_weights,
@@ -3995,7 +4007,13 @@ def build_strategy_k_shadow_preview(
         effective_session=allocation.valuation_session.isoformat(),
         market_input_binding_id=admission.manifest_identity,
         market_input_session=allocation.valuation_session.isoformat(),
-        sizing_policy=STRATEGY_K_SIZING_POLICY,
+        sizing_policy=(
+            STRATEGY_K_SIZING_POLICY.replace(
+                "whole-share target", "fractional-share target"
+            )
+            if allow_fractional_shares
+            else STRATEGY_K_SIZING_POLICY
+        ),
         order_authority=False,
         production_status=SHADOW_PRODUCTION_STATUS,
         ranked_scores=tuple(

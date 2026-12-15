@@ -10,6 +10,7 @@ from pathlib import Path
 from threading import Event
 
 from PySide6.QtCore import (
+    QEvent,
     QItemSelectionModel,
     QObject,
     QRunnable,
@@ -86,6 +87,7 @@ from trading_bot.portfolio_manager.gui_autonomous_loop import (
     ContinuousShadowController,
     load_persisted_equity_curve,
     record_shadow_equity_point,
+    run_post_session_maintenance,
 )
 from trading_bot.portfolio_manager.gui_desktop_ops import (
     DesktopOperationalLogger,
@@ -95,6 +97,7 @@ from trading_bot.portfolio_manager.gui_preferences import (
     GuiPreferencesError,
     PortfolioManagerPreferences,
     parse_universe_text,
+    resolve_data_dirs,
     save_preferences,
 )
 from trading_bot.portfolio_manager.gui_supervised_controls import (
@@ -145,6 +148,26 @@ from trading_bot.portfolio_manager.strategy_pivot import (
     PivotAssessment,
     format_fixed_decimal,
 )
+
+_RECOMMENDED_ORDERS_BY_STRATEGY: dict[str, int] = {
+    "strategy_k": 4,
+    "balanced_top3": 3,
+    "low_turn_dual_trend": 2,
+    "a149": 2,
+}
+
+
+class _NoHoverWheelFilter(QObject):
+    """Prevent unfocused dropdowns/spinboxes from mutating on page scroll wheel."""
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.Wheel and isinstance(
+            obj, (QComboBox, QSpinBox, QDoubleSpinBox)
+        ):
+            if not obj.hasFocus():
+                event.ignore()
+                return True
+        return super().eventFilter(obj, event)
 
 
 class _BackgroundSignals(QObject):
@@ -786,6 +809,8 @@ class PortfolioManagerWindow(QMainWindow):
         self._build_risk_page()
         self._build_settings_page()
         self._build_diagnostics_page()
+        self._no_hover_wheel_filter = _NoHoverWheelFilter(self)
+        self._disable_hover_wheel()
         self._nav_buttons[0].setChecked(True)
         self._update_theme_labels()
         self._apply_theme()
@@ -1417,7 +1442,18 @@ class PortfolioManagerWindow(QMainWindow):
             self._pilot_max_orders = QSpinBox(pilot_card)
             self._pilot_max_orders.setObjectName("pmPilotMaxOrders")
             self._pilot_max_orders.setRange(1, PILOT_HARD_MAX_ORDERS_PER_SESSION)
-            self._pilot_max_orders.setValue(2)
+            initial_pilot_strat = str(
+                self._pilot_strategy.currentData() or "strategy_k"
+            )
+            self._pilot_max_orders.setValue(
+                min(
+                    PILOT_HARD_MAX_ORDERS_PER_SESSION,
+                    _RECOMMENDED_ORDERS_BY_STRATEGY.get(initial_pilot_strat, 2),
+                )
+            )
+            self._pilot_strategy.currentIndexChanged.connect(
+                self._on_pilot_strategy_changed
+            )
             pilot_grid.addWidget(self._pilot_max_orders, 3, 1)
 
             pilot_layout.addLayout(pilot_grid)
@@ -1832,6 +1868,25 @@ class PortfolioManagerWindow(QMainWindow):
     def _open_data_folder(self) -> None:
         if self._data_root is not None:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._data_root)))
+
+    def _disable_hover_wheel(self) -> None:
+        """Disable hover-only wheel mutation on all dropdowns and spinboxes."""
+        for widget_cls in (QComboBox, QSpinBox, QDoubleSpinBox):
+            for widget in self.findChildren(widget_cls):
+                widget.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+                widget.installEventFilter(self._no_hover_wheel_filter)
+
+    def _on_pilot_strategy_changed(self) -> None:
+        if not hasattr(self, "_pilot_strategy") or not hasattr(
+            self, "_pilot_max_orders"
+        ):
+            return
+        strat = str(self._pilot_strategy.currentData() or "")
+        recommended = _RECOMMENDED_ORDERS_BY_STRATEGY.get(strat)
+        if recommended is not None:
+            self._pilot_max_orders.setValue(
+                min(PILOT_HARD_MAX_ORDERS_PER_SESSION, recommended)
+            )
 
     def _save_discord_webhook_clicked(self) -> None:
         raw = self._discord_webhook_input.text().strip()
@@ -2402,13 +2457,23 @@ class PortfolioManagerWindow(QMainWindow):
                 )
                 return
         else:
+            recommended_orders = _RECOMMENDED_ORDERS_BY_STRATEGY.get(config.strategy, 2)
+            cap_warning = (
+                f"\n⚠ Warning: {config.strategy} targets up to {recommended_orders} "
+                f"ETF(s), but Max orders/session is {config.max_orders_per_session}. "
+                f"Raise Max orders/session to {recommended_orders} to avoid "
+                f"ORDER_COUNT_EXCEEDS_SESSION_CAP.\n"
+                if config.max_orders_per_session < recommended_orders
+                else ""
+            )
             summary = (
                 f"Arm bounded live pilot for NYSE session "
                 f"{target_session.isoformat()}?\n\n"
                 f"  • Strategy: {config.strategy}\n"
                 f"  • Max per order: ${config.max_order_notional:.2f}\n"
                 f"  • Max per session: ${config.max_session_notional:.2f}\n"
-                f"  • Max orders/session: {config.max_orders_per_session}\n\n"
+                f"  • Max orders/session: {config.max_orders_per_session}\n"
+                f"{cap_warning}\n"
                 f"The bot will wait in standby until the NYSE trading window "
                 f"opens (9:35 AM – 3:55 PM ET). You can click Kill switch at "
                 f"any time to halt immediately."
@@ -3223,7 +3288,11 @@ class PortfolioManagerWindow(QMainWindow):
             f"OAuth token ({snapshot.oauth_expiry_status}): "
             f"{snapshot.oauth_expiry_detail}"
             if snapshot.oauth_expiry_status is not None
-            else "OAuth token expiry: not configured (offline/synthetic mode)"
+            else (
+                "OAuth token: Active (managed in Windows Credential Manager)"
+                if provenance == "ROBINHOOD_READ_ONLY"
+                else "OAuth token expiry: not configured (offline/synthetic mode)"
+            )
         )
         _set_label_text(self._oauth_expiry_label, oauth_text, tooltip=True)
         trading_window = snapshot.trading_window
@@ -3782,12 +3851,22 @@ class PortfolioManagerWindow(QMainWindow):
             if error is not None:
                 self._set_standby_status(f"Live shadow refresh failed: {error}")
             elif isinstance(result, AutoRefreshResult):
+                self.replace_service(result.service, start_immediately=True)
                 if self._data_root is not None:
                     try:
                         record_shadow_equity_point(self._data_root, result)
+                        dirs = resolve_data_dirs(self._data_root)
+                        has_backup = dirs.backups_dir.exists() and any(
+                            p.is_dir() for p in dirs.backups_dir.iterdir()
+                        )
+                        if not has_backup:
+                            run_post_session_maintenance(
+                                self._data_root,
+                                account_fingerprint=result.account_fingerprint,
+                                now_utc=result.refreshed_at_utc,
+                            )
                     except Exception:  # noqa: BLE001
                         pass
-                self.replace_service(result.service, start_immediately=True)
                 self._set_standby_status(
                     f"Live data refreshed (session {result.valuation_session}, "
                     f"{result.quotes_count} quote(s), 0 orders placed)."
@@ -3806,6 +3885,9 @@ class PortfolioManagerWindow(QMainWindow):
                     result.state is StandbyPrimeState.COMPLETED
                     and result.refresh_result is not None
                 ):
+                    self.replace_service(
+                        result.refresh_result.service, start_immediately=True
+                    )
                     if self._data_root is not None:
                         try:
                             record_shadow_equity_point(
@@ -3813,9 +3895,6 @@ class PortfolioManagerWindow(QMainWindow):
                             )
                         except Exception:  # noqa: BLE001
                             pass
-                    self.replace_service(
-                        result.refresh_result.service, start_immediately=True
-                    )
                 self._set_standby_status(result.message)
             self._refresh()
             return

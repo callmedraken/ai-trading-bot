@@ -164,6 +164,64 @@ def _parse_session_date(raw_session: str, fallback_utc: datetime) -> date:
         return fallback_utc.date()
 
 
+def _extract_equity_and_cash_from_observation_file(
+    observation_file: Path,
+) -> tuple[Decimal | None, Decimal | None]:
+    """Fallback equity/cash reader when service snapshot has not observed yet."""
+    if not observation_file.exists() or not observation_file.is_file():
+        return None, None
+    try:
+        payload = json.loads(observation_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(payload, dict):
+        return None, None
+    portfolio_data = payload.get("portfolio_payload")
+    if isinstance(portfolio_data, dict) and isinstance(
+        portfolio_data.get("data"), dict
+    ):
+        portfolio_data = portfolio_data["data"]
+    if not isinstance(portfolio_data, dict):
+        return None, None
+
+    def _dec(raw: object) -> Decimal | None:
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            val = Decimal(str(raw))
+        except InvalidOperation:
+            return None
+        return val if val.is_finite() else None
+
+    equity = (
+        _dec(portfolio_data.get("equity"))
+        or _dec(portfolio_data.get("market_value"))
+        or _dec(portfolio_data.get("last_core_equity"))
+    )
+    cash = (
+        _dec(portfolio_data.get("cash"))
+        or _dec(portfolio_data.get("portfolio_cash"))
+        or _dec(portfolio_data.get("buying_power"))
+    )
+    if cash is None and equity is not None:
+        # Check accounts payload for cash/buying_power if portfolio_payload omitted it
+        acct_payload = payload.get("account_payload")
+        if isinstance(acct_payload, dict) and isinstance(
+            acct_payload.get("data"), dict
+        ):
+            accounts = acct_payload["data"].get("accounts")
+            if isinstance(accounts, list):
+                for acct in accounts:
+                    if isinstance(acct, dict) and acct.get("agentic_allowed") is True:
+                        cash = (
+                            _dec(acct.get("cash"))
+                            or _dec(acct.get("portfolio_cash"))
+                            or _dec(acct.get("buying_power"))
+                        )
+                        break
+    return equity, cash
+
+
 def record_shadow_equity_point(
     data_root: str | Path,
     result: AutoRefreshResult,
@@ -182,15 +240,17 @@ def record_shadow_equity_point(
 
     snapshot = result.service.snapshot()
     obs = snapshot.observation
-    if obs is None:
-        return store.list_points()
-
-    equity = (
-        obs.broker_reported_equity
-        if obs.broker_reported_equity is not None
-        else obs.locally_computed_equity
-    )
-    cash = obs.cash
+    if obs is not None:
+        equity = (
+            obs.broker_reported_equity
+            if obs.broker_reported_equity is not None
+            else obs.locally_computed_equity
+        )
+        cash = obs.cash
+    else:
+        equity, cash = _extract_equity_and_cash_from_observation_file(
+            result.observation_file
+        )
     if equity is None or equity <= Decimal("0") or cash is None or cash < Decimal("0"):
         return store.list_points()
 

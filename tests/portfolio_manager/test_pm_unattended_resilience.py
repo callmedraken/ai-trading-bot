@@ -359,3 +359,78 @@ def test_continuous_live_controller_wires_sleep_guard_marker_and_alerts(
     assert guard_calls == [ES_CONTINUOUS | ES_SYSTEM_REQUIRED, ES_CONTINUOUS]
     assert len(alerts) == 1
     assert "SESSION_SUMMARY" in alerts[0]
+
+
+def test_record_shadow_equity_point_falls_back_to_observation_file(
+    tmp_path: Path,
+) -> None:
+    """Equity point persists even if service.snapshot().observation is still None."""
+    from types import SimpleNamespace
+
+    from trading_bot.portfolio_manager.gui_autonomous_loop import (
+        record_shadow_equity_point,
+    )
+
+    obs_file = tmp_path / "obs.json"
+    obs_file.write_text(
+        json.dumps(
+            {
+                "account_fingerprint": _FP,
+                "portfolio_payload": {
+                    "data": {"equity": "100.00", "cash": "100.00"},
+                },
+                "quotes": {"SPY": {"last_trade_price": "605.50"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    fake_service = SimpleNamespace(snapshot=lambda: SimpleNamespace(observation=None))
+    fake_result = SimpleNamespace(
+        account_fingerprint=_FP,
+        service=fake_service,
+        observation_file=obs_file,
+        valuation_session="2026-12-15",
+        refreshed_at_utc=datetime(2026, 12, 15, 14, 36, tzinfo=UTC),
+    )
+    points = record_shadow_equity_point(tmp_path, fake_result)  # type: ignore[arg-type]
+    assert len(points) == 1
+    assert points[0].portfolio_equity == Decimal("100.00")
+    assert points[0].cash == Decimal("100.00")
+    assert points[0].benchmark_symbol == "SPY"
+
+
+def test_no_hover_wheel_filter_and_strategy_recommended_orders() -> None:
+    """Unfocused QComboBox/QSpinBox/QDoubleSpinBox ignore hover wheel events."""
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QApplication, QComboBox, QDoubleSpinBox, QSpinBox
+
+    from trading_bot.portfolio_manager.operational_window import (
+        _RECOMMENDED_ORDERS_BY_STRATEGY,
+        _NoHoverWheelFilter,
+    )
+
+    assert _RECOMMENDED_ORDERS_BY_STRATEGY["strategy_k"] == 4
+    assert _RECOMMENDED_ORDERS_BY_STRATEGY["balanced_top3"] == 3
+    assert _RECOMMENDED_ORDERS_BY_STRATEGY["low_turn_dual_trend"] == 2
+
+    app = QApplication.instance() or QApplication([])
+    _ = app
+    wheel_filter = _NoHoverWheelFilter()
+
+    for widget in (QComboBox(), QSpinBox(), QDoubleSpinBox()):
+        widget.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        widget.installEventFilter(wheel_filter)
+        wheel_event = QWheelEvent(
+            QPointF(5.0, 5.0),
+            QPointF(5.0, 5.0),
+            QPoint(0, 0),
+            QPoint(0, 120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        wheel_event.accept()
+        assert wheel_filter.eventFilter(widget, wheel_event) is True
+        assert wheel_event.isAccepted() is False

@@ -70,7 +70,7 @@ class LiveGraduationPolicy:
     max_order_equity_pct: Decimal = Decimal("25.0")
     max_daily_turnover_pct: Decimal = Decimal("50.0")
     drawdown_circuit_breaker_pct: Decimal = Decimal("10.0")
-    arming_validity_days: int = 1
+    arming_validity_days: int = DEFAULT_WEEKLY_ARMING_VALIDITY_DAYS
 
     def __post_init__(self) -> None:
         if not isinstance(self.tier, LivePolicyTier):

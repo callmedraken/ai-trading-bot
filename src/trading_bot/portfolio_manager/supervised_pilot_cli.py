@@ -908,7 +908,21 @@ def run_supervised_pilot(
                 ),
                 file=sys.stderr,
             )
-            sleep_fn(poll_interval_seconds)
+            cancelled = sleep_fn(poll_interval_seconds)
+            if cancelled is True:
+                return {
+                    "ok": True,
+                    "action": action,
+                    "strategy": strategy,
+                    "status": "STANDBY_DISARMED_BY_OPERATOR",
+                    "halt_reason": "STANDBY_DISARMED_BY_OPERATOR",
+                    "evaluated_at_utc": now.isoformat(),
+                    "trading_window_state": window.state.value,
+                    "trading_window_open": False,
+                    "kill_switch_engaged": False,
+                    "orders_placed": 0,
+                    "live_order_dispatch_enabled": False,
+                }
             waited_cycles += 1
             now = _read_now()
             try:

@@ -518,6 +518,8 @@ def test_armed_live_gui_chrome_disarm_and_scaled_cap_ceilings(
         # Initially disarmed
         assert win._armed_live_display() is None
         assert win._pilot_disarm_standby_button.isEnabled() is False
+        assert "7-day check-in" in win._continuous_live_button.text()
+        assert win._continuous_live_button.isEnabled() is True
 
         # Simulate active live standby
         win._busy.add("pilot-prime-live")
@@ -531,14 +533,18 @@ def test_armed_live_gui_chrome_disarm_and_scaled_cap_ceilings(
         )
         assert "SUPERVISED LIVE STANDBY — ARMED for 2026-12-16" in win._safety.text()
         assert "authorized yes" in win._execution_authorization.text()
+        assert win._mode_select.currentText() == "Qualified supervised execution"
         assert win._pilot_disarm_standby_button.isEnabled() is True
+        assert win._continuous_live_button.isEnabled() is False
 
         # Clean disarm clears armed state without engaging kill switch
         win._trigger_pilot_disarm_standby()
         win._busy.discard("pilot-prime-live")
         win._refresh()
         assert win._armed_live_display() is None
+        assert win._mode_select.currentText() == "Read-only / shadow"
         assert win._pilot_disarm_standby_button.isEnabled() is False
+        assert win._continuous_live_button.isEnabled() is True
 
         # Graduation policy unlocks scaled ceilings
         scaled = LiveGraduationPolicy(
@@ -557,3 +563,37 @@ def test_armed_live_gui_chrome_disarm_and_scaled_cap_ceilings(
     finally:
         win.close()
         service.stop()
+
+
+def test_prime_live_standby_exits_cleanly_when_cancel_event_set(
+    tmp_path: Path,
+) -> None:
+    """run_supervised_pilot prime-live exits cleanly on Event.wait() cancellation."""
+    from threading import Event
+
+    from trading_bot.portfolio_manager.supervised_pilot_cli import (
+        run_supervised_pilot,
+    )
+
+    cancel_event = Event()
+    cancel_event.set()
+    after_hours_utc = datetime(2026, 12, 15, 23, 50, 0, tzinfo=UTC)
+    result = run_supervised_pilot(
+        action="prime-live",
+        state_root=tmp_path / "state",
+        strategy="strategy_k",
+        max_order_notional=Decimal("50.00"),
+        max_session_notional=Decimal("100.00"),
+        max_orders_per_session=4,
+        execute_live_orders=True,
+        owner_live_consent=True,
+        live_order_dispatch_enabled=True,
+        transport=object(),  # type: ignore[arg-type]
+        confirm_prime_fn=lambda req, _ctx: req,
+        clock=lambda: after_hours_utc,
+        sleep_fn=cancel_event.wait,
+    )
+    assert result["status"] == "STANDBY_DISARMED_BY_OPERATOR"
+    assert result["halt_reason"] == "STANDBY_DISARMED_BY_OPERATOR"
+    assert result["orders_placed"] == 0
+    assert result["kill_switch_engaged"] is False

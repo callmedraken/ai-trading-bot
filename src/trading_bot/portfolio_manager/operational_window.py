@@ -2642,9 +2642,7 @@ class PortfolioManagerWindow(QMainWindow):
             f"Primed live standby armed for {target_session.isoformat()} "
             "(waiting for NYSE open; kill switch active)..."
         )
-        self._set_standby_status(
-            f"Supervised live standby active for {target_session.isoformat()}."
-        )
+        self._set_standby_status("")
 
         def _run_prime() -> dict[str, object]:
             if self._pilot_prime_live_fn is not None:
@@ -3103,7 +3101,12 @@ class PortfolioManagerWindow(QMainWindow):
             "Research fixtures are synthetic; shadow and supervised execution remain "
             "gated.",
         )
-        current = self._mode_select.findData(snapshot.operating_mode)
+        display_mode = (
+            OperatingMode.QUALIFIED_SUPERVISED_EXECUTION
+            if armed_display is not None
+            else snapshot.operating_mode
+        )
+        current = self._mode_select.findData(display_mode)
         if current >= 0 and self._mode_select.currentIndex() != current:
             self._mode_select.blockSignals(True)
             self._mode_select.setCurrentIndex(current)
@@ -3609,6 +3612,11 @@ class PortfolioManagerWindow(QMainWindow):
                 "pilot-prime-live" not in self._busy
                 and "continuous-live" not in self._busy
                 and not self._closing,
+            )
+        if hasattr(self, "_continuous_live_button"):
+            _set_enabled(
+                self._continuous_live_button,
+                "pilot-prime-live" not in self._busy and not self._closing,
             )
         if hasattr(self, "_continuous_live_status_label") and (
             self._continuous_live_snapshot is not None
@@ -4425,7 +4433,13 @@ class PortfolioManagerWindow(QMainWindow):
                     halt = result.get("halt_reason") or (
                         result.get("status") if result.get("ok") is False else None
                     )
-                    if halt:
+                    if halt == "STANDBY_DISARMED_BY_OPERATOR":
+                        msg = (
+                            "Supervised live standby disarmed by operator "
+                            "(0 orders placed)."
+                        )
+                        self._pilot_status_label.setText(msg)
+                    elif halt:
                         msg = f"Prime live halted: {halt} ({placed} order(s) placed)."
                         self._pilot_status_label.setText(msg)
                         if self._ops_logger is not None:

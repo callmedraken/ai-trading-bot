@@ -36,9 +36,14 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
 from uuid import UUID, uuid5
 from zoneinfo import ZoneInfo
+
+if TYPE_CHECKING:
+    from trading_bot.portfolio_manager.live_graduation_policy import (
+        LiveGraduationPolicy,
+    )
 
 from trading_bot.domain import Symbol
 from trading_bot.domain._validation import normalize_utc
@@ -195,6 +200,8 @@ def expected_prime_live_phrase(
     max_order_notional: Decimal,
     max_session_notional: Decimal,
     target_session_date: date,
+    hard_max_order_notional: Decimal = PILOT_HARD_MAX_ORDER_NOTIONAL,
+    hard_max_session_notional: Decimal = PILOT_HARD_MAX_SESSION_NOTIONAL,
 ) -> str:
     """Return the exact priming confirmation phrase required for prime-live."""
     if strategy not in VALID_STRATEGIES:
@@ -202,12 +209,12 @@ def expected_prime_live_phrase(
     order_cap = _validate_positive_decimal(
         max_order_notional,
         "max_order_notional",
-        hard_max=PILOT_HARD_MAX_ORDER_NOTIONAL,
+        hard_max=hard_max_order_notional,
     )
     session_cap = _validate_positive_decimal(
         max_session_notional,
         "max_session_notional",
-        hard_max=PILOT_HARD_MAX_SESSION_NOTIONAL,
+        hard_max=hard_max_session_notional,
     )
     if not isinstance(target_session_date, date) or isinstance(
         target_session_date, datetime
@@ -240,6 +247,7 @@ def build_pilot_intents_from_preview(
     allow_fractional_shares: bool = True,
     max_order_notional: Decimal = DEFAULT_MAX_ORDER_NOTIONAL,
     min_trade_notional: Decimal = DEFAULT_MIN_TRADE_NOTIONAL,
+    hard_max_order_notional: Decimal = PILOT_HARD_MAX_ORDER_NOTIONAL,
     limit_price_collar_bps: int = 25,
 ) -> tuple[SupervisedOrderIntent, ...]:
     """Convert PREVIEW_APPROVED evaluations into deterministic supervised intents.
@@ -253,10 +261,16 @@ def build_pilot_intents_from_preview(
     fingerprint = _require_hex64(account_fingerprint, "account_fingerprint")
     if type(allow_fractional_shares) is not bool:
         raise SupervisedPilotCliError("INVALID_ALLOW_FRACTIONAL_SHARES")
+    if (
+        not isinstance(hard_max_order_notional, Decimal)
+        or not hard_max_order_notional.is_finite()
+        or hard_max_order_notional <= _ZERO
+    ):
+        raise SupervisedPilotCliError("INVALID_HARD_MAX_ORDER_NOTIONAL")
     cap = _validate_positive_decimal(
         max_order_notional,
         "max_order_notional",
-        hard_max=PILOT_HARD_MAX_ORDER_NOTIONAL,
+        hard_max=hard_max_order_notional,
     )
     if (
         not isinstance(min_trade_notional, Decimal)
@@ -324,7 +338,7 @@ def build_pilot_intents_from_preview(
                         if (
                             remaining_value < _MIN_FRACTIONAL_DOLLAR
                             and position_value_cents <= cap
-                            and position_value_cents <= PILOT_HARD_MAX_ORDER_NOTIONAL
+                            and position_value_cents <= hard_max_order_notional
                         ):
                             dollar_amount = position_value_cents
                             is_full_exit = True
@@ -332,7 +346,7 @@ def build_pilot_intents_from_preview(
                 continue
             if not is_full_exit and dollar_amount < min_trade_notional:
                 continue
-            if dollar_amount > cap or dollar_amount > PILOT_HARD_MAX_ORDER_NOTIONAL:
+            if dollar_amount > cap or dollar_amount > hard_max_order_notional:
                 raise SupervisedPilotCliError("ORDER_NOTIONAL_EXCEEDS_PILOT_CAP")
             material = (
                 fingerprint,
@@ -383,7 +397,7 @@ def build_pilot_intents_from_preview(
             notional = Decimal(quantity) * limit_price
             if not is_full_exit and notional < min_trade_notional:
                 continue
-            if notional > cap or notional > PILOT_HARD_MAX_ORDER_NOTIONAL:
+            if notional > cap or notional > hard_max_order_notional:
                 raise SupervisedPilotCliError("ORDER_NOTIONAL_EXCEEDS_PILOT_CAP")
             material = (
                 fingerprint,
@@ -673,6 +687,8 @@ def run_supervised_pilot(
     monitor_lifecycle: bool = False,
     observe_after_dispatch_fn: Callable[[], PortfolioObservation] | None = None,
     lifecycle_policy: LiveOrderLifecyclePolicy | None = None,
+    graduation_policy: LiveGraduationPolicy | None = None,
+    high_water_mark_equity: Decimal | None = None,
 ) -> dict[str, object]:
     """Execute one bounded, fail-closed supervised live-pilot operator action."""
     if action not in VALID_ACTIONS:
@@ -687,20 +703,39 @@ def run_supervised_pilot(
     ):
         raise SupervisedPilotCliError("INVALID_POLL_INTERVAL_SECONDS")
 
+    hard_max_order = PILOT_HARD_MAX_ORDER_NOTIONAL
+    hard_max_session = PILOT_HARD_MAX_SESSION_NOTIONAL
+    hard_max_orders = PILOT_HARD_MAX_ORDERS_PER_SESSION
+    if graduation_policy is not None:
+        from trading_bot.portfolio_manager.live_graduation_policy import (
+            SCALED_HARD_MAX_ORDER_NOTIONAL,
+            SCALED_HARD_MAX_ORDERS_PER_SESSION,
+            SCALED_HARD_MAX_SESSION_NOTIONAL,
+            LiveGraduationPolicy,
+            LivePolicyTier,
+        )
+
+        if not isinstance(graduation_policy, LiveGraduationPolicy):
+            raise SupervisedPilotCliError("INVALID_GRADUATION_POLICY")
+        if graduation_policy.tier is LivePolicyTier.SCALED_PORTFOLIO:
+            hard_max_order = SCALED_HARD_MAX_ORDER_NOTIONAL
+            hard_max_session = SCALED_HARD_MAX_SESSION_NOTIONAL
+            hard_max_orders = SCALED_HARD_MAX_ORDERS_PER_SESSION
+
     order_cap = _validate_positive_decimal(
         max_order_notional,
         "max_order_notional",
-        hard_max=PILOT_HARD_MAX_ORDER_NOTIONAL,
+        hard_max=hard_max_order,
     )
     session_cap = _validate_positive_decimal(
         max_session_notional,
         "max_session_notional",
-        hard_max=PILOT_HARD_MAX_SESSION_NOTIONAL,
+        hard_max=hard_max_session,
     )
     if (
         type(max_orders_per_session) is not int
         or max_orders_per_session < 1
-        or max_orders_per_session > PILOT_HARD_MAX_ORDERS_PER_SESSION
+        or max_orders_per_session > hard_max_orders
     ):
         raise SupervisedPilotCliError("MAX_ORDERS_EXCEEDS_PILOT_HARD_CAP")
 
@@ -803,6 +838,8 @@ def run_supervised_pilot(
             max_order_notional=order_cap,
             max_session_notional=session_cap,
             target_session_date=target_session_date,
+            hard_max_order_notional=hard_max_order,
+            hard_max_session_notional=hard_max_session,
         )
         prime_confirmer = (
             _default_interactive_prime_confirm
@@ -974,6 +1011,71 @@ def run_supervised_pilot(
     except ShadowPreviewError as exc:
         raise SupervisedPilotCliError(f"OBSERVATION_LOAD_FAILED:{exc}") from None
 
+    effective_max_orders = max_orders_per_session
+    if graduation_policy is not None:
+        from trading_bot.portfolio_manager.live_graduation_policy import (
+            LiveGraduationPolicyError,
+            evaluate_drawdown_circuit_breaker,
+            resolve_effective_session_caps,
+        )
+
+        observed_equity = (
+            observation.broker_reported_equity
+            if observation.broker_reported_equity is not None
+            else observation.locally_computed_equity
+        )
+        if observed_equity is None or observed_equity <= _ZERO:
+            raise SupervisedPilotCliError("MISSING_PORTFOLIO_EQUITY_FOR_GRADUATION")
+        try:
+            resolved_caps = resolve_effective_session_caps(
+                observed_equity, graduation_policy
+            )
+        except LiveGraduationPolicyError as exc:
+            raise SupervisedPilotCliError(f"GRADUATION_POLICY_ERROR:{exc}") from None
+        order_cap = min(order_cap, resolved_caps.effective_order_cap_usd)
+        session_cap = min(session_cap, resolved_caps.effective_session_cap_usd)
+        effective_max_orders = min(
+            max_orders_per_session, resolved_caps.max_orders_per_session
+        )
+
+        effective_hwm = high_water_mark_equity
+        if effective_hwm is None:
+            from trading_bot.portfolio_manager.autonomous_runtime import (
+                AutonomousRuntimeError,
+                EquityCurveStore,
+            )
+
+            try:
+                eq_store = EquityCurveStore(state_root, account_binding.fingerprint)
+                points = eq_store.list_points()
+                if points:
+                    effective_hwm = max(p.portfolio_equity for p in points)
+            except AutonomousRuntimeError:
+                effective_hwm = None
+
+        if effective_hwm is not None and effective_hwm > _ZERO:
+            cb_eval = evaluate_drawdown_circuit_breaker(
+                current_equity=observed_equity,
+                high_water_mark_equity=effective_hwm,
+                policy=graduation_policy,
+            )
+            if cb_eval.tripped:
+                store.engage_kill_switch(cb_eval.reason, actor=actor, at=now)
+                return {
+                    "ok": False,
+                    "action": action,
+                    "status": "HALT_DRAWDOWN_CIRCUIT_BREAKER",
+                    "reason": cb_eval.reason,
+                    "drawdown_pct": format(cb_eval.drawdown_pct, "f"),
+                    "threshold_pct": format(cb_eval.threshold_pct, "f"),
+                    "account_fingerprint": account_binding.fingerprint,
+                    "strategy": strategy,
+                    "evaluated_at_utc": now.isoformat(),
+                    "kill_switch_engaged": True,
+                    "orders_placed": 0,
+                    "live_order_dispatch_enabled": False,
+                }
+
     packet_universe = tuple(series.symbol for series in packet.signal_bars)
 
     market_quotes = None
@@ -1024,10 +1126,11 @@ def run_supervised_pilot(
         allow_fractional_shares=allow_fractional_shares,
         max_order_notional=order_cap,
         min_trade_notional=min_trade_notional,
+        hard_max_order_notional=hard_max_order,
         limit_price_collar_bps=limit_price_collar_bps,
     )
 
-    if len(intents) > max_orders_per_session:
+    if len(intents) > effective_max_orders:
         raise SupervisedPilotCliError("ORDER_COUNT_EXCEEDS_SESSION_CAP")
     total_session_notional = sum(
         (intent.order_notional for intent in intents), start=_ZERO

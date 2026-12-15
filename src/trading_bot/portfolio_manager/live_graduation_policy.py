@@ -36,9 +36,13 @@ from trading_bot.portfolio_manager.supervised_pilot_cli import (
 
 GRADUATION_POLICY_SCHEMA: Final[str] = "pm-live-graduation-policy/v1"
 GRADUATION_POLICY_FILENAME: Final[str] = "live_graduation_policy.json"
-_SCALED_HARD_MAX_ORDER_NOTIONAL: Final[Decimal] = Decimal("100000.00")
-_SCALED_HARD_MAX_SESSION_NOTIONAL: Final[Decimal] = Decimal("250000.00")
-_SCALED_HARD_MAX_ORDERS_PER_SESSION: Final[int] = 10
+DEFAULT_WEEKLY_ARMING_VALIDITY_DAYS: Final[int] = 7
+SCALED_HARD_MAX_ORDER_NOTIONAL: Final[Decimal] = Decimal("100000.00")
+SCALED_HARD_MAX_SESSION_NOTIONAL: Final[Decimal] = Decimal("250000.00")
+SCALED_HARD_MAX_ORDERS_PER_SESSION: Final[int] = 10
+_SCALED_HARD_MAX_ORDER_NOTIONAL: Final[Decimal] = SCALED_HARD_MAX_ORDER_NOTIONAL
+_SCALED_HARD_MAX_SESSION_NOTIONAL: Final[Decimal] = SCALED_HARD_MAX_SESSION_NOTIONAL
+_SCALED_HARD_MAX_ORDERS_PER_SESSION: Final[int] = SCALED_HARD_MAX_ORDERS_PER_SESSION
 _ZERO: Final[Decimal] = Decimal("0")
 _HUNDRED: Final[Decimal] = Decimal("100")
 _CENT: Final[Decimal] = Decimal("0.01")
@@ -363,12 +367,16 @@ def save_graduation_policy(
 __all__ = [
     "ArmingExpiryEvaluation",
     "CircuitBreakerEvaluation",
+    "DEFAULT_WEEKLY_ARMING_VALIDITY_DAYS",
     "EffectiveSessionCaps",
     "GRADUATION_POLICY_FILENAME",
     "GRADUATION_POLICY_SCHEMA",
     "LiveGraduationPolicy",
     "LiveGraduationPolicyError",
     "LivePolicyTier",
+    "SCALED_HARD_MAX_ORDERS_PER_SESSION",
+    "SCALED_HARD_MAX_ORDER_NOTIONAL",
+    "SCALED_HARD_MAX_SESSION_NOTIONAL",
     "evaluate_arming_expiry",
     "evaluate_drawdown_circuit_breaker",
     "load_graduation_policy",

@@ -18,6 +18,13 @@ from uuid import uuid4
 
 from trading_bot.domain._validation import normalize_utc
 from trading_bot.portfolio_manager.gui_preferences import resolve_data_dirs
+from trading_bot.portfolio_manager.live_graduation_policy import (
+    SCALED_HARD_MAX_ORDER_NOTIONAL,
+    SCALED_HARD_MAX_ORDERS_PER_SESSION,
+    SCALED_HARD_MAX_SESSION_NOTIONAL,
+    LiveGraduationPolicy,
+    LivePolicyTier,
+)
 from trading_bot.portfolio_manager.live_shadow_capture import (
     _build_default_windows_transport,
     capture_live_shadow_observation_json,
@@ -67,28 +74,50 @@ class SupervisedPilotGuiConfig:
     open_buffer_minutes: int = 5
     close_buffer_minutes: int = 5
     poll_interval_seconds: float = 30.0
+    graduation_policy: LiveGraduationPolicy | None = None
 
     def __post_init__(self) -> None:
         if self.strategy not in VALID_STRATEGIES:
             raise GuiSupervisedControlError(f"UNSUPPORTED_STRATEGY:{self.strategy}")
+        if self.graduation_policy is not None and not isinstance(
+            self.graduation_policy, LiveGraduationPolicy
+        ):
+            raise GuiSupervisedControlError("INVALID_GRADUATION_POLICY")
+        scaled = (
+            self.graduation_policy is not None
+            and self.graduation_policy.tier is LivePolicyTier.SCALED_PORTFOLIO
+        )
+        hard_order = (
+            SCALED_HARD_MAX_ORDER_NOTIONAL if scaled else PILOT_HARD_MAX_ORDER_NOTIONAL
+        )
+        hard_session = (
+            SCALED_HARD_MAX_SESSION_NOTIONAL
+            if scaled
+            else PILOT_HARD_MAX_SESSION_NOTIONAL
+        )
+        hard_orders = (
+            SCALED_HARD_MAX_ORDERS_PER_SESSION
+            if scaled
+            else PILOT_HARD_MAX_ORDERS_PER_SESSION
+        )
         if (
             not isinstance(self.max_order_notional, Decimal)
             or not self.max_order_notional.is_finite()
             or self.max_order_notional <= Decimal("0")
-            or self.max_order_notional > PILOT_HARD_MAX_ORDER_NOTIONAL
+            or self.max_order_notional > hard_order
         ):
             raise GuiSupervisedControlError("MAX_ORDER_NOTIONAL_OUT_OF_BOUNDS")
         if (
             not isinstance(self.max_session_notional, Decimal)
             or not self.max_session_notional.is_finite()
             or self.max_session_notional <= Decimal("0")
-            or self.max_session_notional > PILOT_HARD_MAX_SESSION_NOTIONAL
+            or self.max_session_notional > hard_session
         ):
             raise GuiSupervisedControlError("MAX_SESSION_NOTIONAL_OUT_OF_BOUNDS")
         if self.max_order_notional > self.max_session_notional:
             raise GuiSupervisedControlError("ORDER_CAP_EXCEEDS_SESSION_CAP")
         if type(self.max_orders_per_session) is not int or not (
-            1 <= self.max_orders_per_session <= PILOT_HARD_MAX_ORDERS_PER_SESSION
+            1 <= self.max_orders_per_session <= hard_orders
         ):
             raise GuiSupervisedControlError("MAX_ORDERS_PER_SESSION_OUT_OF_BOUNDS")
         if type(self.whole_shares_only) is not bool:
@@ -143,11 +172,23 @@ def compute_prime_live_confirmation(
     else:
         raise GuiSupervisedControlError("TARGET_SESSION_UNAVAILABLE")
 
+    scaled = (
+        config.graduation_policy is not None
+        and config.graduation_policy.tier is LivePolicyTier.SCALED_PORTFOLIO
+    )
     phrase = expected_prime_live_phrase(
         config.strategy,
         max_order_notional=config.max_order_notional,
         max_session_notional=config.max_session_notional,
         target_session_date=target_session,
+        hard_max_order_notional=(
+            SCALED_HARD_MAX_ORDER_NOTIONAL if scaled else PILOT_HARD_MAX_ORDER_NOTIONAL
+        ),
+        hard_max_session_notional=(
+            SCALED_HARD_MAX_SESSION_NOTIONAL
+            if scaled
+            else PILOT_HARD_MAX_SESSION_NOTIONAL
+        ),
     )
     return target_session, phrase
 
@@ -381,6 +422,7 @@ def execute_pilot_prime_live(
             refresh_inputs_fn=refresh_inputs_fn,
             monitor_lifecycle=effective_monitor,
             observe_after_dispatch_fn=effective_observer,
+            graduation_policy=config.graduation_policy,
         )
     except SupervisedPilotCliError as exc:
         raise GuiSupervisedControlError(str(exc)) from exc

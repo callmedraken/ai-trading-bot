@@ -39,6 +39,12 @@ from trading_bot.portfolio_manager.autonomous_runtime import (
     AutonomousRuntimeError,
     EquityCurveStore,
 )
+from trading_bot.portfolio_manager.discord_alerts import (
+    AlertCategory,
+    AlertEvent,
+    AlertSeverity,
+    DiscordAlertNotifier,
+)
 from trading_bot.portfolio_manager.gui_auto_refresh import format_countdown
 from trading_bot.portfolio_manager.gui_autonomous_loop import (
     DEFAULT_MAX_BACKUPS,
@@ -67,6 +73,11 @@ from trading_bot.portfolio_manager.supervised_pilot_cli import (
 from trading_bot.portfolio_manager.trading_window import (
     TradingWindowAssessment,
     TradingWindowEvaluator,
+)
+from trading_bot.portfolio_manager.windows_resilience import (
+    WindowsSleepGuard,
+    clear_armed_marker,
+    write_armed_marker,
 )
 
 DEFAULT_PRE_OPEN_CHECK_MINUTES: Final[int] = 30
@@ -335,6 +346,9 @@ class ContinuousLiveController:
         clock: Callable[[], datetime] | None = None,
         on_update: Callable[[ContinuousLiveSnapshot], None] | None = None,
         max_sessions: int | None = None,
+        sleep_guard: WindowsSleepGuard | None = None,
+        alert_notifier: DiscordAlertNotifier | None = None,
+        manage_armed_marker: bool = True,
     ) -> None:
         if (
             not isinstance(account_fingerprint, str)
@@ -353,6 +367,9 @@ class ContinuousLiveController:
         self._clock = (lambda: datetime.now(UTC)) if clock is None else clock
         self._on_update = on_update
         self._max_sessions = max_sessions
+        self._sleep_guard = WindowsSleepGuard() if sleep_guard is None else sleep_guard
+        self._alert_notifier = alert_notifier
+        self._manage_armed_marker = bool(manage_armed_marker)
 
         self._exec_store = SupervisedExecutionStore(
             self._dirs.state_dir, account_fingerprint
@@ -393,6 +410,25 @@ class ContinuousLiveController:
         if self._on_update is not None:
             self._on_update(snapshot)
         return snapshot
+
+    def _emit_alert(
+        self,
+        *,
+        category: AlertCategory,
+        severity: AlertSeverity,
+        title: str,
+        message: str,
+    ) -> None:
+        if self._alert_notifier is None:
+            return
+        self._alert_notifier.send_alert(
+            AlertEvent(
+                category=category,
+                severity=severity,
+                title=title,
+                message=message,
+            )
+        )
 
     def _run_with_pre_dispatch_retries(
         self,
@@ -469,6 +505,21 @@ class ContinuousLiveController:
 
     def run_forever(self) -> ContinuousLiveSnapshot:
         """Run the multi-session live loop until stopped, expired, or halted."""
+        if self._manage_armed_marker:
+            write_armed_marker(
+                self._data_root,
+                armed_at_utc=self._armed_at_utc,
+                strategy=self._config.strategy,
+                account_fingerprint=self._account_fingerprint,
+            )
+        try:
+            return self._run_loop_body()
+        finally:
+            self._sleep_guard.release()
+            if self._manage_armed_marker:
+                clear_armed_marker(self._data_root)
+
+    def _run_loop_body(self) -> ContinuousLiveSnapshot:
         existing = self._session_ledger.list_sessions()
         sessions_completed = 0
         total_orders_placed = 0
@@ -483,6 +534,7 @@ class ContinuousLiveController:
 
         while True:
             now_utc = normalize_utc(self._clock(), field_name="now_utc")
+            self._sleep_guard.sync_for_armed_time(now_utc, armed=True)
             expiry = evaluate_arming_expiry(
                 armed_at_utc=self._armed_at_utc,
                 now_utc=now_utc,
@@ -512,7 +564,7 @@ class ContinuousLiveController:
 
             ks_state = self._exec_store.kill_switch_state()
             if ks_state.engaged:
-                return self._publish(
+                snap = self._publish(
                     ContinuousLiveSnapshot(
                         state=ContinuousLiveState.HALTED_KILL_SWITCH,
                         armed=False,
@@ -530,9 +582,16 @@ class ContinuousLiveController:
                         error=ks_state.reason or "KILL_SWITCH_ENGAGED",
                     )
                 )
+                self._emit_alert(
+                    category=AlertCategory.CRITICAL_HALT,
+                    severity=AlertSeverity.CRITICAL,
+                    title="Kill Switch Engaged — Live Loop Halted",
+                    message=snap.message,
+                )
+                return snap
 
             if self._exec_store.has_ambiguous_hold():
-                return self._publish(
+                snap = self._publish(
                     ContinuousLiveSnapshot(
                         state=ContinuousLiveState.HALTED_ERROR,
                         armed=False,
@@ -546,9 +605,16 @@ class ContinuousLiveController:
                         error="AMBIGUOUS_HOLD_ACTIVE",
                     )
                 )
+                self._emit_alert(
+                    category=AlertCategory.CRITICAL_HALT,
+                    severity=AlertSeverity.CRITICAL,
+                    title="Ambiguous Broker Hold — Live Loop Halted",
+                    message=snap.message,
+                )
+                return snap
 
             if expiry.expired:
-                return self._publish(
+                snap = self._publish(
                     ContinuousLiveSnapshot(
                         state=ContinuousLiveState.DISARMED_ARMING_EXPIRED,
                         armed=False,
@@ -567,6 +633,13 @@ class ContinuousLiveController:
                         last_result=last_result,
                     )
                 )
+                self._emit_alert(
+                    category=AlertCategory.ARMING_EXPIRY,
+                    severity=AlertSeverity.WARNING,
+                    title="Weekly Live Arming Expired — Disarmed Cleanly",
+                    message=snap.message,
+                )
+                return snap
 
             assessment = self._assess_window(now_utc)
             current_session = assessment.session_date
@@ -627,6 +700,13 @@ class ContinuousLiveController:
                         expires_at_utc=expiry.expires_at_utc,
                     )
                     if terminal is not None:
+                        if terminal.state != ContinuousLiveState.STOPPED:
+                            self._emit_alert(
+                                category=AlertCategory.PRE_OPEN_WARNING,
+                                severity=AlertSeverity.WARNING,
+                                title="Pre-Open Health Check Halted",
+                                message=terminal.message,
+                            )
                         return terminal
                     pre_open_checked_session = upcoming_session
                     pre_open_health_ok = True
@@ -721,7 +801,7 @@ class ContinuousLiveController:
             try:
                 session_result = self._execute_session_fn(current_session, now_utc)
             except Exception as exc:  # noqa: BLE001
-                return self._publish(
+                snap = self._publish(
                     ContinuousLiveSnapshot(
                         state=ContinuousLiveState.HALTED_ERROR,
                         armed=False,
@@ -733,6 +813,13 @@ class ContinuousLiveController:
                         error=str(exc),
                     )
                 )
+                self._emit_alert(
+                    category=AlertCategory.CRITICAL_HALT,
+                    severity=AlertSeverity.CRITICAL,
+                    title="Live Session Error — Halted",
+                    message=snap.message,
+                )
+                return snap
 
             last_result = dict(session_result)
             status_val = str(session_result.get("status", ""))
@@ -741,7 +828,7 @@ class ContinuousLiveController:
             recon_clean = bool(session_result.get("reconciliation_clean", True))
 
             if status_val == "HALT_DRAWDOWN_CIRCUIT_BREAKER":
-                return self._publish(
+                snap = self._publish(
                     ContinuousLiveSnapshot(
                         state=ContinuousLiveState.HALTED_DRAWDOWN_BREAKER,
                         armed=False,
@@ -761,13 +848,20 @@ class ContinuousLiveController:
                         ),
                     )
                 )
+                self._emit_alert(
+                    category=AlertCategory.CRITICAL_HALT,
+                    severity=AlertSeverity.CRITICAL,
+                    title="Drawdown Circuit Breaker Tripped",
+                    message=snap.message,
+                )
+                return snap
 
             if (
                 status_val == "HALT_KILL_SWITCH"
                 or bool(session_result.get("kill_switch_engaged", False))
                 or self._exec_store.kill_switch_state().engaged
             ):
-                return self._publish(
+                snap = self._publish(
                     ContinuousLiveSnapshot(
                         state=ContinuousLiveState.HALTED_KILL_SWITCH,
                         armed=False,
@@ -783,6 +877,13 @@ class ContinuousLiveController:
                         error=str(session_result.get("reason", "KILL_SWITCH_ENGAGED")),
                     )
                 )
+                self._emit_alert(
+                    category=AlertCategory.CRITICAL_HALT,
+                    severity=AlertSeverity.CRITICAL,
+                    title="Kill Switch Engaged During Session",
+                    message=snap.message,
+                )
+                return snap
 
             # Post-session equity persistence, drawdown check, backup, research
             self._publish(
@@ -831,7 +932,7 @@ class ContinuousLiveController:
                         self._exec_store.engage_kill_switch(
                             cb.reason, actor=self._config.actor, at=post_now
                         )
-                        return self._publish(
+                        snap = self._publish(
                             ContinuousLiveSnapshot(
                                 state=ContinuousLiveState.HALTED_DRAWDOWN_BREAKER,
                                 armed=False,
@@ -847,6 +948,13 @@ class ContinuousLiveController:
                                 error=cb.reason,
                             )
                         )
+                        self._emit_alert(
+                            category=AlertCategory.CRITICAL_HALT,
+                            severity=AlertSeverity.CRITICAL,
+                            title="Post-Session Drawdown Circuit Breaker Tripped",
+                            message=snap.message,
+                        )
+                        return snap
 
             try:
                 maint = run_post_session_maintenance(
@@ -917,6 +1025,12 @@ class ContinuousLiveController:
                     pruned_run_dirs=last_pruned_runs,
                     last_result=last_result,
                 )
+            )
+            self._emit_alert(
+                category=AlertCategory.SESSION_SUMMARY,
+                severity=AlertSeverity.INFO,
+                title=f"Session {current_session.isoformat()} Completed",
+                message=done_snapshot.message,
             )
             if (
                 self._max_sessions is not None

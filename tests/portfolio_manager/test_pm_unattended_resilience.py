@@ -1,0 +1,361 @@
+"""Regression tests for PM-UNATTENDED-4 resilience, Discord alerts & diagnostics."""
+
+from __future__ import annotations
+
+import json
+import zipfile
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from trading_bot.portfolio_manager.autonomous_runtime import EquityCurveStore
+from trading_bot.portfolio_manager.diagnostics_bundle import (
+    export_redacted_diagnostic_bundle,
+    redact_diagnostic_text,
+    verify_latest_backup_restore,
+)
+from trading_bot.portfolio_manager.discord_alerts import (
+    AlertCategory,
+    AlertEvent,
+    AlertSeverity,
+    DiscordAlertError,
+    DiscordAlertNotifier,
+    DiscordWebhookSecretStore,
+    redact_discord_webhook_url,
+    sanitize_alert_text,
+    validate_discord_webhook_url,
+)
+from trading_bot.portfolio_manager.gui_autonomous_live_loop import (
+    ContinuousLiveConfig,
+    ContinuousLiveController,
+    ContinuousLiveState,
+    LiveSessionLedgerStore,
+)
+from trading_bot.portfolio_manager.gui_autonomous_loop import (
+    run_post_session_maintenance,
+)
+from trading_bot.portfolio_manager.gui_preferences import (
+    PortfolioManagerPreferences,
+    resolve_data_dirs,
+    save_preferences,
+)
+from trading_bot.portfolio_manager.live_graduation_policy import LiveGraduationPolicy
+from trading_bot.portfolio_manager.supervised_execution import SupervisedExecutionStore
+from trading_bot.portfolio_manager.windows_resilience import (
+    ES_CONTINUOUS,
+    ES_SYSTEM_REQUIRED,
+    WindowsSleepGuard,
+    armed_marker_path,
+    clear_armed_marker,
+    consume_unclean_shutdown_notice,
+    is_market_sleep_guard_window,
+    write_armed_marker,
+)
+
+_FP = "a" * 64
+_VALID_WEBHOOK = (
+    "https://discord.com/api/webhooks/123456789012345678/"
+    "abcdefghijklmnopqrstuvwxyz0123456789_TESTTOKEN"
+)
+
+
+class _InMemorySecretBackend:
+    def __init__(self) -> None:
+        self._data: dict[str, str] = {}
+
+    def read_secret(self, target: str) -> str | None:
+        return self._data.get(target)
+
+    def write_secret(self, target: str, value: str) -> None:
+        self._data[target] = value
+
+    def delete_secret(self, target: str) -> bool:
+        return self._data.pop(target, None) is not None
+
+
+def test_windows_sleep_guard_window_and_acquire_release() -> None:
+    # Tuesday 2026-12-15 is a regular NYSE trading day (EST = UTC-5)
+    assert not is_market_sleep_guard_window(datetime(2026, 12, 15, 13, 54, tzinfo=UTC))
+    assert is_market_sleep_guard_window(datetime(2026, 12, 15, 13, 55, tzinfo=UTC))
+    assert is_market_sleep_guard_window(datetime(2026, 12, 15, 15, 0, tzinfo=UTC))
+    assert is_market_sleep_guard_window(datetime(2026, 12, 15, 21, 10, tzinfo=UTC))
+    assert not is_market_sleep_guard_window(datetime(2026, 12, 15, 21, 11, tzinfo=UTC))
+    # Saturday 2026-12-12 -> False even at midday ET
+    assert not is_market_sleep_guard_window(datetime(2026, 12, 12, 15, 0, tzinfo=UTC))
+
+    calls: list[int] = []
+    guard = WindowsSleepGuard(set_state_fn=lambda flags: calls.append(flags) or True)
+    with guard:
+        assert not guard.active
+        # Armed during market hours -> acquires
+        assert guard.sync_for_armed_time(
+            datetime(2026, 12, 15, 15, 0, tzinfo=UTC), armed=True
+        )
+        assert guard.active
+        assert calls == [ES_CONTINUOUS | ES_SYSTEM_REQUIRED]
+        # Second call during market hours is idempotent
+        assert guard.sync_for_armed_time(
+            datetime(2026, 12, 15, 16, 0, tzinfo=UTC), armed=True
+        )
+        assert calls == [ES_CONTINUOUS | ES_SYSTEM_REQUIRED]
+        # Off-hours -> releases
+        assert guard.sync_for_armed_time(
+            datetime(2026, 12, 15, 22, 0, tzinfo=UTC), armed=True
+        )
+        assert not guard.active
+        assert calls == [ES_CONTINUOUS | ES_SYSTEM_REQUIRED, ES_CONTINUOUS]
+        # Re-acquire and verify context-manager exit releases automatically
+        guard.acquire()
+        assert guard.active
+    assert not guard.active
+    assert calls[-1] == ES_CONTINUOUS
+
+
+def test_armed_session_marker_post_reboot_disarmed_notice(tmp_path: Path) -> None:
+    assert consume_unclean_shutdown_notice(tmp_path) is None
+
+    marker = write_armed_marker(
+        tmp_path,
+        armed_at_utc=datetime(2026, 12, 15, 14, 0, tzinfo=UTC),
+        strategy="strategy_k",
+        account_fingerprint=_FP,
+    )
+    assert marker.exists()
+
+    # Simulate reboot / unexpected shutdown: marker was not cleared
+    notice = consume_unclean_shutdown_notice(tmp_path)
+    assert notice is not None
+    assert notice.detected is True
+    assert notice.strategy == "strategy_k"
+    assert notice.account_fingerprint_prefix == _FP[:12]
+    assert "disarmed in Read-Only Shadow" in notice.message
+    assert not marker.exists()
+    # Second boot sees clean state
+    assert consume_unclean_shutdown_notice(tmp_path) is None
+
+    # Corrupt marker still cleans up and surfaces disarmed notice
+    marker_path = armed_marker_path(tmp_path)
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    marker_path.write_text("{corrupt-json", encoding="utf-8")
+    corrupt_notice = consume_unclean_shutdown_notice(tmp_path)
+    assert corrupt_notice is not None and corrupt_notice.detected is True
+    assert not marker_path.exists()
+    assert clear_armed_marker(tmp_path) is False
+
+
+def test_discord_webhook_validation_secret_store_and_redaction() -> None:
+    assert validate_discord_webhook_url(f"  {_VALID_WEBHOOK}  ") == _VALID_WEBHOOK
+    v10 = (
+        "https://discordapp.com/api/v10/webhooks/123456789012345678/"
+        "abcdefghijklmnopqrstuvwxyz0123456789_TESTTOKEN"
+    )
+    assert validate_discord_webhook_url(v10) == v10
+
+    for bad in (
+        "http://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz012345",
+        "https://evil.example.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz012345",
+        f"{_VALID_WEBHOOK}?wait=true",
+        "https://discord.com/api/webhooks/notdigits/short",
+        "",
+    ):
+        with pytest.raises(DiscordAlertError):
+            validate_discord_webhook_url(bad)
+
+    redacted = redact_discord_webhook_url(f"Posting to {_VALID_WEBHOOK} failed")
+    assert "TESTTOKEN" not in redacted
+    assert "<redacted>" in redacted
+
+    scrubbed = sanitize_alert_text(
+        f"url={_VALID_WEBHOOK} Bearer secret_jwt_token_12345 "
+        '"account_number": "5RH1234567"'
+    )
+    assert "TESTTOKEN" not in scrubbed
+    assert "secret_jwt_token_12345" not in scrubbed
+    assert "5RH1234567" not in scrubbed
+
+    backend = _InMemorySecretBackend()
+    store = DiscordWebhookSecretStore(backend=backend)
+    assert not store.is_configured()
+    store.save_webhook_url(_VALID_WEBHOOK)
+    assert store.is_configured()
+    assert store.read_webhook_url() == _VALID_WEBHOOK
+    assert store.delete_webhook_url() is True
+    assert not store.is_configured()
+
+
+def test_discord_alert_notifier_delivery_and_fail_soft() -> None:
+    backend = _InMemorySecretBackend()
+    store = DiscordWebhookSecretStore(backend=backend)
+    sent_payloads: list[tuple[str, dict[str, object]]] = []
+
+    def _fake_post(url: str, body: bytes, timeout: float) -> int:
+        sent_payloads.append((url, json.loads(body.decode("utf-8"))))
+        return 204
+
+    notifier = DiscordAlertNotifier(secret_store=store, http_post_fn=_fake_post)
+    # Unconfigured -> skipped cleanly
+    res_skip = notifier.send_test_alert()
+    assert res_skip.sent is False and res_skip.skipped is True
+
+    store.save_webhook_url(_VALID_WEBHOOK)
+    res_ok = notifier.send_alert(
+        AlertEvent(
+            category=AlertCategory.SESSION_SUMMARY,
+            severity=AlertSeverity.INFO,
+            title="Daily Summary",
+            message=f"Completed cleanly (do not leak {_VALID_WEBHOOK}).",
+        )
+    )
+    assert res_ok.sent is True and res_ok.status_code == 204
+    assert len(sent_payloads) == 1
+    assert "TESTTOKEN" not in str(sent_payloads[0][1]["content"])
+
+    # Network error must not raise
+    def _failing_post(url: str, body: bytes, timeout: float) -> int:
+        raise TimeoutError("timed out")
+
+    failing_notifier = DiscordAlertNotifier(
+        secret_store=store, http_post_fn=_failing_post
+    )
+    res_fail = failing_notifier.send_test_alert()
+    assert res_fail.sent is False and res_fail.skipped is False
+    assert res_fail.error is not None and "TimeoutError" in res_fail.error
+
+
+def test_backup_restore_verification_and_redacted_diagnostic_bundle(
+    tmp_path: Path,
+) -> None:
+    dirs = resolve_data_dirs(tmp_path)
+    dirs.ensure_exists()
+
+    # Empty backups -> clear failure result
+    empty_check = verify_latest_backup_restore(tmp_path)
+    assert empty_check.ok is False and empty_check.error == "NO_BACKUPS_FOUND"
+
+    # Populate state DBs and run real post-session maintenance backup
+    exec_store = SupervisedExecutionStore(dirs.state_dir, _FP)
+    assert exec_store.kill_switch_state().engaged is False
+    ledger = LiveSessionLedgerStore(dirs.state_dir, _FP)
+    ledger.record_completed_session(
+        session_date=date(2026, 12, 15),
+        completed_at_utc=datetime(2026, 12, 15, 20, 5, tzinfo=UTC),
+        strategy="strategy_k",
+        orders_placed=1,
+        outcome="COMPLETED",
+        reconciliation_clean=True,
+    )
+    eq_store = EquityCurveStore(dirs.state_dir, _FP)
+    eq_store.record_snapshot(
+        observed_at_utc=datetime(2026, 12, 15, 20, 0, tzinfo=UTC),
+        session_date=date(2026, 12, 15),
+        portfolio_equity=Decimal("100.00"),
+        cash=Decimal("100.00"),
+    )
+    run_post_session_maintenance(
+        tmp_path,
+        account_fingerprint=_FP,
+        now_utc=datetime(2026, 12, 15, 21, 5, tzinfo=UTC),
+    )
+
+    ok_check = verify_latest_backup_restore(tmp_path)
+    assert ok_check.ok is True
+    assert len(ok_check.files_verified) >= 2
+    assert all(
+        f.integrity_ok and not f.missing_expected_tables
+        for f in ok_check.files_verified
+    )
+
+    # Save preferences & a log containing sensitive patterns to prove redaction
+    save_preferences(PortfolioManagerPreferences(), tmp_path)
+    (dirs.logs_dir / "operations.log").write_text(
+        f"2026-12-15 INFO webhook={_VALID_WEBHOOK} "
+        'Bearer eyJ_SUPER_SECRET_TOKEN "account_number": "5RH9876543" '
+        f"owner@example.com fingerprint={_FP}\n",
+        encoding="utf-8",
+    )
+
+    bundle = export_redacted_diagnostic_bundle(
+        tmp_path, now_utc=datetime(2026, 12, 15, 21, 10, tzinfo=UTC)
+    )
+    assert bundle.bundle_path.exists()
+    assert bundle.backup_check.ok is True
+    assert "bundle_summary.json" in bundle.included_entries
+    assert "logs/operations.log" in bundle.included_entries
+
+    with zipfile.ZipFile(bundle.bundle_path, "r") as zf:
+        log_content = zf.read("logs/operations.log").decode("utf-8")
+        assert "TESTTOKEN" not in log_content
+        assert "eyJ_SUPER_SECRET_TOKEN" not in log_content
+        assert "5RH9876543" not in log_content
+        assert "owner@example.com" not in log_content
+        assert _FP in log_content  # 64-hex fingerprint preserved
+
+    # Corrupt latest backup -> verify_latest_backup_restore detects failure
+    latest_backup = sorted(dirs.backups_dir.iterdir(), reverse=True)[0]
+    (latest_backup / "equity-curve.sqlite3").write_bytes(b"not-a-valid-sqlite-db")
+    bad_check = verify_latest_backup_restore(tmp_path)
+    assert bad_check.ok is False
+
+    assert "<redacted-email>" in redact_diagnostic_text("contact user@domain.org")
+
+
+def test_continuous_live_controller_wires_sleep_guard_marker_and_alerts(
+    tmp_path: Path,
+) -> None:
+    backend = _InMemorySecretBackend()
+    store = DiscordWebhookSecretStore(backend=backend)
+    store.save_webhook_url(_VALID_WEBHOOK)
+    alerts: list[str] = []
+    notifier = DiscordAlertNotifier(
+        secret_store=store,
+        http_post_fn=lambda _u, body, _t: (
+            alerts.append(str(json.loads(body.decode("utf-8"))["content"])) or 204
+        ),
+    )
+    guard_calls: list[int] = []
+    guard = WindowsSleepGuard(
+        set_state_fn=lambda flags: guard_calls.append(flags) or True
+    )
+
+    open_now = datetime(2026, 12, 15, 15, 0, tzinfo=UTC)  # 10:00 AM ET Tuesday
+    armed_at = open_now - timedelta(hours=1)
+    marker_seen_during_run: list[bool] = []
+
+    def _exec_session(session_date: date, now_utc: datetime) -> dict[str, object]:
+        marker_seen_during_run.append(armed_marker_path(tmp_path).exists())
+        return {
+            "status": "COMPLETED",
+            "orders_placed": 1,
+            "reconciliation_clean": True,
+            "observed_equity": "101.50",
+            "observed_cash": "51.50",
+        }
+
+    controller = ContinuousLiveController(
+        data_root=tmp_path,
+        account_fingerprint=_FP,
+        armed_at_utc=armed_at,
+        config=ContinuousLiveConfig(
+            strategy="strategy_k",
+            graduation_policy=LiveGraduationPolicy(arming_validity_days=7),
+            poll_interval_seconds=0.05,
+        ),
+        execute_session_fn=_exec_session,
+        clock=lambda: open_now,
+        max_sessions=1,
+        sleep_guard=guard,
+        alert_notifier=notifier,
+    )
+
+    final_snap = controller.run_forever()
+    assert final_snap.state == ContinuousLiveState.WAITING_FOR_OPEN
+    assert final_snap.sessions_completed == 1
+    assert marker_seen_during_run == [True]
+    # Marker cleared cleanly on exit & sleep guard released
+    assert not armed_marker_path(tmp_path).exists()
+    assert not guard.active
+    assert guard_calls == [ES_CONTINUOUS | ES_SYSTEM_REQUIRED, ES_CONTINUOUS]
+    assert len(alerts) == 1
+    assert "SESSION_SUMMARY" in alerts[0]

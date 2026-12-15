@@ -64,6 +64,15 @@ from trading_bot.portfolio_manager.application_service import (
     PortfolioManagerSnapshot,
     ServiceLifecycle,
 )
+from trading_bot.portfolio_manager.diagnostics_bundle import (
+    export_redacted_diagnostic_bundle,
+    verify_latest_backup_restore,
+)
+from trading_bot.portfolio_manager.discord_alerts import (
+    DiscordAlertError,
+    DiscordAlertNotifier,
+    DiscordWebhookSecretStore,
+)
 from trading_bot.portfolio_manager.gui_auto_refresh import (
     AutoRefreshResult,
     PrimeReviewController,
@@ -784,6 +793,19 @@ class PortfolioManagerWindow(QMainWindow):
         self._timer.setInterval(refresh_ms)
         self._timer.timeout.connect(self._refresh)
         self._init_system_tray()
+        if self._data_root is not None:
+            from trading_bot.portfolio_manager.windows_resilience import (
+                consume_unclean_shutdown_notice,
+            )
+
+            reboot_notice = consume_unclean_shutdown_notice(self._data_root)
+            if reboot_notice is not None and reboot_notice.detected:
+                self._set_standby_status(reboot_notice.message)
+                if self._ops_logger is not None:
+                    self._ops_logger.log(
+                        "UNEXPECTED_SHUTDOWN_DISARMED",
+                        reboot_notice.message,
+                    )
         if self._ops_logger is not None:
             mode_val = self._service.snapshot().operating_mode.value
             self._ops_logger.log(
@@ -1633,6 +1655,62 @@ class PortfolioManagerWindow(QMainWindow):
             self._preferences_status = self._label("pmPreferencesStatus", pref_card)
             pref_layout.addWidget(self._preferences_status)
             layout.addWidget(pref_card)
+        if self._data_root is not None:
+            discord_card, discord_layout = self._card(
+                "Discord alerts (optional)", self._pages[5]
+            )
+            discord_card.setObjectName("pmDiscordAlertsCard")
+            discord_help = self._label("pmDiscordAlertsHelp", discord_card)
+            discord_help.setText(
+                "Optional off-desk alerts for daily summaries, pre-open OAuth "
+                "warnings, weekly arming expiry, and critical halts. Stored "
+                "exclusively in Windows Credential Manager (never in config files)."
+            )
+            discord_layout.addWidget(discord_help)
+            self._discord_webhook_input = QLineEdit(discord_card)
+            self._discord_webhook_input.setObjectName("pmDiscordWebhookInput")
+            self._discord_webhook_input.setEchoMode(QLineEdit.EchoMode.Password)
+            self._discord_webhook_input.setPlaceholderText(
+                "https://discord.com/api/webhooks/..."
+            )
+            discord_layout.addWidget(self._discord_webhook_input)
+            discord_buttons = QHBoxLayout()
+            discord_buttons.setSpacing(8)
+            self._save_discord_webhook_button = QPushButton(
+                "Save webhook", discord_card
+            )
+            self._save_discord_webhook_button.setObjectName("pmSaveDiscordWebhook")
+            self._save_discord_webhook_button.clicked.connect(
+                self._save_discord_webhook_clicked
+            )
+            discord_buttons.addWidget(self._save_discord_webhook_button)
+            self._test_discord_webhook_button = QPushButton("Test alert", discord_card)
+            self._test_discord_webhook_button.setObjectName("pmTestDiscordWebhook")
+            self._test_discord_webhook_button.clicked.connect(
+                self._test_discord_webhook_clicked
+            )
+            discord_buttons.addWidget(self._test_discord_webhook_button)
+            self._remove_discord_webhook_button = QPushButton(
+                "Remove webhook", discord_card
+            )
+            self._remove_discord_webhook_button.setObjectName("pmRemoveDiscordWebhook")
+            self._remove_discord_webhook_button.clicked.connect(
+                self._remove_discord_webhook_clicked
+            )
+            discord_buttons.addWidget(self._remove_discord_webhook_button)
+            discord_buttons.addStretch(1)
+            discord_layout.addLayout(discord_buttons)
+            self._discord_status_label = self._label(
+                "pmDiscordAlertStatus", discord_card
+            )
+            self._discord_secret_store = DiscordWebhookSecretStore()
+            self._discord_status_label.setText(
+                "Status: Configured in Windows Credential Manager."
+                if self._discord_secret_store.is_configured()
+                else "Status: Not configured."
+            )
+            discord_layout.addWidget(self._discord_status_label)
+            layout.addWidget(discord_card)
         layout.addStretch(1)
 
     def _build_diagnostics_page(self) -> None:
@@ -1678,8 +1756,26 @@ class PortfolioManagerWindow(QMainWindow):
         self._open_data_folder_button.setEnabled(self._data_root is not None)
         self._open_data_folder_button.clicked.connect(self._open_data_folder)
         logs_actions.addWidget(self._open_data_folder_button)
+        self._verify_backup_button = QPushButton("Verify Latest Backup", logs_card)
+        self._verify_backup_button.setObjectName("pmVerifyLatestBackup")
+        self._verify_backup_button.setEnabled(self._data_root is not None)
+        self._verify_backup_button.clicked.connect(self._verify_latest_backup_clicked)
+        logs_actions.addWidget(self._verify_backup_button)
+        self._export_diagnostics_button = QPushButton(
+            "Export Redacted Diagnostics", logs_card
+        )
+        self._export_diagnostics_button.setObjectName("pmExportDiagnosticsBundle")
+        self._export_diagnostics_button.setEnabled(self._data_root is not None)
+        self._export_diagnostics_button.clicked.connect(
+            self._export_diagnostics_bundle_clicked
+        )
+        logs_actions.addWidget(self._export_diagnostics_button)
         logs_actions.addStretch(1)
         logs_layout.addLayout(logs_actions)
+        self._diagnostics_action_status = self._label(
+            "pmDiagnosticsActionStatus", logs_card
+        )
+        logs_layout.addWidget(self._diagnostics_action_status)
         self._recent_logs_viewer = QPlainTextEdit(logs_card)
         self._recent_logs_viewer.setObjectName("pmRecentLogsViewer")
         self._recent_logs_viewer.setReadOnly(True)
@@ -1736,6 +1832,67 @@ class PortfolioManagerWindow(QMainWindow):
     def _open_data_folder(self) -> None:
         if self._data_root is not None:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._data_root)))
+
+    def _save_discord_webhook_clicked(self) -> None:
+        raw = self._discord_webhook_input.text().strip()
+        try:
+            self._discord_secret_store.save_webhook_url(raw)
+        except DiscordAlertError as exc:
+            self._discord_status_label.setText(f"Invalid webhook: {exc}")
+            return
+        self._discord_webhook_input.clear()
+        self._discord_status_label.setText(
+            "Status: Saved in Windows Credential Manager (never stored in config)."
+        )
+
+    def _test_discord_webhook_clicked(self) -> None:
+        notifier = DiscordAlertNotifier(secret_store=self._discord_secret_store)
+        result = notifier.send_test_alert()
+        if result.sent:
+            self._discord_status_label.setText(
+                f"Test alert delivered (HTTP {result.status_code})."
+            )
+        elif result.skipped:
+            self._discord_status_label.setText(
+                "Test alert skipped: no Discord webhook configured."
+            )
+        else:
+            self._discord_status_label.setText(
+                f"Test alert failed: {result.error or 'unknown error'}"
+            )
+
+    def _remove_discord_webhook_clicked(self) -> None:
+        try:
+            removed = self._discord_secret_store.delete_webhook_url()
+        except DiscordAlertError as exc:
+            self._discord_status_label.setText(f"Remove failed: {exc}")
+            return
+        self._discord_webhook_input.clear()
+        self._discord_status_label.setText(
+            "Status: Webhook removed from Windows Credential Manager."
+            if removed
+            else "Status: Not configured."
+        )
+
+    def _verify_latest_backup_clicked(self) -> None:
+        if self._data_root is None:
+            return
+        result = verify_latest_backup_restore(self._data_root)
+        detail = f" ({result.error})" if result.error else ""
+        self._diagnostics_action_status.setText(f"{result.message}{detail}")
+
+    def _export_diagnostics_bundle_clicked(self) -> None:
+        if self._data_root is None:
+            return
+        try:
+            result = export_redacted_diagnostic_bundle(self._data_root)
+        except Exception as exc:  # noqa: BLE001
+            self._diagnostics_action_status.setText(f"Diagnostic export failed: {exc}")
+            return
+        self._diagnostics_action_status.setText(
+            f"Exported redacted diagnostics: {result.bundle_path.name} "
+            f"({len(result.included_entries)} file(s), {result.size_bytes} bytes)."
+        )
 
     def _save_graduation_policy_clicked(self) -> None:
         if self._data_root is None:

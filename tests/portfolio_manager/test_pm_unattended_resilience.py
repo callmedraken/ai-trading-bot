@@ -597,3 +597,64 @@ def test_prime_live_standby_exits_cleanly_when_cancel_event_set(
     assert result["halt_reason"] == "STANDBY_DISARMED_BY_OPERATOR"
     assert result["orders_placed"] == 0
     assert result["kill_switch_engaged"] is False
+
+
+def test_multi_account_observation_resolves_bound_secondary_account(
+    tmp_path: Path,
+) -> None:
+    """Resolver scans all accounts in data.accounts, not only accounts[0]."""
+    import hashlib
+    import json
+
+    from trading_bot.portfolio_manager.gui_supervised_controls import (
+        _resolve_account_number_from_runs_dir,
+    )
+    from trading_bot.portfolio_manager.supervised_pilot_cli import (
+        SupervisedPilotCliError,
+        extract_verified_account_number_from_observation,
+    )
+
+    primary_acct = "PRIMARY-UNBOUND-0001"
+    pm_acct = "PM-BOUND-SECONDARY-0002"
+    pm_fp = hashlib.sha256(pm_acct.encode("utf-8")).hexdigest()
+    unmatched_fp = hashlib.sha256(b"NO-SUCH-ACCOUNT").hexdigest()
+
+    obs_payload = {
+        "account_fingerprint": pm_fp,
+        "account_payload": {
+            "data": {
+                "accounts": [
+                    {
+                        "account_number": primary_acct,
+                        "is_default": True,
+                        "brokerage_account_type": "individual",
+                    },
+                    {
+                        "account_number": pm_acct,
+                        "is_default": False,
+                        "brokerage_account_type": "individual",
+                    },
+                ]
+            }
+        },
+    }
+
+    runs_dir = tmp_path / "runs"
+    shadow_dir = runs_dir / "shadow-refresh-abc"
+    shadow_dir.mkdir(parents=True)
+    shadow_obs = shadow_dir / "rh-shadow-observation.json"
+    shadow_obs.write_text(json.dumps(obs_payload), encoding="utf-8")
+
+    assert (
+        extract_verified_account_number_from_observation(shadow_obs, pm_fp) == pm_acct
+    )
+    assert (
+        extract_verified_account_number_from_observation(shadow_obs, unmatched_fp)
+        is None
+    )
+    assert _resolve_account_number_from_runs_dir(runs_dir, pm_fp) == pm_acct
+
+    with pytest.raises(
+        SupervisedPilotCliError, match="ACCOUNT_NUMBER_RESOLVER_UNAVAILABLE"
+    ):
+        _resolve_account_number_from_runs_dir(runs_dir, unmatched_fp)

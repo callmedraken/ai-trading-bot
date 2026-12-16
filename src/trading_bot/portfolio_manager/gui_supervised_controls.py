@@ -7,8 +7,6 @@ kill switch, and exact typed confirmation phrases as the CLI.
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -244,33 +242,24 @@ def reset_pilot_kill_switch(
 def _extract_verified_account_number(
     obs_path: Path, expected_fingerprint: str
 ) -> str | None:
-    try:
-        payload = json.loads(obs_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    acct_payload = payload.get("account_payload", {})
-    if not isinstance(acct_payload, dict):
-        return None
-    raw = acct_payload.get("account_number")
-    if not isinstance(raw, str) or not raw.strip():
-        data = acct_payload.get("data", {})
-        accounts = data.get("accounts", []) if isinstance(data, dict) else []
-        if accounts and isinstance(accounts[0], dict):
-            raw = accounts[0].get("account_number")
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    if hashlib.sha256(raw.encode("utf-8")).hexdigest() != expected_fingerprint:
-        return None
-    return raw
+    from trading_bot.portfolio_manager.supervised_pilot_cli import (
+        extract_verified_account_number_from_observation,
+    )
+
+    return extract_verified_account_number_from_observation(
+        obs_path, expected_fingerprint
+    )
 
 
 def _resolve_account_number_from_runs_dir(runs_dir: Path, fingerprint: str) -> str:
     if not runs_dir.is_dir():
         raise SupervisedPilotCliError("ACCOUNT_NUMBER_RESOLVER_UNAVAILABLE")
+    raw_candidates = [
+        *runs_dir.rglob("observation.json"),
+        *runs_dir.rglob("rh-shadow-observation.json"),
+    ]
     candidates = sorted(
-        runs_dir.rglob("observation.json"),
+        raw_candidates,
         key=lambda p: p.stat().st_mtime if p.is_file() else 0.0,
         reverse=True,
     )

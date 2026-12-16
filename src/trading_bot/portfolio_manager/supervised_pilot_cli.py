@@ -1710,6 +1710,49 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def extract_verified_account_number_from_observation(
+    obs_path: Path,
+    expected_fingerprint: str,
+) -> str | None:
+    """Return the bound account number from observation JSON when SHA-256 matches."""
+    if not isinstance(expected_fingerprint, str) or not expected_fingerprint.strip():
+        return None
+    try:
+        payload = json.loads(obs_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, Mapping):
+        return None
+    acct_payload = payload.get("account_payload", {})
+    if not isinstance(acct_payload, Mapping):
+        return None
+
+    candidates: list[str] = []
+    direct = acct_payload.get("account_number")
+    if isinstance(direct, str) and direct.strip():
+        candidates.append(direct)
+
+    data = acct_payload.get("data")
+    account_lists: list[object] = []
+    if isinstance(data, Mapping):
+        account_lists.append(data.get("accounts"))
+    account_lists.append(acct_payload.get("accounts"))
+    for accounts in account_lists:
+        if not isinstance(accounts, list):
+            continue
+        for entry in accounts:
+            if not isinstance(entry, Mapping):
+                continue
+            raw = entry.get("account_number")
+            if isinstance(raw, str) and raw.strip():
+                candidates.append(raw)
+
+    for raw in candidates:
+        if hashlib.sha256(raw.encode("utf-8")).hexdigest() == expected_fingerprint:
+            return raw
+    return None
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -1771,19 +1814,10 @@ def main(
             def _resolve_from_observation(fingerprint: str) -> str:
                 if obs_path is None or not obs_path.exists():
                     raise SupervisedPilotCliError("ACCOUNT_NUMBER_RESOLVER_UNAVAILABLE")
-                payload = json.loads(obs_path.read_text(encoding="utf-8"))
-                acct_payload = payload.get("account_payload", {})
-                raw = acct_payload.get("account_number")
-                if not isinstance(raw, str) or not raw.strip():
-                    data = acct_payload.get("data", {})
-                    accounts = (
-                        data.get("accounts", []) if isinstance(data, dict) else []
-                    )
-                    if accounts and isinstance(accounts[0], dict):
-                        raw = accounts[0].get("account_number")
-                if not isinstance(raw, str) or not raw.strip():
-                    raise SupervisedPilotCliError("ACCOUNT_NUMBER_RESOLVER_UNAVAILABLE")
-                if hashlib.sha256(raw.encode("utf-8")).hexdigest() != fingerprint:
+                raw = extract_verified_account_number_from_observation(
+                    obs_path, fingerprint
+                )
+                if raw is None:
                     raise SupervisedPilotCliError("ACCOUNT_NUMBER_FINGERPRINT_MISMATCH")
                 return raw
 

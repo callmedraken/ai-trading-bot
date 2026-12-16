@@ -4461,7 +4461,14 @@ class PortfolioManagerWindow(QMainWindow):
                         if self._ops_logger is not None:
                             self._ops_logger.log("PRIME_LIVE_DONE", msg)
                         self._notify_tray("Live Pilot Completed", msg)
-                        if self._data_root is not None:
+                        if (
+                            self._data_root is not None
+                            and int(placed or 0) > 0
+                            and (
+                                self._pilot_prime_live_fn is None
+                                or self._auto_refresh_fn is not None
+                            )
+                        ):
                             self._trigger_auto_refresh()
             self._refresh()
             return

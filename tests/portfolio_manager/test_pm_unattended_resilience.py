@@ -831,3 +831,83 @@ def test_live_positions_observation_contract_and_reconciliation(
     report = coordinator.reconcile_broker_state(obs, as_of=now)
     assert report.clean is True
     assert report.blockers == ()
+
+
+def test_start_continuous_live_button_arms_real_controller_and_disarms(
+    tmp_path: Path,
+) -> None:
+    """Start continuous live button constructs real controller and disarms cleanly."""
+    pytest.importorskip("PySide6")
+    from datetime import date
+
+    from PySide6.QtCore import QThreadPool
+    from PySide6.QtWidgets import QApplication
+
+    from trading_bot.portfolio_manager.application import build_application_service
+    from trading_bot.portfolio_manager.operational_window import (
+        PortfolioManagerWindow,
+    )
+
+    app = QApplication.instance() or QApplication([])
+    from argparse import Namespace
+
+    args = Namespace(
+        demo="pm1",
+        mode="shadow",
+        state_root=tmp_path / "svc",
+        research_interval=0.0,
+        theme="light",
+        market_inputs_dir=None,
+        shadow_observation_json=None,
+        shadow_strategy="strategy_k",
+        withdrawal_reserve_pct=Decimal("0"),
+        universe=None,
+        open_buffer_minutes=5,
+        close_buffer_minutes=5,
+        whole_shares_only=False,
+        pivot_evidence_json=None,
+    )
+    service = build_application_service(args)
+    session_calls: list[tuple[str, str]] = []
+    after_hours = datetime(2026, 12, 16, 22, 0, 0, tzinfo=UTC)
+    window = PortfolioManagerWindow(
+        service,
+        data_root=tmp_path / "data",
+        standby_clock=lambda: after_hours,
+        confirm_cancel_fn=lambda: True,
+        pilot_prime_live_fn=lambda cfg, phrase: (
+            session_calls.append((cfg.strategy, phrase))
+            or {"ok": True, "orders_placed": 0}
+        ),
+    )
+    try:
+        assert window._continuous_live_button.text() == (
+            "Start continuous live (7-day check-in)"
+        )
+        window._continuous_live_button.click()
+        app.processEvents()
+        assert window._continuous_live_controller is not None
+        assert window._continuous_live_button.text() == "Disarm continuous live"
+        assert "CONTINUOUS LIVE" in window._execution_authorization.text()
+        assert window._mode_select.currentText() == "Qualified supervised execution"
+
+        # Verify _execute_one_session matches ContinuousLiveController signature.
+        res = window._continuous_live_controller._execute_session_fn(
+            date(2026, 12, 17),
+            datetime(2026, 12, 17, 14, 35, 0, tzinfo=UTC),
+        )
+        assert res["ok"] is True
+        assert len(session_calls) == 1
+        assert "SESSION=2026-12-17" in session_calls[0][1]
+
+        # Disarm cleanly.
+        window._continuous_live_button.click()
+        assert QThreadPool.globalInstance().waitForDone(5000)
+        app.processEvents()
+        assert window._continuous_live_controller is None
+        assert window._continuous_live_button.text() == (
+            "Start continuous live (7-day check-in)"
+        )
+    finally:
+        window.close()
+        app.processEvents()

@@ -72,6 +72,9 @@ from trading_bot.portfolio_manager.diagnostics_bundle import (
     verify_latest_backup_restore,
 )
 from trading_bot.portfolio_manager.discord_alerts import (
+    AlertCategory,
+    AlertEvent,
+    AlertSeverity,
     DiscordAlertError,
     DiscordAlertNotifier,
     DiscordWebhookSecretStore,
@@ -1937,6 +1940,34 @@ class PortfolioManagerWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def _send_discord_alert_async(
+        self,
+        *,
+        category: AlertCategory,
+        severity: AlertSeverity,
+        title: str,
+        message: str,
+    ) -> None:
+        if self._pilot_prime_live_fn is not None and not hasattr(
+            self, "_discord_secret_store"
+        ):
+            return
+        from threading import Thread
+
+        store = getattr(self, "_discord_secret_store", DiscordWebhookSecretStore())
+        notifier = DiscordAlertNotifier(secret_store=store)
+        event = AlertEvent(
+            category=category,
+            severity=severity,
+            title=title,
+            message=message,
+        )
+
+        def _deliver() -> None:
+            notifier.send_alert(event)
+
+        Thread(target=_deliver, name="pm-discord-alert", daemon=True).start()
+
     def _notify_tray(self, title: str, message: str, *, critical: bool = False) -> None:
         if self._ops_logger is not None:
             self._ops_logger.log(
@@ -2521,6 +2552,12 @@ class PortfolioManagerWindow(QMainWindow):
             "Durable halt persisted; all standby and live execution stopped.",
             critical=True,
         )
+        self._send_discord_alert_async(
+            category=AlertCategory.CRITICAL_HALT,
+            severity=AlertSeverity.CRITICAL,
+            title="Kill Switch Engaged",
+            message=("Durable halt persisted; all standby and live execution stopped."),
+        )
         if hasattr(self, "_pilot_status_label"):
             self._pilot_status_label.setText(
                 "Kill switch engaged: supervised live execution halted."
@@ -2793,7 +2830,11 @@ class PortfolioManagerWindow(QMainWindow):
                 )
             return
 
-        account_fp = self._service.snapshot().account_fingerprint
+        from trading_bot.portfolio_manager.live_shadow_capture import (
+            q6_accepted_account_scope_attestation,
+        )
+
+        account_fp = q6_accepted_account_scope_attestation().account_fingerprint
         now_utc = (
             self._standby_clock()
             if self._standby_clock is not None
@@ -2810,24 +2851,26 @@ class PortfolioManagerWindow(QMainWindow):
 
         def _execute_one_session(
             session_date,  # noqa: ANN001
-            cfg: ContinuousLiveConfig,
+            session_now_utc: datetime,
         ) -> dict[str, object]:
             pilot_cfg = SupervisedPilotGuiConfig(
-                strategy=cfg.strategy,
-                max_order_notional=cfg.graduation_policy.max_order_notional_usd,
-                max_session_notional=cfg.graduation_policy.max_session_notional_usd,
-                max_orders_per_session=cfg.graduation_policy.max_orders_per_session,
-                whole_shares_only=cfg.whole_shares_only,
-                open_buffer_minutes=cfg.open_buffer_minutes,
-                close_buffer_minutes=cfg.close_buffer_minutes,
-                poll_interval_seconds=cfg.poll_interval_seconds,
+                strategy=live_config.strategy,
+                max_order_notional=live_config.graduation_policy.max_order_notional_usd,
+                max_session_notional=(
+                    live_config.graduation_policy.max_session_notional_usd
+                ),
+                max_orders_per_session=(
+                    live_config.graduation_policy.max_orders_per_session
+                ),
+                whole_shares_only=live_config.whole_shares_only,
+                open_buffer_minutes=live_config.open_buffer_minutes,
+                close_buffer_minutes=live_config.close_buffer_minutes,
+                poll_interval_seconds=live_config.poll_interval_seconds,
+                graduation_policy=live_config.graduation_policy,
             )
-            phrase = compute_prime_live_confirmation(
-                session_date,
-                strategy=pilot_cfg.strategy,
-                max_order_notional=pilot_cfg.max_order_notional,
-                max_session_notional=pilot_cfg.max_session_notional,
-                max_orders_per_session=pilot_cfg.max_orders_per_session,
+            _target_date, phrase = compute_prime_live_confirmation(
+                pilot_cfg,
+                now_utc=session_now_utc,
             )
             if self._pilot_prime_live_fn is not None:
                 return self._pilot_prime_live_fn(pilot_cfg, phrase)
@@ -2841,7 +2884,7 @@ class PortfolioManagerWindow(QMainWindow):
 
         if self._continuous_live_factory is not None:
             controller = self._continuous_live_factory(
-                self._data_root,
+                data_root=self._data_root,
                 account_fingerprint=account_fp,
                 armed_at_utc=now_utc,
                 config=live_config,
@@ -2850,7 +2893,7 @@ class PortfolioManagerWindow(QMainWindow):
             )
         else:
             controller = ContinuousLiveController(
-                self._data_root,
+                data_root=self._data_root,
                 account_fingerprint=account_fp,
                 armed_at_utc=now_utc,
                 config=live_config,
@@ -2876,7 +2919,19 @@ class PortfolioManagerWindow(QMainWindow):
                 f"tier={effective_policy.tier.value} "
                 f"validity_days={effective_policy.arming_validity_days}.",
             )
-        self._submit_background("continuous-live", controller.run_until_stopped)
+        self._send_discord_alert_async(
+            category=AlertCategory.SESSION_SUMMARY,
+            severity=AlertSeverity.INFO,
+            title="Continuous Live Armed",
+            message=(
+                f"Armed {live_config.strategy} ({effective_policy.tier.value}) for "
+                f"{effective_policy.arming_validity_days} day(s). "
+                f"Caps: ${effective_policy.max_order_notional_usd:,.2f}/order, "
+                f"${effective_policy.max_session_notional_usd:,.2f}/session, "
+                f"max {effective_policy.max_orders_per_session} orders/session."
+            ),
+        )
+        self._submit_background("continuous-live", controller.run_forever)
         self._refresh()
 
     def _trigger_pilot_cancel_orders(self) -> None:
@@ -4437,6 +4492,12 @@ class PortfolioManagerWindow(QMainWindow):
                         self._ops_logger.log(
                             "PRIME_LIVE_HALT", str(error), level="WARNING"
                         )
+                    self._send_discord_alert_async(
+                        category=AlertCategory.CRITICAL_HALT,
+                        severity=AlertSeverity.WARNING,
+                        title="Live Pilot Halted",
+                        message=f"Prime live halted: {error}",
+                    )
                 elif isinstance(result, dict):
                     placed = result.get("orders_placed", 0)
                     halt = result.get("halt_reason") or (
@@ -4455,12 +4516,24 @@ class PortfolioManagerWindow(QMainWindow):
                             self._ops_logger.log(
                                 "PRIME_LIVE_HALT", msg, level="WARNING"
                             )
+                        self._send_discord_alert_async(
+                            category=AlertCategory.CRITICAL_HALT,
+                            severity=AlertSeverity.WARNING,
+                            title="Live Pilot Halted",
+                            message=msg,
+                        )
                     else:
                         msg = f"Prime live finished ({placed} order(s) placed)."
                         self._pilot_status_label.setText(msg)
                         if self._ops_logger is not None:
                             self._ops_logger.log("PRIME_LIVE_DONE", msg)
                         self._notify_tray("Live Pilot Completed", msg)
+                        self._send_discord_alert_async(
+                            category=AlertCategory.SESSION_SUMMARY,
+                            severity=AlertSeverity.INFO,
+                            title="Live Pilot Completed",
+                            message=msg,
+                        )
                         if (
                             self._data_root is not None
                             and int(placed or 0) > 0

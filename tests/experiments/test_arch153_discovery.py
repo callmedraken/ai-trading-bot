@@ -14,6 +14,7 @@ import pytest
 
 from trading_bot.experiments.arch153_data_operator import (
     ARCH153_ACQUISITION_INTERLOCK,
+    AlpacaSipBarsFetcher,
     Arch153DataOperatorError,
     build_acquisition_plan,
     execute_arch153_acquisition,
@@ -389,3 +390,42 @@ def test_data_operator_firewall_interlock_reuse_and_custody(tmp_path: Path) -> N
     # Effect-free CLI plan command exits 0.
     rc = operator_main(["plan", "--custody-root", str(tmp_path / "dry_run_plan")])
     assert rc == 0
+
+
+def test_alpaca_fetcher_uses_windows_credential_scope_not_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trading_bot.review_paper.alpaca_windows_credentials import (
+        AlpacaCredentialReadError,
+        ScopedAlpacaSecrets,
+    )
+
+    # Even if env vars are present, fetcher must never consult os.environ.
+    monkeypatch.setenv("APCA_API_KEY_ID", "env-key-should-be-ignored")
+    monkeypatch.setenv("APCA_API_SECRET_KEY", "env-secret-should-be-ignored")
+
+    def _failing_reader() -> object:
+        raise AlpacaCredentialReadError("unavailable")
+
+    with pytest.raises(
+        Arch153DataOperatorError, match="ALPACA_WINDOWS_CREDENTIALS_UNAVAILABLE"
+    ):
+        AlpacaSipBarsFetcher(credential_reader=_failing_reader)
+
+    with pytest.raises(
+        Arch153DataOperatorError, match="INVALID_ALPACA_CREDENTIAL_SCOPE"
+    ):
+        AlpacaSipBarsFetcher(secrets="plain-string-not-allowed")
+
+    created: list[ScopedAlpacaSecrets] = []
+
+    def _valid_reader() -> ScopedAlpacaSecrets:
+        s = ScopedAlpacaSecrets("fake-key", "fake-secret")
+        created.append(s)
+        return s
+
+    with AlpacaSipBarsFetcher(credential_reader=_valid_reader) as fetcher:
+        assert fetcher is not None
+    # Exiting context closes the owned ScopedAlpacaSecrets immediately.
+    with pytest.raises(AlpacaCredentialReadError, match="closed"):
+        created[0].use(lambda k, s: (k, s))

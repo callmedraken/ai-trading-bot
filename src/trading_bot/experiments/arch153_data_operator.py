@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Sequence
@@ -208,32 +207,73 @@ def filter_regular_session_bars(
 
 
 class AlpacaSipBarsFetcher:
-    """Lazy production Alpaca SIP 1-minute bar fetcher (never invoked in tests)."""
+    """Lazy production Alpaca SIP 1-minute bar fetcher (never invoked in tests).
+
+    Reads Alpaca Market Data credentials exclusively from Windows Credential
+    Manager via ``read_current_product_alpaca_secrets()`` (matching Portfolio
+    Manager and Architecture 150) and never consults process environment
+    variables.
+    """
 
     def __init__(
         self,
         *,
-        api_key_id: str | None = None,
-        api_secret_key: str | None = None,
+        secrets: object | None = None,
+        credential_reader: Callable[[], object] | None = None,
         rate_limit_seconds: float = _DEFAULT_RATE_LIMIT_SECONDS,
         sleep_fn: Callable[[float], None] = sleep,
     ) -> None:
-        key = (
-            api_key_id
-            or os.environ.get("ALPACA_API_KEY")
-            or os.environ.get("APCA_API_KEY_ID")
+        from trading_bot.review_paper.alpaca_windows_credentials import (
+            AlpacaCredentialReadError,
+            ScopedAlpacaSecrets,
+            read_current_product_alpaca_secrets,
         )
-        secret = (
-            api_secret_key
-            or os.environ.get("ALPACA_SECRET_KEY")
-            or os.environ.get("APCA_API_SECRET_KEY")
-        )
-        if not key or not secret:
-            raise Arch153DataOperatorError("ALPACA_CREDENTIALS_MISSING")
-        self._api_key = key
-        self._api_secret = secret
+
+        self._owns_secrets = secrets is None
+        if secrets is not None:
+            if type(secrets) is not ScopedAlpacaSecrets:
+                raise Arch153DataOperatorError("INVALID_ALPACA_CREDENTIAL_SCOPE")
+            scoped = secrets
+        else:
+            reader = credential_reader or read_current_product_alpaca_secrets
+            try:
+                loaded = reader()
+            except AlpacaCredentialReadError:
+                raise Arch153DataOperatorError(
+                    "ALPACA_WINDOWS_CREDENTIALS_UNAVAILABLE"
+                ) from None
+            if type(loaded) is not ScopedAlpacaSecrets:
+                raise Arch153DataOperatorError("INVALID_ALPACA_CREDENTIAL_SCOPE")
+            scoped = loaded
+        self._secrets: ScopedAlpacaSecrets = scoped
         self._rate_limit_seconds = rate_limit_seconds
         self._sleep = sleep_fn
+
+    def __enter__(self) -> AlpacaSipBarsFetcher:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._owns_secrets:
+            self._secrets.close()
+
+    def _fetch_page(self, url: str) -> dict[str, object]:
+        def _send(api_key: str, api_secret: str) -> dict[str, object]:
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "APCA-API-KEY-ID": api_key,
+                    "APCA-API-SECRET-KEY": api_secret,
+                    "Accept": "application/json",
+                },
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310
+                return dict(json.loads(resp.read().decode("utf-8")))
+
+        return self._secrets.use(_send)
 
     def fetch_symbol_bars(
         self,
@@ -265,33 +305,26 @@ class AlpacaSipBarsFetcher:
                 f"{ALPACA_BARS_BASE_URL}/{urllib.parse.quote(symbol)}/bars?"
                 + urllib.parse.urlencode(query)
             )
-            req = urllib.request.Request(
-                url,
-                headers={
-                    "APCA-API-KEY-ID": self._api_key,
-                    "APCA-API-SECRET-KEY": self._api_secret,
-                    "Accept": "application/json",
-                },
-                method="GET",
-            )
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
+            payload = self._fetch_page(url)
 
-            for item in payload.get("bars") or ():
-                ts = datetime.fromisoformat(str(item["t"]).replace("Z", "+00:00"))
-                ts_utc = ts.astimezone(UTC)
-                collected.append(
-                    SparseMinuteBar(
-                        symbol=symbol,
-                        timestamp_utc=ts_utc,
-                        open=Decimal(str(item["o"])),
-                        high=Decimal(str(item["h"])),
-                        low=Decimal(str(item["l"])),
-                        close=Decimal(str(item["c"])),
-                        volume=int(item["v"]),
+            bars_raw = payload.get("bars")
+            if isinstance(bars_raw, list):
+                for item in bars_raw:
+                    ts = datetime.fromisoformat(str(item["t"]).replace("Z", "+00:00"))
+                    ts_utc = ts.astimezone(UTC)
+                    collected.append(
+                        SparseMinuteBar(
+                            symbol=symbol,
+                            timestamp_utc=ts_utc,
+                            open=Decimal(str(item["o"])),
+                            high=Decimal(str(item["h"])),
+                            low=Decimal(str(item["l"])),
+                            close=Decimal(str(item["c"])),
+                            volume=int(item["v"]),
+                        )
                     )
-                )
-            page_token = payload.get("next_page_token")
+            next_tok = payload.get("next_page_token")
+            page_token = str(next_tok) if next_tok else None
             if not page_token:
                 break
             if self._rate_limit_seconds > 0:
@@ -459,13 +492,13 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             return 0
-        fetcher = AlpacaSipBarsFetcher()
-        summary = execute_arch153_acquisition(
-            interlock=args.interlock,
-            plan=plan,
-            fetcher=fetcher,
-            verbose=True,
-        )
+        with AlpacaSipBarsFetcher() as fetcher:
+            summary = execute_arch153_acquisition(
+                interlock=args.interlock,
+                plan=plan,
+                fetcher=fetcher,
+                verbose=True,
+            )
         print(
             json.dumps(
                 {

@@ -363,6 +363,30 @@ def test_data_operator_firewall_interlock_reuse_and_custody(tmp_path: Path) -> N
         loaded = read_sparse_symbol_gzip_csv(custody_root=custody_root, commitment=comm)
         assert len(loaded) == 5
 
+    # Pre-2016 UTC-midnight overlap bar (2016-01-01T00:00Z = 2015-12-31 19:00 ET)
+    # is ignored rather than failing acquisition, while 2024+ bars fail closed.
+    from trading_bot.experiments.arch153_data_operator import (
+        filter_regular_session_bars,
+    )
+
+    overlap_2015_bar = SparseMinuteBar(
+        symbol="SPY",
+        timestamp_utc=datetime(2016, 1, 1, 0, 0, tzinfo=UTC),
+        open=Decimal("203.00"),
+        high=Decimal("203.10"),
+        low=Decimal("202.90"),
+        close=Decimal("203.05"),
+        volume=500,
+    )
+    filtered_overlap = filter_regular_session_bars(
+        "SPY",
+        [overlap_2015_bar, spy_bars[0]],
+        start_date=date(2016, 1, 1),
+        end_date_inclusive=date(2019, 12, 31),
+    )
+    assert len(filtered_overlap) == 1
+    assert filtered_overlap[0].timestamp_utc == spy_bars[0].timestamp_utc
+
     # If a rogue provider returns a 2024 bar, operator must fail closed.
     bad_root = tmp_path / "arch153_bad_2024"
     bad_plan = build_acquisition_plan(

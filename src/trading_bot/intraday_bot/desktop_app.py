@@ -1,0 +1,455 @@
+"""Bot 2 standalone PySide6 desktop application (``IntradayBot.exe`` target).
+
+Architecture 147 desktop runtime & isolation invariants:
+- Separate process, tray icon, single-instance lock, and SQLite state root
+  (``F:\\AI\\intraday_bot_data``) — never touches Bot 1
+  (``src/trading_bot/portfolio_manager/``).
+- Always boots in disarmed ``ExecutionMode.READ_ONLY_SHADOW`` by default.
+- Displays live EOD countdown (``T-30m`` cutoff / ``T-15m`` exit / ``T-10m``
+  emergency flatten), position blotter, burn-in progress, and Bot 2 Kill Switch
+  + Emergency Flatten All button.
+- Effect-free import and ``--check`` / ``--help`` CLI inspection.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from decimal import Decimal
+from enum import StrEnum
+from pathlib import Path
+from typing import Final
+
+from trading_bot.domain._validation import normalize_utc
+from trading_bot.intraday_bot.execution_engine import (
+    EodSchedulePolicy,
+    ExecutionMode,
+    ManagedIntradayPosition,
+)
+from trading_bot.intraday_bot.market_feed import FeedHealthState
+from trading_bot.intraday_bot.state_store import (
+    DEFAULT_BOT2_DATA_ROOT,
+    ShadowBurnInVerdict,
+)
+
+DEFAULT_LOCK_FILENAME: Final[str] = "intraday_bot.lock"
+APP_DISPLAY_NAME: Final[str] = "Bot 2 — Intraday Trading Bot"
+
+
+class EodPhase(StrEnum):
+    """Current intraday session phase relative to NYSE closing windows."""
+
+    PRE_CUTOFF = "PRE_CUTOFF"
+    ENTRY_CUTOFF = "ENTRY_CUTOFF"
+    EOD_EXIT_WINDOW = "EOD_EXIT_WINDOW"
+    EOD_EMERGENCY_FLATTEN = "EOD_EMERGENCY_FLATTEN"
+    SESSION_CLOSED = "SESSION_CLOSED"
+
+
+@dataclass(frozen=True, slots=True)
+class EodCountdownSnapshot:
+    """Deterministic EOD countdown metrics for the Bot 2 desktop status bar."""
+
+    phase: EodPhase
+    seconds_to_entry_cutoff: int
+    seconds_to_eod_exit: int
+    seconds_to_eod_emergency: int
+    seconds_to_market_close: int
+    display_text: str
+
+
+@dataclass(frozen=True, slots=True)
+class Bot2DashboardSnapshot:
+    """Immutable view-model rendered by ``IntradayBotWindow``."""
+
+    execution_mode: ExecutionMode
+    feed_health: FeedHealthState
+    kill_switch_active: bool
+    kill_switch_reason: str
+    active_spec_id: str
+    session_date_iso: str
+    realized_session_pnl_usd: Decimal
+    daily_loss_limit_usd: Decimal
+    sleeve_budget_usd: Decimal
+    open_positions: tuple[ManagedIntradayPosition, ...]
+    eod_countdown: EodCountdownSnapshot | None
+    burnin_verdict: ShadowBurnInVerdict | None
+    recent_alert_headlines: tuple[str, ...] = ()
+
+
+def _format_hms(total_seconds: int) -> str:
+    clamped = max(0, total_seconds)
+    hours, rem = divmod(clamped, 3600)
+    minutes, seconds = divmod(rem, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def compute_eod_countdown(
+    *,
+    now_utc: datetime,
+    closes_at_utc: datetime,
+    eod_policy: EodSchedulePolicy | None = None,
+) -> EodCountdownSnapshot:
+    """Compute exact remaining seconds and phase for T-30m / T-15m / T-10m."""
+    pol = eod_policy or EodSchedulePolicy()
+    now_norm = normalize_utc(now_utc, "now_utc")
+    close_norm = normalize_utc(closes_at_utc, "closes_at_utc")
+
+    cutoff_ts = close_norm - timedelta(minutes=pol.entry_cutoff_minutes_before_close)
+    exit_ts = close_norm - timedelta(minutes=pol.eod_exit_minutes_before_close)
+    emerg_ts = close_norm - timedelta(minutes=pol.eod_emergency_minutes_before_close)
+
+    sec_cutoff = int((cutoff_ts - now_norm).total_seconds())
+    sec_exit = int((exit_ts - now_norm).total_seconds())
+    sec_emerg = int((emerg_ts - now_norm).total_seconds())
+    sec_close = int((close_norm - now_norm).total_seconds())
+
+    if sec_close <= 0:
+        phase = EodPhase.SESSION_CLOSED
+        display = "SESSION CLOSED"
+    elif sec_emerg <= 0:
+        phase = EodPhase.EOD_EMERGENCY_FLATTEN
+        display = f"EOD EMERGENCY FLATTEN | Close in {_format_hms(sec_close)}"
+    elif sec_exit <= 0:
+        phase = EodPhase.EOD_EXIT_WINDOW
+        display = (
+            f"EOD EXIT WINDOW | Emergency in {_format_hms(sec_emerg)} | "
+            f"Close in {_format_hms(sec_close)}"
+        )
+    elif sec_cutoff <= 0:
+        phase = EodPhase.ENTRY_CUTOFF
+        display = (
+            f"NO NEW ENTRIES | EOD Exit in {_format_hms(sec_exit)} | "
+            f"Close in {_format_hms(sec_close)}"
+        )
+    else:
+        phase = EodPhase.PRE_CUTOFF
+        display = (
+            f"Entry Cutoff (T-30m) in {_format_hms(sec_cutoff)} | "
+            f"EOD Exit (T-15m) in {_format_hms(sec_exit)} | "
+            f"Close in {_format_hms(sec_close)}"
+        )
+
+    return EodCountdownSnapshot(
+        phase=phase,
+        seconds_to_entry_cutoff=max(0, sec_cutoff),
+        seconds_to_eod_exit=max(0, sec_exit),
+        seconds_to_eod_emergency=max(0, sec_emerg),
+        seconds_to_market_close=max(0, sec_close),
+        display_text=display,
+    )
+
+
+class SingleInstanceLock:
+    """Isolated single-instance file lock for ``IntradayBot.exe``."""
+
+    def __init__(self, lock_path: Path | None = None) -> None:
+        self._lock_path = (
+            lock_path
+            if lock_path is not None
+            else DEFAULT_BOT2_DATA_ROOT / DEFAULT_LOCK_FILENAME
+        )
+        self._fd: int | None = None
+
+    @property
+    def lock_path(self) -> Path:
+        return self._lock_path
+
+    @property
+    def is_acquired(self) -> bool:
+        return self._fd is not None
+
+    def acquire(self) -> bool:
+        """Acquire an exclusive OS file lock; return False if already running."""
+        if self._fd is not None:
+            return True
+        self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self._lock_path), os.O_CREAT | os.O_RDWR)
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False
+
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        self._fd = fd
+        return True
+
+    def release(self) -> None:
+        """Release the OS file lock cleanly."""
+        if self._fd is None:
+            return
+        fd = self._fd
+        self._fd = None
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
+def create_intraday_bot_window(
+    *,
+    initial_snapshot: Bot2DashboardSnapshot | None = None,
+    on_kill_switch: Callable[[], None] | None = None,
+) -> object:
+    """Instantiate the standalone PySide6 ``IntradayBotWindow``."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import (
+        QHBoxLayout,
+        QHeaderView,
+        QLabel,
+        QListWidget,
+        QMainWindow,
+        QMenu,
+        QPushButton,
+        QStyle,
+        QSystemTrayIcon,
+        QTableWidget,
+        QTableWidgetItem,
+        QVBoxLayout,
+        QWidget,
+    )
+
+    class IntradayBotWindow(QMainWindow):
+        """Standalone desktop operator console for Bot 2 (Intraday Trading Bot)."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self._on_kill_switch = on_kill_switch
+            self._kill_switch_latched = False
+            self.setWindowTitle(APP_DISPLAY_NAME)
+            self.resize(920, 620)
+
+            central = QWidget(self)
+            root = QVBoxLayout(central)
+            root.setSpacing(10)
+
+            self.mode_banner = QLabel("MODE: READ_ONLY_SHADOW (DISARMED)", self)
+            self.mode_banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.mode_banner.setStyleSheet(
+                "background-color: #1e3a8a; color: white; font-weight: bold; "
+                "padding: 8px; border-radius: 4px;"
+            )
+            root.addWidget(self.mode_banner)
+
+            status_row = QHBoxLayout()
+            self.health_label = QLabel("Feed: WARMING_UP", self)
+            self.eod_label = QLabel("EOD Countdown: --", self)
+            self.burnin_label = QLabel("Burn-In: 0/10 clean", self)
+            status_row.addWidget(self.health_label)
+            status_row.addWidget(self.eod_label, stretch=1)
+            status_row.addWidget(self.burnin_label)
+            root.addLayout(status_row)
+
+            pnl_row = QHBoxLayout()
+            self.spec_label = QLabel("Strategy: --", self)
+            self.pnl_label = QLabel("Session PnL: $0.00", self)
+            self.sleeve_label = QLabel("Sleeve: $1,000.00 | Loss Cap: -$20.00", self)
+            pnl_row.addWidget(self.spec_label)
+            pnl_row.addWidget(self.pnl_label)
+            pnl_row.addWidget(self.sleeve_label)
+            root.addLayout(pnl_row)
+
+            self.positions_table = QTableWidget(0, 6, self)
+            self.positions_table.setHorizontalHeaderLabels(
+                ["Symbol", "Qty", "Entry", "Stop", "Target", "Max Hold (m)"]
+            )
+            self.positions_table.horizontalHeader().setSectionResizeMode(
+                QHeaderView.ResizeMode.Stretch
+            )
+            root.addWidget(self.positions_table, stretch=2)
+
+            self.alerts_list = QListWidget(self)
+            root.addWidget(self.alerts_list, stretch=1)
+
+            controls_row = QHBoxLayout()
+            self.kill_switch_button = QPushButton(
+                "BOT 2 KILL SWITCH && EMERGENCY FLATTEN ALL", self
+            )
+            self.kill_switch_button.setStyleSheet(
+                "background-color: #b91c1c; color: white; font-weight: bold; "
+                "padding: 10px;"
+            )
+            self.kill_switch_button.clicked.connect(self._handle_kill_switch_click)
+            controls_row.addWidget(self.kill_switch_button)
+            root.addLayout(controls_row)
+
+            self.setCentralWidget(central)
+
+            self.tray_icon: QSystemTrayIcon | None = None
+            if QSystemTrayIcon.isSystemTrayAvailable():
+                tray = QSystemTrayIcon(self)
+                tray.setIcon(
+                    self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
+                )
+                tray.setToolTip(APP_DISPLAY_NAME)
+                menu = QMenu(self)
+                menu.addAction("Show Bot 2 Console", self.showNormal)
+                menu.addAction(
+                    "Latch Bot 2 Kill Switch", self._handle_kill_switch_click
+                )
+                menu.addSeparator()
+                menu.addAction("Quit Bot 2", self.close)
+                tray.setContextMenu(menu)
+                self.tray_icon = tray
+
+            if initial_snapshot is not None:
+                self.refresh_snapshot(initial_snapshot)
+
+        def _handle_kill_switch_click(self) -> None:
+            self._kill_switch_latched = True
+            self.mode_banner.setText("KILL SWITCH LATCHED — BOT 2 HALTED & FLATTENING")
+            self.mode_banner.setStyleSheet(
+                "background-color: #991b1b; color: white; font-weight: bold; "
+                "padding: 8px; border-radius: 4px;"
+            )
+            if self._on_kill_switch is not None:
+                self._on_kill_switch()
+
+        def refresh_snapshot(self, snapshot: Bot2DashboardSnapshot) -> None:
+            self._kill_switch_latched = snapshot.kill_switch_active
+            if snapshot.kill_switch_active:
+                reason = snapshot.kill_switch_reason or "OPERATOR_LATCHED"
+                self.mode_banner.setText(f"KILL SWITCH LATCHED ({reason})")
+                self.mode_banner.setStyleSheet(
+                    "background-color: #991b1b; color: white; font-weight: bold; "
+                    "padding: 8px; border-radius: 4px;"
+                )
+            elif snapshot.execution_mode is ExecutionMode.LIVE_ARMED:
+                self.mode_banner.setText("MODE: LIVE_ARMED (REAL BROKER ORDERS)")
+                self.mode_banner.setStyleSheet(
+                    "background-color: #b45309; color: white; font-weight: bold; "
+                    "padding: 8px; border-radius: 4px;"
+                )
+            else:
+                self.mode_banner.setText(
+                    "MODE: READ_ONLY_SHADOW (DISARMED — NO LIVE ORDERS)"
+                )
+                self.mode_banner.setStyleSheet(
+                    "background-color: #1e3a8a; color: white; font-weight: bold; "
+                    "padding: 8px; border-radius: 4px;"
+                )
+
+            self.health_label.setText(f"Feed: {snapshot.feed_health.value}")
+            if snapshot.eod_countdown is not None:
+                self.eod_label.setText(f"EOD: {snapshot.eod_countdown.display_text}")
+            else:
+                self.eod_label.setText("EOD: No active session")
+
+            if snapshot.burnin_verdict is not None:
+                v = snapshot.burnin_verdict
+                status_tag = "PASS" if v.passed else "IN PROGRESS"
+                self.burnin_label.setText(
+                    f"Burn-In: {v.consecutive_clean_sessions}/{v.required_sessions} "
+                    f"({status_tag})"
+                )
+            else:
+                self.burnin_label.setText("Burn-In: --")
+
+            self.spec_label.setText(
+                f"Strategy: {snapshot.active_spec_id} ({snapshot.session_date_iso})"
+            )
+            self.pnl_label.setText(
+                f"Session PnL: ${snapshot.realized_session_pnl_usd:.2f}"
+            )
+            self.sleeve_label.setText(
+                f"Sleeve: ${snapshot.sleeve_budget_usd:.2f} | "
+                f"Loss Cap: -${snapshot.daily_loss_limit_usd:.2f}"
+            )
+
+            self.positions_table.setRowCount(len(snapshot.open_positions))
+            for row_idx, pos in enumerate(snapshot.open_positions):
+                target_str = (
+                    f"{pos.target_price:.2f}" if pos.target_price is not None else "--"
+                )
+                cells = (
+                    pos.symbol,
+                    format(pos.quantity, "f"),
+                    f"{pos.entry_price:.2f}",
+                    f"{pos.stop_price:.2f}",
+                    target_str,
+                    str(pos.max_hold_minutes),
+                )
+                for col_idx, text in enumerate(cells):
+                    self.positions_table.setItem(
+                        row_idx, col_idx, QTableWidgetItem(text)
+                    )
+
+            self.alerts_list.clear()
+            for headline in snapshot.recent_alert_headlines:
+                self.alerts_list.addItem(headline)
+
+    return IntradayBotWindow()
+
+
+def build_cli_parser() -> argparse.ArgumentParser:
+    """Effect-free CLI parser for the standalone Bot 2 desktop launcher."""
+    parser = argparse.ArgumentParser(
+        prog="intraday-bot2-desktop",
+        description=(
+            "Standalone Bot 2 (Intraday Trading Bot) desktop console. "
+            "Always defaults to disarmed READ_ONLY_SHADOW mode."
+        ),
+    )
+    parser.add_argument(
+        "--data-root",
+        type=Path,
+        default=DEFAULT_BOT2_DATA_ROOT,
+        help="Isolated Bot 2 data root directory (default: F:\\AI\\intraday_bot_data).",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Validate configuration and exit without opening the GUI window.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Entry point for ``IntradayBot.exe`` (defaults to disarmed shadow mode)."""
+    args = build_cli_parser().parse_args(argv)
+    if args.check:
+        print(
+            f"{APP_DISPLAY_NAME} | mode={ExecutionMode.READ_ONLY_SHADOW.value} | "
+            f"data_root={args.data_root}"
+        )
+        return 0
+
+    lock = SingleInstanceLock(args.data_root / DEFAULT_LOCK_FILENAME)
+    if not lock.acquire():
+        print("Bot 2 is already running (single-instance lock held).", file=sys.stderr)
+        return 2
+
+    try:
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication(sys.argv)
+        window = create_intraday_bot_window()
+        window.show()  # type: ignore[attr-defined]
+        return int(app.exec())
+    finally:
+        lock.release()

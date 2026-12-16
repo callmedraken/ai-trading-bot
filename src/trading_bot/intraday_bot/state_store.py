@@ -1,0 +1,667 @@
+"""Bot 2 isolated SQLite durable state store & shadow burn-in evaluator.
+
+Persists Bot 2 sessions, signal audits, shadow/live trades, daily PnL, and the
+durable kill-switch latch under an isolated root (default
+``F:\\AI\\intraday_bot_data\\intraday_bot.sqlite3``) completely separate from
+Bot 1 (``src/trading_bot/portfolio_manager/``).
+
+Uses ``PRAGMA journal_mode=WAL``, ``PRAGMA synchronous=FULL``, and
+``BEGIN IMMEDIATE`` write transactions. Source-only: zero network or broker
+side effects.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Final
+
+from trading_bot.domain._validation import normalize_utc
+from trading_bot.intraday_bot.execution_engine import (
+    EntryExecutionOutcome,
+    ExecutionMode,
+    ExitExecutionOutcome,
+)
+from trading_bot.intraday_bot.signal_engine import SignalEvaluationAudit
+
+DEFAULT_BOT2_DATA_ROOT: Final[Path] = Path(r"F:\AI\intraday_bot_data")
+DEFAULT_BOT2_DB_FILENAME: Final[str] = "intraday_bot.sqlite3"
+_ZERO: Final[Decimal] = Decimal("0")
+
+
+class IntradayStateStoreError(RuntimeError):
+    """Fail-closed persistence or burn-in evaluation error for Bot 2."""
+
+
+@dataclass(frozen=True, slots=True)
+class BurnInSessionSummary:
+    """Persisted end-of-session summary used for Bot 2 burn-in qualification."""
+
+    session_date: date
+    execution_mode: ExecutionMode
+    spec_id: str
+    spec_sha256: str
+    opens_at_utc: datetime
+    closes_at_utc: datetime
+    started_at_utc: datetime
+    closed_at_utc: datetime | None
+    bars_processed: int
+    backfilled_minutes: int
+    unhealed_gap_minutes: int
+    raw_signals: int
+    approved_intents: int
+    rejected_signals: int
+    entries_executed: int
+    exits_executed: int
+    realized_pnl_usd: Decimal
+    eod_flat_verified: bool
+    kill_switch_triggered: bool
+    parity_drift_bps: Decimal | None
+    clean_session: bool
+    notes: str
+
+
+@dataclass(frozen=True, slots=True)
+class PersistedTradeRecord:
+    """Persisted Bot 2 shadow or live trade lifecycle record."""
+
+    intent_id: str
+    session_date: date
+    symbol: str
+    shadow_only: bool
+    entry_timestamp_utc: datetime
+    entry_price: Decimal
+    quantity: Decimal
+    entry_broker_order_id: str | None
+    exit_timestamp_utc: datetime | None
+    exit_price: Decimal | None
+    exit_trigger: str | None
+    exit_broker_order_id: str | None
+    realized_pnl_usd: Decimal | None
+    status: str
+
+
+@dataclass(frozen=True, slots=True)
+class ShadowBurnInPolicy:
+    """Qualification thresholds for advancing Bot 2 from shadow to micro-pilot."""
+
+    min_consecutive_clean_sessions: int = 10
+    max_parity_drift_bps: Decimal = Decimal("5")
+    require_zero_unhealed_gaps: bool = True
+    require_eod_flat: bool = True
+
+    def __post_init__(self) -> None:
+        if type(self.min_consecutive_clean_sessions) is not int or not (
+            1 <= self.min_consecutive_clean_sessions <= 60
+        ):
+            raise IntradayStateStoreError("INVALID_MIN_CONSECUTIVE_CLEAN_SESSIONS")
+        if (
+            isinstance(self.max_parity_drift_bps, bool)
+            or not isinstance(self.max_parity_drift_bps, Decimal)
+            or not self.max_parity_drift_bps.is_finite()
+            or self.max_parity_drift_bps < _ZERO
+        ):
+            raise IntradayStateStoreError("INVALID_MAX_PARITY_DRIFT_BPS")
+
+
+@dataclass(frozen=True, slots=True)
+class ShadowBurnInVerdict:
+    """Deterministic burn-in readiness verdict across completed shadow sessions."""
+
+    passed: bool
+    consecutive_clean_sessions: int
+    required_sessions: int
+    total_completed_shadow_sessions: int
+    failing_session_dates: tuple[date, ...]
+    reasons: tuple[str, ...]
+
+
+_SCHEMA_SQL: Final[str] = """
+CREATE TABLE IF NOT EXISTS bot2_runtime_state (
+    singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+    kill_switch_latched INTEGER NOT NULL DEFAULT 0,
+    kill_switch_reason TEXT NOT NULL DEFAULT '',
+    kill_switch_updated_at_utc TEXT,
+    execution_mode TEXT NOT NULL DEFAULT 'READ_ONLY_SHADOW',
+    active_spec_id TEXT NOT NULL DEFAULT '',
+    active_spec_sha256 TEXT NOT NULL DEFAULT ''
+);
+
+INSERT OR IGNORE INTO bot2_runtime_state (singleton_id) VALUES (1);
+
+CREATE TABLE IF NOT EXISTS bot2_sessions (
+    session_date TEXT PRIMARY KEY,
+    execution_mode TEXT NOT NULL,
+    spec_id TEXT NOT NULL,
+    spec_sha256 TEXT NOT NULL,
+    opens_at_utc TEXT NOT NULL,
+    closes_at_utc TEXT NOT NULL,
+    started_at_utc TEXT NOT NULL,
+    closed_at_utc TEXT,
+    bars_processed INTEGER NOT NULL DEFAULT 0,
+    backfilled_minutes INTEGER NOT NULL DEFAULT 0,
+    unhealed_gap_minutes INTEGER NOT NULL DEFAULT 0,
+    raw_signals INTEGER NOT NULL DEFAULT 0,
+    approved_intents INTEGER NOT NULL DEFAULT 0,
+    rejected_signals INTEGER NOT NULL DEFAULT 0,
+    entries_executed INTEGER NOT NULL DEFAULT 0,
+    exits_executed INTEGER NOT NULL DEFAULT 0,
+    realized_pnl_usd TEXT NOT NULL DEFAULT '0',
+    eod_flat_verified INTEGER NOT NULL DEFAULT 0,
+    kill_switch_triggered INTEGER NOT NULL DEFAULT 0,
+    parity_drift_bps TEXT,
+    clean_session INTEGER NOT NULL DEFAULT 0,
+    notes TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS bot2_signal_audits (
+    audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_date TEXT NOT NULL,
+    timestamp_utc TEXT NOT NULL,
+    health_state TEXT NOT NULL,
+    backfilled_minutes INTEGER NOT NULL,
+    unhealed_gap_minutes INTEGER NOT NULL,
+    raw_signal_count INTEGER NOT NULL,
+    approved_count INTEGER NOT NULL,
+    rejected_count INTEGER NOT NULL,
+    detail_json TEXT NOT NULL,
+    FOREIGN KEY (session_date) REFERENCES bot2_sessions(session_date)
+);
+
+CREATE TABLE IF NOT EXISTS bot2_trades (
+    intent_id TEXT PRIMARY KEY,
+    session_date TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    shadow_only INTEGER NOT NULL,
+    entry_timestamp_utc TEXT NOT NULL,
+    entry_price TEXT NOT NULL,
+    quantity TEXT NOT NULL,
+    entry_broker_order_id TEXT,
+    exit_timestamp_utc TEXT,
+    exit_price TEXT,
+    exit_trigger TEXT,
+    exit_broker_order_id TEXT,
+    realized_pnl_usd TEXT,
+    status TEXT NOT NULL,
+    FOREIGN KEY (session_date) REFERENCES bot2_sessions(session_date)
+);
+"""
+
+
+def default_bot2_db_path(data_root: Path | None = None) -> Path:
+    """Return the isolated Bot 2 SQLite database path."""
+    root = data_root if data_root is not None else DEFAULT_BOT2_DATA_ROOT
+    return root / DEFAULT_BOT2_DB_FILENAME
+
+
+class IntradayStateStore:
+    """WAL-mode SQLite persistence layer for Bot 2 shadow & live sessions."""
+
+    def __init__(self, db_path: Path | None = None) -> None:
+        self._db_path = db_path if db_path is not None else default_bot2_db_path()
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(
+            str(self._db_path),
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=FULL;")
+        self._conn.execute("PRAGMA foreign_keys=ON;")
+        self._conn.executescript(_SCHEMA_SQL)
+
+    @property
+    def db_path(self) -> Path:
+        return self._db_path
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> IntradayStateStore:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[sqlite3.Cursor]:
+        cur = self._conn.cursor()
+        cur.execute("BEGIN IMMEDIATE;")
+        try:
+            yield cur
+            cur.execute("COMMIT;")
+        except Exception:
+            cur.execute("ROLLBACK;")
+            raise
+        finally:
+            cur.close()
+
+    def get_kill_switch_latched(self) -> tuple[bool, str]:
+        row = self._conn.execute(
+            "SELECT kill_switch_latched, kill_switch_reason "
+            "FROM bot2_runtime_state WHERE singleton_id = 1"
+        ).fetchone()
+        if row is None:
+            return False, ""
+        return bool(row["kill_switch_latched"]), str(row["kill_switch_reason"])
+
+    def set_kill_switch_latched(
+        self,
+        latched: bool,
+        *,
+        reason: str,
+        now_utc: datetime,
+    ) -> None:
+        ts = normalize_utc(now_utc, "now_utc").isoformat()
+        with self._write_tx() as cur:
+            cur.execute(
+                """
+                UPDATE bot2_runtime_state
+                SET kill_switch_latched = ?,
+                    kill_switch_reason = ?,
+                    kill_switch_updated_at_utc = ?
+                WHERE singleton_id = 1
+                """,
+                (1 if latched else 0, reason, ts),
+            )
+
+    def record_session_start(
+        self,
+        *,
+        session_date: date,
+        execution_mode: ExecutionMode,
+        spec_id: str,
+        spec_sha256: str,
+        opens_at_utc: datetime,
+        closes_at_utc: datetime,
+        started_at_utc: datetime,
+    ) -> None:
+        o_iso = normalize_utc(opens_at_utc, "opens_at_utc").isoformat()
+        c_iso = normalize_utc(closes_at_utc, "closes_at_utc").isoformat()
+        s_iso = normalize_utc(started_at_utc, "started_at_utc").isoformat()
+        with self._write_tx() as cur:
+            cur.execute(
+                """
+                INSERT INTO bot2_sessions (
+                    session_date, execution_mode, spec_id, spec_sha256,
+                    opens_at_utc, closes_at_utc, started_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_date) DO UPDATE SET
+                    execution_mode = excluded.execution_mode,
+                    spec_id = excluded.spec_id,
+                    spec_sha256 = excluded.spec_sha256,
+                    opens_at_utc = excluded.opens_at_utc,
+                    closes_at_utc = excluded.closes_at_utc,
+                    started_at_utc = excluded.started_at_utc
+                """,
+                (
+                    session_date.isoformat(),
+                    execution_mode.value,
+                    spec_id,
+                    spec_sha256,
+                    o_iso,
+                    c_iso,
+                    s_iso,
+                ),
+            )
+            cur.execute(
+                """
+                UPDATE bot2_runtime_state
+                SET execution_mode = ?, active_spec_id = ?, active_spec_sha256 = ?
+                WHERE singleton_id = 1
+                """,
+                (execution_mode.value, spec_id, spec_sha256),
+            )
+
+    def record_signal_audit(
+        self,
+        *,
+        session_date: date,
+        audit: SignalEvaluationAudit,
+    ) -> None:
+        detail = {
+            "approved_intents": [
+                {
+                    "intent_id": i.intent_id,
+                    "symbol": i.symbol,
+                    "signal_close": format(i.signal_close, "f"),
+                    "limit_price_cap": format(i.limit_price_cap, "f"),
+                    "quote_deviation_bps": format(i.quote_deviation_bps, "f"),
+                }
+                for i in audit.approved_intents
+            ],
+            "rejected_signals": [
+                {
+                    "symbol": r.symbol,
+                    "reason": r.reason.value,
+                    "detail": r.detail,
+                }
+                for r in audit.rejected_signals
+            ],
+        }
+        detail_json = json.dumps(detail, sort_keys=True, separators=(",", ":"))
+        with self._write_tx() as cur:
+            cur.execute(
+                """
+                INSERT INTO bot2_signal_audits (
+                    session_date, timestamp_utc, health_state,
+                    backfilled_minutes, unhealed_gap_minutes,
+                    raw_signal_count, approved_count, rejected_count, detail_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_date.isoformat(),
+                    audit.timestamp_utc.isoformat(),
+                    audit.health_state.value,
+                    audit.backfilled_minutes,
+                    audit.unhealed_gap_minutes,
+                    audit.raw_signal_count,
+                    len(audit.approved_intents),
+                    len(audit.rejected_signals),
+                    detail_json,
+                ),
+            )
+
+    def record_entry(
+        self,
+        *,
+        session_date: date,
+        outcome: EntryExecutionOutcome,
+    ) -> None:
+        if not outcome.executed or outcome.position is None:
+            return
+        pos = outcome.position
+        with self._write_tx() as cur:
+            cur.execute(
+                """
+                INSERT OR REPLACE INTO bot2_trades (
+                    intent_id, session_date, symbol, shadow_only,
+                    entry_timestamp_utc, entry_price, quantity,
+                    entry_broker_order_id, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')
+                """,
+                (
+                    pos.intent_id,
+                    session_date.isoformat(),
+                    pos.symbol,
+                    1 if outcome.shadow_only else 0,
+                    pos.entry_timestamp_utc.isoformat(),
+                    format(pos.entry_price, "f"),
+                    format(pos.quantity, "f"),
+                    outcome.broker_order_id,
+                ),
+            )
+
+    def record_exit(self, *, outcome: ExitExecutionOutcome) -> None:
+        with self._write_tx() as cur:
+            cur.execute(
+                """
+                UPDATE bot2_trades
+                SET exit_timestamp_utc = ?,
+                    exit_price = ?,
+                    exit_trigger = ?,
+                    exit_broker_order_id = ?,
+                    realized_pnl_usd = ?,
+                    status = 'CLOSED'
+                WHERE intent_id = ?
+                """,
+                (
+                    outcome.exit_timestamp_utc.isoformat(),
+                    format(outcome.exit_price, "f"),
+                    outcome.trigger.value,
+                    outcome.broker_order_id,
+                    format(outcome.realized_pnl_usd, "f"),
+                    outcome.intent_id,
+                ),
+            )
+
+    def record_session_close(
+        self,
+        *,
+        session_date: date,
+        closed_at_utc: datetime,
+        bars_processed: int,
+        backfilled_minutes: int,
+        unhealed_gap_minutes: int,
+        raw_signals: int,
+        approved_intents: int,
+        rejected_signals: int,
+        entries_executed: int,
+        exits_executed: int,
+        realized_pnl_usd: Decimal,
+        eod_flat_verified: bool,
+        kill_switch_triggered: bool,
+        parity_drift_bps: Decimal | None,
+        clean_session: bool,
+        notes: str = "",
+    ) -> BurnInSessionSummary:
+        closed_norm = normalize_utc(closed_at_utc, "closed_at_utc")
+        drift_str = (
+            format(parity_drift_bps, "f") if parity_drift_bps is not None else None
+        )
+        with self._write_tx() as cur:
+            cur.execute(
+                """
+                UPDATE bot2_sessions
+                SET closed_at_utc = ?,
+                    bars_processed = ?,
+                    backfilled_minutes = ?,
+                    unhealed_gap_minutes = ?,
+                    raw_signals = ?,
+                    approved_intents = ?,
+                    rejected_signals = ?,
+                    entries_executed = ?,
+                    exits_executed = ?,
+                    realized_pnl_usd = ?,
+                    eod_flat_verified = ?,
+                    kill_switch_triggered = ?,
+                    parity_drift_bps = ?,
+                    clean_session = ?,
+                    notes = ?
+                WHERE session_date = ?
+                """,
+                (
+                    closed_norm.isoformat(),
+                    bars_processed,
+                    backfilled_minutes,
+                    unhealed_gap_minutes,
+                    raw_signals,
+                    approved_intents,
+                    rejected_signals,
+                    entries_executed,
+                    exits_executed,
+                    format(realized_pnl_usd, "f"),
+                    1 if eod_flat_verified else 0,
+                    1 if kill_switch_triggered else 0,
+                    drift_str,
+                    1 if clean_session else 0,
+                    notes,
+                    session_date.isoformat(),
+                ),
+            )
+        summary = self.get_session_summary(session_date)
+        if summary is None:
+            raise IntradayStateStoreError(
+                f"SESSION_NOT_FOUND_AFTER_CLOSE:{session_date.isoformat()}"
+            )
+        return summary
+
+    def _row_to_session(self, row: sqlite3.Row) -> BurnInSessionSummary:
+        return BurnInSessionSummary(
+            session_date=date.fromisoformat(str(row["session_date"])),
+            execution_mode=ExecutionMode(str(row["execution_mode"])),
+            spec_id=str(row["spec_id"]),
+            spec_sha256=str(row["spec_sha256"]),
+            opens_at_utc=datetime.fromisoformat(str(row["opens_at_utc"])),
+            closes_at_utc=datetime.fromisoformat(str(row["closes_at_utc"])),
+            started_at_utc=datetime.fromisoformat(str(row["started_at_utc"])),
+            closed_at_utc=(
+                datetime.fromisoformat(str(row["closed_at_utc"]))
+                if row["closed_at_utc"] is not None
+                else None
+            ),
+            bars_processed=int(row["bars_processed"]),
+            backfilled_minutes=int(row["backfilled_minutes"]),
+            unhealed_gap_minutes=int(row["unhealed_gap_minutes"]),
+            raw_signals=int(row["raw_signals"]),
+            approved_intents=int(row["approved_intents"]),
+            rejected_signals=int(row["rejected_signals"]),
+            entries_executed=int(row["entries_executed"]),
+            exits_executed=int(row["exits_executed"]),
+            realized_pnl_usd=Decimal(str(row["realized_pnl_usd"])),
+            eod_flat_verified=bool(row["eod_flat_verified"]),
+            kill_switch_triggered=bool(row["kill_switch_triggered"]),
+            parity_drift_bps=(
+                Decimal(str(row["parity_drift_bps"]))
+                if row["parity_drift_bps"] is not None
+                else None
+            ),
+            clean_session=bool(row["clean_session"]),
+            notes=str(row["notes"]),
+        )
+
+    def get_session_summary(self, session_date: date) -> BurnInSessionSummary | None:
+        row = self._conn.execute(
+            "SELECT * FROM bot2_sessions WHERE session_date = ?",
+            (session_date.isoformat(),),
+        ).fetchone()
+        return self._row_to_session(row) if row is not None else None
+
+    def list_session_summaries(
+        self, *, limit: int = 100
+    ) -> tuple[BurnInSessionSummary, ...]:
+        rows = self._conn.execute(
+            "SELECT * FROM bot2_sessions ORDER BY session_date ASC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return tuple(self._row_to_session(r) for r in rows)
+
+    def list_trades(
+        self, *, session_date: date | None = None
+    ) -> tuple[PersistedTradeRecord, ...]:
+        if session_date is None:
+            rows = self._conn.execute(
+                "SELECT * FROM bot2_trades ORDER BY entry_timestamp_utc ASC"
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM bot2_trades WHERE session_date = ? "
+                "ORDER BY entry_timestamp_utc ASC",
+                (session_date.isoformat(),),
+            ).fetchall()
+        return tuple(
+            PersistedTradeRecord(
+                intent_id=str(r["intent_id"]),
+                session_date=date.fromisoformat(str(r["session_date"])),
+                symbol=str(r["symbol"]),
+                shadow_only=bool(r["shadow_only"]),
+                entry_timestamp_utc=datetime.fromisoformat(
+                    str(r["entry_timestamp_utc"])
+                ),
+                entry_price=Decimal(str(r["entry_price"])),
+                quantity=Decimal(str(r["quantity"])),
+                entry_broker_order_id=(
+                    str(r["entry_broker_order_id"])
+                    if r["entry_broker_order_id"] is not None
+                    else None
+                ),
+                exit_timestamp_utc=(
+                    datetime.fromisoformat(str(r["exit_timestamp_utc"]))
+                    if r["exit_timestamp_utc"] is not None
+                    else None
+                ),
+                exit_price=(
+                    Decimal(str(r["exit_price"]))
+                    if r["exit_price"] is not None
+                    else None
+                ),
+                exit_trigger=(
+                    str(r["exit_trigger"]) if r["exit_trigger"] is not None else None
+                ),
+                exit_broker_order_id=(
+                    str(r["exit_broker_order_id"])
+                    if r["exit_broker_order_id"] is not None
+                    else None
+                ),
+                realized_pnl_usd=(
+                    Decimal(str(r["realized_pnl_usd"]))
+                    if r["realized_pnl_usd"] is not None
+                    else None
+                ),
+                status=str(r["status"]),
+            )
+            for r in rows
+        )
+
+    def count_signal_audits(self, *, session_date: date | None = None) -> int:
+        if session_date is None:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM bot2_signal_audits"
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM bot2_signal_audits WHERE session_date = ?",
+                (session_date.isoformat(),),
+            ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    def evaluate_shadow_burnin(
+        self,
+        policy: ShadowBurnInPolicy | None = None,
+    ) -> ShadowBurnInVerdict:
+        """Evaluate whether consecutive completed shadow sessions pass burn-in."""
+        pol = policy or ShadowBurnInPolicy()
+        sessions = [
+            s
+            for s in self.list_session_summaries(limit=500)
+            if s.execution_mode is ExecutionMode.READ_ONLY_SHADOW
+            and s.closed_at_utc is not None
+        ]
+        consecutive = 0
+        failing_dates: list[date] = []
+        reasons: list[str] = []
+
+        for s in sessions:
+            s_reasons: list[str] = []
+            if pol.require_eod_flat and not s.eod_flat_verified:
+                s_reasons.append(f"{s.session_date.isoformat()}:EOD_NOT_FLAT")
+            if pol.require_zero_unhealed_gaps and s.unhealed_gap_minutes > 0:
+                s_reasons.append(f"{s.session_date.isoformat()}:UNHEALED_GAPS")
+            if s.kill_switch_triggered:
+                s_reasons.append(f"{s.session_date.isoformat()}:KILL_SWITCH_TRIGGERED")
+            if (
+                s.parity_drift_bps is not None
+                and s.parity_drift_bps > pol.max_parity_drift_bps
+            ):
+                s_reasons.append(f"{s.session_date.isoformat()}:PARITY_DRIFT_EXCEEDED")
+            if not s.clean_session:
+                s_reasons.append(f"{s.session_date.isoformat()}:MARKED_NOT_CLEAN")
+
+            if s_reasons:
+                consecutive = 0
+                failing_dates.append(s.session_date)
+                reasons.extend(s_reasons)
+            else:
+                consecutive += 1
+
+        passed = consecutive >= pol.min_consecutive_clean_sessions
+        if not passed:
+            reasons.append(
+                f"INSUFFICIENT_CONSECUTIVE_CLEAN_SESSIONS:"
+                f"{consecutive}/{pol.min_consecutive_clean_sessions}"
+            )
+        return ShadowBurnInVerdict(
+            passed=passed,
+            consecutive_clean_sessions=consecutive,
+            required_sessions=pol.min_consecutive_clean_sessions,
+            total_completed_shadow_sessions=len(sessions),
+            failing_session_dates=tuple(failing_dates),
+            reasons=tuple(reasons),
+        )

@@ -306,6 +306,7 @@ def execute_arch153_acquisition(
     fetcher: SymbolBarsFetcher,
     reused_symbol_loader: Callable[[str], Sequence[SparseMinuteBar]] | None = None,
     authority: HistoricalIntradaySessionAuthority | None = None,
+    verbose: bool = False,
 ) -> Arch153AcquisitionSummary:
     """Execute one guarded 2016-2023 acquisition and write content-addressed custody."""
     if interlock != ARCH153_ACQUISITION_INTERLOCK:
@@ -321,7 +322,14 @@ def execute_arch153_acquisition(
     fetched_done: list[str] = []
     total_bars = 0
 
-    for symbol in plan.target_symbols:
+    total_syms = len(plan.target_symbols)
+    for idx, symbol in enumerate(plan.target_symbols, start=1):
+        if verbose:
+            print(
+                f"[{idx}/{total_syms}] Processing {symbol} "
+                f"({plan.start_date.isoformat()}..{plan.end_date_inclusive.isoformat()})...",
+                flush=True,
+            )
         if symbol in plan.reused_symbols:
             if reused_symbol_loader is None:
                 raise Arch153DataOperatorError(f"REUSED_SYMBOL_LOADER_MISSING:{symbol}")
@@ -348,6 +356,12 @@ def execute_arch153_acquisition(
         )
         commitments.append(commitment)
         total_bars += commitment.observed_bars
+        if verbose:
+            print(
+                f"[{idx}/{total_syms}] Wrote {symbol}: "
+                f"{commitment.observed_bars:,} bars ({commitment.gzip_bytes:,} bytes)",
+                flush=True,
+            )
 
     manifest = build_sparse_custody_manifest(commitments)
     manifest_payload = {
@@ -450,6 +464,7 @@ def main(argv: list[str] | None = None) -> int:
             interlock=args.interlock,
             plan=plan,
             fetcher=fetcher,
+            verbose=True,
         )
         print(
             json.dumps(
@@ -465,3 +480,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         print(f"BLOCKED {exc}")
         return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

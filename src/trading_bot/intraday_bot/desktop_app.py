@@ -453,3 +453,7 @@ def main(argv: list[str] | None = None) -> int:
         return int(app.exec())
     finally:
         lock.release()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

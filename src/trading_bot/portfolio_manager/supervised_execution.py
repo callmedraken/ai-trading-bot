@@ -1495,7 +1495,7 @@ class SupervisedExecutionCoordinator:
                 continue
             if (
                 not known_id
-                or order.ownership is not OrderOwnership.BOT
+                or order.ownership is OrderOwnership.EXTERNAL
                 or order.state_uncertain
             ):
                 out_of_band_ids.append(order.order_id)

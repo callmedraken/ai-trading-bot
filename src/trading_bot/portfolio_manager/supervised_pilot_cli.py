@@ -1021,6 +1021,7 @@ def run_supervised_pilot(
             attestation=active_attestation,
             as_of=now,
             maximum_observation_age=max_observation_age,
+            allow_live_positions=True,
         )
     except ShadowPreviewError as exc:
         raise SupervisedPilotCliError(f"OBSERVATION_LOAD_FAILED:{exc}") from None

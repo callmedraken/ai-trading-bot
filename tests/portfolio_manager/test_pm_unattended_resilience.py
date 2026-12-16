@@ -658,3 +658,176 @@ def test_multi_account_observation_resolves_bound_secondary_account(
         SupervisedPilotCliError, match="ACCOUNT_NUMBER_RESOLVER_UNAVAILABLE"
     ):
         _resolve_account_number_from_runs_dir(runs_dir, unmatched_fp)
+
+
+def test_live_positions_observation_contract_and_reconciliation(
+    tmp_path: Path,
+) -> None:
+    """allow_live_positions=True admits benign Robinhood live conditions."""
+    from datetime import timedelta
+
+    from trading_bot.domain import Symbol
+    from trading_bot.portfolio_manager.live_shadow_capture import (
+        q6_accepted_account_scope_attestation,
+    )
+    from trading_bot.portfolio_manager.models import (
+        AccountBinding,
+        ObservationCondition,
+        ObservationCoverage,
+        ObservationProvenance,
+        OrderCoverage,
+        OrderObservation,
+        OrderOwnership,
+        PortfolioObservation,
+        PositionObservation,
+        PositionType,
+    )
+    from trading_bot.portfolio_manager.shadow_preview import (
+        ShadowPreviewError,
+        adopt_shadow_observation,
+    )
+    from trading_bot.portfolio_manager.supervised_execution import (
+        SupervisedExecutionCoordinator,
+        SupervisedExecutionPolicy,
+        SupervisedExecutionStore,
+        SupervisedOrderIntent,
+    )
+
+    att = q6_accepted_account_scope_attestation()
+    binding = AccountBinding(att.account_fingerprint)
+    now = datetime(2026, 12, 16, 19, 35, 0, tzinfo=UTC)
+
+    obs = PortfolioObservation(
+        account_fingerprint=att.account_fingerprint,
+        observed_account_fingerprint=att.account_fingerprint,
+        observed_at=now,
+        provenance=ObservationProvenance.ROBINHOOD_READ_ONLY,
+        cash=Decimal("4.32"),
+        broker_reported_equity=Decimal("54.31"),
+        broker_reported_position_value=Decimal("49.99"),
+        buying_power=Decimal("4.32"),
+        unleveraged_buying_power=Decimal("4.32"),
+        positions=(
+            PositionObservation(
+                symbol=Symbol("SHY"),
+                quantity=Decimal("0.613562"),
+                available_to_sell=Decimal("0.613562"),
+                average_cost=Decimal("81.48"),
+                position_type=PositionType.LONG,
+                supported=None,
+                current_price=Decimal("81.475"),
+                price_observed_at=now - timedelta(seconds=1),
+            ),
+        ),
+        orders=(
+            OrderObservation(
+                order_id="rh-ord-1",
+                symbol=Symbol("SHY"),
+                side="BUY",
+                quantity=Decimal("0.613562"),
+                filled_quantity=Decimal("0.613562"),
+                state="filled",
+                ownership=OrderOwnership.UNKNOWN,
+                created_at=now - timedelta(minutes=1),
+            ),
+        ),
+        coverage=ObservationCoverage(
+            account_bound=True,
+            portfolio_complete=True,
+            positions_complete=True,
+            quotes_complete=True,
+            pagination_complete=True,
+            order_scope=OrderCoverage.ROBINHOOD_ACCOUNT_SCOPE_UNQUALIFIED,
+        ),
+        conditions=(
+            ObservationCondition.ORDER_SCOPE_INCOMPLETE,
+            ObservationCondition.ASSET_TYPE_UNKNOWN,
+            ObservationCondition.UNKNOWN_ORDER_OWNER,
+            ObservationCondition.BROKER_EQUITY_DIFFERS_FROM_LOCAL,
+            ObservationCondition.STALE_PRICE,
+        ),
+    )
+
+    # Default strict mode preserves historical Q6 cash-only contract.
+    with pytest.raises(ShadowPreviewError, match="UNATTESTED_OBSERVATION_CONDITIONS"):
+        adopt_shadow_observation(obs, binding, attestation=att, as_of=now)
+
+    # Opt-in live positions mode admits the benign Robinhood live conditions.
+    adopted = adopt_shadow_observation(
+        obs, binding, attestation=att, as_of=now, allow_live_positions=True
+    )
+    assert adopted.allow_live_positions is True
+
+    # Material (>1% / >$1) equity mismatch still fails closed.
+    bad_equity_obs = PortfolioObservation(
+        account_fingerprint=att.account_fingerprint,
+        observed_account_fingerprint=att.account_fingerprint,
+        observed_at=now,
+        provenance=ObservationProvenance.ROBINHOOD_READ_ONLY,
+        cash=Decimal("4.32"),
+        broker_reported_equity=Decimal("65.00"),
+        broker_reported_position_value=Decimal("60.68"),
+        buying_power=Decimal("4.32"),
+        unleveraged_buying_power=Decimal("4.32"),
+        positions=obs.positions,
+        orders=obs.orders,
+        coverage=obs.coverage,
+        conditions=obs.conditions,
+    )
+    with pytest.raises(ShadowPreviewError, match="OBSERVATION_VALUATION_INVALID"):
+        adopt_shadow_observation(
+            bad_equity_obs,
+            binding,
+            attestation=att,
+            as_of=now,
+            allow_live_positions=True,
+        )
+
+    # Reconciliation recognizes known bot orders even without broker owner tag.
+    store = SupervisedExecutionStore(tmp_path / "state", att.account_fingerprint)
+    intent = SupervisedOrderIntent(
+        intent_id="00000000-0000-5000-8000-000000000001",
+        leg_id="leg-1",
+        account_fingerprint=att.account_fingerprint,
+        symbol=Symbol("SHY"),
+        side="BUY",
+        quantity=None,
+        limit_price=None,
+        preview_digest="a" * 64,
+        observation_snapshot_id=obs.snapshot_id,
+        time_in_force="gfd",
+        market_hours="regular_hours",
+        order_type="market",
+        dollar_amount=Decimal("49.99"),
+    )
+    store.reserve_intent(intent, at=now - timedelta(minutes=1))
+    store.mark_submitted(
+        intent.intent_id,
+        intent.leg_id,
+        provider_order_id="rh-ord-1",
+        at=now,
+    )
+
+    class _NoopTransport:
+        def review_equity_order(self, **_kwargs: object) -> dict[str, object]:
+            return {}
+
+        def place_equity_order(self, **_kwargs: object) -> dict[str, object]:
+            return {}
+
+        def cancel_equity_order(self, **_kwargs: object) -> dict[str, object]:
+            return {}
+
+    coordinator = SupervisedExecutionCoordinator(
+        store=store,
+        account_binding=binding,
+        policy=SupervisedExecutionPolicy(
+            max_order_notional_usd=Decimal("50.00"),
+            approved_symbols=frozenset({Symbol("SHY")}),
+            max_equity_drift_usd=Decimal("1.00"),
+        ),
+        transport=_NoopTransport(),
+    )
+    report = coordinator.reconcile_broker_state(obs, as_of=now)
+    assert report.clean is True
+    assert report.blockers == ()

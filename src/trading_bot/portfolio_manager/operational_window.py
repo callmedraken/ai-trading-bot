@@ -2182,7 +2182,8 @@ class PortfolioManagerWindow(QMainWindow):
             f"{border}; }}"
             f"QFrame#pmStatusPanel, QFrame#pmCard, QFrame#pmSyntheticSimulationCard, "
             f"QFrame#pmLogsCard, QFrame#pmGraduationPolicyCard, "
-            f"QFrame#pmDiscordAlertCard, QFrame#pmPilotCard "
+            f"QFrame#pmDiscordAlertCard, QFrame#pmPilotCard, "
+            f"QFrame#pmSupervisedOrdersCard "
             f"{{ background: {surface}; border: 1px solid {border}; "
             f"border-radius: 12px; }}"
             f"QLabel#pmPageTitle {{ font-size: 24px; font-weight: 700; }}"
@@ -3540,6 +3541,14 @@ class PortfolioManagerWindow(QMainWindow):
             if self._data_root is not None
             else ()
         )
+        if not intents and self._data_root is not None:
+            from trading_bot.portfolio_manager.live_shadow_capture import (
+                q6_accepted_account_scope_attestation,
+            )
+
+            live_fp = q6_accepted_account_scope_attestation().account_fingerprint
+            if live_fp != account_fingerprint:
+                intents = load_supervised_execution_history(self._data_root, live_fp)
         has_rows = bool(intents)
         _set_visible(self._supervised_orders, has_rows)
         _set_visible(self._supervised_orders_empty, not has_rows)
@@ -4452,6 +4461,8 @@ class PortfolioManagerWindow(QMainWindow):
                         if self._ops_logger is not None:
                             self._ops_logger.log("PRIME_LIVE_DONE", msg)
                         self._notify_tray("Live Pilot Completed", msg)
+                        if self._data_root is not None:
+                            self._trigger_auto_refresh()
             self._refresh()
             return
         if task.label == "pilot-cancel-orders":

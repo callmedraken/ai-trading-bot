@@ -280,10 +280,31 @@ def _shadow_preview_id(
     return str(uuid5(_SHADOW_NAMESPACE, material))
 
 
+_LIVE_POSITION_ALLOWED_CONDITIONS = frozenset(
+    {
+        ObservationCondition.ORDER_SCOPE_INCOMPLETE,
+        ObservationCondition.ASSET_TYPE_UNKNOWN,
+        ObservationCondition.UNKNOWN_ORDER_OWNER,
+        ObservationCondition.STALE_PRICE,
+        ObservationCondition.BROKER_EQUITY_DIFFERS_FROM_LOCAL,
+    }
+)
+
+
+def _live_equity_within_tolerance(
+    broker_equity: Decimal,
+    local_equity: Decimal,
+) -> bool:
+    tolerance = max(Decimal("1.00"), abs(broker_equity) * Decimal("0.01"))
+    return abs(broker_equity - local_equity) <= tolerance
+
+
 def _validate_shadow_observation_contract(
     observation: PortfolioObservation,
     account_binding: AccountBinding,
     attestation: ShadowObservationAttestation,
+    *,
+    allow_live_positions: bool = False,
 ) -> None:
     if not isinstance(observation, PortfolioObservation):
         raise ShadowPreviewError("OBSERVATION_INVALID")
@@ -311,7 +332,21 @@ def _validate_shadow_observation_contract(
         raise ShadowPreviewError("OBSERVATION_ACCOUNT_MISMATCH")
     if observation.observed_account_fingerprint != attestation.account_fingerprint:
         raise ShadowPreviewError("OBSERVED_ACCOUNT_MISMATCH")
-    if observation.conditions != (ObservationCondition.ORDER_SCOPE_INCOMPLETE,):
+    if allow_live_positions:
+        if ObservationCondition.ORDER_SCOPE_INCOMPLETE not in observation.conditions:
+            raise ShadowPreviewError(
+                "UNATTESTED_OBSERVATION_CONDITIONS:MISSING_ORDER_SCOPE_CONDITION"
+            )
+        extra = tuple(
+            condition.value
+            for condition in observation.conditions
+            if condition not in _LIVE_POSITION_ALLOWED_CONDITIONS
+        )
+        if extra:
+            raise ShadowPreviewError(
+                f"UNATTESTED_OBSERVATION_CONDITIONS:{','.join(extra)}"
+            )
+    elif observation.conditions != (ObservationCondition.ORDER_SCOPE_INCOMPLETE,):
         extra = tuple(
             condition.value
             for condition in observation.conditions
@@ -327,12 +362,23 @@ def _validate_shadow_observation_contract(
         or not observation.coverage.pagination_complete
     ):
         raise ShadowPreviewError("OBSERVATION_COVERAGE_INCOMPLETE")
+    equity_valid = (
+        observation.broker_reported_equity is not None
+        and observation.locally_computed_equity is not None
+        and (
+            _live_equity_within_tolerance(
+                observation.broker_reported_equity,
+                observation.locally_computed_equity,
+            )
+            if allow_live_positions
+            else observation.broker_reported_equity
+            == observation.locally_computed_equity
+        )
+    )
     if (
         observation.cash is None
         or observation.cash < _ZERO
-        or observation.broker_reported_equity is None
-        or observation.locally_computed_equity is None
-        or observation.broker_reported_equity != observation.locally_computed_equity
+        or not equity_valid
         or observation.buying_power is None
         or observation.buying_power < _ZERO
         or observation.unleveraged_buying_power is None
@@ -359,12 +405,14 @@ class ShadowPortfolioSnapshot:
     attested_scope_caveats: tuple[str, ...] = SHADOW_ATTESTED_CAVEATS
     shadow_only: bool = True
     dispatch_authorized: bool = False
+    allow_live_positions: bool = False
 
     def __post_init__(self) -> None:
         _validate_shadow_observation_contract(
             self.observation,
             self.account_binding,
             self.attestation,
+            allow_live_positions=self.allow_live_positions,
         )
         if type(self.shadow_only) is not bool or self.shadow_only is not True:
             raise ShadowPreviewError("SHADOW_SNAPSHOT_SHADOW_ONLY_REQUIRED")
@@ -752,9 +800,15 @@ def adopt_shadow_observation(
     attestation: ShadowObservationAttestation,
     as_of: datetime,
     maximum_observation_age: timedelta = timedelta(minutes=5),
+    allow_live_positions: bool = False,
 ) -> ShadowPortfolioSnapshot:
     """Adopt an attested read-only account-scope observation for shadow preview only."""
-    _validate_shadow_observation_contract(observation, account_binding, attestation)
+    _validate_shadow_observation_contract(
+        observation,
+        account_binding,
+        attestation,
+        allow_live_positions=allow_live_positions,
+    )
     if not isinstance(
         maximum_observation_age, timedelta
     ) or maximum_observation_age <= timedelta(0):
@@ -775,6 +829,7 @@ def adopt_shadow_observation(
         attested_scope_caveats=SHADOW_ATTESTED_CAVEATS,
         shadow_only=True,
         dispatch_authorized=False,
+        allow_live_positions=allow_live_positions,
     )
 
 
@@ -850,6 +905,7 @@ class ShadowObservationSource:
         ) = None,
         clock: Callable[[], datetime] | None = None,
         maximum_observation_age: timedelta = timedelta(minutes=5),
+        allow_live_positions: bool = False,
     ) -> None:
         if not isinstance(account_binding, AccountBinding):
             raise ShadowPreviewError("ACCOUNT_BINDING_INVALID")
@@ -880,6 +936,7 @@ class ShadowObservationSource:
         self._attestation = resolved_attestation
         self._clock = clock
         self._maximum_observation_age = maximum_observation_age
+        self._allow_live_positions = bool(allow_live_positions)
         self._static_observation: PortfolioObservation | None = None
         self._provider_callback: (
             Callable[[], PortfolioObservation | ShadowPortfolioSnapshot] | None
@@ -896,6 +953,9 @@ class ShadowObservationSource:
                 snapshot.observation,
                 account_binding,
                 resolved_attestation,
+                allow_live_positions=(
+                    self._allow_live_positions or snapshot.allow_live_positions
+                ),
             )
             self._static_observation = snapshot.observation
         elif observation_json_path is not None:
@@ -930,6 +990,9 @@ class ShadowObservationSource:
                     result.observation,
                     self._account_binding,
                     self._attestation,
+                    allow_live_positions=(
+                        self._allow_live_positions or result.allow_live_positions
+                    ),
                 )
                 return result.observation
             if isinstance(result, PortfolioObservation):
@@ -937,6 +1000,7 @@ class ShadowObservationSource:
                     result,
                     self._account_binding,
                     self._attestation,
+                    allow_live_positions=self._allow_live_positions,
                 )
                 as_of = self._clock() if self._clock is not None else datetime.now(UTC)
                 adopted = adopt_shadow_observation(
@@ -945,6 +1009,7 @@ class ShadowObservationSource:
                     attestation=self._attestation,
                     as_of=as_of,
                     maximum_observation_age=self._maximum_observation_age,
+                    allow_live_positions=self._allow_live_positions,
                 )
                 return adopted.observation
             raise ShadowPreviewError("OBSERVATION_INVALID")
@@ -954,6 +1019,7 @@ class ShadowObservationSource:
             self._static_observation,
             self._account_binding,
             self._attestation,
+            allow_live_positions=self._allow_live_positions,
         )
         return self._static_observation
 
@@ -965,12 +1031,29 @@ def _shadow_base_codes(
     recommendation: Recommendation,
     policy: RiskPolicy,
     decision_at: datetime,
+    *,
+    allow_live_positions: bool = False,
 ) -> list[RiskCode]:
-    """Run PM1 base risk checks, waiving only the two attested order-scope codes."""
+    """Run PM1 base risk checks, waiving attested order-scope codes."""
     codes = _risk._base_codes(
         observation, research, batch, recommendation, policy, decision_at
     )
-    return [code for code in codes if code not in _ATTESTED_BASE_RISK_CODES]
+    waived = set(_ATTESTED_BASE_RISK_CODES)
+    if allow_live_positions:
+        waived.add(RiskCode.ORDER_OWNERSHIP_UNKNOWN)
+        if not any(item.supported is False for item in observation.positions):
+            waived.add(RiskCode.UNSUPPORTED_ASSET)
+        if (
+            observation.cash is not None
+            and observation.locally_computed_equity is not None
+            and observation.broker_reported_equity is not None
+            and _live_equity_within_tolerance(
+                observation.broker_reported_equity,
+                observation.locally_computed_equity,
+            )
+        ):
+            waived.add(RiskCode.INCOMPLETE_VALUATION)
+    return [code for code in codes if code not in waived]
 
 
 def _evaluate_shadow_one(
@@ -988,6 +1071,7 @@ def _evaluate_shadow_one(
     available_cash: Decimal | None,
     buy_budget: Decimal | None,
     reserved_buy_cash: list[Decimal],
+    allow_live_positions: bool = False,
 ) -> RiskEvaluation:
     if recommendation.action in {Action.HOLD, Action.NO_ACTION}:
         return RiskEvaluation(
@@ -1003,7 +1087,13 @@ def _evaluate_shadow_one(
             _ZERO,
         )
     codes = _shadow_base_codes(
-        observation, research, batch, recommendation, policy, decision_at
+        observation,
+        research,
+        batch,
+        recommendation,
+        policy,
+        decision_at,
+        allow_live_positions=allow_live_positions,
     )
     position = next(
         (
@@ -1173,6 +1263,7 @@ def evaluate_shadow_recommendations(
         observation,
         shadow_snapshot.account_binding,
         shadow_snapshot.attestation,
+        allow_live_positions=shadow_snapshot.allow_live_positions,
     )
     if (
         shadow_snapshot.shadow_only is not True
@@ -1255,6 +1346,7 @@ def evaluate_shadow_recommendations(
             available_cash=available_cash,
             buy_budget=buy_budget,
             reserved_buy_cash=reserved_buy_cash,
+            allow_live_positions=shadow_snapshot.allow_live_positions,
         )
 
     rebalance_active = any(item.action is Action.REBALANCE for item in original)
@@ -1292,6 +1384,7 @@ def evaluate_shadow_recommendations(
             available_cash=available_cash,
             buy_budget=buy_budget,
             reserved_buy_cash=reserved_buy_cash,
+            allow_live_positions=shadow_snapshot.allow_live_positions,
         )
 
     for recommendation in no_orders:
@@ -1309,6 +1402,7 @@ def evaluate_shadow_recommendations(
             available_cash=available_cash,
             buy_budget=buy_budget,
             reserved_buy_cash=reserved_buy_cash,
+            allow_live_positions=shadow_snapshot.allow_live_positions,
         )
 
     evaluations = tuple(evaluated[item.recommendation_id] for item in original)

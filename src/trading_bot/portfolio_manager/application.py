@@ -546,6 +546,7 @@ def _build_operational_shadow_service(
             attestation=attestation,
             observation_json_path=shadow_observation_json,
             clock=effective_clock,
+            allow_live_positions=True,
         )
         obs_attested = True
     else:

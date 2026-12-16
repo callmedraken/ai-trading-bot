@@ -636,9 +636,8 @@ def capture_live_shadow_observation_json(
     if not isinstance(active_attestation, ShadowObservationAttestation):
         raise LiveShadowCaptureError("ATTESTATION_INVALID")
 
-    stamp = normalize_utc(
-        datetime.now(UTC) if observed_at is None else observed_at,
-        "observed_at",
+    stamp = (
+        normalize_utc(observed_at, "observed_at") if observed_at is not None else None
     )
     out_path = Path(output_file)
 
@@ -666,6 +665,9 @@ def capture_live_shadow_observation_json(
         if normalized_symbols:
             market_quote_payloads = transport.get_equity_quotes(normalized_symbols)
             _validate_captured_quotes(market_quote_payloads, normalized_symbols)
+
+    if stamp is None:
+        stamp = normalize_utc(datetime.now(UTC), "observed_at")
 
     held_symbols: set[str] = set()
     for page in position_pages:

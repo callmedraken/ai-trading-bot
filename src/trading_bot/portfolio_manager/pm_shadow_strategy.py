@@ -1635,6 +1635,7 @@ class A149ShadowEvaluationPipeline:
             attestation=self._attestation,
             as_of=decision_at,
             maximum_observation_age=self._shadow_pipeline.policy.maximum_observation_age,
+            allow_live_positions=True,
         )
         preview, lineage = self._shadow_pipeline.preview(
             shadow_snapshot,
@@ -2757,6 +2758,7 @@ class BalancedTop3ShadowEvaluationPipeline:
             attestation=self._attestation,
             as_of=decision_at,
             maximum_observation_age=self._shadow_pipeline.policy.maximum_observation_age,
+            allow_live_positions=True,
         )
         preview, lineage = self._shadow_pipeline.preview(
             shadow_snapshot,
@@ -3900,6 +3902,7 @@ class LowTurnDualTrendShadowEvaluationPipeline:
             attestation=self._attestation,
             as_of=decision_at,
             maximum_observation_age=self._shadow_pipeline.policy.maximum_observation_age,
+            allow_live_positions=True,
         )
         preview, lineage = self._shadow_pipeline.preview(
             shadow_snapshot,
@@ -4213,6 +4216,7 @@ class StrategyKShadowEvaluationPipeline:
             attestation=self._attestation,
             as_of=decision_at,
             maximum_observation_age=self._shadow_pipeline.policy.maximum_observation_age,
+            allow_live_positions=True,
         )
         preview, lineage = self._shadow_pipeline.preview(
             shadow_snapshot,

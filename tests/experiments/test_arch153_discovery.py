@@ -14,10 +14,12 @@ import pytest
 
 from trading_bot.experiments.arch153_data_operator import (
     ARCH153_ACQUISITION_INTERLOCK,
+    ARCH153_HOLDOUT_INTERLOCK,
     AlpacaSipBarsFetcher,
     Arch153DataOperatorError,
     build_acquisition_plan,
     execute_arch153_acquisition,
+    execute_arch153_holdout_acquisition,
 )
 from trading_bot.experiments.arch153_data_operator import (
     main as operator_main,
@@ -453,3 +455,174 @@ def test_alpaca_fetcher_uses_windows_credential_scope_not_env(
     # Exiting context closes the owned ScopedAlpacaSecrets immediately.
     with pytest.raises(AlpacaCredentialReadError, match="closed"):
         created[0].use(lambda k, s: (k, s))
+
+
+def test_frozen_g2_f1_lc_eod_spec_and_holdout_operator(tmp_path: Path) -> None:
+    from trading_bot.experiments.arch153_strategy_families import (
+        frozen_g2_f1_lc_eod_spec,
+        instantiate_strategy,
+    )
+
+    spec = frozen_g2_f1_lc_eod_spec()
+    u1, h1 = spec.identity()
+    u2, h2 = frozen_g2_f1_lc_eod_spec().identity()
+    assert spec.spec_id == "g2_f1_lc_eod"
+    assert (u1, h1) == (u2, h2)
+
+    # Verify spy_green_filter blocks entry when SPY is red and fires when green.
+    strat = instantiate_strategy(spec)
+    d1 = date(2019, 1, 2)
+    o1 = datetime(2019, 1, 2, 14, 30, tzinfo=UTC)
+    c1 = datetime(2019, 1, 2, 21, 0, tzinfo=UTC)
+    strat.on_session_start(d1, o1, c1)
+    for m in range(15):
+        ts = o1 + timedelta(minutes=m)
+        strat.on_minute(
+            ts,
+            {
+                "SPY": SparseMinuteBar(
+                    "SPY",
+                    ts,
+                    Decimal("250"),
+                    Decimal("251"),
+                    Decimal("249"),
+                    Decimal("250"),
+                    1000,
+                ),
+                "NVDA": SparseMinuteBar(
+                    "NVDA",
+                    ts,
+                    Decimal("100"),
+                    Decimal("100.5"),
+                    Decimal("99.5"),
+                    Decimal("100"),
+                    1000,
+                ),
+            },
+            frozenset(),
+        )
+
+    d2 = date(2019, 1, 3)
+    o2 = datetime(2019, 1, 3, 14, 30, tzinfo=UTC)
+    c2 = datetime(2019, 1, 3, 21, 0, tzinfo=UTC)
+    strat.on_session_start(d2, o2, c2)
+    for m in range(15):
+        ts = o2 + timedelta(minutes=m)
+        strat.on_minute(
+            ts,
+            {
+                "SPY": SparseMinuteBar(
+                    "SPY",
+                    ts,
+                    Decimal("250"),
+                    Decimal("250.5"),
+                    Decimal("249.5"),
+                    Decimal("250"),
+                    1000,
+                ),
+                "NVDA": SparseMinuteBar(
+                    "NVDA",
+                    ts,
+                    Decimal("102"),
+                    Decimal("102.5"),
+                    Decimal("101.8"),
+                    Decimal("102.2"),
+                    2000,
+                ),
+            },
+            frozenset(),
+        )
+    # Minute 15: SPY red (249.5 <= 250) -> blocked even though NVDA breaks OR high.
+    ts15 = o2 + timedelta(minutes=15)
+    sigs_red = strat.on_minute(
+        ts15,
+        {
+            "SPY": SparseMinuteBar(
+                "SPY",
+                ts15,
+                Decimal("249.6"),
+                Decimal("249.8"),
+                Decimal("249.4"),
+                Decimal("249.5"),
+                1000,
+            ),
+            "NVDA": SparseMinuteBar(
+                "NVDA",
+                ts15,
+                Decimal("102.6"),
+                Decimal("103.0"),
+                Decimal("102.5"),
+                Decimal("102.9"),
+                2000,
+            ),
+        },
+        frozenset(),
+    )
+    assert sigs_red == ()
+
+    # Minute 16: SPY green (250.5 > 250) -> fires 1 pure-EOD-hold signal.
+    ts16 = o2 + timedelta(minutes=16)
+    sigs_green = strat.on_minute(
+        ts16,
+        {
+            "SPY": SparseMinuteBar(
+                "SPY",
+                ts16,
+                Decimal("250.2"),
+                Decimal("250.6"),
+                Decimal("250.1"),
+                Decimal("250.5"),
+                1000,
+            ),
+            "NVDA": SparseMinuteBar(
+                "NVDA",
+                ts16,
+                Decimal("102.9"),
+                Decimal("103.2"),
+                Decimal("102.8"),
+                Decimal("103.1"),
+                2000,
+            ),
+        },
+        frozenset(),
+    )
+    assert len(sigs_green) == 1
+    assert sigs_green[0].symbol == "NVDA"
+    assert sigs_green[0].target_price is None
+    assert sigs_green[0].trail_distance is None
+
+    # Holdout operator rejects wrong interlock and non-2024-2025 dates fail-closed.
+    class _FakeHoldoutFetcher:
+        def fetch_holdout_symbol_bars(
+            self, symbol: str, start_date: date, end_date_inclusive: date
+        ) -> tuple[SparseMinuteBar, ...]:
+            del start_date, end_date_inclusive
+            ts_h = datetime(2024, 1, 2, 14, 30, tzinfo=UTC)
+            return (
+                SparseMinuteBar(
+                    symbol,
+                    ts_h,
+                    Decimal("100"),
+                    Decimal("101"),
+                    Decimal("99"),
+                    Decimal("100.5"),
+                    500,
+                ),
+            )
+
+    hold_root = tmp_path / "holdout_2024_2025"
+    with pytest.raises(Arch153DataOperatorError, match="INVALID_HOLDOUT_INTERLOCK"):
+        execute_arch153_holdout_acquisition(
+            interlock="WRONG",
+            custody_root=hold_root,
+            symbols=("SPY",),
+            fetcher=_FakeHoldoutFetcher(),  # type: ignore[arg-type]
+        )
+    res = execute_arch153_holdout_acquisition(
+        interlock=ARCH153_HOLDOUT_INTERLOCK,
+        custody_root=hold_root,
+        symbols=("SPY",),
+        fetcher=_FakeHoldoutFetcher(),  # type: ignore[arg-type]
+    )
+    assert res["total_observed_bars"] == 1
+    assert (hold_root / "manifest.json").is_file()

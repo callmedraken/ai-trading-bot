@@ -270,6 +270,8 @@ class GapRvolContinuationStrategy(_BaseIntradayStrategy):
         self._target_bps = _dec(p, "target_bps", "140")
         self._trail_bps = _dec(p, "trail_bps", "50")
         self._max_hold = _int(p, "max_hold_minutes", 120)
+        self._spy_green_filter = p.get("spy_green_filter", "false").lower() == "true"
+        self._max_signals_per_bar = _int(p, "max_signals_per_bar", 2)
         self._or_high: dict[str, Decimal] = {}
         self._or_low: dict[str, Decimal] = {}
 
@@ -298,6 +300,11 @@ class GapRvolContinuationStrategy(_BaseIntradayStrategy):
             return ()
         if elapsed > self._entry_end_minutes:
             return ()
+        if self._spy_green_filter:
+            spy_bar = bars_by_symbol.get("SPY")
+            spy_open = self._sess_open.get("SPY")
+            if spy_bar is None or spy_open is None or spy_bar.close <= spy_open:
+                return ()
 
         ranked: list[tuple[Decimal, str, IntradayEntrySignal]] = []
         for sym in sorted(bars_by_symbol.keys()):
@@ -331,8 +338,16 @@ class GapRvolContinuationStrategy(_BaseIntradayStrategy):
                 if bar.close <= or_hi or bar.close <= vwap:
                     continue
                 stop_px = bar.close - _bps_offset(bar.close, self._stop_bps)
-                target_px = bar.close + _bps_offset(bar.close, self._target_bps)
-                trail_dist = _bps_offset(bar.close, self._trail_bps)
+                target_px = (
+                    bar.close + _bps_offset(bar.close, self._target_bps)
+                    if self._target_bps > _ZERO
+                    else None
+                )
+                trail_dist = (
+                    _bps_offset(bar.close, self._trail_bps)
+                    if self._trail_bps > _ZERO
+                    else None
+                )
                 if stop_px <= _ZERO or stop_px >= bar.close:
                     continue
                 sig = IntradayEntrySignal(
@@ -347,7 +362,7 @@ class GapRvolContinuationStrategy(_BaseIntradayStrategy):
                 ranked.append((gap, sym, sig))
         ranked.sort(key=lambda item: (-item[0], item[1]))
         signals: list[IntradayEntrySignal] = []
-        for _, sym, sig in ranked[:2]:
+        for _, sym, sig in ranked[: self._max_signals_per_bar]:
             self._sess_fired.add(sym)
             signals.append(sig)
         return tuple(signals)
@@ -867,3 +882,29 @@ def default_generation1_specs() -> tuple[Arch153StrategySpec, ...]:
             )
         )
     return tuple(specs)
+
+
+def frozen_g2_f1_lc_eod_spec() -> Arch153StrategySpec:
+    """Return the frozen Generation 2 lead survivor (``g2_f1_lc_eod``).
+
+    2016-2023 development summary (STRESS 5 bps/fill, 88 cumulative trials):
+    +81.55% net return, 4.06% max DD, 197 round trips, 56.9% win rate,
+    2.06 profit factor, +1.28 Sharpe, 0.93 DSR, 5/5 positive walk-forward folds.
+    """
+    return make_strategy_spec(
+        spec_id="g2_f1_lc_eod",
+        family=StrategyFamily.F1_GAP_RVOL_CONTINUATION,
+        universe_slice=UniverseSlice.LARGE_CAP_ONLY,
+        params={
+            "or_minutes": 15,
+            "entry_end_minutes": 60,
+            "min_gap_pct": "0.015",
+            "min_rvol": "1.5",
+            "stop_bps": "180",
+            "target_bps": "0",
+            "trail_bps": "0",
+            "max_hold_minutes": 360,
+            "spy_green_filter": "true",
+            "max_signals_per_bar": 1,
+        },
+    )

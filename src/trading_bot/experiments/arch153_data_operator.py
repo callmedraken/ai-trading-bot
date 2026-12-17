@@ -18,9 +18,12 @@ Key invariants:
 from __future__ import annotations
 
 import argparse
+import gzip
+import hashlib
+import http.client
+import io
 import json
 import urllib.parse
-import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -37,6 +40,7 @@ from trading_bot.experiments.arch150_intraday_data import (
 from trading_bot.experiments.arch153_intraday_universe import (
     ARCH153_DEV_END_EXCLUSIVE,
     ARCH153_DEV_START,
+    ARCH153_EQUITY_SYMBOLS,
     ARCH153_HYBRID_UNIVERSE,
     ARCH153_SYMBOL_TO_INSTRUMENT,
     SparseCustodyManifest,
@@ -50,12 +54,24 @@ from trading_bot.experiments.arch153_intraday_universe import (
 DEFAULT_ARCH153_CUSTODY_ROOT: Final[Path] = Path(
     r"F:\AI\research-data\arch153-intraday-custody"
 )
+DEFAULT_ARCH153_HOLDOUT_ROOT: Final[Path] = Path(
+    r"F:\AI\research-data\arch153-holdout-2024-2025"
+)
 DEFAULT_ARCH150_REUSE_ROOT: Final[Path] = Path(
     r"F:\AI\research-data\arch150-intraday-data-custody"
 )
 ARCH153_ACQUISITION_INTERLOCK: Final[str] = (
     "ACQUIRE ARCH153 HYBRID 28-SYMBOL 1MIN 2016-2023 DEV ONLY"
 )
+ARCH153_HOLDOUT_INTERLOCK: Final[str] = (
+    "ACQUIRE ARCH153 SEALED HOLDOUT 2024-2025 ONE-SHOT ONLY"
+)
+ARCH153_HOLDOUT_START: Final[date] = date(2024, 1, 1)
+ARCH153_HOLDOUT_END_INCLUSIVE: Final[date] = date(2025, 12, 31)
+DEFAULT_HOLDOUT_SYMBOLS: Final[tuple[str, ...]] = ("SPY",) + tuple(
+    sorted(ARCH153_EQUITY_SYMBOLS)
+)
+ALPACA_DATA_HOST: Final[str] = "data.alpaca.markets"
 ALPACA_BARS_BASE_URL: Final[str] = "https://data.alpaca.markets/v2/stocks"
 _PROTECTED_ROOTS: Final[tuple[Path, ...]] = (
     Path(r"F:\AI\ai-trading-bot"),
@@ -250,6 +266,7 @@ class AlpacaSipBarsFetcher:
         self._secrets: ScopedAlpacaSecrets = scoped
         self._rate_limit_seconds = rate_limit_seconds
         self._sleep = sleep_fn
+        self._conn: http.client.HTTPSConnection | None = None
 
     def __enter__(self) -> AlpacaSipBarsFetcher:
         return self
@@ -258,32 +275,55 @@ class AlpacaSipBarsFetcher:
         self.close()
 
     def close(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
         if self._owns_secrets:
             self._secrets.close()
 
-    def _fetch_page(self, url: str) -> dict[str, object]:
+    def _fetch_page(self, path_and_query: str) -> dict[str, object]:
         def _send(api_key: str, api_secret: str) -> dict[str, object]:
-            req = urllib.request.Request(
-                url,
-                headers={
-                    "APCA-API-KEY-ID": api_key,
-                    "APCA-API-SECRET-KEY": api_secret,
-                    "Accept": "application/json",
-                },
-                method="GET",
-            )
-            with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310
-                return dict(json.loads(resp.read().decode("utf-8")))
+            headers = {
+                "APCA-API-KEY-ID": api_key,
+                "APCA-API-SECRET-KEY": api_secret,
+                "Accept": "application/json",
+                "Connection": "keep-alive",
+            }
+            for attempt in range(2):
+                if self._conn is None:
+                    self._conn = http.client.HTTPSConnection(
+                        ALPACA_DATA_HOST, timeout=30
+                    )
+                try:
+                    self._conn.request("GET", path_and_query, headers=headers)
+                    resp = self._conn.getresponse()
+                    raw = resp.read()
+                    if resp.status != 200:
+                        raise Arch153DataOperatorError(
+                            f"ALPACA_HTTP_STATUS:{resp.status}"
+                        )
+                    return dict(json.loads(raw.decode("utf-8")))
+                except (http.client.HTTPException, OSError):
+                    try:
+                        self._conn.close()
+                    except Exception:
+                        pass
+                    self._conn = None
+                    if attempt == 1:
+                        raise
+            raise Arch153DataOperatorError("ALPACA_FETCH_RETRY_EXHAUSTED")
 
         return self._secrets.use(_send)
 
-    def fetch_symbol_bars(
+    def _fetch_bars_unvalidated_dates(
         self,
         symbol: str,
         start_date: date,
         end_date_inclusive: date,
     ) -> tuple[SparseMinuteBar, ...]:
-        validate_development_window(start_date, end_date_inclusive)
         if symbol not in ARCH153_SYMBOL_TO_INSTRUMENT:
             raise Arch153DataOperatorError(f"UNKNOWN_UNIVERSE_SYMBOL:{symbol}")
         start_iso = f"{start_date.isoformat()}T09:00:00Z"
@@ -303,11 +343,11 @@ class AlpacaSipBarsFetcher:
             }
             if page_token is not None:
                 query["page_token"] = page_token
-            url = (
-                f"{ALPACA_BARS_BASE_URL}/{urllib.parse.quote(symbol)}/bars?"
+            path_q = (
+                f"/v2/stocks/{urllib.parse.quote(symbol)}/bars?"
                 + urllib.parse.urlencode(query)
             )
-            payload = self._fetch_page(url)
+            payload = self._fetch_page(path_q)
 
             bars_raw = payload.get("bars")
             if isinstance(bars_raw, list):
@@ -332,6 +372,33 @@ class AlpacaSipBarsFetcher:
             if self._rate_limit_seconds > 0:
                 self._sleep(self._rate_limit_seconds)
         return tuple(collected)
+
+    def fetch_symbol_bars(
+        self,
+        symbol: str,
+        start_date: date,
+        end_date_inclusive: date,
+    ) -> tuple[SparseMinuteBar, ...]:
+        validate_development_window(start_date, end_date_inclusive)
+        return self._fetch_bars_unvalidated_dates(
+            symbol, start_date, end_date_inclusive
+        )
+
+    def fetch_holdout_symbol_bars(
+        self,
+        symbol: str,
+        start_date: date = ARCH153_HOLDOUT_START,
+        end_date_inclusive: date = ARCH153_HOLDOUT_END_INCLUSIVE,
+    ) -> tuple[SparseMinuteBar, ...]:
+        if (
+            start_date < ARCH153_HOLDOUT_START
+            or end_date_inclusive > ARCH153_HOLDOUT_END_INCLUSIVE
+            or start_date > end_date_inclusive
+        ):
+            raise Arch153DataOperatorError("INVALID_HOLDOUT_DATE_WINDOW")
+        return self._fetch_bars_unvalidated_dates(
+            symbol, start_date, end_date_inclusive
+        )
 
 
 def execute_arch153_acquisition(
@@ -444,8 +511,125 @@ def operator_help() -> str:
     )
 
 
+def execute_arch153_holdout_acquisition(
+    *,
+    interlock: str,
+    custody_root: Path = DEFAULT_ARCH153_HOLDOUT_ROOT,
+    symbols: Sequence[str] = DEFAULT_HOLDOUT_SYMBOLS,
+    start_date: date = ARCH153_HOLDOUT_START,
+    end_date_inclusive: date = ARCH153_HOLDOUT_END_INCLUSIVE,
+    fetcher: AlpacaSipBarsFetcher,
+    authority: HistoricalIntradaySessionAuthority | None = None,
+    verbose: bool = False,
+) -> dict[str, object]:
+    """Execute one-shot guarded 2024-2025 sealed holdout acquisition."""
+    if interlock != ARCH153_HOLDOUT_INTERLOCK:
+        raise Arch153DataOperatorError("INVALID_HOLDOUT_INTERLOCK")
+    if (
+        start_date < ARCH153_HOLDOUT_START
+        or end_date_inclusive > ARCH153_HOLDOUT_END_INCLUSIVE
+        or start_date > end_date_inclusive
+    ):
+        raise Arch153DataOperatorError("INVALID_HOLDOUT_DATE_WINDOW")
+    safe_root = _assert_safe_custody_root(custody_root)
+    manifest_path = safe_root / "manifest.json"
+    if manifest_path.exists():
+        raise Arch153DataOperatorError("HOLDOUT_MANIFEST_ALREADY_EXISTS")
+
+    auth = authority or published_session_authority()
+    symbol_entries: list[dict[str, object]] = []
+    total_bars = 0
+    ordered_syms = tuple(symbols)
+    total_syms = len(ordered_syms)
+
+    for idx, symbol in enumerate(ordered_syms, start=1):
+        if verbose:
+            print(
+                f"[{idx}/{total_syms}] Holdout {symbol} "
+                f"({start_date.isoformat()}..{end_date_inclusive.isoformat()})...",
+                flush=True,
+            )
+        raw_bars = fetcher.fetch_holdout_symbol_bars(
+            symbol, start_date, end_date_inclusive
+        )
+        by_ts: dict[datetime, SparseMinuteBar] = {}
+        for bar in raw_bars:
+            s_date = bar.timestamp_utc.astimezone(_NEW_YORK).date()
+            if not (start_date <= s_date <= end_date_inclusive):
+                continue
+            schedule = auth.schedule_for(s_date)
+            if schedule is None:
+                continue
+            if not (
+                schedule.opens_at
+                <= bar.timestamp_utc
+                <= schedule.closes_at - timedelta(minutes=1)
+            ):
+                continue
+            by_ts[bar.timestamp_utc] = bar
+        ordered = [by_ts[ts] for ts in sorted(by_ts.keys())]
+        buf = io.StringIO()
+        buf.write("timestamp_utc,open,high,low,close,volume\n")
+        for b in ordered:
+            buf.write(
+                f"{b.timestamp_utc.isoformat()},{format(b.open, 'f')},"
+                f"{format(b.high, 'f')},{format(b.low, 'f')},"
+                f"{format(b.close, 'f')},{b.volume}\n"
+            )
+        gz_bytes = gzip.compress(buf.getvalue().encode("utf-8"), mtime=0)
+        rel_path = f"bars/{symbol}.csv.gz"
+        out_file = safe_root / rel_path
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_bytes(gz_bytes)
+        gz_sha = hashlib.sha256(gz_bytes).hexdigest()
+        total_bars += len(ordered)
+        symbol_entries.append(
+            {
+                "symbol": symbol,
+                "relative_path": rel_path,
+                "gzip_sha256": gz_sha,
+                "gzip_bytes": len(gz_bytes),
+                "observed_bars": len(ordered),
+                "first_timestamp_utc": (
+                    ordered[0].timestamp_utc.isoformat() if ordered else ""
+                ),
+                "last_timestamp_utc": (
+                    ordered[-1].timestamp_utc.isoformat() if ordered else ""
+                ),
+            }
+        )
+        if verbose:
+            print(
+                f"[{idx}/{total_syms}] Wrote holdout {symbol}: "
+                f"{len(ordered):,} bars ({len(gz_bytes):,} bytes)",
+                flush=True,
+            )
+
+    manifest_body = {
+        "schema": "arch153-sparse-intraday-custody/v1",
+        "stage": "SEALED_HOLDOUT",
+        "start_date": start_date.isoformat(),
+        "end_date_inclusive": end_date_inclusive.isoformat(),
+        "symbols": symbol_entries,
+    }
+    canon = json.dumps(manifest_body, sort_keys=True, separators=(",", ":"))
+    manifest_sha = hashlib.sha256(canon.encode("utf-8")).hexdigest()
+    manifest_body["manifest_sha256"] = manifest_sha
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(
+        json.dumps(manifest_body, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return {
+        "manifest_path": str(manifest_path),
+        "manifest_sha256": manifest_sha,
+        "total_observed_bars": total_bars,
+        "symbol_count": len(symbol_entries),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Effect-free CLI supporting dry-run plan inspection and interlocked acquire."""
+    """Effect-free CLI supporting dry-run plan, dev acquire, and holdout acquire."""
     parser = argparse.ArgumentParser(description=operator_help())
     sub = parser.add_subparsers(dest="action")
 
@@ -468,6 +652,19 @@ def main(argv: list[str] | None = None) -> int:
     acq_cmd.add_argument("--start-date", default="2016-01-01")
     acq_cmd.add_argument("--end-date", default="2023-12-31")
 
+    hold_cmd = sub.add_parser(
+        "acquire-holdout",
+        help="run one-shot interlocked 2024-2025 sealed holdout acquisition",
+    )
+    hold_cmd.add_argument("--interlock", required=True)
+    hold_cmd.add_argument(
+        "--custody-root",
+        type=Path,
+        default=DEFAULT_ARCH153_HOLDOUT_ROOT,
+    )
+    hold_cmd.add_argument("--start-date", default="2024-01-01")
+    hold_cmd.add_argument("--end-date", default="2025-12-31")
+
     args = parser.parse_args(argv)
     if args.action is None:
         parser.print_help()
@@ -475,6 +672,18 @@ def main(argv: list[str] | None = None) -> int:
     try:
         start_d = date.fromisoformat(args.start_date)
         end_d = date.fromisoformat(args.end_date)
+        if args.action == "acquire-holdout":
+            with AlpacaSipBarsFetcher(rate_limit_seconds=0.15) as fetcher:
+                hold_summary = execute_arch153_holdout_acquisition(
+                    interlock=args.interlock,
+                    custody_root=args.custody_root,
+                    start_date=start_d,
+                    end_date_inclusive=end_d,
+                    fetcher=fetcher,
+                    verbose=True,
+                )
+            print(json.dumps(hold_summary, sort_keys=True))
+            return 0
         plan = build_acquisition_plan(
             custody_root=args.custody_root,
             start_date=start_d,
@@ -494,7 +703,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             return 0
-        with AlpacaSipBarsFetcher() as fetcher:
+        with AlpacaSipBarsFetcher(rate_limit_seconds=0.15) as fetcher:
             summary = execute_arch153_acquisition(
                 interlock=args.interlock,
                 plan=plan,

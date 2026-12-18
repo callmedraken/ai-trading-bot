@@ -14,11 +14,13 @@ import pytest
 
 from trading_bot.experiments.arch153_data_operator import (
     ARCH153_ACQUISITION_INTERLOCK,
+    ARCH153_HOLDOUT_2026_INTERLOCK,
     ARCH153_HOLDOUT_INTERLOCK,
     AlpacaSipBarsFetcher,
     Arch153DataOperatorError,
     build_acquisition_plan,
     execute_arch153_acquisition,
+    execute_arch153_holdout_2026_acquisition,
     execute_arch153_holdout_acquisition,
 )
 from trading_bot.experiments.arch153_data_operator import (
@@ -626,3 +628,94 @@ def test_frozen_g2_f1_lc_eod_spec_and_holdout_operator(tmp_path: Path) -> None:
     )
     assert res["total_observed_bars"] == 1
     assert (hold_root / "manifest.json").is_file()
+
+
+def test_holdout_2026_operator_guards_and_late_2026_fallback(tmp_path: Path) -> None:
+    """2026 holdout operator enforces interlock, date bounds, and session filter."""
+
+    class _Fake2026Fetcher:
+        def fetch_holdout_2026_symbol_bars(
+            self, symbol: str, start_date: date, end_date_inclusive: date
+        ) -> tuple[SparseMinuteBar, ...]:
+            del start_date, end_date_inclusive
+            return (
+                # Published early-2026 regular bar (2026-01-02 09:30 ET = 14:30 UTC)
+                SparseMinuteBar(
+                    symbol,
+                    datetime(2026, 1, 2, 14, 30, tzinfo=UTC),
+                    Decimal("500"),
+                    Decimal("501"),
+                    Decimal("499"),
+                    Decimal("500.5"),
+                    1000,
+                ),
+                # Late-2026 regular bar beyond published authority (2026-11-10 10:00 ET)
+                SparseMinuteBar(
+                    symbol,
+                    datetime(2026, 11, 10, 15, 0, tzinfo=UTC),
+                    Decimal("510"),
+                    Decimal("511"),
+                    Decimal("509"),
+                    Decimal("510.5"),
+                    1000,
+                ),
+                # Thanksgiving 2026 holiday (2026-11-26) -> must be excluded
+                SparseMinuteBar(
+                    symbol,
+                    datetime(2026, 11, 26, 15, 0, tzinfo=UTC),
+                    Decimal("510"),
+                    Decimal("511"),
+                    Decimal("509"),
+                    Decimal("510.5"),
+                    1000,
+                ),
+                # After-hours bar on 2026-11-27 early close (14:00 ET) -> excluded
+                SparseMinuteBar(
+                    symbol,
+                    datetime(2026, 11, 27, 19, 0, tzinfo=UTC),
+                    Decimal("510"),
+                    Decimal("511"),
+                    Decimal("509"),
+                    Decimal("510.5"),
+                    1000,
+                ),
+            )
+
+    root26 = tmp_path / "holdout_2026"
+    with pytest.raises(
+        Arch153DataOperatorError, match="INVALID_HOLDOUT_2026_INTERLOCK"
+    ):
+        execute_arch153_holdout_2026_acquisition(
+            interlock="WRONG",
+            custody_root=root26,
+            symbols=("SPY",),
+            fetcher=_Fake2026Fetcher(),  # type: ignore[arg-type]
+        )
+    with pytest.raises(
+        Arch153DataOperatorError, match="INVALID_HOLDOUT_2026_DATE_WINDOW"
+    ):
+        execute_arch153_holdout_2026_acquisition(
+            interlock=ARCH153_HOLDOUT_2026_INTERLOCK,
+            custody_root=root26,
+            symbols=("SPY",),
+            start_date=date(2025, 12, 31),
+            fetcher=_Fake2026Fetcher(),  # type: ignore[arg-type]
+        )
+
+    res = execute_arch153_holdout_2026_acquisition(
+        interlock=ARCH153_HOLDOUT_2026_INTERLOCK,
+        custody_root=root26,
+        symbols=("SPY",),
+        fetcher=_Fake2026Fetcher(),  # type: ignore[arg-type]
+    )
+    assert res["total_observed_bars"] == 2
+    assert (root26 / "manifest.json").is_file()
+    with pytest.raises(
+        Arch153DataOperatorError, match="HOLDOUT_2026_MANIFEST_ALREADY_EXISTS"
+    ):
+        execute_arch153_holdout_2026_acquisition(
+            interlock=ARCH153_HOLDOUT_2026_INTERLOCK,
+            custody_root=root26,
+            symbols=("SPY",),
+            fetcher=_Fake2026Fetcher(),  # type: ignore[arg-type]
+        )

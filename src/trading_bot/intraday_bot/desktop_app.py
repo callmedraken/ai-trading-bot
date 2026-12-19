@@ -31,6 +31,10 @@ from trading_bot.intraday_bot.execution_engine import (
     ManagedIntradayPosition,
 )
 from trading_bot.intraday_bot.market_feed import FeedHealthState
+from trading_bot.intraday_bot.path_a_strategy import (
+    PATH_A_STRATEGY_ID,
+    PathAOpenPosition,
+)
 from trading_bot.intraday_bot.state_store import (
     DEFAULT_BOT2_DATA_ROOT,
     ShadowBurnInVerdict,
@@ -406,6 +410,200 @@ def create_intraday_bot_window(
     return IntradayBotWindow()
 
 
+@dataclass(frozen=True, slots=True)
+class PathADashboardSnapshot:
+    """Immutable view-model for Bot 2 Path A (`E1c_All24`, 15:50 ET) dashboard."""
+
+    execution_mode: ExecutionMode
+    kill_switch_active: bool
+    kill_switch_reason: str
+    session_date_iso: str
+    account_equity_usd: Decimal
+    allocated_budget_usd: Decimal
+    allocation_pct: Decimal
+    max_positions: int
+    countdown_text: str
+    open_positions: tuple[PathAOpenPosition, ...]
+    watchlist_ibs: tuple[tuple[str, Decimal], ...] = ()
+    recent_alert_headlines: tuple[str, ...] = ()
+
+
+def compute_path_a_countdown(
+    *,
+    now_utc: datetime,
+    decision_at_utc: datetime,
+) -> str:
+    """Return human-readable countdown text to the daily 15:50 ET Path A window."""
+    now_norm = normalize_utc(now_utc, "now_utc")
+    dec_norm = normalize_utc(decision_at_utc, "decision_at_utc")
+    remaining = int((dec_norm - now_norm).total_seconds())
+    if remaining <= 0:
+        return "15:50 ET Decision Window: READY / COMPLETED"
+    return f"Next 15:50 ET Decision in {_format_hms(remaining)}"
+
+
+def create_path_a_window(
+    *,
+    initial_snapshot: PathADashboardSnapshot | None = None,
+    on_kill_switch: Callable[[], None] | None = None,
+) -> object:
+    """Instantiate the standalone PySide6 Path A (`E1c_All24`) Bot 2 window."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import (
+        QHBoxLayout,
+        QHeaderView,
+        QLabel,
+        QListWidget,
+        QMainWindow,
+        QPushButton,
+        QTableWidget,
+        QTableWidgetItem,
+        QVBoxLayout,
+        QWidget,
+    )
+
+    class PathABot2Window(QMainWindow):
+        """Standalone desktop console for Bot 2 Path A (`E1c_All24` on Robinhood)."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self._on_kill_switch = on_kill_switch
+            self._kill_switch_latched = False
+            self.setWindowTitle(f"{APP_DISPLAY_NAME} — Path A ({PATH_A_STRATEGY_ID})")
+            self.resize(960, 640)
+
+            central = QWidget(self)
+            root = QVBoxLayout(central)
+            root.setSpacing(10)
+
+            self.mode_banner = QLabel(
+                "MODE: READ_ONLY_SHADOW (DISARMED — ROBINHOOD PATH A)", self
+            )
+            self.mode_banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.mode_banner.setStyleSheet(
+                "background-color: #1e3a8a; color: white; font-weight: bold; "
+                "padding: 8px; border-radius: 4px;"
+            )
+            root.addWidget(self.mode_banner)
+
+            status_row = QHBoxLayout()
+            self.budget_label = QLabel("Budget: $0.00 (50% of Equity)", self)
+            self.slots_label = QLabel("Slots: 0/4", self)
+            self.countdown_label = QLabel("Next 15:50 ET Decision: --", self)
+            status_row.addWidget(self.budget_label)
+            status_row.addWidget(self.slots_label)
+            status_row.addWidget(self.countdown_label, stretch=1)
+            root.addLayout(status_row)
+
+            self.positions_table = QTableWidget(0, 5, self)
+            self.positions_table.setHorizontalHeaderLabels(
+                ["Symbol", "Bot 2 Shares", "Entry Price", "Entry Date", "Days Held"]
+            )
+            self.positions_table.horizontalHeader().setSectionResizeMode(
+                QHeaderView.ResizeMode.Stretch
+            )
+            root.addWidget(self.positions_table, stretch=2)
+
+            self.watchlist_table = QTableWidget(0, 2, self)
+            self.watchlist_table.setHorizontalHeaderLabels(
+                ["ETF Watchlist (Lowest IBS)", "IBS"]
+            )
+            self.watchlist_table.horizontalHeader().setSectionResizeMode(
+                QHeaderView.ResizeMode.Stretch
+            )
+            root.addWidget(self.watchlist_table, stretch=1)
+
+            self.alerts_list = QListWidget(self)
+            root.addWidget(self.alerts_list, stretch=1)
+
+            self.kill_switch_button = QPushButton(
+                "BOT 2 KILL SWITCH && FLATTEN BOT 2 LOTS ONLY", self
+            )
+            self.kill_switch_button.setStyleSheet(
+                "background-color: #b91c1c; color: white; font-weight: bold; "
+                "padding: 10px;"
+            )
+            self.kill_switch_button.clicked.connect(self._handle_kill_switch_click)
+            root.addWidget(self.kill_switch_button)
+
+            self.setCentralWidget(central)
+            if initial_snapshot is not None:
+                self.apply_snapshot(initial_snapshot)
+
+        def _handle_kill_switch_click(self) -> None:
+            self._kill_switch_latched = True
+            self.mode_banner.setText("BOT 2 KILL SWITCH LATCHED — FLATTENED BOT 2 LOTS")
+            self.mode_banner.setStyleSheet(
+                "background-color: #991b1b; color: white; font-weight: bold; "
+                "padding: 8px; border-radius: 4px;"
+            )
+            if self._on_kill_switch is not None:
+                self._on_kill_switch()
+
+        def apply_snapshot(self, snapshot: PathADashboardSnapshot) -> None:
+            if snapshot.kill_switch_active:
+                self._kill_switch_latched = True
+                self.mode_banner.setText(
+                    f"KILL SWITCH LATCHED: {snapshot.kill_switch_reason}"
+                )
+                self.mode_banner.setStyleSheet(
+                    "background-color: #991b1b; color: white; font-weight: bold; "
+                    "padding: 8px; border-radius: 4px;"
+                )
+            elif snapshot.execution_mode is ExecutionMode.LIVE_ARMED:
+                self.mode_banner.setText("MODE: LIVE_ARMED (ROBINHOOD PATH A)")
+                self.mode_banner.setStyleSheet(
+                    "background-color: #166534; color: white; font-weight: bold; "
+                    "padding: 8px; border-radius: 4px;"
+                )
+            else:
+                self.mode_banner.setText(
+                    "MODE: READ_ONLY_SHADOW (DISARMED — ROBINHOOD PATH A)"
+                )
+                self.mode_banner.setStyleSheet(
+                    "background-color: #1e3a8a; color: white; font-weight: bold; "
+                    "padding: 8px; border-radius: 4px;"
+                )
+
+            self.budget_label.setText(
+                f"Budget: ${snapshot.allocated_budget_usd:.2f} "
+                f"({snapshot.allocation_pct:.0f}% of "
+                f"${snapshot.account_equity_usd:.2f})"
+            )
+            self.slots_label.setText(
+                f"Slots: {len(snapshot.open_positions)}/{snapshot.max_positions}"
+            )
+            self.countdown_label.setText(snapshot.countdown_text)
+
+            self.positions_table.setRowCount(len(snapshot.open_positions))
+            for row_idx, pos in enumerate(snapshot.open_positions):
+                cells = (
+                    pos.symbol,
+                    str(pos.shares),
+                    f"{pos.entry_price:.2f}",
+                    pos.entry_session_date.isoformat(),
+                    str(pos.trading_days_held),
+                )
+                for col_idx, text in enumerate(cells):
+                    self.positions_table.setItem(
+                        row_idx, col_idx, QTableWidgetItem(text)
+                    )
+
+            top_watch = snapshot.watchlist_ibs[:8]
+            self.watchlist_table.setRowCount(len(top_watch))
+            for row_idx, (sym, ibs_val) in enumerate(top_watch):
+                self.watchlist_table.setItem(row_idx, 0, QTableWidgetItem(sym))
+                self.watchlist_table.setItem(
+                    row_idx, 1, QTableWidgetItem(f"{ibs_val:.3f}")
+                )
+
+            self.alerts_list.clear()
+            for headline in snapshot.recent_alert_headlines:
+                self.alerts_list.addItem(headline)
+
+    return PathABot2Window()
+
+
 def build_cli_parser() -> argparse.ArgumentParser:
     """Effect-free CLI parser for the standalone Bot 2 desktop launcher."""
     parser = argparse.ArgumentParser(
@@ -422,6 +620,12 @@ def build_cli_parser() -> argparse.ArgumentParser:
         help="Isolated Bot 2 data root directory (default: F:\\AI\\intraday_bot_data).",
     )
     parser.add_argument(
+        "--strategy",
+        choices=("path_a", "legacy_intraday"),
+        default="path_a",
+        help="Bot 2 strategy console mode (default: path_a).",
+    )
+    parser.add_argument(
         "--check",
         action="store_true",
         help="Validate configuration and exit without opening the GUI window.",
@@ -434,7 +638,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_cli_parser().parse_args(argv)
     if args.check:
         print(
-            f"{APP_DISPLAY_NAME} | mode={ExecutionMode.READ_ONLY_SHADOW.value} | "
+            f"{APP_DISPLAY_NAME} | strategy={args.strategy} | "
+            f"mode={ExecutionMode.READ_ONLY_SHADOW.value} | "
             f"data_root={args.data_root}"
         )
         return 0
@@ -448,7 +653,11 @@ def main(argv: list[str] | None = None) -> int:
         from PySide6.QtWidgets import QApplication
 
         app = QApplication.instance() or QApplication(sys.argv)
-        window = create_intraday_bot_window()
+        window = (
+            create_path_a_window()
+            if args.strategy == "path_a"
+            else create_intraday_bot_window()
+        )
         window.show()  # type: ignore[attr-defined]
         return int(app.exec())
     finally:

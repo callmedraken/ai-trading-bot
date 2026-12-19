@@ -1,0 +1,291 @@
+"""Thin Robinhood MCP execution & account adapter for Bot 2 Path A.
+
+Wraps the reviewed ``RobinhoodCurrentLiveTransport`` (never undocumented APIs)
+and implements ``BrokerExecutionAdapterProtocol`` plus read-only account equity,
+position quantity, and live quote lookups used for Bot 1 / Bot 2 lot isolation.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from typing import Protocol
+
+from trading_bot.domain._validation import normalize_utc
+from trading_bot.intraday_bot.execution_engine import BrokerOrderReceipt
+
+
+@dataclass(frozen=True, slots=True)
+class PathAQuoteSnapshot:
+    """Live Robinhood NBBO/last quote snapshot for any Path A ETF."""
+
+    symbol: str
+    last_price: Decimal
+    bid_price: Decimal | None
+    ask_price: Decimal | None
+    observed_at_utc: datetime
+
+    @property
+    def midpoint(self) -> Decimal:
+        if self.bid_price is not None and self.ask_price is not None:
+            return (self.bid_price + self.ask_price) / Decimal("2")
+        return self.last_price
+
+
+class RobinhoodPathAAdapterError(RuntimeError):
+    """Fail-closed adapter error for Robinhood MCP Path A calls."""
+
+
+class RobinhoodLiveTransportProtocol(Protocol):
+    """Minimal reviewed subset of ``RobinhoodCurrentLiveTransport`` used by Bot 2."""
+
+    def get_portfolio(
+        self, arguments: Mapping[str, object]
+    ) -> Mapping[str, object]: ...
+
+    def get_equity_positions(
+        self, arguments: Mapping[str, object]
+    ) -> Mapping[str, object]: ...
+
+    def get_equity_quotes(
+        self, arguments: Mapping[str, object]
+    ) -> Mapping[str, object]: ...
+
+    def get_equity_orders(
+        self, arguments: Mapping[str, object]
+    ) -> Mapping[str, object]: ...
+
+    def review_equity_order(
+        self, arguments: Mapping[str, object]
+    ) -> Mapping[str, object]: ...
+
+    def place_equity_order(
+        self, arguments: Mapping[str, object]
+    ) -> Mapping[str, object]: ...
+
+
+_OPEN_ORDER_STATES = frozenset(
+    {"queued", "unconfirmed", "confirmed", "partially_filled", "pending", "open"}
+)
+
+
+def _parse_decimal(raw: object, field_name: str) -> Decimal:
+    if isinstance(raw, Decimal):
+        val = raw
+    elif isinstance(raw, (int, float, str)) and not isinstance(raw, bool):
+        try:
+            val = Decimal(str(raw).strip())
+        except InvalidOperation as exc:
+            raise RobinhoodPathAAdapterError(f"INVALID_DECIMAL:{field_name}") from exc
+    else:
+        raise RobinhoodPathAAdapterError(f"MISSING_DECIMAL:{field_name}")
+    if not val.is_finite():
+        raise RobinhoodPathAAdapterError(f"NON_FINITE_DECIMAL:{field_name}")
+    return val
+
+
+def _extract_rows(
+    payload: Mapping[str, object], keys: Sequence[str]
+) -> list[Mapping[str, object]]:
+    for key in keys:
+        candidate = payload.get(key)
+        if isinstance(candidate, list):
+            return [row for row in candidate if isinstance(row, Mapping)]
+    return []
+
+
+class RobinhoodPathAAdapter:
+    """Broker adapter wiring Bot 2 Path A to ``RobinhoodCurrentLiveTransport``."""
+
+    def __init__(
+        self,
+        *,
+        transport: RobinhoodLiveTransportProtocol,
+        account_number: str,
+    ) -> None:
+        if not isinstance(account_number, str) or not account_number.strip():
+            raise RobinhoodPathAAdapterError("INVALID_ACCOUNT_NUMBER")
+        self._transport = transport
+        self._account_number = account_number.strip()
+
+    @property
+    def account_number(self) -> str:
+        return self._account_number
+
+    def fetch_account_equity_usd(self) -> Decimal:
+        """Return current total Robinhood account equity in USD."""
+        payload = self._transport.get_portfolio(
+            {"account_number": self._account_number}
+        )
+        for key in ("equity", "market_value", "portfolio_equity", "total_equity"):
+            if key in payload and payload[key] is not None:
+                equity = _parse_decimal(payload[key], key)
+                if equity <= Decimal("0"):
+                    raise RobinhoodPathAAdapterError("NON_POSITIVE_ACCOUNT_EQUITY")
+                return equity
+        raise RobinhoodPathAAdapterError("ACCOUNT_EQUITY_MISSING")
+
+    def fetch_broker_share_quantities(self) -> dict[str, Decimal]:
+        """Return total Robinhood share quantities keyed by uppercase symbol."""
+        payload = self._transport.get_equity_positions(
+            {"account_number": self._account_number}
+        )
+        rows = _extract_rows(payload, ("positions", "results", "equity_positions"))
+        quantities: dict[str, Decimal] = {}
+        for row in rows:
+            raw_sym = row.get("symbol")
+            raw_qty = row.get("quantity")
+            if not isinstance(raw_sym, str) or not raw_sym.strip() or raw_qty is None:
+                continue
+            qty = _parse_decimal(raw_qty, f"position_qty:{raw_sym}")
+            if qty > Decimal("0"):
+                sym = raw_sym.strip().upper()
+                quantities[sym] = quantities.get(sym, Decimal("0")) + qty
+        return quantities
+
+    def fetch_live_quotes(
+        self,
+        symbols: Sequence[str],
+        *,
+        observed_at_utc: datetime,
+    ) -> dict[str, PathAQuoteSnapshot]:
+        """Fetch live Robinhood quotes for quote-sanity & spread checks."""
+        if not symbols:
+            return {}
+        obs_utc = normalize_utc(observed_at_utc, "observed_at_utc")
+        payload = self._transport.get_equity_quotes(
+            {"symbols": [s.strip().upper() for s in symbols]}
+        )
+        rows = _extract_rows(payload, ("quotes", "results", "equity_quotes"))
+        quotes: dict[str, PathAQuoteSnapshot] = {}
+        for row in rows:
+            raw_sym = row.get("symbol")
+            if not isinstance(raw_sym, str) or not raw_sym.strip():
+                continue
+            sym = raw_sym.strip().upper()
+            last_raw = (
+                row.get("last_trade_price")
+                or row.get("last_price")
+                or row.get("mark_price")
+                or row.get("price")
+            )
+            if last_raw is None:
+                continue
+            bid_raw = row.get("bid_price")
+            ask_raw = row.get("ask_price")
+            quotes[sym] = PathAQuoteSnapshot(
+                symbol=sym,
+                last_price=_parse_decimal(last_raw, f"last:{sym}"),
+                bid_price=_parse_decimal(bid_raw, f"bid:{sym}")
+                if bid_raw is not None
+                else None,
+                ask_price=_parse_decimal(ask_raw, f"ask:{sym}")
+                if ask_raw is not None
+                else None,
+                observed_at_utc=obs_utc,
+            )
+        return quotes
+
+    def list_open_broker_order_ids(self) -> frozenset[str]:
+        """Return currently open Robinhood equity order IDs for reconciliation."""
+        payload = self._transport.get_equity_orders(
+            {"account_number": self._account_number}
+        )
+        rows = _extract_rows(payload, ("orders", "results", "equity_orders"))
+        open_ids: set[str] = set()
+        for row in rows:
+            state = str(row.get("state", "")).strip().lower()
+            if state not in _OPEN_ORDER_STATES:
+                continue
+            order_id = row.get("order_id") or row.get("id")
+            if isinstance(order_id, str) and order_id.strip():
+                open_ids.add(order_id.strip())
+        return frozenset(open_ids)
+
+    def submit_buy_limit(
+        self,
+        *,
+        ref_id: str,
+        symbol: str,
+        quantity: Decimal,
+        limit_price: Decimal,
+        now_utc: datetime,
+    ) -> BrokerOrderReceipt:
+        """Review and submit a regular-hours GFD limit BUY order via Robinhood MCP."""
+        return self._submit_limit_order(
+            ref_id=ref_id,
+            symbol=symbol,
+            side="buy",
+            quantity=quantity,
+            limit_price=limit_price,
+            now_utc=now_utc,
+        )
+
+    def submit_sell_exit(
+        self,
+        *,
+        ref_id: str,
+        symbol: str,
+        quantity: Decimal,
+        reference_price: Decimal,
+        aggressive: bool,
+        now_utc: datetime,
+    ) -> BrokerOrderReceipt:
+        """Review and submit a regular-hours GFD limit SELL order via Robinhood MCP."""
+        del aggressive
+        return self._submit_limit_order(
+            ref_id=ref_id,
+            symbol=symbol,
+            side="sell",
+            quantity=quantity,
+            limit_price=reference_price,
+            now_utc=now_utc,
+        )
+
+    def _submit_limit_order(
+        self,
+        *,
+        ref_id: str,
+        symbol: str,
+        side: str,
+        quantity: Decimal,
+        limit_price: Decimal,
+        now_utc: datetime,
+    ) -> BrokerOrderReceipt:
+        ts_utc = normalize_utc(now_utc, "now_utc")
+        qty = _parse_decimal(quantity, "quantity")
+        px = _parse_decimal(limit_price, "limit_price")
+        if qty <= Decimal("0") or px <= Decimal("0"):
+            raise RobinhoodPathAAdapterError("INVALID_ORDER_QTY_OR_PRICE")
+        sym = symbol.strip().upper()
+        base_args: dict[str, object] = {
+            "account_number": self._account_number,
+            "symbol": sym,
+            "side": side,
+            "type": "limit",
+            "market_hours": "regular_hours",
+            "time_in_force": "gfd",
+            "quantity": str(qty),
+            "price": str(px),
+        }
+        review_resp = self._transport.review_equity_order(base_args)
+        if review_resp.get("rejected") is True or review_resp.get("valid") is False:
+            raise RobinhoodPathAAdapterError(f"ROBINHOOD_ORDER_REVIEW_REJECTED:{sym}")
+
+        place_args = dict(base_args)
+        place_args["ref_id"] = ref_id
+        place_resp = self._transport.place_equity_order(place_args)
+        broker_order_id = place_resp.get("order_id") or place_resp.get("id")
+        if not isinstance(broker_order_id, str) or not broker_order_id.strip():
+            raise RobinhoodPathAAdapterError(f"ROBINHOOD_ORDER_ID_MISSING:{sym}")
+        return BrokerOrderReceipt(
+            broker_order_id=broker_order_id.strip(),
+            ref_id=ref_id,
+            symbol=sym,
+            side=side.upper(),
+            filled_quantity=qty,
+            average_fill_price=px,
+            recorded_at_utc=ts_utc,
+        )

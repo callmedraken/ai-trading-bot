@@ -28,6 +28,7 @@ from trading_bot.intraday_bot.execution_engine import (
     ExecutionMode,
     ExitExecutionOutcome,
 )
+from trading_bot.intraday_bot.path_a_strategy import PathAOpenPosition
 from trading_bot.intraday_bot.signal_engine import SignalEvaluationAudit
 
 DEFAULT_BOT2_DATA_ROOT: Final[Path] = Path(r"F:\AI\intraday_bot_data")
@@ -190,6 +191,35 @@ CREATE TABLE IF NOT EXISTS bot2_trades (
     realized_pnl_usd TEXT,
     status TEXT NOT NULL,
     FOREIGN KEY (session_date) REFERENCES bot2_sessions(session_date)
+);
+
+CREATE TABLE IF NOT EXISTS path_a_positions (
+    position_id TEXT PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    shares INTEGER NOT NULL CHECK (shares > 0),
+    entry_session_date TEXT NOT NULL,
+    entry_price TEXT NOT NULL,
+    entry_broker_order_id TEXT,
+    trading_days_held INTEGER NOT NULL DEFAULT 0,
+    last_counted_session_date TEXT NOT NULL,
+    shadow_only INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    exit_session_date TEXT,
+    exit_price TEXT,
+    exit_reason TEXT,
+    exit_broker_order_id TEXT,
+    realized_pnl_usd TEXT
+);
+
+CREATE TABLE IF NOT EXISTS path_a_daily_runs (
+    session_date TEXT PRIMARY KEY,
+    plan_id TEXT NOT NULL,
+    execution_mode TEXT NOT NULL,
+    executed_at_utc TEXT NOT NULL,
+    exits_executed INTEGER NOT NULL DEFAULT 0,
+    entries_executed INTEGER NOT NULL DEFAULT 0,
+    realized_pnl_usd TEXT NOT NULL DEFAULT '0',
+    notes TEXT NOT NULL DEFAULT ''
 );
 """
 
@@ -665,3 +695,187 @@ class IntradayStateStore:
             failing_session_dates=tuple(failing_dates),
             reasons=tuple(reasons),
         )
+
+    # ------------------------------------------------------------------
+    # Path A multi-day isolated lot ledger & daily idempotency
+    # ------------------------------------------------------------------
+
+    def open_path_a_position(self, position: PathAOpenPosition) -> None:
+        """Persist a newly opened Bot 2 Path A lot (isolated from Bot 1 PM)."""
+        with self._write_tx() as cur:
+            existing = cur.execute(
+                "SELECT position_id FROM path_a_positions "
+                "WHERE symbol = ? AND status = 'OPEN' AND shadow_only = ?",
+                (position.symbol, 1 if position.shadow_only else 0),
+            ).fetchone()
+            if existing is not None:
+                raise IntradayStateStoreError(
+                    f"PATH_A_OPEN_POSITION_ALREADY_EXISTS:{position.symbol}"
+                )
+            cur.execute(
+                """
+                INSERT INTO path_a_positions (
+                    position_id, symbol, shares, entry_session_date,
+                    entry_price, entry_broker_order_id, trading_days_held,
+                    last_counted_session_date, shadow_only, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')
+                """,
+                (
+                    position.position_id,
+                    position.symbol,
+                    position.shares,
+                    position.entry_session_date.isoformat(),
+                    str(position.entry_price),
+                    position.entry_broker_order_id,
+                    position.trading_days_held,
+                    position.entry_session_date.isoformat(),
+                    1 if position.shadow_only else 0,
+                ),
+            )
+
+    def close_path_a_position(
+        self,
+        *,
+        position_id: str,
+        exit_session_date: date,
+        exit_price: Decimal,
+        exit_reason: str,
+        exit_broker_order_id: str | None,
+        realized_pnl_usd: Decimal,
+    ) -> None:
+        """Mark a persisted Bot 2 Path A lot CLOSED with realized PnL."""
+        with self._write_tx() as cur:
+            updated = cur.execute(
+                """
+                UPDATE path_a_positions
+                SET status = 'CLOSED',
+                    exit_session_date = ?,
+                    exit_price = ?,
+                    exit_reason = ?,
+                    exit_broker_order_id = ?,
+                    realized_pnl_usd = ?
+                WHERE position_id = ? AND status = 'OPEN'
+                """,
+                (
+                    exit_session_date.isoformat(),
+                    str(exit_price),
+                    exit_reason,
+                    exit_broker_order_id,
+                    str(realized_pnl_usd),
+                    position_id,
+                ),
+            ).rowcount
+            if updated != 1:
+                raise IntradayStateStoreError(
+                    f"PATH_A_OPEN_POSITION_NOT_FOUND:{position_id}"
+                )
+
+    def list_open_path_a_positions(
+        self,
+        *,
+        shadow_only: bool | None = None,
+    ) -> tuple[PathAOpenPosition, ...]:
+        """Return currently OPEN Bot 2 Path A lots in deterministic symbol order."""
+        if shadow_only is None:
+            rows = self._conn.execute(
+                "SELECT * FROM path_a_positions "
+                "WHERE status = 'OPEN' ORDER BY symbol ASC"
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM path_a_positions "
+                "WHERE status = 'OPEN' AND shadow_only = ? ORDER BY symbol ASC",
+                (1 if shadow_only else 0,),
+            ).fetchall()
+        return tuple(
+            PathAOpenPosition(
+                position_id=str(row["position_id"]),
+                symbol=str(row["symbol"]),
+                shares=int(row["shares"]),
+                entry_session_date=date.fromisoformat(str(row["entry_session_date"])),
+                entry_price=Decimal(str(row["entry_price"])),
+                entry_broker_order_id=(
+                    str(row["entry_broker_order_id"])
+                    if row["entry_broker_order_id"] is not None
+                    else None
+                ),
+                trading_days_held=int(row["trading_days_held"]),
+                shadow_only=bool(row["shadow_only"]),
+            )
+            for row in rows
+        )
+
+    def advance_path_a_trading_day(
+        self,
+        session_date: date,
+        *,
+        shadow_only: bool | None = None,
+    ) -> int:
+        """Idempotently increment trading_days_held for lots entered prior to today."""
+        iso = session_date.isoformat()
+        with self._write_tx() as cur:
+            if shadow_only is None:
+                res = cur.execute(
+                    """
+                    UPDATE path_a_positions
+                    SET trading_days_held = trading_days_held + 1,
+                        last_counted_session_date = ?
+                    WHERE status = 'OPEN' AND last_counted_session_date < ?
+                    """,
+                    (iso, iso),
+                )
+            else:
+                res = cur.execute(
+                    """
+                    UPDATE path_a_positions
+                    SET trading_days_held = trading_days_held + 1,
+                        last_counted_session_date = ?
+                    WHERE status = 'OPEN'
+                      AND shadow_only = ?
+                      AND last_counted_session_date < ?
+                    """,
+                    (iso, 1 if shadow_only else 0, iso),
+                )
+            return int(res.rowcount)
+
+    def has_completed_path_a_run(self, session_date: date) -> bool:
+        """Return True if the 15:50 ET Path A cycle completed for session_date."""
+        row = self._conn.execute(
+            "SELECT 1 FROM path_a_daily_runs WHERE session_date = ?",
+            (session_date.isoformat(),),
+        ).fetchone()
+        return row is not None
+
+    def record_path_a_daily_run(
+        self,
+        *,
+        session_date: date,
+        plan_id: str,
+        execution_mode: ExecutionMode,
+        executed_at_utc: datetime,
+        exits_executed: int,
+        entries_executed: int,
+        realized_pnl_usd: Decimal,
+        notes: str = "",
+    ) -> None:
+        """Persist completion of one daily Path A decision cycle (idempotency guard)."""
+        exec_utc = normalize_utc(executed_at_utc, "executed_at_utc")
+        with self._write_tx() as cur:
+            cur.execute(
+                """
+                INSERT INTO path_a_daily_runs (
+                    session_date, plan_id, execution_mode, executed_at_utc,
+                    exits_executed, entries_executed, realized_pnl_usd, notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_date.isoformat(),
+                    plan_id,
+                    execution_mode.value,
+                    exec_utc.isoformat(),
+                    exits_executed,
+                    entries_executed,
+                    str(realized_pnl_usd),
+                    notes,
+                ),
+            )

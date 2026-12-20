@@ -2,9 +2,9 @@
 
 ## Current transition — BOT2-PATH-A-DESKTOP-Q1 Bot 2 Path A (`E1c_All24`) desktop app, Robinhood OAuth read-only, Discord alerts, and `IntradayBot.exe`
 
-Verified `develop` baseline `db2a58942942bcbba048b175de8537727f7e6003` / tree
-`5023349145d87bb729d45aee27e03ba129321760` (hosted FULL CI `50613523533`
-100% green; `23/23` Bot 2 tests passing; **zero changes to
+Verified `develop` baseline `de964f24af8cfc0e3be0399f6fdc86f28c315cdb` / tree
+`18915a56d364e19e96c8ea0488553ccf46663e50` (hosted FULL CI `50616189801`
+100% green; `24/24` Bot 2 tests passing; **zero changes to
 `src/trading_bot/portfolio_manager/`**) completes the Bot 2 Path A desktop
 implementation:
 
@@ -30,9 +30,12 @@ implementation:
     Credential Manager (`AI_TRADING_BOT_BOT2_DISCORD_WEBHOOK_V1`).
 - **Polished Desktop App & Standalone Build:**
   - `desktop_app.py`, `path_a_controller.py`, `gui_preferences.py`: Dark/Light
-    PySide6 UI with KPI cards, live `15:50 ET` scheduler, Open Lots + 24-ETF
-    IBS Watchlist, and a `Settings` tab (Discord webhook, capital allocation/
-    cap, theme, Robinhood probe).
+    PySide6 UI with 4 tabs — `Dashboard` (KPI cards, live `15:50 ET` scheduler,
+    Open Lots + 24-ETF IBS Watchlist), `Performance` (Bot 2 Path A vs. `SPY`
+    Buy & Hold chart + Return/Alpha/Win-Rate KPIs backed by
+    `path_a_equity_curve`), `History` (Closed Trades + Daily 15:50 ET Cycles),
+    and `Settings` (Discord webhook, capital allocation/cap, theme, Robinhood
+    probe).
   - `launcher.py`, `build_standalone.py`: builds `F:\AI\IntradayBot\IntradayBot.exe`
     (rebuilt from `develop` after every Bot 2 update).
 

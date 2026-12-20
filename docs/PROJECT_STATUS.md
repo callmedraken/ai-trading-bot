@@ -6,8 +6,8 @@ Following Arch 153 intraday research (`2016–2023` development, `2024–2026` s
 holdout) and a clean 10-year (`2017–2026`) apples-to-apples allocation audit vs.
 Bot 1 PM (`strategy_k`) and `SPY`, **Bot 2 (`src/trading_bot/intraday_bot/`)**
 has locked its production strategy and completed its standalone Windows desktop
-application through `develop` commit `db2a58942942bcbba048b175de8537727f7e6003`
-(tree `5023349145d87bb729d45aee27e03ba129321760`, hosted FULL CI `50613523533`
+application through `develop` commit `de964f24af8cfc0e3be0399f6fdc86f28c315cdb`
+(tree `18915a56d364e19e96c8ea0488553ccf46663e50`, hosted FULL CI `50616189801`
 100% green) while leaving **Bot 1 (`src/trading_bot/portfolio_manager/`) 100%
 untouched**:
 
@@ -39,12 +39,14 @@ untouched**:
     future live use).
 - **Polished Desktop Console, Settings Tab & Standalone `.exe`:**
   - Dark/Light PySide6 desktop app (`desktop_app.py`, `path_a_controller.py`,
-    `gui_preferences.py`) with KPI cards, live `15:50 ET` holiday-aware
-    countdown, side-by-side Open Lots + 24-ETF IBS Watchlist (`BUY <= 0.20`
-    highlights), and a **`Settings` tab** for isolated `[BOT 2 INTRADAY]`
-    Discord alerts (Windows Credential Manager
-    `AI_TRADING_BOT_BOT2_DISCORD_WEBHOOK_V1`), capital allocation/cap, theme,
-    and read-only Robinhood connection probe.
+    `gui_preferences.py`) with 4 tabs: **`Dashboard`** (KPI cards, live
+    `15:50 ET` holiday-aware countdown, Open Lots + 24-ETF IBS Watchlist),
+    **`Performance`** (Bot 2 Path A vs. `SPY` Buy & Hold dual-line chart,
+    Return/Alpha/Win-Rate KPIs backed by `path_a_equity_curve` in SQLite),
+    **`History`** (Closed Trades + Daily 15:50 ET Cycles), and **`Settings`**
+    (isolated `[BOT 2 INTRADAY]` Discord alerts in Windows Credential Manager
+    `AI_TRADING_BOT_BOT2_DISCORD_WEBHOOK_V1`, capital allocation/cap, theme,
+    and read-only Robinhood connection probe).
   - Standalone PyInstaller packaging (`launcher.py`, `build_standalone.py`)
     targeting `F:\AI\IntradayBot\IntradayBot.exe` (separate process, single-
     instance lock, `F:\AI\intraday_bot_data`).

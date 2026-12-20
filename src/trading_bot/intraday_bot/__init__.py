@@ -45,6 +45,11 @@ from trading_bot.intraday_bot.market_feed import (
     RobinhoodQuoteSnapshot,
     validate_robinhood_quote_sanity,
 )
+from trading_bot.intraday_bot.path_a_controller import (
+    PathADesktopController,
+    latest_reference_session_date,
+    next_path_a_decision_window,
+)
 from trading_bot.intraday_bot.path_a_data import (
     AlpacaPathASnapshotFetcher,
     PathADataError,
@@ -165,6 +170,7 @@ __all__ = [
     "PathADashboardSnapshot",
     "PathADataError",
     "PathADecisionPlan",
+    "PathADesktopController",
     "PathAEntryIntent",
     "PathAExitIntent",
     "PathAExitReason",
@@ -198,5 +204,7 @@ __all__ = [
     "default_bot2_db_path",
     "evaluate_path_a_decision",
     "is_valid_discord_webhook_url",
+    "latest_reference_session_date",
+    "next_path_a_decision_window",
     "validate_robinhood_quote_sanity",
 ]

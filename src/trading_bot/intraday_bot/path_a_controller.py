@@ -1,0 +1,306 @@
+"""Live desktop controller & 15:50 ET NYSE scheduler for Bot 2 Path A.
+
+Architecture 147 runtime model:
+- Manual Start -> unattended daily 15:50 ET cycles -> manual Stop.
+- Always boots disarmed in ``ExecutionMode.READ_ONLY_SHADOW``.
+- Never touches ``src/trading_bot/portfolio_manager/``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from trading_bot.domain._validation import normalize_utc
+from trading_bot.intraday_bot.desktop_app import (
+    PathADashboardSnapshot,
+    compute_path_a_countdown,
+)
+from trading_bot.intraday_bot.execution_engine import ExecutionMode
+from trading_bot.intraday_bot.path_a_data import AlpacaPathASnapshotFetcher
+from trading_bot.intraday_bot.path_a_runner import (
+    PathABrokerAdapterProtocol,
+    PathADailyRunner,
+    PathADailyRunReport,
+)
+from trading_bot.intraday_bot.path_a_strategy import (
+    PathAConfig,
+    PathASymbolSnapshot,
+    compute_allocated_budget,
+    evaluate_path_a_decision,
+)
+from trading_bot.intraday_bot.session_runner import IntradayAlertSinkProtocol
+from trading_bot.intraday_bot.state_store import (
+    DEFAULT_BOT2_DATA_ROOT,
+    IntradayStateStore,
+    default_bot2_db_path,
+)
+from trading_bot.market_calendar import NYSEMarketCalendar
+from trading_bot.portfolio_manager.bot_isolation import SharedOrderOwnershipRegistry
+
+_ET = ZoneInfo("America/New_York")
+_DEFAULT_SHADOW_ACCOUNT_FP = "0" * 64
+
+
+def next_path_a_decision_window(
+    now_utc: datetime,
+    *,
+    hour_et: int = 15,
+    minute_et: int = 50,
+    calendar: NYSEMarketCalendar | None = None,
+) -> tuple[date, datetime, datetime]:
+    """Return ``(session_date, decision_at_utc, close_at_utc)`` for next 15:50 ET."""
+    cal = calendar or NYSEMarketCalendar()
+    now_norm = normalize_utc(now_utc, "now_utc")
+    now_et = now_norm.astimezone(_ET)
+
+    if cal.is_trading_session(now_norm):
+        today_close_et = datetime.combine(now_et.date(), time(16, 0), tzinfo=_ET)
+        if now_et < today_close_et:
+            dec_et = datetime.combine(
+                now_et.date(), time(hour_et, minute_et), tzinfo=_ET
+            )
+            return (
+                now_et.date(),
+                dec_et.astimezone(UTC),
+                today_close_et.astimezone(UTC),
+            )
+
+    nxt = cal.next_session(now_norm).session_date
+    dec_et = datetime.combine(nxt, time(hour_et, minute_et), tzinfo=_ET)
+    close_et = datetime.combine(nxt, time(16, 0), tzinfo=_ET)
+    return nxt, dec_et.astimezone(UTC), close_et.astimezone(UTC)
+
+
+def latest_reference_session_date(
+    now_utc: datetime,
+    *,
+    calendar: NYSEMarketCalendar | None = None,
+) -> date:
+    """Return today's date if market has opened today, else prior NYSE trading date."""
+    cal = calendar or NYSEMarketCalendar()
+    now_norm = normalize_utc(now_utc, "now_utc")
+    now_et = now_norm.astimezone(_ET)
+    if cal.is_trading_session(now_norm):
+        open_et = datetime.combine(now_et.date(), time(9, 31), tzinfo=_ET)
+        if now_et >= open_et:
+            return now_et.date()
+    return cal.previous_session(now_norm).session_date
+
+
+class PathADesktopController:
+    """Coordinates Path A state, live SIP refreshes, and daily 15:50 ET runs."""
+
+    def __init__(
+        self,
+        *,
+        data_root: Path = DEFAULT_BOT2_DATA_ROOT,
+        config: PathAConfig | None = None,
+        mode: ExecutionMode = ExecutionMode.READ_ONLY_SHADOW,
+        shadow_account_equity_usd: Decimal = Decimal("10000.00"),
+        account_fingerprint: str = _DEFAULT_SHADOW_ACCOUNT_FP,
+        broker_adapter: PathABrokerAdapterProtocol | None = None,
+        equity_fetcher: Callable[[], Decimal] | None = None,
+        snapshot_fetcher: Callable[[date, datetime], Mapping[str, PathASymbolSnapshot]]
+        | None = None,
+        alert_sink: IntradayAlertSinkProtocol | None = None,
+        calendar: NYSEMarketCalendar | None = None,
+    ) -> None:
+        self._data_root = data_root
+        self._config = config or PathAConfig()
+        self._mode = mode
+        self._shadow_equity = shadow_account_equity_usd
+        self._equity_fetcher = equity_fetcher
+        self._calendar = calendar or NYSEMarketCalendar()
+        self._store = IntradayStateStore(default_bot2_db_path(data_root))
+        self._registry = SharedOrderOwnershipRegistry(
+            data_root / "order_ownership.sqlite3"
+        )
+        self._runner = PathADailyRunner(
+            account_fingerprint=account_fingerprint,
+            state_store=self._store,
+            order_registry=self._registry,
+            config=self._config,
+            mode=mode,
+            broker_adapter=broker_adapter,
+            alert_sink=alert_sink,
+        )
+        if snapshot_fetcher is not None:
+            self._snapshot_fetcher = snapshot_fetcher
+        else:
+            alpaca = AlpacaPathASnapshotFetcher(symbols=self._config.universe)
+            self._snapshot_fetcher = lambda sd, ts: alpaca.fetch_snapshots(
+                session_date=sd, now_utc=ts
+            )
+
+        self._loop_running = False
+        self._last_equity = shadow_account_equity_usd
+        self._last_watchlist: tuple[tuple[str, Decimal], ...] = ()
+        self._last_prices: dict[str, Decimal] = {}
+        self._headlines: list[str] = [
+            f"Initialized Path A ({mode.value}) | DB={self._store.db_path}"
+        ]
+
+    @property
+    def loop_running(self) -> bool:
+        return self._loop_running
+
+    @property
+    def store(self) -> IntradayStateStore:
+        return self._store
+
+    def close(self) -> None:
+        self._store.close()
+
+    def start_loop(self) -> None:
+        self._loop_running = True
+        self._append_headline("15:50 ET daily loop STARTED (manual Start)")
+
+    def stop_loop(self) -> None:
+        self._loop_running = False
+        self._append_headline("15:50 ET daily loop STOPPED (manual Stop)")
+
+    def clear_kill_switch(self, now_utc: datetime) -> None:
+        self._store.set_kill_switch_latched(
+            False, reason="OPERATOR_CLEARED", now_utc=now_utc
+        )
+        self._append_headline("Kill switch cleared by operator")
+
+    def _append_headline(self, text: str) -> None:
+        stamp = datetime.now(UTC).astimezone(_ET).strftime("%H:%M:%S ET")
+        self._headlines.insert(0, f"[{stamp}] {text}")
+        del self._headlines[30:]
+
+    def _resolve_equity(self) -> Decimal:
+        if self._equity_fetcher is not None:
+            self._last_equity = self._equity_fetcher()
+        return self._last_equity
+
+    def build_snapshot(self, now_utc: datetime) -> PathADashboardSnapshot:
+        """Build an immutable dashboard snapshot without blocking on network I/O."""
+        now_norm = normalize_utc(now_utc, "now_utc")
+        session_date, decision_utc, _ = next_path_a_decision_window(
+            now_norm,
+            hour_et=self._config.decision_hour_et,
+            minute_et=self._config.decision_minute_et,
+            calendar=self._calendar,
+        )
+        shadow_only = self._mode is ExecutionMode.READ_ONLY_SHADOW
+        open_pos = self._store.list_open_path_a_positions(shadow_only=shadow_only)
+        latched, latch_reason = self._store.get_kill_switch_latched()
+        allocated, _ = compute_allocated_budget(
+            account_equity_usd=self._last_equity,
+            config=self._config,
+        )
+        if self._store.has_completed_path_a_run(session_date):
+            countdown = f"{session_date.isoformat()} 15:50 ET Cycle: COMPLETED"
+        else:
+            prefix = "[RUNNING] " if self._loop_running else "[STOPPED] "
+            countdown = prefix + compute_path_a_countdown(
+                now_utc=now_norm, decision_at_utc=decision_utc
+            )
+        return PathADashboardSnapshot(
+            execution_mode=self._mode,
+            kill_switch_active=latched,
+            kill_switch_reason=latch_reason,
+            session_date_iso=session_date.isoformat(),
+            account_equity_usd=self._last_equity,
+            allocated_budget_usd=allocated,
+            allocation_pct=self._config.account_allocation_fraction * Decimal("100"),
+            max_positions=self._config.max_positions,
+            countdown_text=countdown,
+            open_positions=open_pos,
+            watchlist_ibs=self._last_watchlist,
+            recent_alert_headlines=tuple(self._headlines),
+        )
+
+    def refresh_watchlist(self, now_utc: datetime) -> PathADashboardSnapshot:
+        """Fetch latest 24-ETF SIP snapshots (read-only) and update IBS watchlist."""
+        now_norm = normalize_utc(now_utc, "now_utc")
+        ref_date = latest_reference_session_date(now_norm, calendar=self._calendar)
+        query_end = (
+            now_norm
+            if ref_date == now_norm.astimezone(_ET).date()
+            else datetime.combine(ref_date, time(16, 0), tzinfo=_ET).astimezone(UTC)
+        )
+        equity = self._resolve_equity()
+        snapshots = self._snapshot_fetcher(ref_date, query_end)
+        self._last_prices = {s: snap.current_price for s, snap in snapshots.items()}
+        shadow_only = self._mode is ExecutionMode.READ_ONLY_SHADOW
+        open_pos = self._store.list_open_path_a_positions(shadow_only=shadow_only)
+        plan = evaluate_path_a_decision(
+            session_date=ref_date,
+            evaluated_at_utc=now_norm,
+            account_equity_usd=equity,
+            snapshots_by_symbol=snapshots,
+            open_positions=open_pos,
+            config=self._config,
+        )
+        self._last_watchlist = plan.watchlist_ibs
+        qual_count = sum(
+            1
+            for _, ibs in plan.watchlist_ibs
+            if ibs <= self._config.ibs_entry_threshold
+        )
+        self._append_headline(
+            f"Watchlist refreshed ({ref_date.isoformat()}): "
+            f"{qual_count} ETFs with IBS <= {self._config.ibs_entry_threshold}"
+        )
+        return self.build_snapshot(now_norm)
+
+    def maybe_run_scheduled_cycle(
+        self, now_utc: datetime
+    ) -> PathADailyRunReport | None:
+        """Execute today's 15:50 ET cycle if loop is running and inside window."""
+        if not self._loop_running:
+            return None
+        now_norm = normalize_utc(now_utc, "now_utc")
+        if not self._calendar.is_trading_session(now_norm):
+            return None
+        session_date, decision_utc, close_utc = next_path_a_decision_window(
+            now_norm,
+            hour_et=self._config.decision_hour_et,
+            minute_et=self._config.decision_minute_et,
+            calendar=self._calendar,
+        )
+        if not (decision_utc <= now_norm < close_utc - timedelta(seconds=30)):
+            return None
+        if self._store.has_completed_path_a_run(session_date):
+            return None
+
+        equity = self._resolve_equity()
+        snapshots = self._snapshot_fetcher(session_date, now_norm)
+        self._last_prices = {s: snap.current_price for s, snap in snapshots.items()}
+        report = self._runner.run_daily_cycle(
+            session_date=session_date,
+            now_utc=now_norm,
+            account_equity_usd=equity,
+            snapshots_by_symbol=snapshots,
+        )
+        if report.plan is not None:
+            self._last_watchlist = report.plan.watchlist_ibs
+        self._append_headline(
+            f"Cycle {session_date.isoformat()} {report.status}: "
+            f"exits={report.exits_executed} entries={report.entries_executed} "
+            f"open={len(report.open_positions_after)}/{self._config.max_positions}"
+        )
+        return report
+
+    def trigger_kill_switch(self, now_utc: datetime) -> int:
+        """Latch kill switch, stop loop, and flatten ONLY Bot 2's tracked lots."""
+        now_norm = normalize_utc(now_utc, "now_utc")
+        self._loop_running = False
+        ref_date = latest_reference_session_date(now_norm, calendar=self._calendar)
+        closed = self._runner.trigger_emergency_flatten(
+            session_date=ref_date,
+            now_utc=now_norm,
+            reference_prices=self._last_prices,
+            reason="OPERATOR_KILL_SWITCH",
+        )
+        self._append_headline(
+            f"KILL SWITCH LATCHED: flattened {closed} Bot 2 Path A lots"
+        )
+        return closed

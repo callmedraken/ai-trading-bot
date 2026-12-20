@@ -26,6 +26,7 @@ from trading_bot.intraday_bot import (
     PathADailyRunner,
     PathADashboardSnapshot,
     PathADataError,
+    PathADesktopController,
     PathAExitReason,
     PathAOpenPosition,
     PathAQuoteSnapshot,
@@ -37,6 +38,7 @@ from trading_bot.intraday_bot import (
     compute_path_a_countdown,
     create_path_a_window,
     evaluate_path_a_decision,
+    next_path_a_decision_window,
 )
 from trading_bot.intraday_bot.desktop_app import main as desktop_main
 from trading_bot.portfolio_manager.bot_isolation import (
@@ -567,3 +569,74 @@ def test_path_a_desktop_window_and_cli_check(
     out = capsys.readouterr().out
     assert "strategy=path_a" in out
     assert "READ_ONLY_SHADOW" in out
+
+
+def test_path_a_desktop_controller_schedule_refresh_and_buttons(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    # Saturday -> next decision window is Monday 15:50 ET
+    sat_utc = datetime(2026, 6, 20, 18, 0, tzinfo=_UTC)
+    nxt_date, dec_utc, _ = next_path_a_decision_window(sat_utc)
+    assert nxt_date == date(2026, 6, 22)
+    assert dec_utc == datetime(2026, 6, 22, 19, 50, tzinfo=_UTC)
+
+    # Monday 15:50 ET -> scheduled cycle triggers once when loop is running
+    mon = date(2026, 6, 22)
+    mon_1550_utc = datetime(2026, 6, 22, 19, 50, 5, tzinfo=_UTC)
+    snaps = _universe_snapshots(
+        mon,
+        {
+            "XLE": _snap(
+                "XLE",
+                session_date=mon,
+                low="90.00",
+                high="100.00",
+                price="90.50",
+                prior_high="105.00",
+            )
+        },
+    )
+    ctrl = PathADesktopController(
+        data_root=tmp_path / "bot2_ctrl",
+        shadow_account_equity_usd=Decimal("20000.00"),
+        snapshot_fetcher=lambda _sd, _ts: snaps,
+    )
+    try:
+        # Before manual Start -> scheduled cycle must NOT execute
+        assert ctrl.maybe_run_scheduled_cycle(mon_1550_utc) is None
+
+        # Refresh watchlist populates IBS table even while stopped
+        snap_before = ctrl.refresh_watchlist(mon_1550_utc)
+        assert snap_before.allocated_budget_usd == Decimal("10000.00")
+        assert snap_before.watchlist_ibs[0][0] == "XLE"
+
+        # Interactive window wired to controller
+        win = create_path_a_window(controller=ctrl)
+        win.start_stop_button.click()  # type: ignore[attr-defined]
+        assert ctrl.loop_running is True
+
+        rep = ctrl.maybe_run_scheduled_cycle(mon_1550_utc)
+        assert rep is not None
+        assert rep.status == "COMPLETED"
+        assert rep.entries_executed == 1
+
+        # Second call same day is idempotent -> returns None
+        assert ctrl.maybe_run_scheduled_cycle(mon_1550_utc) is None
+
+        # Kill switch button latches & flattens Bot 2 shadow lot
+        win.kill_switch_button.click()  # type: ignore[attr-defined]
+        assert ctrl.loop_running is False
+        assert ctrl.store.list_open_path_a_positions(shadow_only=True) == ()
+        assert win.clear_kill_button.isEnabled() is True  # type: ignore[attr-defined]
+        win.clear_kill_button.click()  # type: ignore[attr-defined]
+        assert ctrl.store.get_kill_switch_latched()[0] is False
+        win.close()  # type: ignore[attr-defined]
+    finally:
+        ctrl.close()

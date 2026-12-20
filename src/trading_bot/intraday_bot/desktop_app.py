@@ -16,9 +16,10 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
@@ -446,9 +447,10 @@ def create_path_a_window(
     *,
     initial_snapshot: PathADashboardSnapshot | None = None,
     on_kill_switch: Callable[[], None] | None = None,
+    controller: object | None = None,
 ) -> object:
     """Instantiate the standalone PySide6 Path A (`E1c_All24`) Bot 2 window."""
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import Qt, QTimer
     from PySide6.QtWidgets import (
         QHBoxLayout,
         QHeaderView,
@@ -468,9 +470,14 @@ def create_path_a_window(
         def __init__(self) -> None:
             super().__init__()
             self._on_kill_switch = on_kill_switch
+            self._controller = controller
             self._kill_switch_latched = False
+            self._busy = False
+            self._pending_snapshot: PathADashboardSnapshot | None = None
+            self._pending_error: str | None = None
+            self._tick_count = 0
             self.setWindowTitle(f"{APP_DISPLAY_NAME} — Path A ({PATH_A_STRATEGY_ID})")
-            self.resize(960, 640)
+            self.resize(960, 680)
 
             central = QWidget(self)
             root = QVBoxLayout(central)
@@ -494,6 +501,28 @@ def create_path_a_window(
             status_row.addWidget(self.slots_label)
             status_row.addWidget(self.countdown_label, stretch=1)
             root.addLayout(status_row)
+
+            action_row = QHBoxLayout()
+            self.start_stop_button = QPushButton("Start 15:50 ET Loop", self)
+            self.start_stop_button.setStyleSheet(
+                "background-color: #15803d; color: white; font-weight: bold; "
+                "padding: 8px;"
+            )
+            self.start_stop_button.clicked.connect(self._handle_start_stop_click)
+
+            self.refresh_button = QPushButton("Refresh Watchlist Now", self)
+            self.refresh_button.setStyleSheet("padding: 8px; font-weight: bold;")
+            self.refresh_button.clicked.connect(self._handle_refresh_click)
+
+            self.clear_kill_button = QPushButton("Clear Kill Switch", self)
+            self.clear_kill_button.setStyleSheet("padding: 8px;")
+            self.clear_kill_button.setEnabled(False)
+            self.clear_kill_button.clicked.connect(self._handle_clear_kill_click)
+
+            action_row.addWidget(self.start_stop_button)
+            action_row.addWidget(self.refresh_button)
+            action_row.addWidget(self.clear_kill_button)
+            root.addLayout(action_row)
 
             self.positions_table = QTableWidget(0, 5, self)
             self.positions_table.setHorizontalHeaderLabels(
@@ -527,20 +556,122 @@ def create_path_a_window(
             root.addWidget(self.kill_switch_button)
 
             self.setCentralWidget(central)
+
+            self._timer = QTimer(self)
+            self._timer.setInterval(1000)
+            self._timer.timeout.connect(self._on_tick)
+
             if initial_snapshot is not None:
                 self.apply_snapshot(initial_snapshot)
+            elif self._controller is not None:
+                snap = self._controller.build_snapshot(datetime.now(UTC))  # type: ignore[attr-defined]
+                self.apply_snapshot(snap)
+                self._timer.start()
+
+        def _sync_loop_button(self) -> None:
+            running = bool(
+                self._controller is not None and self._controller.loop_running  # type: ignore[attr-defined]
+            )
+            if running:
+                self.start_stop_button.setText("Stop 15:50 ET Loop")
+                self.start_stop_button.setStyleSheet(
+                    "background-color: #b45309; color: white; font-weight: bold; "
+                    "padding: 8px;"
+                )
+            else:
+                self.start_stop_button.setText("Start 15:50 ET Loop")
+                self.start_stop_button.setStyleSheet(
+                    "background-color: #15803d; color: white; font-weight: bold; "
+                    "padding: 8px;"
+                )
+
+        def _run_in_background(
+            self, work: Callable[[], PathADashboardSnapshot]
+        ) -> None:
+            if self._busy:
+                return
+            self._busy = True
+            self.refresh_button.setEnabled(False)
+
+            def _worker() -> None:
+                try:
+                    self._pending_snapshot = work()
+                except Exception as exc:  # noqa: BLE001
+                    self._pending_error = f"Worker error: {exc}"
+                finally:
+                    self._busy = False
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _handle_start_stop_click(self) -> None:
+            if self._controller is None:
+                return
+            if self._controller.loop_running:  # type: ignore[attr-defined]
+                self._controller.stop_loop()  # type: ignore[attr-defined]
+            else:
+                self._controller.start_loop()  # type: ignore[attr-defined]
+            self._sync_loop_button()
+            self.apply_snapshot(self._controller.build_snapshot(datetime.now(UTC)))  # type: ignore[attr-defined]
+
+        def _handle_refresh_click(self) -> None:
+            if self._controller is None:
+                return
+            ctrl = self._controller
+            self._run_in_background(lambda: ctrl.refresh_watchlist(datetime.now(UTC)))  # type: ignore[attr-defined]
+
+        def _handle_clear_kill_click(self) -> None:
+            if self._controller is None:
+                return
+            self._controller.clear_kill_switch(datetime.now(UTC))  # type: ignore[attr-defined]
+            self._kill_switch_latched = False
+            self.apply_snapshot(self._controller.build_snapshot(datetime.now(UTC)))  # type: ignore[attr-defined]
 
         def _handle_kill_switch_click(self) -> None:
             self._kill_switch_latched = True
-            self.mode_banner.setText("BOT 2 KILL SWITCH LATCHED — FLATTENED BOT 2 LOTS")
-            self.mode_banner.setStyleSheet(
-                "background-color: #991b1b; color: white; font-weight: bold; "
-                "padding: 8px; border-radius: 4px;"
-            )
+            if self._controller is not None:
+                self._controller.trigger_kill_switch(datetime.now(UTC))  # type: ignore[attr-defined]
+                self._sync_loop_button()
+                self.apply_snapshot(self._controller.build_snapshot(datetime.now(UTC)))  # type: ignore[attr-defined]
+            else:
+                self.mode_banner.setText(
+                    "BOT 2 KILL SWITCH LATCHED — FLATTENED BOT 2 LOTS"
+                )
+                self.mode_banner.setStyleSheet(
+                    "background-color: #991b1b; color: white; font-weight: bold; "
+                    "padding: 8px; border-radius: 4px;"
+                )
             if self._on_kill_switch is not None:
                 self._on_kill_switch()
 
+        def _on_tick(self) -> None:
+            if self._pending_snapshot is not None:
+                snap = self._pending_snapshot
+                self._pending_snapshot = None
+                self.refresh_button.setEnabled(True)
+                self.apply_snapshot(snap)
+            elif self._pending_error is not None:
+                err = self._pending_error
+                self._pending_error = None
+                self.refresh_button.setEnabled(True)
+                self.alerts_list.insertItem(0, err)
+
+            if self._controller is None:
+                return
+            now = datetime.now(UTC)
+            self._tick_count += 1
+            if not self._busy:
+                self.apply_snapshot(self._controller.build_snapshot(now))  # type: ignore[attr-defined]
+                if self._controller.loop_running and self._tick_count % 15 == 0:  # type: ignore[attr-defined]
+                    ctrl = self._controller
+
+                    def _maybe_run() -> PathADashboardSnapshot:
+                        ctrl.maybe_run_scheduled_cycle(datetime.now(UTC))  # type: ignore[attr-defined]
+                        return ctrl.build_snapshot(datetime.now(UTC))  # type: ignore[attr-defined]
+
+                    self._run_in_background(_maybe_run)
+
         def apply_snapshot(self, snapshot: PathADashboardSnapshot) -> None:
+            self.clear_kill_button.setEnabled(snapshot.kill_switch_active)
             if snapshot.kill_switch_active:
                 self._kill_switch_latched = True
                 self.mode_banner.setText(
@@ -589,7 +720,7 @@ def create_path_a_window(
                         row_idx, col_idx, QTableWidgetItem(text)
                     )
 
-            top_watch = snapshot.watchlist_ibs[:8]
+            top_watch = snapshot.watchlist_ibs[:12]
             self.watchlist_table.setRowCount(len(top_watch))
             for row_idx, (sym, ibs_val) in enumerate(top_watch):
                 self.watchlist_table.setItem(row_idx, 0, QTableWidgetItem(sym))
@@ -626,6 +757,24 @@ def build_cli_parser() -> argparse.ArgumentParser:
         help="Bot 2 strategy console mode (default: path_a).",
     )
     parser.add_argument(
+        "--shadow-equity",
+        type=Decimal,
+        default=Decimal("10000.00"),
+        help="Simulated account equity USD for READ_ONLY_SHADOW (default: 10000).",
+    )
+    parser.add_argument(
+        "--allocation-pct",
+        type=Decimal,
+        default=Decimal("50"),
+        help="Percentage of account equity allocated to Bot 2 Path A (default: 50).",
+    )
+    parser.add_argument(
+        "--hard-cap-usd",
+        type=Decimal,
+        default=None,
+        help="Optional hard USD capital cap for Bot 2 Path A.",
+    )
+    parser.add_argument(
         "--check",
         action="store_true",
         help="Validate configuration and exit without opening the GUI window.",
@@ -649,18 +798,35 @@ def main(argv: list[str] | None = None) -> int:
         print("Bot 2 is already running (single-instance lock held).", file=sys.stderr)
         return 2
 
+    controller = None
     try:
         from PySide6.QtWidgets import QApplication
 
         app = QApplication.instance() or QApplication(sys.argv)
-        window = (
-            create_path_a_window()
-            if args.strategy == "path_a"
-            else create_intraday_bot_window()
-        )
+        if args.strategy == "path_a":
+            from trading_bot.intraday_bot.path_a_controller import (
+                PathADesktopController,
+            )
+            from trading_bot.intraday_bot.path_a_strategy import PathAConfig
+
+            cfg = PathAConfig(
+                account_allocation_fraction=args.allocation_pct / Decimal("100"),
+                hard_capital_cap_usd=args.hard_cap_usd,
+            )
+            controller = PathADesktopController(
+                data_root=args.data_root,
+                config=cfg,
+                mode=ExecutionMode.READ_ONLY_SHADOW,
+                shadow_account_equity_usd=args.shadow_equity,
+            )
+            window = create_path_a_window(controller=controller)
+        else:
+            window = create_intraday_bot_window()
         window.show()  # type: ignore[attr-defined]
         return int(app.exec())
     finally:
+        if controller is not None:
+            controller.close()
         lock.release()
 
 

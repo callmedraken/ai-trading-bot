@@ -43,6 +43,7 @@ from trading_bot.intraday_bot.state_store import (
 
 DEFAULT_LOCK_FILENAME: Final[str] = "intraday_bot.lock"
 APP_DISPLAY_NAME: Final[str] = "Bot 2 — Intraday Trading Bot"
+LIVE_ARM_INTERLOCK_PHRASE: Final[str] = "ARM BOT2 PATH A LIVE ROBINHOOD ORDERS"
 
 
 class EodPhase(StrEnum):
@@ -775,6 +776,59 @@ def build_cli_parser() -> argparse.ArgumentParser:
         help="Optional hard USD capital cap for Bot 2 Path A.",
     )
     parser.add_argument(
+        "--use-robinhood",
+        action="store_true",
+        default=False,
+        help=(
+            "Connect to Robinhood MCP via Windows Credential Manager OAuth. "
+            "Strictly read-only in READ_ONLY_SHADOW (real equity + live quotes)."
+        ),
+    )
+    parser.add_argument(
+        "--robinhood-account",
+        type=str,
+        default=None,
+        help="Optional explicit Robinhood account number (auto-resolved if omitted).",
+    )
+    parser.add_argument(
+        "--arm-live",
+        action="store_true",
+        default=False,
+        help=(
+            "Request LIVE_ARMED Robinhood order execution. Fails closed unless "
+            "--use-robinhood and exact --confirm-live-orders interlock are provided."
+        ),
+    )
+    parser.add_argument(
+        "--confirm-live-orders",
+        type=str,
+        default="",
+        help=(
+            "Required exact operator confirmation phrase to arm live orders: "
+            f'"{LIVE_ARM_INTERLOCK_PHRASE}".'
+        ),
+    )
+    parser.add_argument(
+        "--configure-discord-webhook",
+        action="store_true",
+        default=False,
+        help=(
+            "Securely store Bot 2's Discord webhook URL in Windows Credential Manager."
+        ),
+    )
+    parser.add_argument(
+        "--clear-discord-webhook",
+        action="store_true",
+        default=False,
+        help="Remove Bot 2's Discord webhook URL from Windows Credential Manager.",
+    )
+    parser.add_argument(
+        "--test-discord",
+        action="store_true",
+        default=False,
+        help="Send a [BOT 2 INTRADAY] test alert using the stored Discord webhook.",
+    )
+    parser.add_argument(
         "--check",
         action="store_true",
         help="Validate configuration and exit without opening the GUI window.",
@@ -782,13 +836,76 @@ def build_cli_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def resolve_execution_mode_from_args(args: argparse.Namespace) -> ExecutionMode:
+    """Fail-closed execution mode resolver enforcing explicit live interlock."""
+    if not getattr(args, "arm_live", False):
+        return ExecutionMode.READ_ONLY_SHADOW
+    if not getattr(args, "use_robinhood", False):
+        raise ValueError("LIVE_ARMED_REQUIRES_USE_ROBINHOOD")
+    if getattr(args, "confirm_live_orders", "") != LIVE_ARM_INTERLOCK_PHRASE:
+        raise ValueError("LIVE_ARMED_INTERLOCK_PHRASE_MISMATCH")
+    return ExecutionMode.LIVE_ARMED
+
+
 def main(argv: list[str] | None = None) -> int:
     """Entry point for ``IntradayBot.exe`` (defaults to disarmed shadow mode)."""
     args = build_cli_parser().parse_args(argv)
+
+    if args.configure_discord_webhook:
+        import getpass
+
+        from trading_bot.intraday_bot.discord_alerts import write_bot2_discord_webhook
+
+        raw_url = getpass.getpass("Enter Bot 2 Discord webhook URL (hidden): ")
+        try:
+            write_bot2_discord_webhook(raw_url)
+        except Exception as exc:
+            print(f"Failed to store Discord webhook: {exc}", file=sys.stderr)
+            return 2
+        print("Bot 2 Discord webhook stored securely in Windows Credential Manager.")
+        return 0
+
+    if args.clear_discord_webhook:
+        from trading_bot.intraday_bot.discord_alerts import delete_bot2_discord_webhook
+
+        removed = delete_bot2_discord_webhook()
+        print(
+            "Bot 2 Discord webhook removed."
+            if removed
+            else "No Bot 2 Discord webhook was stored."
+        )
+        return 0
+
+    if args.test_discord:
+        from trading_bot.intraday_bot.discord_alerts import (
+            create_bot2_discord_notifier_from_credential_store,
+        )
+
+        notifier = create_bot2_discord_notifier_from_credential_store()
+        ok = notifier.emit(
+            event_type="TEST_ALERT",
+            severity="INFO",
+            summary="Bot 2 Path A Discord webhook verification succeeded.",
+            details={"strategy": args.strategy},
+        )
+        print("TEST_DISCORD=DELIVERED" if ok else "TEST_DISCORD=FAILED")
+        return 0 if ok else 1
+
+    try:
+        mode = resolve_execution_mode_from_args(args)
+    except ValueError as exc:
+        print(f"BLOCKED {exc}", file=sys.stderr)
+        return 2
+
     if args.check:
+        rh_tag = (
+            "LIVE"
+            if mode is ExecutionMode.LIVE_ARMED
+            else ("READ_ONLY" if args.use_robinhood else "OFF")
+        )
         print(
             f"{APP_DISPLAY_NAME} | strategy={args.strategy} | "
-            f"mode={ExecutionMode.READ_ONLY_SHADOW.value} | "
+            f"mode={mode.value} | robinhood={rh_tag} | "
             f"data_root={args.data_root}"
         )
         return 0
@@ -804,20 +921,59 @@ def main(argv: list[str] | None = None) -> int:
 
         app = QApplication.instance() or QApplication(sys.argv)
         if args.strategy == "path_a":
+            from trading_bot.intraday_bot.discord_alerts import (
+                create_bot2_discord_notifier_from_credential_store,
+                read_bot2_discord_webhook,
+            )
             from trading_bot.intraday_bot.path_a_controller import (
                 PathADesktopController,
             )
             from trading_bot.intraday_bot.path_a_strategy import PathAConfig
+            from trading_bot.intraday_bot.robinhood_path_a_adapter import (
+                build_windows_robinhood_path_a_adapter,
+            )
 
             cfg = PathAConfig(
                 account_allocation_fraction=args.allocation_pct / Decimal("100"),
                 hard_capital_cap_usd=args.hard_cap_usd,
             )
+            discord_configured = read_bot2_discord_webhook() is not None
+            notifier = create_bot2_discord_notifier_from_credential_store()
+
+            broker_adapter = None
+            equity_fetcher = None
+            quote_fetcher = None
+            account_fp = "0" * 64
+            rh_label = "OFF"
+            if args.use_robinhood:
+                live_orders = mode is ExecutionMode.LIVE_ARMED
+                rh_adapter = build_windows_robinhood_path_a_adapter(
+                    live_orders_enabled=live_orders,
+                    account_number=args.robinhood_account,
+                )
+                equity_fetcher = rh_adapter.fetch_account_equity_usd
+                quote_fetcher = lambda syms, ts: rh_adapter.fetch_live_quotes(  # noqa: E731
+                    syms, observed_at_utc=ts
+                )
+                if live_orders:
+                    account_fp = rh_adapter.account_fingerprint
+                    broker_adapter = rh_adapter
+                    rh_label = "LIVE_ARMED"
+                else:
+                    rh_label = "READ_ONLY"
+
             controller = PathADesktopController(
                 data_root=args.data_root,
                 config=cfg,
-                mode=ExecutionMode.READ_ONLY_SHADOW,
+                mode=mode,
                 shadow_account_equity_usd=args.shadow_equity,
+                account_fingerprint=account_fp,
+                broker_adapter=broker_adapter,
+                equity_fetcher=equity_fetcher,
+                quote_fetcher=quote_fetcher,
+                alert_sink=notifier if discord_configured else None,
+                robinhood_status_label=rh_label,
+                discord_enabled=discord_configured,
             )
             window = create_path_a_window(controller=controller)
         else:

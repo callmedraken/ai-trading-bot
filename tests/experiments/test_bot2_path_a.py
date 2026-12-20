@@ -640,3 +640,228 @@ def test_path_a_desktop_controller_schedule_refresh_and_buttons(
         win.close()  # type: ignore[attr-defined]
     finally:
         ctrl.close()
+
+
+def test_robinhood_read_only_adapter_batching_and_account_resolution() -> None:
+    from trading_bot.intraday_bot.robinhood_path_a_adapter import (
+        compute_account_fingerprint,
+        resolve_primary_robinhood_account,
+    )
+
+    class _ReadOnlyTransport:
+        def __init__(self) -> None:
+            self.quote_batches: list[list[str]] = []
+
+        def get_accounts(self) -> dict[str, object]:
+            return {"accounts": [{"account_number": "RH-ACCT-42"}]}
+
+        def get_portfolio(self, arguments: dict[str, object]) -> dict[str, object]:
+            assert arguments["account_number"] == "RH-ACCT-42"
+            return {"equity": "32500.50"}
+
+        def get_equity_positions(
+            self, arguments: dict[str, object]
+        ) -> dict[str, object]:
+            del arguments
+            return {"positions": [{"symbol": "SPY", "quantity": "10"}]}
+
+        def get_equity_quotes(self, arguments: dict[str, object]) -> dict[str, object]:
+            syms = list(arguments["symbols"])  # type: ignore[arg-type]
+            self.quote_batches.append(syms)
+            return {
+                "quotes": [
+                    {
+                        "symbol": s,
+                        "last_trade_price": "100.00",
+                        "bid_price": "99.98",
+                        "ask_price": "100.02",
+                    }
+                    for s in syms
+                ]
+            }
+
+        def get_equity_orders(self, arguments: dict[str, object]) -> dict[str, object]:
+            del arguments
+            return {"orders": []}
+
+    transport = _ReadOnlyTransport()
+    acct, fp = resolve_primary_robinhood_account(transport)
+    assert acct == "RH-ACCT-42"
+    assert fp == compute_account_fingerprint("RH-ACCT-42")
+    assert len(fp) == 64
+
+    adapter = RobinhoodPathAAdapter(transport=transport, read_only=True)
+    assert adapter.fetch_account_equity_usd() == Decimal("32500.50")
+    quotes = adapter.fetch_live_quotes(
+        PATH_A_UNIVERSE,
+        observed_at_utc=datetime(2026, 6, 22, 19, 50, tzinfo=_UTC),
+    )
+    assert len(quotes) == 24
+    # Batched into chunks of 20 -> 20 + 4
+    assert [len(b) for b in transport.quote_batches] == [20, 4]
+
+    with pytest.raises(
+        RobinhoodPathAAdapterError, match="READ_ONLY_TRANSPORT_FORBIDS_ORDERS"
+    ):
+        adapter.submit_buy_limit(
+            ref_id="ref-ro",
+            symbol="SPY",
+            quantity=Decimal("1"),
+            limit_price=Decimal("100.00"),
+            now_utc=datetime(2026, 6, 22, 19, 50, tzinfo=_UTC),
+        )
+
+
+def test_bot2_discord_credential_store_and_runner_alert_delivery(
+    tmp_path: Path,
+) -> None:
+    from trading_bot.intraday_bot.discord_alerts import (
+        create_bot2_discord_notifier_from_credential_store,
+        delete_bot2_discord_webhook,
+        read_bot2_discord_webhook,
+        write_bot2_discord_webhook,
+    )
+
+    class _MemBackend:
+        def __init__(self) -> None:
+            self.data: dict[str, str] = {}
+
+        def read_secret(self, target: str) -> str | None:
+            return self.data.get(target)
+
+        def write_secret(self, target: str, value: str) -> None:
+            self.data[target] = value
+
+        def delete_secret(self, target: str) -> bool:
+            return self.data.pop(target, None) is not None
+
+    class _FakeDiscordTransport:
+        def __init__(self) -> None:
+            self.payloads: list[dict[str, object]] = []
+
+        def post_json(
+            self,
+            *,
+            webhook_url: str,
+            payload: object,
+            timeout_seconds: float,
+        ) -> bool:
+            assert webhook_url.startswith("https://discord.com/api/webhooks/")
+            assert timeout_seconds > 0
+            self.payloads.append(dict(payload))  # type: ignore[arg-type]
+            return True
+
+    backend = _MemBackend()
+    url = "https://discord.com/api/webhooks/123456789012345678/fake_token_abcdefghijk"
+    write_bot2_discord_webhook(url, backend=backend)
+    assert read_bot2_discord_webhook(backend=backend) == url
+
+    transport = _FakeDiscordTransport()
+    notifier = create_bot2_discord_notifier_from_credential_store(
+        backend=backend, transport=transport
+    )
+
+    d1 = date(2026, 6, 22)
+    snaps = _universe_snapshots(
+        d1,
+        {
+            "KRE": _snap(
+                "KRE",
+                session_date=d1,
+                low="50.00",
+                high="55.00",
+                price="50.20",
+                prior_high="56.00",
+            )
+        },
+    )
+    ctrl = PathADesktopController(
+        data_root=tmp_path / "bot2_disc",
+        shadow_account_equity_usd=Decimal("20000.00"),
+        snapshot_fetcher=lambda _sd, _ts: snaps,
+        alert_sink=notifier,
+        discord_enabled=True,
+    )
+    try:
+        ctrl.start_loop()
+        rep = ctrl.maybe_run_scheduled_cycle(
+            datetime(2026, 6, 22, 19, 50, 5, tzinfo=_UTC)
+        )
+        assert rep is not None
+        assert rep.entries_executed == 1
+        assert len(transport.payloads) == 1
+        assert "[BOT 2 INTRADAY]" in str(transport.payloads[0]["content"])
+
+        ctrl.trigger_kill_switch(datetime(2026, 6, 22, 19, 51, tzinfo=_UTC))
+        assert len(transport.payloads) == 2
+        assert "[CRITICAL]" in str(transport.payloads[1]["content"])
+    finally:
+        ctrl.close()
+
+    assert delete_bot2_discord_webhook(backend=backend) is True
+    assert read_bot2_discord_webhook(backend=backend) is None
+
+
+def test_live_arm_interlock_and_standalone_packaging(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from trading_bot.intraday_bot.build_standalone import (
+        build_pyinstaller_command,
+        generate_app_icon,
+        write_quick_start_readme,
+    )
+    from trading_bot.intraday_bot.desktop_app import (
+        LIVE_ARM_INTERLOCK_PHRASE,
+        build_cli_parser,
+        resolve_execution_mode_from_args,
+    )
+    from trading_bot.intraday_bot.launcher import build_launcher_argv
+
+    parser = build_cli_parser()
+    assert (
+        resolve_execution_mode_from_args(parser.parse_args([]))
+        is ExecutionMode.READ_ONLY_SHADOW
+    )
+    with pytest.raises(ValueError, match="LIVE_ARMED_REQUIRES_USE_ROBINHOOD"):
+        resolve_execution_mode_from_args(parser.parse_args(["--arm-live"]))
+    with pytest.raises(ValueError, match="LIVE_ARMED_INTERLOCK_PHRASE_MISMATCH"):
+        resolve_execution_mode_from_args(
+            parser.parse_args(["--arm-live", "--use-robinhood"])
+        )
+    assert (
+        resolve_execution_mode_from_args(
+            parser.parse_args(
+                [
+                    "--arm-live",
+                    "--use-robinhood",
+                    "--confirm-live-orders",
+                    LIVE_ARM_INTERLOCK_PHRASE,
+                ]
+            )
+        )
+        is ExecutionMode.LIVE_ARMED
+    )
+
+    argv = build_launcher_argv(data_root=tmp_path / "data")
+    assert "--strategy" in argv and "path_a" in argv
+    assert "--use-robinhood" in argv
+    assert "--arm-live" not in argv
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    ico = generate_app_icon(tmp_path / "IntradayBot.ico")
+    assert ico.exists() and ico.stat().st_size > 0
+    readme = write_quick_start_readme(tmp_path, tmp_path / "data")
+    assert "IntradayBot.exe" in readme.read_text(encoding="utf-8")
+
+    cmd = build_pyinstaller_command(
+        python_exe=Path("python.exe"),
+        src_root=tmp_path / "src",
+        launcher_script=tmp_path / "launcher.py",
+        icon_path=ico,
+        dist_temp=tmp_path / "dist",
+        work_temp=tmp_path / "work",
+        spec_temp=tmp_path / "spec",
+    )
+    assert "IntradayBot" in cmd
+    assert "trading_bot.intraday_bot" in cmd

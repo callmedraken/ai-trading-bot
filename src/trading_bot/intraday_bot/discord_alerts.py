@@ -9,7 +9,9 @@ Security & isolation invariants:
 
 from __future__ import annotations
 
+import ctypes
 import json
+import os
 import urllib.request
 from collections import deque
 from collections.abc import Mapping
@@ -18,6 +20,12 @@ from datetime import UTC, datetime
 from typing import Final, Protocol
 
 BOT2_DISCORD_PREFIX: Final[str] = "[BOT 2 INTRADAY]"
+BOT2_DISCORD_WEBHOOK_CREDENTIAL_TARGET: Final[str] = (
+    "AI_TRADING_BOT_BOT2_DISCORD_WEBHOOK_V1"
+)
+_CRED_TYPE_GENERIC: Final[int] = 1
+_CRED_PERSIST_LOCAL_MACHINE: Final[int] = 2
+_CRED_MAX_BLOB_BYTES: Final[int] = 2560
 _ALLOWED_WEBHOOK_PREFIXES: Final[tuple[str, ...]] = (
     "https://discord.com/api/webhooks/",
     "https://discordapp.com/api/webhooks/",
@@ -216,3 +224,158 @@ class IntradayDiscordNotifier:
             )
         )
         return ok
+
+
+class Bot2WebhookSecretBackend(Protocol):
+    """Secret-store backend for Bot 2's isolated Discord webhook URL."""
+
+    def read_secret(self, target: str) -> str | None: ...
+
+    def write_secret(self, target: str, value: str) -> None: ...
+
+    def delete_secret(self, target: str) -> bool: ...
+
+
+class WindowsBot2WebhookSecretStore:
+    """Windows Credential Manager backend for Bot 2's Discord webhook URL."""
+
+    def __init__(self) -> None:
+        if os.name != "nt":
+            raise RuntimeError("Windows Credential Manager is unavailable")
+        from ctypes import wintypes
+
+        class _Credential(ctypes.Structure):
+            _fields_ = [
+                ("Flags", wintypes.DWORD),
+                ("Type", wintypes.DWORD),
+                ("TargetName", wintypes.LPWSTR),
+                ("Comment", wintypes.LPWSTR),
+                ("LastWritten", wintypes.FILETIME),
+                ("CredentialBlobSize", wintypes.DWORD),
+                ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+                ("Persist", wintypes.DWORD),
+                ("AttributeCount", wintypes.DWORD),
+                ("Attributes", ctypes.c_void_p),
+                ("TargetAlias", wintypes.LPWSTR),
+                ("UserName", wintypes.LPWSTR),
+            ]
+
+        self._credential = _Credential
+        self._api = ctypes.WinDLL("advapi32", use_last_error=True)
+        ptr = ctypes.POINTER(_Credential)
+        self._api.CredReadW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.POINTER(ptr),
+        ]
+        self._api.CredReadW.restype = wintypes.BOOL
+        self._api.CredWriteW.argtypes = [ptr, wintypes.DWORD]
+        self._api.CredWriteW.restype = wintypes.BOOL
+        self._api.CredDeleteW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+        ]
+        self._api.CredDeleteW.restype = wintypes.BOOL
+        self._api.CredFree.argtypes = [ctypes.c_void_p]
+        self._api.CredFree.restype = None
+
+    def read_secret(self, target: str) -> str | None:
+        ptr = ctypes.POINTER(self._credential)()
+        if not self._api.CredReadW(target, _CRED_TYPE_GENERIC, 0, ctypes.byref(ptr)):
+            if ctypes.get_last_error() == 1168:
+                return None
+            raise RuntimeError("BOT2_DISCORD_CRED_READ_FAILED")
+        try:
+            rec = ptr.contents
+            size = int(rec.CredentialBlobSize)
+            if size <= 0 or size > _CRED_MAX_BLOB_BYTES:
+                return None
+            buf = bytearray(size)
+            dest = (ctypes.c_ubyte * size).from_buffer(buf)
+            ctypes.memmove(dest, rec.CredentialBlob, size)
+            try:
+                return buf.decode("utf-8").strip() or None
+            finally:
+                for i in range(len(buf)):
+                    buf[i] = 0
+        finally:
+            self._api.CredFree(ptr)
+
+    def write_secret(self, target: str, value: str) -> None:
+        raw = value.strip().encode("utf-8")
+        if not raw or len(raw) > _CRED_MAX_BLOB_BYTES:
+            raise ValueError("BOT2_DISCORD_WEBHOOK_INVALID_SIZE")
+        buf = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw)
+        cred = self._credential()
+        cred.Type = _CRED_TYPE_GENERIC
+        cred.TargetName = target
+        cred.CredentialBlobSize = len(raw)
+        cred.CredentialBlob = ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte))
+        cred.Persist = _CRED_PERSIST_LOCAL_MACHINE
+        cred.UserName = "bot2_intraday"
+        if not self._api.CredWriteW(ctypes.byref(cred), 0):
+            raise RuntimeError("BOT2_DISCORD_CRED_WRITE_FAILED")
+
+    def delete_secret(self, target: str) -> bool:
+        if not self._api.CredDeleteW(target, _CRED_TYPE_GENERIC, 0):
+            if ctypes.get_last_error() == 1168:
+                return False
+            raise RuntimeError("BOT2_DISCORD_CRED_DELETE_FAILED")
+        return True
+
+
+def read_bot2_discord_webhook(
+    *,
+    backend: Bot2WebhookSecretBackend | None = None,
+    target: str = BOT2_DISCORD_WEBHOOK_CREDENTIAL_TARGET,
+) -> str | None:
+    """Read Bot 2's Discord webhook URL from Windows Credential Manager."""
+    store = backend
+    if store is None:
+        if os.name != "nt":
+            return None
+        store = WindowsBot2WebhookSecretStore()
+    url = store.read_secret(target)
+    return url if is_valid_discord_webhook_url(url) else None
+
+
+def write_bot2_discord_webhook(
+    webhook_url: str,
+    *,
+    backend: Bot2WebhookSecretBackend | None = None,
+    target: str = BOT2_DISCORD_WEBHOOK_CREDENTIAL_TARGET,
+) -> None:
+    """Validate and store Bot 2's Discord webhook URL in Windows Credential Manager."""
+    if not is_valid_discord_webhook_url(webhook_url):
+        raise ValueError("INVALID_DISCORD_WEBHOOK_URL")
+    store = backend if backend is not None else WindowsBot2WebhookSecretStore()
+    store.write_secret(target, webhook_url.strip())
+
+
+def delete_bot2_discord_webhook(
+    *,
+    backend: Bot2WebhookSecretBackend | None = None,
+    target: str = BOT2_DISCORD_WEBHOOK_CREDENTIAL_TARGET,
+) -> bool:
+    """Remove Bot 2's Discord webhook URL from Windows Credential Manager."""
+    store = backend if backend is not None else WindowsBot2WebhookSecretStore()
+    return store.delete_secret(target)
+
+
+def create_bot2_discord_notifier_from_credential_store(
+    *,
+    backend: Bot2WebhookSecretBackend | None = None,
+    transport: DiscordTransportProtocol | None = None,
+) -> IntradayDiscordNotifier:
+    """Create a secret-safe Bot 2 Discord notifier backed by Credential Manager."""
+    try:
+        webhook = read_bot2_discord_webhook(backend=backend)
+    except Exception:
+        webhook = None
+    return IntradayDiscordNotifier(
+        webhook_url=webhook,
+        enabled=webhook is not None,
+        transport=transport,
+    )

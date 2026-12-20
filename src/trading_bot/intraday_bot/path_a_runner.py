@@ -199,7 +199,7 @@ class PathADailyRunner:
             if not recon.passed:
                 reason = f"UNKNOWN_OPEN_BROKER_ORDERS:{sorted(recon.unknown_order_ids)}"
                 self._store.set_kill_switch_latched(True, reason=reason, now_utc=ts_utc)
-                self._notify(f"HALTED: {reason}", ts_utc)
+                self._notify(f"HALTED: {reason}", ts_utc, severity="CRITICAL")
                 return PathADailyRunReport(
                     session_date=session_date,
                     executed_at_utc=ts_utc,
@@ -249,7 +249,7 @@ class PathADailyRunner:
                     self._store.set_kill_switch_latched(
                         True, reason=reason, now_utc=ts_utc
                     )
-                    self._notify(f"HALTED: {reason}", ts_utc)
+                    self._notify(f"HALTED: {reason}", ts_utc, severity="CRITICAL")
                     raise PathARunnerError(reason)
                 receipt = self._broker.submit_sell_exit(
                     ref_id=ex.intent_id,
@@ -419,15 +419,25 @@ class PathADailyRunner:
         self._notify(
             f"EMERGENCY FLATTEN ({reason}): closed {closed} Bot 2 Path A lots",
             ts_utc,
+            severity="CRITICAL",
         )
         return closed
 
-    def _notify(self, message: str, ts_utc: datetime) -> None:
+    def _notify(
+        self,
+        message: str,
+        ts_utc: datetime,
+        *,
+        severity: str = "INFO",
+    ) -> None:
         if self._alerts is None:
             return
-        self._alerts.send_alert(
+        self._alerts.emit(
             event_type="PATH_A_DAILY_CYCLE",
-            headline=message,
-            details={},
-            now_utc=ts_utc,
+            severity=severity,
+            summary=message,
+            details={
+                "mode": self._mode.value,
+                "recorded_at_utc": ts_utc.isoformat(),
+            },
         )

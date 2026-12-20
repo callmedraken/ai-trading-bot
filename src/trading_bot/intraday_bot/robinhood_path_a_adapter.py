@@ -7,14 +7,18 @@ position quantity, and live quote lookups used for Bot 1 / Bot 2 lot isolation.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
-from typing import Protocol
+from typing import Final, Protocol
 
 from trading_bot.domain._validation import normalize_utc
 from trading_bot.intraday_bot.execution_engine import BrokerOrderReceipt
+
+DEFAULT_ROBINHOOD_REDIRECT_URI: Final[str] = "http://127.0.0.1:8765/robinhood/callback"
+_QUOTE_BATCH_SIZE: Final[int] = 20
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,8 +42,10 @@ class RobinhoodPathAAdapterError(RuntimeError):
     """Fail-closed adapter error for Robinhood MCP Path A calls."""
 
 
-class RobinhoodLiveTransportProtocol(Protocol):
-    """Minimal reviewed subset of ``RobinhoodCurrentLiveTransport`` used by Bot 2."""
+class RobinhoodReadTransportProtocol(Protocol):
+    """Minimal reviewed read-only subset of Robinhood MCP transport."""
+
+    def get_accounts(self) -> Mapping[str, object]: ...
 
     def get_portfolio(
         self, arguments: Mapping[str, object]
@@ -57,6 +63,10 @@ class RobinhoodLiveTransportProtocol(Protocol):
         self, arguments: Mapping[str, object]
     ) -> Mapping[str, object]: ...
 
+
+class RobinhoodLiveTransportProtocol(RobinhoodReadTransportProtocol, Protocol):
+    """Minimal reviewed subset of ``RobinhoodCurrentLiveTransport`` used by Bot 2."""
+
     def review_equity_order(
         self, arguments: Mapping[str, object]
     ) -> Mapping[str, object]: ...
@@ -64,6 +74,30 @@ class RobinhoodLiveTransportProtocol(Protocol):
     def place_equity_order(
         self, arguments: Mapping[str, object]
     ) -> Mapping[str, object]: ...
+
+
+def compute_account_fingerprint(account_number: str) -> str:
+    """Return a deterministic 64-hex SHA-256 fingerprint (never raw account ID)."""
+    clean = account_number.strip()
+    if not clean:
+        raise RobinhoodPathAAdapterError("INVALID_ACCOUNT_NUMBER")
+    return hashlib.sha256(clean.encode("utf-8")).hexdigest()
+
+
+def resolve_primary_robinhood_account(
+    transport: RobinhoodReadTransportProtocol,
+) -> tuple[str, str]:
+    """Resolve the primary Robinhood equity account number and SHA-256 fingerprint."""
+    payload = transport.get_accounts()
+    rows = _extract_rows(payload, ("accounts", "results"))
+    if not rows and isinstance(payload.get("account_number"), str):
+        rows = [payload]
+    for row in rows:
+        raw_num = row.get("account_number")
+        if isinstance(raw_num, str) and raw_num.strip():
+            acct = raw_num.strip()
+            return acct, compute_account_fingerprint(acct)
+    raise RobinhoodPathAAdapterError("ROBINHOOD_ACCOUNT_NUMBER_MISSING")
 
 
 _OPEN_ORDER_STATES = frozenset(
@@ -97,27 +131,47 @@ def _extract_rows(
 
 
 class RobinhoodPathAAdapter:
-    """Broker adapter wiring Bot 2 Path A to ``RobinhoodCurrentLiveTransport``."""
+    """Broker adapter wiring Bot 2 Path A to Robinhood MCP transports."""
 
     def __init__(
         self,
         *,
-        transport: RobinhoodLiveTransportProtocol,
-        account_number: str,
+        transport: RobinhoodReadTransportProtocol | RobinhoodLiveTransportProtocol,
+        account_number: str | None = None,
+        read_only: bool = False,
     ) -> None:
-        if not isinstance(account_number, str) or not account_number.strip():
-            raise RobinhoodPathAAdapterError("INVALID_ACCOUNT_NUMBER")
+        if account_number is not None:
+            if not isinstance(account_number, str) or not account_number.strip():
+                raise RobinhoodPathAAdapterError("INVALID_ACCOUNT_NUMBER")
+            clean_acct: str | None = account_number.strip()
+        else:
+            clean_acct = None
         self._transport = transport
-        self._account_number = account_number.strip()
+        self._account_number = clean_acct
+        self._read_only = read_only
+
+    @property
+    def read_only(self) -> bool:
+        return self._read_only
+
+    def _ensure_account_number(self) -> str:
+        if self._account_number is None:
+            acct, _ = resolve_primary_robinhood_account(self._transport)
+            self._account_number = acct
+        return self._account_number
 
     @property
     def account_number(self) -> str:
-        return self._account_number
+        return self._ensure_account_number()
+
+    @property
+    def account_fingerprint(self) -> str:
+        return compute_account_fingerprint(self._ensure_account_number())
 
     def fetch_account_equity_usd(self) -> Decimal:
         """Return current total Robinhood account equity in USD."""
         payload = self._transport.get_portfolio(
-            {"account_number": self._account_number}
+            {"account_number": self._ensure_account_number()}
         )
         for key in ("equity", "market_value", "portfolio_equity", "total_equity"):
             if key in payload and payload[key] is not None:
@@ -130,7 +184,7 @@ class RobinhoodPathAAdapter:
     def fetch_broker_share_quantities(self) -> dict[str, Decimal]:
         """Return total Robinhood share quantities keyed by uppercase symbol."""
         payload = self._transport.get_equity_positions(
-            {"account_number": self._account_number}
+            {"account_number": self._ensure_account_number()}
         )
         rows = _extract_rows(payload, ("positions", "results", "equity_positions"))
         quantities: dict[str, Decimal] = {}
@@ -151,47 +205,48 @@ class RobinhoodPathAAdapter:
         *,
         observed_at_utc: datetime,
     ) -> dict[str, PathAQuoteSnapshot]:
-        """Fetch live Robinhood quotes for quote-sanity & spread checks."""
+        """Fetch live Robinhood quotes in bounded batches for quote-sanity checks."""
         if not symbols:
             return {}
         obs_utc = normalize_utc(observed_at_utc, "observed_at_utc")
-        payload = self._transport.get_equity_quotes(
-            {"symbols": [s.strip().upper() for s in symbols]}
-        )
-        rows = _extract_rows(payload, ("quotes", "results", "equity_quotes"))
+        clean_syms = [s.strip().upper() for s in symbols if s.strip()]
         quotes: dict[str, PathAQuoteSnapshot] = {}
-        for row in rows:
-            raw_sym = row.get("symbol")
-            if not isinstance(raw_sym, str) or not raw_sym.strip():
-                continue
-            sym = raw_sym.strip().upper()
-            last_raw = (
-                row.get("last_trade_price")
-                or row.get("last_price")
-                or row.get("mark_price")
-                or row.get("price")
-            )
-            if last_raw is None:
-                continue
-            bid_raw = row.get("bid_price")
-            ask_raw = row.get("ask_price")
-            quotes[sym] = PathAQuoteSnapshot(
-                symbol=sym,
-                last_price=_parse_decimal(last_raw, f"last:{sym}"),
-                bid_price=_parse_decimal(bid_raw, f"bid:{sym}")
-                if bid_raw is not None
-                else None,
-                ask_price=_parse_decimal(ask_raw, f"ask:{sym}")
-                if ask_raw is not None
-                else None,
-                observed_at_utc=obs_utc,
-            )
+        for idx in range(0, len(clean_syms), _QUOTE_BATCH_SIZE):
+            batch = clean_syms[idx : idx + _QUOTE_BATCH_SIZE]
+            payload = self._transport.get_equity_quotes({"symbols": batch})
+            rows = _extract_rows(payload, ("quotes", "results", "equity_quotes"))
+            for row in rows:
+                raw_sym = row.get("symbol")
+                if not isinstance(raw_sym, str) or not raw_sym.strip():
+                    continue
+                sym = raw_sym.strip().upper()
+                last_raw = (
+                    row.get("last_trade_price")
+                    or row.get("last_price")
+                    or row.get("mark_price")
+                    or row.get("price")
+                )
+                if last_raw is None:
+                    continue
+                bid_raw = row.get("bid_price")
+                ask_raw = row.get("ask_price")
+                quotes[sym] = PathAQuoteSnapshot(
+                    symbol=sym,
+                    last_price=_parse_decimal(last_raw, f"last:{sym}"),
+                    bid_price=_parse_decimal(bid_raw, f"bid:{sym}")
+                    if bid_raw is not None
+                    else None,
+                    ask_price=_parse_decimal(ask_raw, f"ask:{sym}")
+                    if ask_raw is not None
+                    else None,
+                    observed_at_utc=obs_utc,
+                )
         return quotes
 
     def list_open_broker_order_ids(self) -> frozenset[str]:
         """Return currently open Robinhood equity order IDs for reconciliation."""
         payload = self._transport.get_equity_orders(
-            {"account_number": self._account_number}
+            {"account_number": self._ensure_account_number()}
         )
         rows = _extract_rows(payload, ("orders", "results", "equity_orders"))
         open_ids: set[str] = set()
@@ -254,14 +309,17 @@ class RobinhoodPathAAdapter:
         limit_price: Decimal,
         now_utc: datetime,
     ) -> BrokerOrderReceipt:
+        if self._read_only or not hasattr(self._transport, "place_equity_order"):
+            raise RobinhoodPathAAdapterError("READ_ONLY_TRANSPORT_FORBIDS_ORDERS")
         ts_utc = normalize_utc(now_utc, "now_utc")
         qty = _parse_decimal(quantity, "quantity")
         px = _parse_decimal(limit_price, "limit_price")
         if qty <= Decimal("0") or px <= Decimal("0"):
             raise RobinhoodPathAAdapterError("INVALID_ORDER_QTY_OR_PRICE")
         sym = symbol.strip().upper()
+        acct = self._ensure_account_number()
         base_args: dict[str, object] = {
-            "account_number": self._account_number,
+            "account_number": acct,
             "symbol": sym,
             "side": side,
             "type": "limit",
@@ -270,13 +328,13 @@ class RobinhoodPathAAdapter:
             "quantity": str(qty),
             "price": str(px),
         }
-        review_resp = self._transport.review_equity_order(base_args)
+        review_resp = self._transport.review_equity_order(base_args)  # type: ignore[union-attr]
         if review_resp.get("rejected") is True or review_resp.get("valid") is False:
             raise RobinhoodPathAAdapterError(f"ROBINHOOD_ORDER_REVIEW_REJECTED:{sym}")
 
         place_args = dict(base_args)
         place_args["ref_id"] = ref_id
-        place_resp = self._transport.place_equity_order(place_args)
+        place_resp = self._transport.place_equity_order(place_args)  # type: ignore[union-attr]
         broker_order_id = place_resp.get("order_id") or place_resp.get("id")
         if not isinstance(broker_order_id, str) or not broker_order_id.strip():
             raise RobinhoodPathAAdapterError(f"ROBINHOOD_ORDER_ID_MISSING:{sym}")
@@ -289,3 +347,49 @@ class RobinhoodPathAAdapter:
             average_fill_price=px,
             recorded_at_utc=ts_utc,
         )
+
+
+def build_windows_robinhood_path_a_adapter(
+    *,
+    live_orders_enabled: bool = False,
+    account_number: str | None = None,
+    redirect_uri: str = DEFAULT_ROBINHOOD_REDIRECT_URI,
+    timeout_seconds: float = 120.0,
+) -> RobinhoodPathAAdapter:
+    """Inertly compose a Windows-OAuth-backed Robinhood Path A adapter.
+
+    Defaults to ``RobinhoodCurrentReadTransport`` (strictly read-only, zero
+    order-mutation methods). Only constructs ``RobinhoodCurrentLiveTransport``
+    when ``live_orders_enabled=True`` is explicitly passed.
+    """
+    from trading_bot.robinhood_mcp.windows_oauth import (
+        create_windows_robinhood_oauth_factory,
+    )
+
+    oauth_factory = create_windows_robinhood_oauth_factory(
+        redirect_uri=redirect_uri,
+        timeout_seconds=timeout_seconds,
+    )
+    if live_orders_enabled:
+        from trading_bot.robinhood_mcp.current_live_transport import (
+            RobinhoodCurrentLiveTransport,
+        )
+
+        transport: RobinhoodReadTransportProtocol | RobinhoodLiveTransportProtocol = (
+            RobinhoodCurrentLiveTransport(oauth_factory)
+        )
+        return RobinhoodPathAAdapter(
+            transport=transport,
+            account_number=account_number,
+            read_only=False,
+        )
+
+    from trading_bot.robinhood_mcp.current_read_transport import (
+        RobinhoodCurrentReadTransport,
+    )
+
+    return RobinhoodPathAAdapter(
+        transport=RobinhoodCurrentReadTransport(oauth_factory),
+        account_number=account_number,
+        read_only=True,
+    )

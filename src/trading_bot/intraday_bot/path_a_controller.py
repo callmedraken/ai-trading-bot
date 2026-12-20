@@ -8,7 +8,7 @@ Architecture 147 runtime model:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -32,6 +32,7 @@ from trading_bot.intraday_bot.path_a_strategy import (
     compute_allocated_budget,
     evaluate_path_a_decision,
 )
+from trading_bot.intraday_bot.robinhood_path_a_adapter import PathAQuoteSnapshot
 from trading_bot.intraday_bot.session_runner import IntradayAlertSinkProtocol
 from trading_bot.intraday_bot.state_store import (
     DEFAULT_BOT2_DATA_ROOT,
@@ -104,16 +105,23 @@ class PathADesktopController:
         account_fingerprint: str = _DEFAULT_SHADOW_ACCOUNT_FP,
         broker_adapter: PathABrokerAdapterProtocol | None = None,
         equity_fetcher: Callable[[], Decimal] | None = None,
+        quote_fetcher: Callable[
+            [Sequence[str], datetime], Mapping[str, PathAQuoteSnapshot]
+        ]
+        | None = None,
         snapshot_fetcher: Callable[[date, datetime], Mapping[str, PathASymbolSnapshot]]
         | None = None,
         alert_sink: IntradayAlertSinkProtocol | None = None,
         calendar: NYSEMarketCalendar | None = None,
+        robinhood_status_label: str = "OFF",
+        discord_enabled: bool = False,
     ) -> None:
         self._data_root = data_root
         self._config = config or PathAConfig()
         self._mode = mode
         self._shadow_equity = shadow_account_equity_usd
         self._equity_fetcher = equity_fetcher
+        self._quote_fetcher = quote_fetcher
         self._calendar = calendar or NYSEMarketCalendar()
         self._store = IntradayStateStore(default_bot2_db_path(data_root))
         self._registry = SharedOrderOwnershipRegistry(
@@ -132,16 +140,36 @@ class PathADesktopController:
             self._snapshot_fetcher = snapshot_fetcher
         else:
             alpaca = AlpacaPathASnapshotFetcher(symbols=self._config.universe)
-            self._snapshot_fetcher = lambda sd, ts: alpaca.fetch_snapshots(
-                session_date=sd, now_utc=ts
-            )
+
+            def _fetch_combined(
+                sd: date, ts: datetime
+            ) -> dict[str, PathASymbolSnapshot]:
+                rh_quotes: Mapping[str, PathAQuoteSnapshot] | None = None
+                if self._quote_fetcher is not None:
+                    try:
+                        rh_quotes = self._quote_fetcher(self._config.universe, ts)
+                    except Exception:
+                        if self._mode is ExecutionMode.LIVE_ARMED:
+                            raise
+                        self._append_headline(
+                            "Robinhood quote cross-check unavailable; using Alpaca SIP"
+                        )
+                return alpaca.fetch_snapshots(
+                    session_date=sd,
+                    now_utc=ts,
+                    robinhood_quotes=rh_quotes,
+                )
+
+            self._snapshot_fetcher = _fetch_combined
 
         self._loop_running = False
         self._last_equity = shadow_account_equity_usd
         self._last_watchlist: tuple[tuple[str, Decimal], ...] = ()
         self._last_prices: dict[str, Decimal] = {}
+        discord_tag = "ON" if discord_enabled else "OFF"
         self._headlines: list[str] = [
-            f"Initialized Path A ({mode.value}) | DB={self._store.db_path}"
+            f"Initialized Path A ({mode.value}) | RH={robinhood_status_label} | "
+            f"Discord={discord_tag} | DB={self._store.db_path}"
         ]
 
     @property
@@ -176,7 +204,14 @@ class PathADesktopController:
 
     def _resolve_equity(self) -> Decimal:
         if self._equity_fetcher is not None:
-            self._last_equity = self._equity_fetcher()
+            try:
+                self._last_equity = self._equity_fetcher()
+            except Exception:
+                if self._mode is ExecutionMode.LIVE_ARMED:
+                    raise
+                self._append_headline(
+                    "Robinhood equity fetch unavailable; using shadow equity fallback"
+                )
         return self._last_equity
 
     def build_snapshot(self, now_utc: datetime) -> PathADashboardSnapshot:

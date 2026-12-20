@@ -164,6 +164,8 @@ class PathADesktopController:
 
         self._loop_running = False
         self._last_equity = shadow_account_equity_usd
+        self._robinhood_status_label = robinhood_status_label
+        self._discord_enabled = discord_enabled
         self._last_watchlist: tuple[tuple[str, Decimal], ...] = ()
         self._last_prices: dict[str, Decimal] = {}
         discord_tag = "ON" if discord_enabled else "OFF"
@@ -173,12 +175,82 @@ class PathADesktopController:
         ]
 
     @property
+    def data_root(self) -> Path:
+        return self._data_root
+
+    @property
+    def config(self) -> PathAConfig:
+        return self._config
+
+    @property
+    def shadow_equity(self) -> Decimal:
+        return self._shadow_equity
+
+    @property
+    def discord_enabled(self) -> bool:
+        return self._discord_enabled
+
+    @property
+    def robinhood_status_label(self) -> str:
+        return self._robinhood_status_label
+
+    @property
     def loop_running(self) -> bool:
         return self._loop_running
 
     @property
     def store(self) -> IntradayStateStore:
         return self._store
+
+    def update_capital_settings(
+        self,
+        *,
+        allocation_pct: Decimal,
+        hard_cap_usd: Decimal | None,
+        shadow_equity_usd: Decimal,
+    ) -> None:
+        """Apply updated capital & allocation settings live without restart."""
+        self._config = PathAConfig(
+            account_allocation_fraction=allocation_pct / Decimal("100"),
+            hard_capital_cap_usd=hard_cap_usd,
+        )
+        self._runner._config = self._config  # noqa: SLF001
+        self._shadow_equity = shadow_equity_usd
+        if self._equity_fetcher is None:
+            self._last_equity = shadow_equity_usd
+        cap_str = f"${hard_cap_usd:.2f}" if hard_cap_usd is not None else "None"
+        self._append_headline(
+            f"Settings updated: allocation={allocation_pct:.0f}% | "
+            f"cap={cap_str} | shadow_fallback=${shadow_equity_usd:.2f}"
+        )
+
+    def reload_discord_notifier(
+        self,
+        notifier: IntradayAlertSinkProtocol | None,
+        *,
+        enabled: bool,
+    ) -> None:
+        """Hot-swap the Discord alert sink after Settings tab changes."""
+        self._runner._alerts = notifier if enabled else None  # noqa: SLF001
+        self._discord_enabled = enabled
+        state = "ENABLED" if enabled else "DISABLED"
+        self._append_headline(f"Discord alerts {state} (Credential Manager)")
+
+    def test_robinhood_connection(self) -> tuple[bool, str]:
+        """Run a read-only Robinhood equity probe and return sanitized status."""
+        if self._equity_fetcher is None:
+            return False, "Robinhood MCP disabled (launched without --use-robinhood)"
+        try:
+            equity = self._equity_fetcher()
+            self._last_equity = equity
+            self._append_headline(
+                f"Robinhood read-only probe OK: equity=${equity:,.2f}"
+            )
+            return True, f"Connected (Read-Only) — Equity: ${equity:,.2f}"
+        except Exception as exc:
+            code = type(exc).__name__
+            self._append_headline(f"Robinhood probe failed ({code})")
+            return False, f"Unavailable ({code})"
 
     def close(self) -> None:
         self._store.close()

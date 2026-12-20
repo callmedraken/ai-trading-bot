@@ -865,3 +865,159 @@ def test_live_arm_interlock_and_standalone_packaging(
     )
     assert "IntradayBot" in cmd
     assert "trading_bot.intraday_bot" in cmd
+
+
+def test_robinhood_mcp_data_envelope_and_gui_settings_tab(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from trading_bot.intraday_bot.gui_preferences import (
+        Bot2Preferences,
+        load_bot2_preferences,
+        save_bot2_preferences,
+    )
+
+    # 1. Verify Robinhood MCP {"data": ...} envelope unwrapping
+    class _EnvelopeTransport:
+        def get_accounts(self) -> dict[str, object]:
+            return {"data": {"accounts": [{"account_number": "RH-ENV-77"}]}}
+
+        def get_portfolio(self, arguments: dict[str, object]) -> dict[str, object]:
+            assert arguments["account_number"] == "RH-ENV-77"
+            return {"data": {"equity": "45123.45"}}
+
+        def get_equity_positions(
+            self, arguments: dict[str, object]
+        ) -> dict[str, object]:
+            del arguments
+            return {"data": {"results": [{"symbol": "QQQ", "quantity": "8"}]}}
+
+        def get_equity_quotes(self, arguments: dict[str, object]) -> dict[str, object]:
+            syms = list(arguments["symbols"])  # type: ignore[arg-type]
+            return {
+                "data": {
+                    "results": [
+                        {
+                            "quote": {
+                                "symbol": s,
+                                "last_trade_price": "250.00",
+                                "bid_price": "249.95",
+                                "ask_price": "250.05",
+                            }
+                        }
+                        for s in syms
+                    ]
+                }
+            }
+
+        def get_equity_orders(self, arguments: dict[str, object]) -> dict[str, object]:
+            del arguments
+            return {"data": {"results": []}}
+
+    adapter = RobinhoodPathAAdapter(transport=_EnvelopeTransport(), read_only=True)
+    assert adapter.fetch_account_equity_usd() == Decimal("45123.45")
+    assert adapter.fetch_broker_share_quantities() == {"QQQ": Decimal("8")}
+    q = adapter.fetch_live_quotes(
+        ("QQQ",), observed_at_utc=datetime(2026, 6, 22, 19, 50, tzinfo=_UTC)
+    )
+    assert q["QQQ"].last_price == Decimal("250.00")
+
+    # 2. Verify Bot2Preferences round-trip
+    prefs_dir = tmp_path / "prefs_data"
+    save_bot2_preferences(
+        Bot2Preferences(
+            theme="light",
+            allocation_pct=Decimal("40"),
+            hard_cap_usd=Decimal("15000.00"),
+            shadow_equity_usd=Decimal("25000.00"),
+        ),
+        prefs_dir,
+    )
+    loaded = load_bot2_preferences(prefs_dir)
+    assert loaded.theme == "light"
+    assert loaded.allocation_pct == Decimal("40")
+    assert loaded.hard_cap_usd == Decimal("15000.00")
+
+    # 3. Verify Settings tab Discord + Capital + Theme interactions offscreen
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    class _MemBackend:
+        def __init__(self) -> None:
+            self.data: dict[str, str] = {}
+
+        def read_secret(self, target: str) -> str | None:
+            return self.data.get(target)
+
+        def write_secret(self, target: str, value: str) -> None:
+            self.data[target] = value
+
+        def delete_secret(self, target: str) -> bool:
+            return self.data.pop(target, None) is not None
+
+    class _FakeDiscordTransport:
+        def __init__(self) -> None:
+            self.sent: list[dict[str, object]] = []
+
+        def post_json(
+            self,
+            *,
+            webhook_url: str,
+            payload: object,
+            timeout_seconds: float,
+        ) -> bool:
+            del webhook_url, timeout_seconds
+            self.sent.append(dict(payload))  # type: ignore[arg-type]
+            return True
+
+    backend = _MemBackend()
+    d_transport = _FakeDiscordTransport()
+    ctrl = PathADesktopController(
+        data_root=tmp_path / "gui_settings_root",
+        shadow_account_equity_usd=Decimal("20000.00"),
+        snapshot_fetcher=lambda _sd, _ts: {},
+    )
+    try:
+        win = create_path_a_window(
+            controller=ctrl,
+            theme="dark",
+            discord_backend=backend,
+            discord_transport=d_transport,
+        )
+        assert win.tabs.count() == 2  # type: ignore[attr-defined]
+        assert win.tabs.tabText(1) == "Settings"  # type: ignore[attr-defined]
+
+        # Save Discord webhook via Settings tab
+        url = (
+            "https://discord.com/api/webhooks/111111111111111111/secret_token_xyz12345"
+        )
+        win.discord_webhook_input.setText(url)  # type: ignore[attr-defined]
+        win.save_discord_button.click()  # type: ignore[attr-defined]
+        assert win.discord_webhook_input.text() == ""  # type: ignore[attr-defined]
+        assert ctrl.discord_enabled is True
+
+        # Test Discord alert button
+        win.test_discord_button.click()  # type: ignore[attr-defined]
+        assert len(d_transport.sent) == 1
+        assert "[BOT 2 INTRADAY]" in str(d_transport.sent[0]["content"])
+
+        # Save capital settings + switch theme to Light
+        win.allocation_spin.setValue(35.0)  # type: ignore[attr-defined]
+        win.hard_cap_input.setText("12000")  # type: ignore[attr-defined]
+        win.save_settings_button.click()  # type: ignore[attr-defined]
+        assert ctrl.config.account_allocation_fraction == Decimal("0.35")
+        assert ctrl.config.hard_capital_cap_usd == Decimal("12000")
+
+        win.theme_combo.setCurrentText("Light")  # type: ignore[attr-defined]
+        persisted = load_bot2_preferences(ctrl.data_root)
+        assert persisted.theme == "light"
+
+        # Clear Discord webhook
+        win.clear_discord_button.click()  # type: ignore[attr-defined]
+        assert ctrl.discord_enabled is False
+        win.close()  # type: ignore[attr-defined]
+    finally:
+        ctrl.close()

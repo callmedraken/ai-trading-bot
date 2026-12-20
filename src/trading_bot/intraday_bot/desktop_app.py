@@ -444,25 +444,236 @@ def compute_path_a_countdown(
     return f"Next 15:50 ET Decision in {_format_hms(remaining)}"
 
 
+def build_path_a_stylesheet(theme: str = "dark") -> str:
+    """Return a clean modern QSS theme stylesheet for Bot 2 Path A."""
+    if theme == "light":
+        return """
+            QMainWindow, QWidget {
+                background-color: #f8fafc;
+                color: #0f172a;
+                font-family: "Segoe UI", Arial, sans-serif;
+                font-size: 13px;
+            }
+            QFrame#KpiCard, QGroupBox {
+                background-color: #ffffff;
+                border: 1px solid #cbd5e1;
+                border-radius: 8px;
+            }
+            QGroupBox {
+                font-weight: bold;
+                padding-top: 18px;
+                margin-top: 6px;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                left: 12px;
+                padding: 0 6px;
+                color: #334155;
+            }
+            QLabel#KpiTitle {
+                color: #64748b;
+                font-size: 11px;
+                font-weight: bold;
+            }
+            QLabel#KpiValue {
+                color: #0f172a;
+                font-size: 14px;
+                font-weight: bold;
+            }
+            QLabel#SectionHeader {
+                color: #334155;
+                font-size: 12px;
+                font-weight: bold;
+            }
+            QTabWidget::pane {
+                border: 1px solid #cbd5e1;
+                border-radius: 8px;
+                background-color: #f8fafc;
+                top: -1px;
+            }
+            QTabBar::tab {
+                background-color: #e2e8f0;
+                color: #334155;
+                padding: 8px 20px;
+                margin-right: 4px;
+                border-top-left-radius: 6px;
+                border-top-right-radius: 6px;
+                font-weight: bold;
+            }
+            QTabBar::tab:selected {
+                background-color: #ffffff;
+                color: #0f172a;
+                border: 1px solid #cbd5e1;
+                border-bottom: none;
+            }
+            QTableWidget, QListWidget {
+                background-color: #ffffff;
+                alternate-background-color: #f1f5f9;
+                border: 1px solid #cbd5e1;
+                border-radius: 6px;
+                gridline-color: #e2e8f0;
+            }
+            QHeaderView::section {
+                background-color: #f1f5f9;
+                color: #334155;
+                font-weight: bold;
+                padding: 6px;
+                border: none;
+                border-bottom: 1px solid #cbd5e1;
+            }
+            QLineEdit, QDoubleSpinBox, QComboBox {
+                background-color: #ffffff;
+                color: #0f172a;
+                border: 1px solid #cbd5e1;
+                border-radius: 6px;
+                padding: 6px 8px;
+            }
+            QPushButton {
+                background-color: #e2e8f0;
+                color: #0f172a;
+                border: 1px solid #cbd5e1;
+                border-radius: 6px;
+                padding: 8px 14px;
+                font-weight: bold;
+            }
+            QPushButton:hover { background-color: #cbd5e1; }
+            QPushButton:disabled { color: #94a3b8; background-color: #f1f5f9; }
+        """
+    return """
+        QMainWindow, QWidget {
+            background-color: #0f172a;
+            color: #e2e8f0;
+            font-family: "Segoe UI", Arial, sans-serif;
+            font-size: 13px;
+        }
+        QFrame#KpiCard, QGroupBox {
+            background-color: #1e293b;
+            border: 1px solid #334155;
+            border-radius: 8px;
+        }
+        QGroupBox {
+            font-weight: bold;
+            padding-top: 18px;
+            margin-top: 6px;
+        }
+        QGroupBox::title {
+            subcontrol-origin: margin;
+            left: 12px;
+            padding: 0 6px;
+            color: #94a3b8;
+        }
+        QLabel#KpiTitle {
+            color: #94a3b8;
+            font-size: 11px;
+            font-weight: bold;
+        }
+        QLabel#KpiValue {
+            color: #f8fafc;
+            font-size: 14px;
+            font-weight: bold;
+        }
+        QLabel#SectionHeader {
+            color: #94a3b8;
+            font-size: 12px;
+            font-weight: bold;
+        }
+        QTabWidget::pane {
+            border: 1px solid #334155;
+            border-radius: 8px;
+            background-color: #0f172a;
+            top: -1px;
+        }
+        QTabBar::tab {
+            background-color: #1e293b;
+            color: #94a3b8;
+            padding: 8px 20px;
+            margin-right: 4px;
+            border-top-left-radius: 6px;
+            border-top-right-radius: 6px;
+            font-weight: bold;
+        }
+        QTabBar::tab:selected {
+            background-color: #334155;
+            color: #f8fafc;
+        }
+        QTableWidget, QListWidget {
+            background-color: #1e293b;
+            alternate-background-color: #172033;
+            color: #e2e8f0;
+            border: 1px solid #334155;
+            border-radius: 6px;
+            gridline-color: #293548;
+        }
+        QHeaderView::section {
+            background-color: #0f172a;
+            color: #94a3b8;
+            font-weight: bold;
+            padding: 6px;
+            border: none;
+            border-bottom: 1px solid #334155;
+        }
+        QLineEdit, QDoubleSpinBox, QComboBox {
+            background-color: #0f172a;
+            color: #f8fafc;
+            border: 1px solid #475569;
+            border-radius: 6px;
+            padding: 6px 8px;
+        }
+        QPushButton {
+            background-color: #334155;
+            color: #f8fafc;
+            border: 1px solid #475569;
+            border-radius: 6px;
+            padding: 8px 14px;
+            font-weight: bold;
+        }
+        QPushButton:hover { background-color: #475569; }
+        QPushButton:disabled { color: #64748b; background-color: #1e293b; }
+    """
+
+
 def create_path_a_window(
     *,
     initial_snapshot: PathADashboardSnapshot | None = None,
     on_kill_switch: Callable[[], None] | None = None,
     controller: object | None = None,
+    theme: str = "dark",
+    discord_backend: object | None = None,
+    discord_transport: object | None = None,
 ) -> object:
-    """Instantiate the standalone PySide6 Path A (`E1c_All24`) Bot 2 window."""
+    """Instantiate the polished PySide6 Path A (`E1c_All24`) Bot 2 window."""
     from PySide6.QtCore import Qt, QTimer
+    from PySide6.QtGui import QColor
     from PySide6.QtWidgets import (
+        QAbstractItemView,
+        QComboBox,
+        QDoubleSpinBox,
+        QFormLayout,
+        QFrame,
+        QGroupBox,
         QHBoxLayout,
         QHeaderView,
         QLabel,
+        QLineEdit,
         QListWidget,
         QMainWindow,
         QPushButton,
         QTableWidget,
         QTableWidgetItem,
+        QTabWidget,
         QVBoxLayout,
         QWidget,
+    )
+
+    from trading_bot.intraday_bot.discord_alerts import (
+        create_bot2_discord_notifier_from_credential_store,
+        delete_bot2_discord_webhook,
+        read_bot2_discord_webhook,
+        write_bot2_discord_webhook,
+    )
+    from trading_bot.intraday_bot.gui_preferences import (
+        Bot2Preferences,
+        save_bot2_preferences,
     )
 
     class PathABot2Window(QMainWindow):
@@ -472,16 +683,22 @@ def create_path_a_window(
             super().__init__()
             self._on_kill_switch = on_kill_switch
             self._controller = controller
+            self._discord_backend = discord_backend
+            self._discord_transport = discord_transport
+            self._theme = theme if theme in ("dark", "light") else "dark"
             self._kill_switch_latched = False
             self._busy = False
             self._pending_snapshot: PathADashboardSnapshot | None = None
             self._pending_error: str | None = None
+            self._pending_rh_status: tuple[bool, str] | None = None
             self._tick_count = 0
             self.setWindowTitle(f"{APP_DISPLAY_NAME} — Path A ({PATH_A_STRATEGY_ID})")
-            self.resize(960, 680)
+            self.resize(1060, 760)
+            self.setStyleSheet(build_path_a_stylesheet(self._theme))
 
             central = QWidget(self)
             root = QVBoxLayout(central)
+            root.setContentsMargins(14, 14, 14, 14)
             root.setSpacing(10)
 
             self.mode_banner = QLabel(
@@ -489,74 +706,255 @@ def create_path_a_window(
             )
             self.mode_banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.mode_banner.setStyleSheet(
-                "background-color: #1e3a8a; color: white; font-weight: bold; "
-                "padding: 8px; border-radius: 4px;"
+                "background-color: #1d4ed8; color: white; font-weight: bold; "
+                "font-size: 13px; padding: 10px; border-radius: 8px;"
             )
             root.addWidget(self.mode_banner)
 
-            status_row = QHBoxLayout()
-            self.budget_label = QLabel("Budget: $0.00 (50% of Equity)", self)
-            self.slots_label = QLabel("Slots: 0/4", self)
-            self.countdown_label = QLabel("Next 15:50 ET Decision: --", self)
-            status_row.addWidget(self.budget_label)
-            status_row.addWidget(self.slots_label)
-            status_row.addWidget(self.countdown_label, stretch=1)
-            root.addLayout(status_row)
+            # KPI Summary Cards
+            kpi_row = QHBoxLayout()
+            kpi_row.setSpacing(10)
+
+            def _make_card(title: str, initial_val: str) -> tuple[QFrame, QLabel]:
+                card = QFrame(self)
+                card.setObjectName("KpiCard")
+                box = QVBoxLayout(card)
+                box.setContentsMargins(12, 8, 12, 8)
+                box.setSpacing(2)
+                lbl_t = QLabel(title, card)
+                lbl_t.setObjectName("KpiTitle")
+                lbl_v = QLabel(initial_val, card)
+                lbl_v.setObjectName("KpiValue")
+                box.addWidget(lbl_t)
+                box.addWidget(lbl_v)
+                return card, lbl_v
+
+            budget_card, self.budget_label = _make_card(
+                "ALLOCATED BUDGET", "Budget: $0.00 (50% of Equity)"
+            )
+            slots_card, self.slots_label = _make_card("OPEN SLOTS", "Slots: 0/4")
+            countdown_card, self.countdown_label = _make_card(
+                "15:50 ET SCHEDULE", "Next 15:50 ET Decision: --"
+            )
+            conn_card, self.connections_label = _make_card(
+                "CONNECTIONS", "RH: OFF | Discord: OFF"
+            )
+            kpi_row.addWidget(budget_card, stretch=3)
+            kpi_row.addWidget(slots_card, stretch=1)
+            kpi_row.addWidget(countdown_card, stretch=3)
+            kpi_row.addWidget(conn_card, stretch=2)
+            root.addLayout(kpi_row)
+
+            # Main Tabbed Workspace: Dashboard + Settings
+            self.tabs = QTabWidget(self)
+            root.addWidget(self.tabs, stretch=1)
+
+            # --- Tab 1: Dashboard ---
+            dash_tab = QWidget(self.tabs)
+            dash_layout = QVBoxLayout(dash_tab)
+            dash_layout.setContentsMargins(12, 12, 12, 12)
+            dash_layout.setSpacing(10)
 
             action_row = QHBoxLayout()
-            self.start_stop_button = QPushButton("Start 15:50 ET Loop", self)
+            action_row.setSpacing(8)
+            self.start_stop_button = QPushButton("Start 15:50 ET Loop", dash_tab)
             self.start_stop_button.setStyleSheet(
-                "background-color: #15803d; color: white; font-weight: bold; "
-                "padding: 8px;"
+                "background-color: #15803d; color: white; border: none; "
+                "font-weight: bold; padding: 9px 16px; border-radius: 6px;"
             )
             self.start_stop_button.clicked.connect(self._handle_start_stop_click)
 
-            self.refresh_button = QPushButton("Refresh Watchlist Now", self)
-            self.refresh_button.setStyleSheet("padding: 8px; font-weight: bold;")
+            self.refresh_button = QPushButton("Refresh Watchlist Now", dash_tab)
             self.refresh_button.clicked.connect(self._handle_refresh_click)
 
-            self.clear_kill_button = QPushButton("Clear Kill Switch", self)
-            self.clear_kill_button.setStyleSheet("padding: 8px;")
+            self.clear_kill_button = QPushButton("Clear Kill Switch", dash_tab)
             self.clear_kill_button.setEnabled(False)
             self.clear_kill_button.clicked.connect(self._handle_clear_kill_click)
 
-            action_row.addWidget(self.start_stop_button)
-            action_row.addWidget(self.refresh_button)
-            action_row.addWidget(self.clear_kill_button)
-            root.addLayout(action_row)
+            action_row.addWidget(self.start_stop_button, stretch=2)
+            action_row.addWidget(self.refresh_button, stretch=2)
+            action_row.addWidget(self.clear_kill_button, stretch=1)
+            dash_layout.addLayout(action_row)
 
-            self.positions_table = QTableWidget(0, 5, self)
+            tables_row = QHBoxLayout()
+            tables_row.setSpacing(10)
+
+            left_col = QVBoxLayout()
+            pos_hdr = QLabel("BOT 2 OPEN LOTS (ISOLATED LEDGER)", dash_tab)
+            pos_hdr.setObjectName("SectionHeader")
+            left_col.addWidget(pos_hdr)
+            self.positions_table = QTableWidget(0, 5, dash_tab)
             self.positions_table.setHorizontalHeaderLabels(
                 ["Symbol", "Bot 2 Shares", "Entry Price", "Entry Date", "Days Held"]
             )
             self.positions_table.horizontalHeader().setSectionResizeMode(
                 QHeaderView.ResizeMode.Stretch
             )
-            root.addWidget(self.positions_table, stretch=2)
-
-            self.watchlist_table = QTableWidget(0, 2, self)
-            self.watchlist_table.setHorizontalHeaderLabels(
-                ["ETF Watchlist (Lowest IBS)", "IBS"]
+            self.positions_table.verticalHeader().setVisible(False)
+            self.positions_table.setAlternatingRowColors(True)
+            self.positions_table.setEditTriggers(
+                QAbstractItemView.EditTrigger.NoEditTriggers
             )
+            left_col.addWidget(self.positions_table)
+
+            right_col = QVBoxLayout()
+            watch_hdr = QLabel("24-ETF WATCHLIST (LOWEST IBS | BUY <= 0.20)", dash_tab)
+            watch_hdr.setObjectName("SectionHeader")
+            right_col.addWidget(watch_hdr)
+            self.watchlist_table = QTableWidget(0, 3, dash_tab)
+            self.watchlist_table.setHorizontalHeaderLabels(["ETF", "IBS", "Signal"])
             self.watchlist_table.horizontalHeader().setSectionResizeMode(
                 QHeaderView.ResizeMode.Stretch
             )
-            root.addWidget(self.watchlist_table, stretch=1)
+            self.watchlist_table.verticalHeader().setVisible(False)
+            self.watchlist_table.setAlternatingRowColors(True)
+            self.watchlist_table.setEditTriggers(
+                QAbstractItemView.EditTrigger.NoEditTriggers
+            )
+            right_col.addWidget(self.watchlist_table)
 
-            self.alerts_list = QListWidget(self)
-            root.addWidget(self.alerts_list, stretch=1)
+            tables_row.addLayout(left_col, stretch=3)
+            tables_row.addLayout(right_col, stretch=2)
+            dash_layout.addLayout(tables_row, stretch=3)
 
+            log_hdr = QLabel("ACTIVITY & ALERTS LOG", dash_tab)
+            log_hdr.setObjectName("SectionHeader")
+            dash_layout.addWidget(log_hdr)
+            self.alerts_list = QListWidget(dash_tab)
+            dash_layout.addWidget(self.alerts_list, stretch=1)
+
+            self.tabs.addTab(dash_tab, "Dashboard")
+
+            # --- Tab 2: Settings ---
+            settings_tab = QWidget(self.tabs)
+            settings_layout = QVBoxLayout(settings_tab)
+            settings_layout.setContentsMargins(16, 16, 16, 16)
+            settings_layout.setSpacing(14)
+
+            # Group 1: Discord Alerts
+            discord_group = QGroupBox(
+                "Discord Alerts ([BOT 2 INTRADAY] — Windows Credential Manager)",
+                settings_tab,
+            )
+            discord_box = QVBoxLayout(discord_group)
+            discord_box.setSpacing(8)
+            self.discord_status_label = QLabel("Status: Checking...", discord_group)
+            discord_box.addWidget(self.discord_status_label)
+
+            self.discord_webhook_input = QLineEdit(discord_group)
+            self.discord_webhook_input.setEchoMode(QLineEdit.EchoMode.Password)
+            self.discord_webhook_input.setPlaceholderText(
+                "Paste https://discord.com/api/webhooks/... "
+                "(stored in Windows Credential Manager)"
+            )
+            discord_box.addWidget(self.discord_webhook_input)
+
+            disc_btns = QHBoxLayout()
+            self.save_discord_button = QPushButton("Save Webhook", discord_group)
+            self.save_discord_button.setStyleSheet(
+                "background-color: #2563eb; color: white; border: none; "
+                "font-weight: bold; padding: 8px 14px; border-radius: 6px;"
+            )
+            self.save_discord_button.clicked.connect(self._handle_save_discord)
+
+            self.test_discord_button = QPushButton("Send Test Alert", discord_group)
+            self.test_discord_button.clicked.connect(self._handle_test_discord)
+
+            self.clear_discord_button = QPushButton("Clear Webhook", discord_group)
+            self.clear_discord_button.clicked.connect(self._handle_clear_discord)
+
+            disc_btns.addWidget(self.save_discord_button)
+            disc_btns.addWidget(self.test_discord_button)
+            disc_btns.addWidget(self.clear_discord_button)
+            discord_box.addLayout(disc_btns)
+            settings_layout.addWidget(discord_group)
+
+            # Group 2: Capital & Allocation
+            cap_group = QGroupBox("Capital & Allocation (Path A)", settings_tab)
+            cap_form = QFormLayout(cap_group)
+            cap_form.setSpacing(8)
+
+            self.allocation_spin = QDoubleSpinBox(cap_group)
+            self.allocation_spin.setRange(1.0, 100.0)
+            self.allocation_spin.setDecimals(1)
+            self.allocation_spin.setSuffix(" %")
+            self.allocation_spin.setValue(50.0)
+
+            self.hard_cap_input = QLineEdit(cap_group)
+            self.hard_cap_input.setPlaceholderText("Optional USD cap (blank = none)")
+
+            self.shadow_equity_spin = QDoubleSpinBox(cap_group)
+            self.shadow_equity_spin.setRange(100.0, 10_000_000.0)
+            self.shadow_equity_spin.setDecimals(2)
+            self.shadow_equity_spin.setPrefix("$ ")
+            self.shadow_equity_spin.setValue(10000.0)
+
+            self.save_settings_button = QPushButton(
+                "Save & Apply Capital Settings", cap_group
+            )
+            self.save_settings_button.setStyleSheet(
+                "background-color: #15803d; color: white; border: none; "
+                "font-weight: bold; padding: 8px 14px; border-radius: 6px;"
+            )
+            self.save_settings_button.clicked.connect(self._handle_save_settings)
+            self.settings_feedback_label = QLabel("", cap_group)
+
+            cap_form.addRow("Account Allocation %:", self.allocation_spin)
+            cap_form.addRow("Hard Capital Cap (USD):", self.hard_cap_input)
+            cap_form.addRow("Shadow Fallback Equity:", self.shadow_equity_spin)
+            cap_form.addRow("", self.save_settings_button)
+            cap_form.addRow("", self.settings_feedback_label)
+            settings_layout.addWidget(cap_group)
+
+            # Group 3: Appearance & Connections
+            conn_group = QGroupBox("Appearance & Robinhood MCP", settings_tab)
+            conn_form = QFormLayout(conn_group)
+            conn_form.setSpacing(8)
+
+            self.theme_combo = QComboBox(conn_group)
+            self.theme_combo.addItems(["Dark", "Light"])
+            self.theme_combo.setCurrentText(
+                "Dark" if self._theme == "dark" else "Light"
+            )
+            self.theme_combo.currentTextChanged.connect(self._handle_theme_change)
+
+            rh_row = QHBoxLayout()
+            self.rh_status_label = QLabel("Robinhood MCP: --", conn_group)
+            self.test_rh_button = QPushButton(
+                "Test Robinhood Read-Only Connection", conn_group
+            )
+            self.test_rh_button.clicked.connect(self._handle_test_robinhood)
+            rh_row.addWidget(self.rh_status_label, stretch=1)
+            rh_row.addWidget(self.test_rh_button)
+
+            self.isolation_note = QLabel(
+                "Bot 2 runs in an isolated process & SQLite ledger. "
+                "Bot 1 (Portfolio Manager) is never modified.",
+                conn_group,
+            )
+            conn_form.addRow("Theme:", self.theme_combo)
+            conn_form.addRow("Robinhood:", rh_row)
+            conn_form.addRow("Isolation:", self.isolation_note)
+            settings_layout.addWidget(conn_group)
+            settings_layout.addStretch(1)
+
+            self.tabs.addTab(settings_tab, "Settings")
+
+            # Persistent Kill Switch Footer
             self.kill_switch_button = QPushButton(
                 "BOT 2 KILL SWITCH && FLATTEN BOT 2 LOTS ONLY", self
             )
             self.kill_switch_button.setStyleSheet(
-                "background-color: #b91c1c; color: white; font-weight: bold; "
-                "padding: 10px;"
+                "background-color: #b91c1c; color: white; border: none; "
+                "font-weight: bold; font-size: 13px; padding: 11px; border-radius: 8px;"
             )
             self.kill_switch_button.clicked.connect(self._handle_kill_switch_click)
             root.addWidget(self.kill_switch_button)
 
             self.setCentralWidget(central)
+
+            self._sync_settings_from_controller()
+            self._refresh_discord_status()
 
             self._timer = QTimer(self)
             self._timer.setInterval(1000)
@@ -569,6 +967,203 @@ def create_path_a_window(
                 self.apply_snapshot(snap)
                 self._timer.start()
 
+        def _data_root(self) -> Path:
+            if self._controller is not None and hasattr(self._controller, "data_root"):
+                return Path(self._controller.data_root)  # type: ignore[attr-defined]
+            return DEFAULT_BOT2_DATA_ROOT
+
+        def _sync_settings_from_controller(self) -> None:
+            if self._controller is None:
+                return
+            cfg = getattr(self._controller, "config", None)
+            if cfg is not None:
+                self.allocation_spin.setValue(
+                    float(cfg.account_allocation_fraction * Decimal("100"))
+                )
+                if cfg.hard_capital_cap_usd is not None:
+                    self.hard_cap_input.setText(f"{cfg.hard_capital_cap_usd:.2f}")
+            shadow_eq = getattr(self._controller, "shadow_equity", None)
+            if shadow_eq is not None:
+                self.shadow_equity_spin.setValue(float(shadow_eq))
+            rh_lbl = getattr(self._controller, "robinhood_status_label", "OFF")
+            self.rh_status_label.setText(f"Mode: {rh_lbl}")
+            self._update_connections_card()
+
+        def _update_connections_card(self) -> None:
+            rh_lbl = (
+                getattr(self._controller, "robinhood_status_label", "OFF")
+                if self._controller is not None
+                else "OFF"
+            )
+            disc_on = (
+                bool(getattr(self._controller, "discord_enabled", False))
+                if self._controller is not None
+                else (
+                    read_bot2_discord_webhook(backend=self._discord_backend) is not None
+                )  # type: ignore[arg-type]
+            )
+            self.connections_label.setText(
+                f"RH: {rh_lbl} | Discord: {'ON' if disc_on else 'OFF'}"
+            )
+
+        def _refresh_discord_status(self) -> None:
+            try:
+                configured = (
+                    read_bot2_discord_webhook(backend=self._discord_backend) is not None  # type: ignore[arg-type]
+                )
+            except Exception:
+                configured = False
+            if configured:
+                self.discord_status_label.setText(
+                    "Status: Configured in Windows Credential Manager"
+                )
+                self.discord_status_label.setStyleSheet(
+                    "color: #10b981; font-weight: bold;"
+                )
+            else:
+                self.discord_status_label.setText("Status: Not configured")
+                self.discord_status_label.setStyleSheet(
+                    "color: #f59e0b; font-weight: bold;"
+                )
+            self._update_connections_card()
+
+        def _handle_save_discord(self) -> None:
+            raw = self.discord_webhook_input.text().strip()
+            try:
+                write_bot2_discord_webhook(raw, backend=self._discord_backend)  # type: ignore[arg-type]
+            except Exception as exc:
+                self.discord_status_label.setText(f"Save failed: {exc}")
+                self.discord_status_label.setStyleSheet(
+                    "color: #ef4444; font-weight: bold;"
+                )
+                return
+            self.discord_webhook_input.clear()
+            notifier = create_bot2_discord_notifier_from_credential_store(
+                backend=self._discord_backend,  # type: ignore[arg-type]
+                transport=self._discord_transport,  # type: ignore[arg-type]
+            )
+            if self._controller is not None and hasattr(
+                self._controller, "reload_discord_notifier"
+            ):
+                self._controller.reload_discord_notifier(notifier, enabled=True)  # type: ignore[attr-defined]
+            self._refresh_discord_status()
+
+        def _handle_test_discord(self) -> None:
+            notifier = create_bot2_discord_notifier_from_credential_store(
+                backend=self._discord_backend,  # type: ignore[arg-type]
+                transport=self._discord_transport,  # type: ignore[arg-type]
+            )
+            ok = notifier.emit(
+                event_type="TEST_ALERT",
+                severity="INFO",
+                summary="Bot 2 Path A desktop Settings test alert succeeded.",
+                details={"source": "desktop_settings"},
+            )
+            if ok:
+                self.discord_status_label.setText(
+                    "Test alert delivered ([BOT 2 INTRADAY])!"
+                )
+                self.discord_status_label.setStyleSheet(
+                    "color: #10b981; font-weight: bold;"
+                )
+            else:
+                self.discord_status_label.setText(
+                    "Test alert failed (check webhook URL / network)."
+                )
+                self.discord_status_label.setStyleSheet(
+                    "color: #ef4444; font-weight: bold;"
+                )
+
+        def _handle_clear_discord(self) -> None:
+            try:
+                delete_bot2_discord_webhook(backend=self._discord_backend)  # type: ignore[arg-type]
+            except Exception as exc:
+                self.discord_status_label.setText(f"Clear failed: {exc}")
+                return
+            if self._controller is not None and hasattr(
+                self._controller, "reload_discord_notifier"
+            ):
+                self._controller.reload_discord_notifier(None, enabled=False)  # type: ignore[attr-defined]
+            self._refresh_discord_status()
+
+        def _handle_save_settings(self) -> None:
+            alloc = Decimal(f"{self.allocation_spin.value():.1f}")
+            shadow_eq = Decimal(f"{self.shadow_equity_spin.value():.2f}")
+            cap_text = self.hard_cap_input.text().strip()
+            hard_cap: Decimal | None = None
+            if cap_text:
+                try:
+                    hard_cap = Decimal(cap_text)
+                except Exception:
+                    self.settings_feedback_label.setText("Invalid hard cap number.")
+                    self.settings_feedback_label.setStyleSheet("color: #ef4444;")
+                    return
+            try:
+                prefs = Bot2Preferences(
+                    theme=self._theme,
+                    allocation_pct=alloc,
+                    hard_cap_usd=hard_cap,
+                    shadow_equity_usd=shadow_eq,
+                )
+                save_bot2_preferences(prefs, self._data_root())
+            except Exception as exc:
+                self.settings_feedback_label.setText(f"Error: {exc}")
+                self.settings_feedback_label.setStyleSheet("color: #ef4444;")
+                return
+            if self._controller is not None and hasattr(
+                self._controller, "update_capital_settings"
+            ):
+                self._controller.update_capital_settings(  # type: ignore[attr-defined]
+                    allocation_pct=alloc,
+                    hard_cap_usd=hard_cap,
+                    shadow_equity_usd=shadow_eq,
+                )
+                self.apply_snapshot(
+                    self._controller.build_snapshot(datetime.now(UTC))  # type: ignore[attr-defined]
+                )
+            self.settings_feedback_label.setText("Saved & applied.")
+            self.settings_feedback_label.setStyleSheet(
+                "color: #10b981; font-weight: bold;"
+            )
+
+        def _handle_theme_change(self, label: str) -> None:
+            new_theme = "dark" if label.lower() == "dark" else "light"
+            if new_theme == self._theme:
+                return
+            self._theme = new_theme
+            self.setStyleSheet(build_path_a_stylesheet(self._theme))
+            try:
+                alloc = Decimal(f"{self.allocation_spin.value():.1f}")
+                shadow_eq = Decimal(f"{self.shadow_equity_spin.value():.2f}")
+                cap_text = self.hard_cap_input.text().strip()
+                hard_cap = Decimal(cap_text) if cap_text else None
+                save_bot2_preferences(
+                    Bot2Preferences(
+                        theme=self._theme,
+                        allocation_pct=alloc,
+                        hard_cap_usd=hard_cap,
+                        shadow_equity_usd=shadow_eq,
+                    ),
+                    self._data_root(),
+                )
+            except Exception:
+                pass
+
+        def _handle_test_robinhood(self) -> None:
+            if self._controller is None or not hasattr(
+                self._controller, "test_robinhood_connection"
+            ):
+                self.rh_status_label.setText("No controller attached")
+                return
+            self.test_rh_button.setEnabled(False)
+            self.rh_status_label.setText("Testing Robinhood MCP...")
+            ctrl = self._controller
+
+            def _probe() -> None:
+                self._pending_rh_status = ctrl.test_robinhood_connection()  # type: ignore[attr-defined]
+
+            threading.Thread(target=_probe, daemon=True).start()
+
         def _sync_loop_button(self) -> None:
             running = bool(
                 self._controller is not None and self._controller.loop_running  # type: ignore[attr-defined]
@@ -576,14 +1171,14 @@ def create_path_a_window(
             if running:
                 self.start_stop_button.setText("Stop 15:50 ET Loop")
                 self.start_stop_button.setStyleSheet(
-                    "background-color: #b45309; color: white; font-weight: bold; "
-                    "padding: 8px;"
+                    "background-color: #b45309; color: white; border: none; "
+                    "font-weight: bold; padding: 9px 16px; border-radius: 6px;"
                 )
             else:
                 self.start_stop_button.setText("Start 15:50 ET Loop")
                 self.start_stop_button.setStyleSheet(
-                    "background-color: #15803d; color: white; font-weight: bold; "
-                    "padding: 8px;"
+                    "background-color: #15803d; color: white; border: none; "
+                    "font-weight: bold; padding: 9px 16px; border-radius: 6px;"
                 )
 
         def _run_in_background(
@@ -639,12 +1234,23 @@ def create_path_a_window(
                 )
                 self.mode_banner.setStyleSheet(
                     "background-color: #991b1b; color: white; font-weight: bold; "
-                    "padding: 8px; border-radius: 4px;"
+                    "font-size: 13px; padding: 10px; border-radius: 8px;"
                 )
             if self._on_kill_switch is not None:
                 self._on_kill_switch()
 
         def _on_tick(self) -> None:
+            if self._pending_rh_status is not None:
+                ok, msg = self._pending_rh_status
+                self._pending_rh_status = None
+                self.test_rh_button.setEnabled(True)
+                self.rh_status_label.setText(msg)
+                self.rh_status_label.setStyleSheet(
+                    "color: #10b981; font-weight: bold;"
+                    if ok
+                    else "color: #f59e0b; font-weight: bold;"
+                )
+
             if self._pending_snapshot is not None:
                 snap = self._pending_snapshot
                 self._pending_snapshot = None
@@ -680,39 +1286,40 @@ def create_path_a_window(
                 )
                 self.mode_banner.setStyleSheet(
                     "background-color: #991b1b; color: white; font-weight: bold; "
-                    "padding: 8px; border-radius: 4px;"
+                    "font-size: 13px; padding: 10px; border-radius: 8px;"
                 )
             elif snapshot.execution_mode is ExecutionMode.LIVE_ARMED:
                 self.mode_banner.setText("MODE: LIVE_ARMED (ROBINHOOD PATH A)")
                 self.mode_banner.setStyleSheet(
                     "background-color: #166534; color: white; font-weight: bold; "
-                    "padding: 8px; border-radius: 4px;"
+                    "font-size: 13px; padding: 10px; border-radius: 8px;"
                 )
             else:
                 self.mode_banner.setText(
                     "MODE: READ_ONLY_SHADOW (DISARMED — ROBINHOOD PATH A)"
                 )
                 self.mode_banner.setStyleSheet(
-                    "background-color: #1e3a8a; color: white; font-weight: bold; "
-                    "padding: 8px; border-radius: 4px;"
+                    "background-color: #1d4ed8; color: white; font-weight: bold; "
+                    "font-size: 13px; padding: 10px; border-radius: 8px;"
                 )
 
             self.budget_label.setText(
-                f"Budget: ${snapshot.allocated_budget_usd:.2f} "
+                f"${snapshot.allocated_budget_usd:,.2f} "
                 f"({snapshot.allocation_pct:.0f}% of "
-                f"${snapshot.account_equity_usd:.2f})"
+                f"${snapshot.account_equity_usd:,.2f})"
             )
             self.slots_label.setText(
                 f"Slots: {len(snapshot.open_positions)}/{snapshot.max_positions}"
             )
             self.countdown_label.setText(snapshot.countdown_text)
+            self._update_connections_card()
 
             self.positions_table.setRowCount(len(snapshot.open_positions))
             for row_idx, pos in enumerate(snapshot.open_positions):
                 cells = (
                     pos.symbol,
                     str(pos.shares),
-                    f"{pos.entry_price:.2f}",
+                    f"${pos.entry_price:.2f}",
                     pos.entry_session_date.isoformat(),
                     str(pos.trading_days_held),
                 )
@@ -721,13 +1328,20 @@ def create_path_a_window(
                         row_idx, col_idx, QTableWidgetItem(text)
                     )
 
-            top_watch = snapshot.watchlist_ibs[:12]
+            top_watch = snapshot.watchlist_ibs[:24]
             self.watchlist_table.setRowCount(len(top_watch))
             for row_idx, (sym, ibs_val) in enumerate(top_watch):
-                self.watchlist_table.setItem(row_idx, 0, QTableWidgetItem(sym))
-                self.watchlist_table.setItem(
-                    row_idx, 1, QTableWidgetItem(f"{ibs_val:.3f}")
-                )
+                qualifies = ibs_val <= Decimal("0.20")
+                sig_text = "BUY <= 0.20" if qualifies else "WATCH"
+                sym_item = QTableWidgetItem(sym)
+                ibs_item = QTableWidgetItem(f"{ibs_val:.3f}")
+                sig_item = QTableWidgetItem(sig_text)
+                if qualifies:
+                    sig_item.setForeground(QColor("#10b981"))
+                    ibs_item.setForeground(QColor("#10b981"))
+                self.watchlist_table.setItem(row_idx, 0, sym_item)
+                self.watchlist_table.setItem(row_idx, 1, ibs_item)
+                self.watchlist_table.setItem(row_idx, 2, sig_item)
 
             self.alerts_list.clear()
             for headline in snapshot.recent_alert_headlines:
@@ -925,6 +1539,10 @@ def main(argv: list[str] | None = None) -> int:
                 create_bot2_discord_notifier_from_credential_store,
                 read_bot2_discord_webhook,
             )
+            from trading_bot.intraday_bot.gui_preferences import (
+                Bot2Preferences,
+                load_bot2_preferences,
+            )
             from trading_bot.intraday_bot.path_a_controller import (
                 PathADesktopController,
             )
@@ -933,9 +1551,28 @@ def main(argv: list[str] | None = None) -> int:
                 build_windows_robinhood_path_a_adapter,
             )
 
+            try:
+                prefs = load_bot2_preferences(args.data_root)
+            except Exception:
+                prefs = Bot2Preferences()
+            alloc_pct = (
+                args.allocation_pct
+                if args.allocation_pct != Decimal("50")
+                else prefs.allocation_pct
+            )
+            hard_cap = (
+                args.hard_cap_usd
+                if args.hard_cap_usd is not None
+                else prefs.hard_cap_usd
+            )
+            shadow_eq = (
+                args.shadow_equity
+                if args.shadow_equity != Decimal("10000.00")
+                else prefs.shadow_equity_usd
+            )
             cfg = PathAConfig(
-                account_allocation_fraction=args.allocation_pct / Decimal("100"),
-                hard_capital_cap_usd=args.hard_cap_usd,
+                account_allocation_fraction=alloc_pct / Decimal("100"),
+                hard_capital_cap_usd=hard_cap,
             )
             discord_configured = read_bot2_discord_webhook() is not None
             notifier = create_bot2_discord_notifier_from_credential_store()
@@ -966,7 +1603,7 @@ def main(argv: list[str] | None = None) -> int:
                 data_root=args.data_root,
                 config=cfg,
                 mode=mode,
-                shadow_account_equity_usd=args.shadow_equity,
+                shadow_account_equity_usd=shadow_eq,
                 account_fingerprint=account_fp,
                 broker_adapter=broker_adapter,
                 equity_fetcher=equity_fetcher,
@@ -975,7 +1612,10 @@ def main(argv: list[str] | None = None) -> int:
                 robinhood_status_label=rh_label,
                 discord_enabled=discord_configured,
             )
-            window = create_path_a_window(controller=controller)
+            window = create_path_a_window(
+                controller=controller,
+                theme=prefs.theme,
+            )
         else:
             window = create_intraday_bot_window()
         window.show()  # type: ignore[attr-defined]

@@ -89,9 +89,10 @@ def resolve_primary_robinhood_account(
 ) -> tuple[str, str]:
     """Resolve the primary Robinhood equity account number and SHA-256 fingerprint."""
     payload = transport.get_accounts()
+    body = _unwrap_data(payload)
     rows = _extract_rows(payload, ("accounts", "results"))
-    if not rows and isinstance(payload.get("account_number"), str):
-        rows = [payload]
+    if not rows and isinstance(body.get("account_number"), str):
+        rows = [body]
     for row in rows:
         raw_num = row.get("account_number")
         if isinstance(raw_num, str) and raw_num.strip():
@@ -120,9 +121,22 @@ def _parse_decimal(raw: object, field_name: str) -> Decimal:
     return val
 
 
+def _unwrap_data(payload: Mapping[str, object]) -> Mapping[str, object]:
+    """Unwrap Robinhood MCP ``{"data": {...}}`` envelopes when present."""
+    inner = payload.get("data")
+    if isinstance(inner, Mapping):
+        return inner
+    return payload
+
+
 def _extract_rows(
     payload: Mapping[str, object], keys: Sequence[str]
 ) -> list[Mapping[str, object]]:
+    body = _unwrap_data(payload)
+    for key in keys:
+        candidate = body.get(key)
+        if isinstance(candidate, list):
+            return [row for row in candidate if isinstance(row, Mapping)]
     for key in keys:
         candidate = payload.get(key)
         if isinstance(candidate, list):
@@ -173,12 +187,20 @@ class RobinhoodPathAAdapter:
         payload = self._transport.get_portfolio(
             {"account_number": self._ensure_account_number()}
         )
-        for key in ("equity", "market_value", "portfolio_equity", "total_equity"):
-            if key in payload and payload[key] is not None:
-                equity = _parse_decimal(payload[key], key)
-                if equity <= Decimal("0"):
-                    raise RobinhoodPathAAdapterError("NON_POSITIVE_ACCOUNT_EQUITY")
-                return equity
+        body = _unwrap_data(payload)
+        for source in (body, payload):
+            for key in (
+                "equity",
+                "extended_hours_equity",
+                "market_value",
+                "portfolio_equity",
+                "total_equity",
+            ):
+                if key in source and source[key] is not None:
+                    equity = _parse_decimal(source[key], key)
+                    if equity <= Decimal("0"):
+                        raise RobinhoodPathAAdapterError("NON_POSITIVE_ACCOUNT_EQUITY")
+                    return equity
         raise RobinhoodPathAAdapterError("ACCOUNT_EQUITY_MISSING")
 
     def fetch_broker_share_quantities(self) -> dict[str, Decimal]:
@@ -216,20 +238,24 @@ class RobinhoodPathAAdapter:
             payload = self._transport.get_equity_quotes({"symbols": batch})
             rows = _extract_rows(payload, ("quotes", "results", "equity_quotes"))
             for row in rows:
-                raw_sym = row.get("symbol")
+                q_row = (
+                    row.get("quote") if isinstance(row.get("quote"), Mapping) else row
+                )
+                assert isinstance(q_row, Mapping)
+                raw_sym = q_row.get("symbol") or row.get("symbol")
                 if not isinstance(raw_sym, str) or not raw_sym.strip():
                     continue
                 sym = raw_sym.strip().upper()
                 last_raw = (
-                    row.get("last_trade_price")
-                    or row.get("last_price")
-                    or row.get("mark_price")
-                    or row.get("price")
+                    q_row.get("last_trade_price")
+                    or q_row.get("last_price")
+                    or q_row.get("mark_price")
+                    or q_row.get("price")
                 )
                 if last_raw is None:
                     continue
-                bid_raw = row.get("bid_price")
-                ask_raw = row.get("ask_price")
+                bid_raw = q_row.get("bid_price")
+                ask_raw = q_row.get("ask_price")
                 quotes[sym] = PathAQuoteSnapshot(
                     symbol=sym,
                     last_price=_parse_decimal(last_raw, f"last:{sym}"),
@@ -328,13 +354,13 @@ class RobinhoodPathAAdapter:
             "quantity": str(qty),
             "price": str(px),
         }
-        review_resp = self._transport.review_equity_order(base_args)  # type: ignore[union-attr]
+        review_resp = _unwrap_data(self._transport.review_equity_order(base_args))  # type: ignore[union-attr]
         if review_resp.get("rejected") is True or review_resp.get("valid") is False:
             raise RobinhoodPathAAdapterError(f"ROBINHOOD_ORDER_REVIEW_REJECTED:{sym}")
 
         place_args = dict(base_args)
         place_args["ref_id"] = ref_id
-        place_resp = self._transport.place_equity_order(place_args)  # type: ignore[union-attr]
+        place_resp = _unwrap_data(self._transport.place_equity_order(place_args))  # type: ignore[union-attr]
         broker_order_id = place_resp.get("order_id") or place_resp.get("id")
         if not isinstance(broker_order_id, str) or not broker_order_id.strip():
             raise RobinhoodPathAAdapterError(f"ROBINHOOD_ORDER_ID_MISSING:{sym}")

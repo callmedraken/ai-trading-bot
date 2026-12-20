@@ -6,8 +6,8 @@ Following Arch 153 intraday research (`2016–2023` development, `2024–2026` s
 holdout) and a clean 10-year (`2017–2026`) apples-to-apples allocation audit vs.
 Bot 1 PM (`strategy_k`) and `SPY`, **Bot 2 (`src/trading_bot/intraday_bot/`)**
 has locked its production strategy and completed its standalone Windows desktop
-application through `develop` commit `436ee4bb3084a909a070e454e58f366537cdebea`
-(tree `207b9f15f127f79eec20d18942e573fe406bfbd7`, hosted FULL CI `50604870540`
+application through `develop` commit `cbcc3ee5be98857f7874ab39acf3fcb6a4312a70`
+(tree `89bedcbbef5ec6ff9644a45b73367085260a233c`, hosted FULL CI `50609873842`
 100% green) while leaving **Bot 1 (`src/trading_bot/portfolio_manager/`) 100%
 untouched**:
 
@@ -28,7 +28,9 @@ untouched**:
     order & `broker_qty < bot2_shares` lot-shortfall guards, and Bot-2-only
     emergency kill switch / flatten.
   - Live Alpaca SIP 24-ETF snapshot fetcher (`path_a_data.py` via Windows
-    Credential Manager) + `robinhood_path_a_adapter.py` (strictly read-only
+    Credential Manager) + `robinhood_path_a_adapter.py` (strictly requires
+    active `agentic_allowed=True` Robinhood MCP account, failing closed on
+    non-agentic brokerage accounts; strictly read-only
     `RobinhoodCurrentReadTransport` in `READ_ONLY_SHADOW` reading `data.total_value`
     equity & 20-symbol batched live quotes; regular-hours quote sanity guard;
     explicit fail-closed `--arm-live` + `--confirm-live-orders` interlock for

@@ -2,9 +2,9 @@
 
 ## Current transition — BOT2-PATH-A-DESKTOP-Q1 Bot 2 Path A (`E1c_All24`) desktop app, Robinhood OAuth read-only, Discord alerts, and `IntradayBot.exe`
 
-Verified `develop` baseline `436ee4bb3084a909a070e454e58f366537cdebea` / tree
-`207b9f15f127f79eec20d18942e573fe406bfbd7` (hosted FULL CI `50604870540`
-100% green; `21/21` Bot 2 tests passing; **zero changes to
+Verified `develop` baseline `cbcc3ee5be98857f7874ab39acf3fcb6a4312a70` / tree
+`89bedcbbef5ec6ff9644a45b73367085260a233c` (hosted FULL CI `50609873842`
+100% green; `22/22` Bot 2 tests passing; **zero changes to
 `src/trading_bot/portfolio_manager/`**) completes the Bot 2 Path A desktop
 implementation:
 
@@ -18,8 +18,10 @@ implementation:
     `path_a_runner.py` (`SharedOrderOwnershipRegistry`, fail-closed lot
     shortfall & unknown order halts, Bot-2-only emergency flatten), and
     `path_a_data.py` (Alpaca SIP via Windows Credential Manager).
-  - `robinhood_path_a_adapter.py`: strictly read-only
-    `RobinhoodCurrentReadTransport` in `READ_ONLY_SHADOW` (unwrapping
+  - `robinhood_path_a_adapter.py`: strictly requires active
+    `agentic_allowed=True` Robinhood MCP account (verified read-only against
+    `f377529245bd`, never binding to non-agentic brokerage accounts), strictly
+    read-only `RobinhoodCurrentReadTransport` in `READ_ONLY_SHADOW` (unwrapping
     `{"data": ...}`, reading `data.total_value` equity + 20-symbol batched
     quotes), with regular-hours quote sanity guard and explicit fail-closed
     `--arm-live` + `--confirm-live-orders` interlock (disarmed by default).

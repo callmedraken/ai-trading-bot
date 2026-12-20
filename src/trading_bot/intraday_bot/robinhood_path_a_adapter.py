@@ -86,19 +86,51 @@ def compute_account_fingerprint(account_number: str) -> str:
 
 def resolve_primary_robinhood_account(
     transport: RobinhoodReadTransportProtocol,
+    *,
+    expected_account_fingerprint: str | None = None,
 ) -> tuple[str, str]:
-    """Resolve the primary Robinhood equity account number and SHA-256 fingerprint."""
+    """Resolve the active Robinhood Agentic (MCP) account and SHA-256 fingerprint.
+
+    Strictly requires ``agentic_allowed is True`` and rejects inactive or
+    deactivated accounts so Bot 2 never binds to a normal non-agentic
+    brokerage account. Fails closed if zero or multiple Agentic accounts match
+    (unless ``expected_account_fingerprint`` uniquely selects one).
+    """
     payload = transport.get_accounts()
     body = _unwrap_data(payload)
     rows = _extract_rows(payload, ("accounts", "results"))
     if not rows and isinstance(body.get("account_number"), str):
         rows = [body]
+    if not rows:
+        raise RobinhoodPathAAdapterError("ROBINHOOD_ACCOUNT_NUMBER_MISSING")
+
+    candidates: list[tuple[str, str]] = []
     for row in rows:
+        if row.get("agentic_allowed") is not True:
+            continue
+        if row.get("deactivated") is True:
+            continue
+        raw_state = row.get("state")
+        if (
+            isinstance(raw_state, str)
+            and raw_state.strip()
+            and raw_state.strip().lower() != "active"
+        ):
+            continue
         raw_num = row.get("account_number")
         if isinstance(raw_num, str) and raw_num.strip():
             acct = raw_num.strip()
-            return acct, compute_account_fingerprint(acct)
-    raise RobinhoodPathAAdapterError("ROBINHOOD_ACCOUNT_NUMBER_MISSING")
+            candidates.append((acct, compute_account_fingerprint(acct)))
+
+    if expected_account_fingerprint is not None:
+        expected = expected_account_fingerprint.strip().lower()
+        candidates = [(acct, fp) for acct, fp in candidates if fp == expected]
+
+    if not candidates:
+        raise RobinhoodPathAAdapterError("ROBINHOOD_AGENTIC_ACCOUNT_NOT_FOUND")
+    if len(candidates) > 1:
+        raise RobinhoodPathAAdapterError("ROBINHOOD_AGENTIC_ACCOUNT_AMBIGUOUS")
+    return candidates[0]
 
 
 _OPEN_ORDER_STATES = frozenset(

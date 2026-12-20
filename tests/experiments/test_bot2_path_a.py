@@ -653,7 +653,25 @@ def test_robinhood_read_only_adapter_batching_and_account_resolution() -> None:
             self.quote_batches: list[list[str]] = []
 
         def get_accounts(self) -> dict[str, object]:
-            return {"accounts": [{"account_number": "RH-ACCT-42"}]}
+            return {
+                "accounts": [
+                    {
+                        "account_number": "RH-NORMAL-DEFAULT",
+                        "type": "margin",
+                        "is_default": True,
+                        "agentic_allowed": False,
+                        "state": "active",
+                    },
+                    {
+                        "account_number": "RH-ACCT-42",
+                        "type": "limited_margin",
+                        "nickname": "MCP",
+                        "is_default": False,
+                        "agentic_allowed": True,
+                        "state": "active",
+                    },
+                ]
+            }
 
         def get_portfolio(self, arguments: dict[str, object]) -> dict[str, object]:
             assert arguments["account_number"] == "RH-ACCT-42"
@@ -880,7 +898,17 @@ def test_robinhood_mcp_data_envelope_and_gui_settings_tab(
     # 1. Verify Robinhood MCP {"data": ...} envelope unwrapping
     class _EnvelopeTransport:
         def get_accounts(self) -> dict[str, object]:
-            return {"data": {"accounts": [{"account_number": "RH-ENV-77"}]}}
+            return {
+                "data": {
+                    "accounts": [
+                        {
+                            "account_number": "RH-ENV-77",
+                            "agentic_allowed": True,
+                            "state": "active",
+                        }
+                    ]
+                }
+            }
 
         def get_portfolio(self, arguments: dict[str, object]) -> dict[str, object]:
             assert arguments["account_number"] == "RH-ENV-77"
@@ -1027,3 +1055,95 @@ def test_robinhood_mcp_data_envelope_and_gui_settings_tab(
         win.close()  # type: ignore[attr-defined]
     finally:
         ctrl.close()
+
+
+def test_resolve_robinhood_account_strictly_requires_active_agentic_account() -> None:
+    from trading_bot.intraday_bot.robinhood_path_a_adapter import (
+        compute_account_fingerprint,
+        resolve_primary_robinhood_account,
+    )
+
+    class _StubAccountsTransport:
+        def __init__(self, accounts: list[dict[str, object]]) -> None:
+            self._accounts = accounts
+
+        def get_accounts(self) -> dict[str, object]:
+            return {"data": {"accounts": list(self._accounts)}}
+
+        def get_portfolio(
+            self, arguments: Mapping[str, object]
+        ) -> Mapping[str, object]:
+            del arguments
+            return {}
+
+        def get_equity_positions(
+            self, arguments: Mapping[str, object]
+        ) -> Mapping[str, object]:
+            del arguments
+            return {}
+
+        def get_equity_quotes(
+            self, arguments: Mapping[str, object]
+        ) -> Mapping[str, object]:
+            del arguments
+            return {}
+
+        def get_equity_orders(
+            self, arguments: Mapping[str, object]
+        ) -> Mapping[str, object]:
+            del arguments
+            return {}
+
+    # Non-agentic default account only -> fail closed
+    t_none = _StubAccountsTransport(
+        [
+            {
+                "account_number": "RH-NORMAL-1",
+                "is_default": True,
+                "agentic_allowed": False,
+                "state": "active",
+            },
+            {
+                "account_number": "RH-DEACT-2",
+                "agentic_allowed": True,
+                "deactivated": True,
+                "state": "active",
+            },
+            {
+                "account_number": "RH-INACTIVE-3",
+                "agentic_allowed": True,
+                "state": "closed",
+            },
+        ]
+    )
+    with pytest.raises(
+        RobinhoodPathAAdapterError, match="ROBINHOOD_AGENTIC_ACCOUNT_NOT_FOUND"
+    ):
+        resolve_primary_robinhood_account(t_none)
+
+    # Multiple active agentic accounts -> fail closed unless fingerprint disambiguates
+    t_multi = _StubAccountsTransport(
+        [
+            {
+                "account_number": "RH-MCP-A",
+                "agentic_allowed": True,
+                "state": "active",
+            },
+            {
+                "account_number": "RH-MCP-B",
+                "agentic_allowed": True,
+                "state": "active",
+            },
+        ]
+    )
+    with pytest.raises(
+        RobinhoodPathAAdapterError, match="ROBINHOOD_AGENTIC_ACCOUNT_AMBIGUOUS"
+    ):
+        resolve_primary_robinhood_account(t_multi)
+
+    fp_b = compute_account_fingerprint("RH-MCP-B")
+    acct, fp = resolve_primary_robinhood_account(
+        t_multi, expected_account_fingerprint=fp_b
+    )
+    assert acct == "RH-MCP-B"
+    assert fp == fp_b

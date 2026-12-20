@@ -6,15 +6,17 @@ Following Arch 153 intraday research (`2016–2023` development, `2024–2026` s
 holdout) and a clean 10-year (`2017–2026`) apples-to-apples allocation audit vs.
 Bot 1 PM (`strategy_k`) and `SPY`, **Bot 2 (`src/trading_bot/intraday_bot/`)**
 has locked its production strategy and completed its standalone Windows desktop
-application through `develop` commit `cbcc3ee5be98857f7874ab39acf3fcb6a4312a70`
-(tree `89bedcbbef5ec6ff9644a45b73367085260a233c`, hosted FULL CI `50609873842`
+application through `develop` commit `db2a58942942bcbba048b175de8537727f7e6003`
+(tree `5023349145d87bb729d45aee27e03ba129321760`, hosted FULL CI `50613523533`
 100% green) while leaving **Bot 1 (`src/trading_bot/portfolio_manager/`) 100%
 untouched**:
 
 - **Locked Strategy — Path A (`E1c_All24`, `BOT2_PATH_A_ETF_IBS_V1`):**
-  - Diversified 24-ETF `IBS <= 0.20` mean reversion, 4 equal whole-share slots,
-    `15:50 ET` pre-close decision window, exit on `current_price > prior_day_high`
-    or `trading_days_held >= 5`, 100% long-only `<= 1.0x` (obeys all v1 safety
+  - Diversified 24-ETF `IBS <= 0.20` mean reversion, 4 equal slots (fractional
+    shares enabled by default down to `$1.00` min notional, matching Bot 1's
+    Robinhood MCP contract; whole-share opt-out available), `15:50 ET`
+    pre-close decision window, exit on `current_price > prior_day_high` or
+    `trading_days_held >= 5`, 100% long-only `<= 1.0x` (obeys all v1 safety
     rules: no margin, no shorting, no options).
   - Recommended account split: **`50%` Bot 1 PM (`strategy_k`) / `50%` Bot 2
     Path A** (`+18.23%` CAGR @ 2 bps / `+15.89%` @ 5 bps over `2017–2026`,

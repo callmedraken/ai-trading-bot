@@ -2,16 +2,17 @@
 
 ## Current transition — BOT2-PATH-A-DESKTOP-Q1 Bot 2 Path A (`E1c_All24`) desktop app, Robinhood OAuth read-only, Discord alerts, and `IntradayBot.exe`
 
-Verified `develop` baseline `cbcc3ee5be98857f7874ab39acf3fcb6a4312a70` / tree
-`89bedcbbef5ec6ff9644a45b73367085260a233c` (hosted FULL CI `50609873842`
-100% green; `22/22` Bot 2 tests passing; **zero changes to
+Verified `develop` baseline `db2a58942942bcbba048b175de8537727f7e6003` / tree
+`5023349145d87bb729d45aee27e03ba129321760` (hosted FULL CI `50613523533`
+100% green; `23/23` Bot 2 tests passing; **zero changes to
 `src/trading_bot/portfolio_manager/`**) completes the Bot 2 Path A desktop
 implementation:
 
 - **Strategy & Split Locked:** `BOT2_PATH_A_ETF_IBS_V1` (`E1c_All24`: 24-ETF
-  `IBS <= 0.20` mean reversion, 4 whole-share slots, `15:50 ET` execution,
-  exit on `price > prior_day_high` or `5` trading days, 100% long-only
-  `<= 1.0x`), paired `50% / 50%` with Bot 1 PM (`strategy_k`).
+  `IBS <= 0.20` mean reversion, 4 equal slots with fractional shares enabled
+  by default `>= $1.00` notional matching Bot 1's Robinhood MCP contract,
+  `15:50 ET` execution, exit on `price > prior_day_high` or `5` trading days,
+  100% long-only `<= 1.0x`), paired `50% / 50%` with Bot 1 PM (`strategy_k`).
 - **Core, Adapter & Isolation (`src/trading_bot/intraday_bot/`):**
   - `path_a_strategy.py`, `state_store.py` (`path_a_positions` /
     `path_a_daily_runs` in `F:\AI\intraday_bot_data\intraday_bot.sqlite3`),

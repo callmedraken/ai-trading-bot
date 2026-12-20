@@ -336,6 +336,30 @@ class PathADailyRunner:
         after_positions = self._store.list_open_path_a_positions(
             shadow_only=shadow_only
         )
+        cum_realized = self._store.get_cumulative_realized_pnl_usd(
+            shadow_only=shadow_only
+        )
+        unrealized = _ZERO
+        for pos in after_positions:
+            snap = snapshots_by_symbol.get(pos.symbol)
+            if snap is not None:
+                unrealized += (snap.current_price - pos.entry_price) * pos.shares
+        bot2_equity = (
+            plan.allocated_budget_usd + cum_realized + unrealized
+            if shadow_only
+            else plan.allocated_budget_usd
+        )
+        spy_snap = snapshots_by_symbol.get("SPY")
+        spy_px = spy_snap.current_price if spy_snap is not None else None
+        self._store.record_path_a_equity_point(
+            session_date=session_date,
+            execution_mode=self._mode,
+            recorded_at_utc=ts_utc,
+            bot2_equity_usd=bot2_equity,
+            spy_price=spy_px,
+            open_positions_count=len(after_positions),
+            cumulative_realized_pnl_usd=cum_realized,
+        )
         self._notify(
             f"Path A {session_date.isoformat()} ({self._mode.value}): "
             f"exits={exits_done} entries={entries_done} "

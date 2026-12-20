@@ -1022,8 +1022,11 @@ def test_robinhood_mcp_data_envelope_and_gui_settings_tab(
             discord_backend=backend,
             discord_transport=d_transport,
         )
-        assert win.tabs.count() == 2  # type: ignore[attr-defined]
-        assert win.tabs.tabText(1) == "Settings"  # type: ignore[attr-defined]
+        assert win.tabs.count() == 4  # type: ignore[attr-defined]
+        assert win.tabs.tabText(0) == "Dashboard"  # type: ignore[attr-defined]
+        assert win.tabs.tabText(1) == "Performance"  # type: ignore[attr-defined]
+        assert win.tabs.tabText(2) == "History"  # type: ignore[attr-defined]
+        assert win.tabs.tabText(3) == "Settings"  # type: ignore[attr-defined]
 
         # Save Discord webhook via Settings tab
         url = (
@@ -1269,3 +1272,105 @@ def test_path_a_fractional_shares_small_account_and_robinhood_dollar_amount(
             and r.reason == "INSUFFICIENT_SLOT_BUDGET_BELOW_MIN_NOTIONAL"
             for r in tiny_plan.rejected_candidates
         )
+
+
+def test_path_a_performance_spy_benchmark_and_history_tabs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Multi-day cycles populate Performance (vs. SPY) chart and History tables."""
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    d1 = date(2026, 6, 15)
+    d2 = date(2026, 6, 16)
+    snaps_by_day = {
+        d1: _universe_snapshots(
+            d1,
+            {
+                "SPY": _snap(
+                    "SPY",
+                    session_date=d1,
+                    low="500.00",
+                    high="510.00",
+                    price="506.00",
+                    prior_high="512.00",
+                ),
+                "KRE": _snap(
+                    "KRE",
+                    session_date=d1,
+                    low="50.00",
+                    high="55.00",
+                    price="50.25",
+                    prior_high="56.00",
+                ),
+            },
+        ),
+        d2: _universe_snapshots(
+            d2,
+            {
+                "SPY": _snap(
+                    "SPY",
+                    session_date=d2,
+                    low="505.00",
+                    high="515.00",
+                    price="511.06",  # +1.00% vs Day 1
+                    prior_high="518.00",
+                ),
+                "KRE": _snap(
+                    "KRE",
+                    session_date=d2,
+                    low="53.00",
+                    high="58.00",
+                    price="57.00",  # breaks prior_day_high (55.00) -> profitable exit
+                    prior_high="55.00",
+                ),
+            },
+        ),
+    }
+    ctrl = PathADesktopController(
+        data_root=tmp_path / "bot2_perf_hist",
+        shadow_account_equity_usd=Decimal("1000.00"),
+        snapshot_fetcher=lambda sd, _ts: snaps_by_day[sd],
+    )
+    try:
+        ctrl.start_loop()
+        rep1 = ctrl.maybe_run_scheduled_cycle(
+            datetime(2026, 6, 15, 19, 50, 5, tzinfo=_UTC)
+        )
+        assert rep1 is not None and rep1.entries_executed == 1
+
+        rep2 = ctrl.maybe_run_scheduled_cycle(
+            datetime(2026, 6, 16, 19, 50, 5, tzinfo=_UTC)
+        )
+        assert rep2 is not None and rep2.exits_executed == 1
+
+        snap = ctrl.build_snapshot(datetime(2026, 6, 16, 19, 51, tzinfo=_UTC))
+        assert len(snap.equity_curve) == 2
+        assert snap.equity_curve[0].spy_price == Decimal("506.00")
+        assert snap.equity_curve[1].spy_price == Decimal("511.06")
+        assert len(snap.closed_positions) == 1
+        assert snap.closed_positions[0].symbol == "KRE"
+        assert snap.closed_positions[0].realized_pnl_usd > Decimal("0")
+        assert len(snap.daily_runs) == 2
+
+        win = create_path_a_window(controller=ctrl, initial_snapshot=snap)
+        assert "+" in win.perf_bot_ret_label.text()  # type: ignore[attr-defined]
+        assert "+1.00%" in win.perf_spy_ret_label.text()  # type: ignore[attr-defined]
+        assert "100% (1/1)" in win.perf_stats_label.text()  # type: ignore[attr-defined]
+        assert win.closed_trades_table.rowCount() == 1  # type: ignore[attr-defined]
+        assert win.daily_runs_table.rowCount() == 2  # type: ignore[attr-defined]
+
+        # Render QPainter chart offscreen in both Dark and Light themes
+        win.performance_chart.resize(640, 280)  # type: ignore[attr-defined]
+        pm_dark = win.performance_chart.grab()  # type: ignore[attr-defined]
+        assert not pm_dark.isNull()
+        win.theme_combo.setCurrentText("Light")  # type: ignore[attr-defined]
+        pm_light = win.performance_chart.grab()  # type: ignore[attr-defined]
+        assert not pm_light.isNull()
+        win.close()  # type: ignore[attr-defined]
+    finally:
+        ctrl.close()

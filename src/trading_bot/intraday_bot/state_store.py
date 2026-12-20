@@ -41,6 +41,50 @@ class IntradayStateStoreError(RuntimeError):
 
 
 @dataclass(frozen=True, slots=True)
+class PathAClosedPosition:
+    """Completed Bot 2 Path A lot for History & win-rate reporting."""
+
+    position_id: str
+    symbol: str
+    shares: Decimal
+    entry_session_date: date
+    entry_price: Decimal
+    exit_session_date: date
+    exit_price: Decimal
+    trading_days_held: int
+    exit_reason: str
+    realized_pnl_usd: Decimal
+    shadow_only: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PathADailyRunRecord:
+    """Persisted 15:50 ET daily cycle summary for History reporting."""
+
+    session_date: date
+    plan_id: str
+    execution_mode: ExecutionMode
+    executed_at_utc: datetime
+    exits_executed: int
+    entries_executed: int
+    realized_pnl_usd: Decimal
+    notes: str
+
+
+@dataclass(frozen=True, slots=True)
+class PathAEquityPoint:
+    """Daily Bot 2 Path A equity and SPY benchmark snapshot."""
+
+    session_date: date
+    execution_mode: ExecutionMode
+    recorded_at_utc: datetime
+    bot2_equity_usd: Decimal
+    spy_price: Decimal | None
+    open_positions_count: int
+    cumulative_realized_pnl_usd: Decimal
+
+
+@dataclass(frozen=True, slots=True)
 class BurnInSessionSummary:
     """Persisted end-of-session summary used for Bot 2 burn-in qualification."""
 
@@ -220,6 +264,16 @@ CREATE TABLE IF NOT EXISTS path_a_daily_runs (
     entries_executed INTEGER NOT NULL DEFAULT 0,
     realized_pnl_usd TEXT NOT NULL DEFAULT '0',
     notes TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS path_a_equity_curve (
+    session_date TEXT PRIMARY KEY,
+    execution_mode TEXT NOT NULL,
+    recorded_at_utc TEXT NOT NULL,
+    bot2_equity_usd TEXT NOT NULL,
+    spy_price TEXT,
+    open_positions_count INTEGER NOT NULL DEFAULT 0,
+    cumulative_realized_pnl_usd TEXT NOT NULL DEFAULT '0'
 );
 """
 
@@ -879,3 +933,149 @@ class IntradayStateStore:
                     notes,
                 ),
             )
+
+    def get_cumulative_realized_pnl_usd(
+        self,
+        *,
+        shadow_only: bool | None = None,
+    ) -> Decimal:
+        """Return sum of realized PnL across all closed Bot 2 Path A lots."""
+        if shadow_only is None:
+            rows = self._conn.execute(
+                "SELECT realized_pnl_usd FROM path_a_positions "
+                "WHERE status = 'CLOSED' AND realized_pnl_usd IS NOT NULL"
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT realized_pnl_usd FROM path_a_positions "
+                "WHERE status = 'CLOSED' AND shadow_only = ? "
+                "AND realized_pnl_usd IS NOT NULL",
+                (1 if shadow_only else 0,),
+            ).fetchall()
+        total = _ZERO
+        for row in rows:
+            total += Decimal(str(row["realized_pnl_usd"]))
+        return total
+
+    def record_path_a_equity_point(
+        self,
+        *,
+        session_date: date,
+        execution_mode: ExecutionMode,
+        recorded_at_utc: datetime,
+        bot2_equity_usd: Decimal,
+        spy_price: Decimal | None,
+        open_positions_count: int,
+        cumulative_realized_pnl_usd: Decimal,
+    ) -> None:
+        """Idempotently persist one daily Bot 2 equity + SPY benchmark point."""
+        rec_utc = normalize_utc(recorded_at_utc, "recorded_at_utc")
+        with self._write_tx() as cur:
+            cur.execute(
+                """
+                INSERT INTO path_a_equity_curve (
+                    session_date, execution_mode, recorded_at_utc,
+                    bot2_equity_usd, spy_price, open_positions_count,
+                    cumulative_realized_pnl_usd
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_date) DO UPDATE SET
+                    execution_mode = excluded.execution_mode,
+                    recorded_at_utc = excluded.recorded_at_utc,
+                    bot2_equity_usd = excluded.bot2_equity_usd,
+                    spy_price = excluded.spy_price,
+                    open_positions_count = excluded.open_positions_count,
+                    cumulative_realized_pnl_usd = excluded.cumulative_realized_pnl_usd
+                """,
+                (
+                    session_date.isoformat(),
+                    execution_mode.value,
+                    rec_utc.isoformat(),
+                    str(bot2_equity_usd),
+                    str(spy_price) if spy_price is not None else None,
+                    open_positions_count,
+                    str(cumulative_realized_pnl_usd),
+                ),
+            )
+
+    def list_path_a_equity_curve(self) -> tuple[PathAEquityPoint, ...]:
+        """Return persisted Bot 2 equity & SPY benchmark points chronologically."""
+        rows = self._conn.execute(
+            "SELECT * FROM path_a_equity_curve ORDER BY session_date ASC"
+        ).fetchall()
+        return tuple(
+            PathAEquityPoint(
+                session_date=date.fromisoformat(str(row["session_date"])),
+                execution_mode=ExecutionMode(str(row["execution_mode"])),
+                recorded_at_utc=datetime.fromisoformat(str(row["recorded_at_utc"])),
+                bot2_equity_usd=Decimal(str(row["bot2_equity_usd"])),
+                spy_price=(
+                    Decimal(str(row["spy_price"]))
+                    if row["spy_price"] is not None
+                    else None
+                ),
+                open_positions_count=int(row["open_positions_count"]),
+                cumulative_realized_pnl_usd=Decimal(
+                    str(row["cumulative_realized_pnl_usd"])
+                ),
+            )
+            for row in rows
+        )
+
+    def list_closed_path_a_positions(
+        self,
+        *,
+        shadow_only: bool | None = None,
+        limit: int = 200,
+    ) -> tuple[PathAClosedPosition, ...]:
+        """Return completed Bot 2 Path A lots ordered newest exit first."""
+        if shadow_only is None:
+            rows = self._conn.execute(
+                "SELECT * FROM path_a_positions WHERE status = 'CLOSED' "
+                "ORDER BY exit_session_date DESC, symbol ASC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM path_a_positions "
+                "WHERE status = 'CLOSED' AND shadow_only = ? "
+                "ORDER BY exit_session_date DESC, symbol ASC LIMIT ?",
+                (1 if shadow_only else 0, limit),
+            ).fetchall()
+        return tuple(
+            PathAClosedPosition(
+                position_id=str(row["position_id"]),
+                symbol=str(row["symbol"]),
+                shares=Decimal(str(row["shares"])),
+                entry_session_date=date.fromisoformat(str(row["entry_session_date"])),
+                entry_price=Decimal(str(row["entry_price"])),
+                exit_session_date=date.fromisoformat(str(row["exit_session_date"])),
+                exit_price=Decimal(str(row["exit_price"])),
+                trading_days_held=int(row["trading_days_held"]),
+                exit_reason=str(row["exit_reason"] or ""),
+                realized_pnl_usd=Decimal(str(row["realized_pnl_usd"] or "0")),
+                shadow_only=bool(row["shadow_only"]),
+            )
+            for row in rows
+        )
+
+    def list_path_a_daily_runs(
+        self, *, limit: int = 200
+    ) -> tuple[PathADailyRunRecord, ...]:
+        """Return completed daily Path A cycle logs ordered newest first."""
+        rows = self._conn.execute(
+            "SELECT * FROM path_a_daily_runs ORDER BY session_date DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return tuple(
+            PathADailyRunRecord(
+                session_date=date.fromisoformat(str(row["session_date"])),
+                plan_id=str(row["plan_id"]),
+                execution_mode=ExecutionMode(str(row["execution_mode"])),
+                executed_at_utc=datetime.fromisoformat(str(row["executed_at_utc"])),
+                exits_executed=int(row["exits_executed"]),
+                entries_executed=int(row["entries_executed"]),
+                realized_pnl_usd=Decimal(str(row["realized_pnl_usd"])),
+                notes=str(row["notes"] or ""),
+            )
+            for row in rows
+        )

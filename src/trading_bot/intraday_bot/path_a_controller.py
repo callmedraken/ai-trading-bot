@@ -330,6 +330,11 @@ class PathADesktopController:
             open_positions=open_pos,
             watchlist_ibs=self._last_watchlist,
             recent_alert_headlines=tuple(self._headlines),
+            equity_curve=self._store.list_path_a_equity_curve(),
+            closed_positions=self._store.list_closed_path_a_positions(
+                shadow_only=shadow_only
+            ),
+            daily_runs=self._store.list_path_a_daily_runs(),
         )
 
     def refresh_watchlist(self, now_utc: datetime) -> PathADashboardSnapshot:

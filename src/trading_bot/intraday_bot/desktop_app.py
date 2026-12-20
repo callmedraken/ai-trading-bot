@@ -38,6 +38,9 @@ from trading_bot.intraday_bot.path_a_strategy import (
 )
 from trading_bot.intraday_bot.state_store import (
     DEFAULT_BOT2_DATA_ROOT,
+    PathAClosedPosition,
+    PathADailyRunRecord,
+    PathAEquityPoint,
     ShadowBurnInVerdict,
 )
 
@@ -428,6 +431,9 @@ class PathADashboardSnapshot:
     open_positions: tuple[PathAOpenPosition, ...]
     watchlist_ibs: tuple[tuple[str, Decimal], ...] = ()
     recent_alert_headlines: tuple[str, ...] = ()
+    equity_curve: tuple[PathAEquityPoint, ...] = ()
+    closed_positions: tuple[PathAClosedPosition, ...] = ()
+    daily_runs: tuple[PathADailyRunRecord, ...] = ()
 
 
 def compute_path_a_countdown(
@@ -642,8 +648,8 @@ def create_path_a_window(
     discord_transport: object | None = None,
 ) -> object:
     """Instantiate the polished PySide6 Path A (`E1c_All24`) Bot 2 window."""
-    from PySide6.QtCore import Qt, QTimer
-    from PySide6.QtGui import QColor
+    from PySide6.QtCore import QPointF, Qt, QTimer
+    from PySide6.QtGui import QColor, QPainter, QPen
     from PySide6.QtWidgets import (
         QAbstractItemView,
         QComboBox,
@@ -675,6 +681,145 @@ def create_path_a_window(
         Bot2Preferences,
         save_bot2_preferences,
     )
+
+    class PathAPerformanceChart(QWidget):
+        """Dual-line QPainter chart comparing Bot 2 Path A vs. SPY Buy & Hold."""
+
+        def __init__(self, parent: QWidget | None = None) -> None:
+            super().__init__(parent)
+            self.setMinimumHeight(260)
+            self._points: tuple[PathAEquityPoint, ...] = ()
+            self._theme = "dark"
+
+        def set_theme(self, theme_name: str) -> None:
+            self._theme = theme_name
+            self.update()
+
+        def set_points(self, points: tuple[PathAEquityPoint, ...]) -> None:
+            self._points = points
+            self.update()
+
+        def paintEvent(self, event: object) -> None:  # noqa: N802
+            del event
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            rect = self.rect()
+            is_dark = self._theme != "light"
+            bg = QColor("#1e293b" if is_dark else "#ffffff")
+            border = QColor("#334155" if is_dark else "#cbd5e1")
+            grid_col = QColor("#334155" if is_dark else "#e2e8f0")
+            text_col = QColor("#94a3b8" if is_dark else "#475569")
+            bot_col = QColor("#10b981")
+            spy_col = QColor("#38bdf8" if is_dark else "#2563eb")
+
+            painter.fillRect(rect, bg)
+            painter.setPen(QPen(border, 1))
+            painter.drawRect(rect.adjusted(0, 0, -1, -1))
+
+            if len(self._points) < 2:
+                painter.setPen(text_col)
+                msg = (
+                    "Waiting for 2+ daily 15:50 ET sessions to plot "
+                    "Bot 2 Path A vs. SPY Buy & Hold."
+                )
+                if len(self._points) == 1:
+                    pt = self._points[0]
+                    msg = (
+                        f"Session 1 recorded ({pt.session_date.isoformat()} | "
+                        f"Bot 2 ${pt.bot2_equity_usd:,.2f}). "
+                        "Chart will appear after Session 2."
+                    )
+                painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, msg)
+                painter.end()
+                return
+
+            base_bot = float(self._points[0].bot2_equity_usd)
+            if base_bot <= 0:
+                painter.end()
+                return
+            bot_rets = [
+                ((float(p.bot2_equity_usd) / base_bot) - 1.0) * 100.0
+                for p in self._points
+            ]
+            spy_first = next(
+                (float(p.spy_price) for p in self._points if p.spy_price is not None),
+                None,
+            )
+            spy_rets: list[float | None] = []
+            for p in self._points:
+                if spy_first and spy_first > 0 and p.spy_price is not None:
+                    spy_rets.append(((float(p.spy_price) / spy_first) - 1.0) * 100.0)
+                else:
+                    spy_rets.append(None)
+
+            all_vals = list(bot_rets) + [v for v in spy_rets if v is not None]
+            lo = min(min(all_vals), 0.0)
+            hi = max(max(all_vals), 0.0)
+            span = max(hi - lo, 1.0)
+            lo -= span * 0.12
+            hi += span * 0.12
+            span = hi - lo
+
+            left, right, top, bottom = 58, 20, 34, 30
+            plot_w = max(10, rect.width() - left - right)
+            plot_h = max(10, rect.height() - top - bottom)
+
+            # Legend
+            painter.setPen(QPen(bot_col, 2.5))
+            painter.drawLine(left, 16, left + 18, 16)
+            painter.setPen(text_col)
+            painter.drawText(left + 24, 20, "Bot 2 Path A (%)")
+            painter.setPen(QPen(spy_col, 2.0))
+            painter.drawLine(left + 150, 16, left + 168, 16)
+            painter.setPen(text_col)
+            painter.drawText(left + 174, 20, "SPY Buy & Hold (%)")
+
+            # Horizontal grid & Y labels
+            for step in range(5):
+                frac = step / 4.0
+                y = top + plot_h * (1.0 - frac)
+                val = lo + span * frac
+                painter.setPen(QPen(grid_col, 1))
+                painter.drawLine(int(left), int(y), int(left + plot_w), int(y))
+                painter.setPen(text_col)
+                painter.drawText(4, int(y + 4), f"{val:+.1f}%")
+
+            n = len(self._points)
+
+            def _to_xy(idx: int, pct: float) -> QPointF:
+                x = left + (plot_w * idx / max(1, n - 1))
+                y = top + plot_h * (1.0 - (pct - lo) / span)
+                return QPointF(x, y)
+
+            # SPY line
+            painter.setPen(QPen(spy_col, 2.0))
+            prev_spy: QPointF | None = None
+            for i, val in enumerate(spy_rets):
+                if val is None:
+                    prev_spy = None
+                    continue
+                cur_pt = _to_xy(i, val)
+                if prev_spy is not None:
+                    painter.drawLine(prev_spy, cur_pt)
+                prev_spy = cur_pt
+
+            # Bot 2 line
+            painter.setPen(QPen(bot_col, 2.5))
+            prev_bot: QPointF | None = None
+            for i, val in enumerate(bot_rets):
+                cur_pt = _to_xy(i, val)
+                if prev_bot is not None:
+                    painter.drawLine(prev_bot, cur_pt)
+                prev_bot = cur_pt
+
+            # X-axis start/end dates
+            painter.setPen(text_col)
+            painter.drawText(
+                left, rect.height() - 8, self._points[0].session_date.isoformat()
+            )
+            end_lbl = self._points[-1].session_date.isoformat()
+            painter.drawText(left + plot_w - 72, rect.height() - 8, end_lbl)
+            painter.end()
 
     class PathABot2Window(QMainWindow):
         """Standalone desktop console for Bot 2 Path A (`E1c_All24` on Robinhood)."""
@@ -825,7 +970,98 @@ def create_path_a_window(
 
             self.tabs.addTab(dash_tab, "Dashboard")
 
-            # --- Tab 2: Settings ---
+            # --- Tab 2: Performance (Bot 2 vs. SPY Buy & Hold) ---
+            perf_tab = QWidget(self.tabs)
+            perf_layout = QVBoxLayout(perf_tab)
+            perf_layout.setContentsMargins(12, 12, 12, 12)
+            perf_layout.setSpacing(10)
+
+            perf_kpi_row = QHBoxLayout()
+            perf_kpi_row.setSpacing(10)
+            c_bot, self.perf_bot_ret_label = _make_card("BOT 2 RETURN", "--")
+            c_spy, self.perf_spy_ret_label = _make_card("SPY BUY & HOLD", "--")
+            c_alpha, self.perf_alpha_label = _make_card("ALPHA (BOT 2 - SPY)", "--")
+            c_stats, self.perf_stats_label = _make_card(
+                "REALIZED PNL | WIN RATE", "$0.00 | --"
+            )
+            perf_kpi_row.addWidget(c_bot, stretch=1)
+            perf_kpi_row.addWidget(c_spy, stretch=1)
+            perf_kpi_row.addWidget(c_alpha, stretch=1)
+            perf_kpi_row.addWidget(c_stats, stretch=2)
+            perf_layout.addLayout(perf_kpi_row)
+
+            chart_hdr = QLabel(
+                "CUMULATIVE PERFORMANCE — BOT 2 PATH A VS. SPY BUY & HOLD", perf_tab
+            )
+            chart_hdr.setObjectName("SectionHeader")
+            perf_layout.addWidget(chart_hdr)
+            self.performance_chart = PathAPerformanceChart(perf_tab)
+            self.performance_chart.set_theme(self._theme)
+            perf_layout.addWidget(self.performance_chart, stretch=1)
+
+            self.tabs.addTab(perf_tab, "Performance")
+
+            # --- Tab 3: History (Closed Trades & Daily Cycles) ---
+            hist_tab = QWidget(self.tabs)
+            hist_layout = QVBoxLayout(hist_tab)
+            hist_layout.setContentsMargins(12, 12, 12, 12)
+            hist_layout.setSpacing(10)
+
+            closed_hdr = QLabel("CLOSED BOT 2 TRADES", hist_tab)
+            closed_hdr.setObjectName("SectionHeader")
+            hist_layout.addWidget(closed_hdr)
+            self.closed_trades_table = QTableWidget(0, 9, hist_tab)
+            self.closed_trades_table.setHorizontalHeaderLabels(
+                [
+                    "Symbol",
+                    "Shares",
+                    "Entry Date",
+                    "Entry $",
+                    "Exit Date",
+                    "Exit $",
+                    "Days",
+                    "Reason",
+                    "Realized PnL",
+                ]
+            )
+            self.closed_trades_table.horizontalHeader().setSectionResizeMode(
+                QHeaderView.ResizeMode.Stretch
+            )
+            self.closed_trades_table.verticalHeader().setVisible(False)
+            self.closed_trades_table.setAlternatingRowColors(True)
+            self.closed_trades_table.setEditTriggers(
+                QAbstractItemView.EditTrigger.NoEditTriggers
+            )
+            hist_layout.addWidget(self.closed_trades_table, stretch=1)
+
+            runs_hdr = QLabel("DAILY 15:50 ET CYCLE HISTORY", hist_tab)
+            runs_hdr.setObjectName("SectionHeader")
+            hist_layout.addWidget(runs_hdr)
+            self.daily_runs_table = QTableWidget(0, 7, hist_tab)
+            self.daily_runs_table.setHorizontalHeaderLabels(
+                [
+                    "Date",
+                    "Mode",
+                    "Exits",
+                    "Entries",
+                    "Day PnL",
+                    "Bot 2 Equity",
+                    "SPY Price",
+                ]
+            )
+            self.daily_runs_table.horizontalHeader().setSectionResizeMode(
+                QHeaderView.ResizeMode.Stretch
+            )
+            self.daily_runs_table.verticalHeader().setVisible(False)
+            self.daily_runs_table.setAlternatingRowColors(True)
+            self.daily_runs_table.setEditTriggers(
+                QAbstractItemView.EditTrigger.NoEditTriggers
+            )
+            hist_layout.addWidget(self.daily_runs_table, stretch=1)
+
+            self.tabs.addTab(hist_tab, "History")
+
+            # --- Tab 4: Settings ---
             settings_tab = QWidget(self.tabs)
             settings_layout = QVBoxLayout(settings_tab)
             settings_layout.setContentsMargins(16, 16, 16, 16)
@@ -1132,6 +1368,7 @@ def create_path_a_window(
                 return
             self._theme = new_theme
             self.setStyleSheet(build_path_a_stylesheet(self._theme))
+            self.performance_chart.set_theme(self._theme)
             try:
                 alloc = Decimal(f"{self.allocation_spin.value():.1f}")
                 shadow_eq = Decimal(f"{self.shadow_equity_spin.value():.2f}")
@@ -1356,6 +1593,102 @@ def create_path_a_window(
             self.alerts_list.clear()
             for headline in snapshot.recent_alert_headlines:
                 self.alerts_list.addItem(headline)
+
+            # Performance tab (Bot 2 vs. SPY Buy & Hold)
+            curve = snapshot.equity_curve
+            self.performance_chart.set_points(curve)
+            bot_ret_txt = "--"
+            spy_ret_txt = "--"
+            alpha_txt = "--"
+            if len(curve) >= 2 and curve[0].bot2_equity_usd > Decimal("0"):
+                bot_ret = (
+                    (curve[-1].bot2_equity_usd / curve[0].bot2_equity_usd)
+                    - Decimal("1")
+                ) * Decimal("100")
+                bot_ret_txt = f"{bot_ret:+.2f}%"
+                spy_pts = [p.spy_price for p in curve if p.spy_price is not None]
+                if len(spy_pts) >= 2 and spy_pts[0] > Decimal("0"):
+                    spy_ret = ((spy_pts[-1] / spy_pts[0]) - Decimal("1")) * Decimal(
+                        "100"
+                    )
+                    spy_ret_txt = f"{spy_ret:+.2f}%"
+                    alpha_txt = f"{(bot_ret - spy_ret):+.2f}%"
+            elif len(curve) == 1:
+                bot_ret_txt = "0.00% (Day 1)"
+                spy_ret_txt = (
+                    f"${curve[0].spy_price:.2f} (Day 1)"
+                    if curve[0].spy_price is not None
+                    else "--"
+                )
+            closed = snapshot.closed_positions
+            cum_pnl = sum((c.realized_pnl_usd for c in closed), Decimal("0"))
+            wins = sum(1 for c in closed if c.realized_pnl_usd > Decimal("0"))
+            win_txt = (
+                f"{(wins / len(closed) * 100.0):.0f}% ({wins}/{len(closed)})"
+                if closed
+                else "--"
+            )
+            self.perf_bot_ret_label.setText(bot_ret_txt)
+            self.perf_spy_ret_label.setText(spy_ret_txt)
+            self.perf_alpha_label.setText(alpha_txt)
+            self.perf_stats_label.setText(f"${cum_pnl:+.2f} | Win: {win_txt}")
+
+            # History tab — Closed Trades
+            self.closed_trades_table.setRowCount(len(closed))
+            for row_idx, tr in enumerate(closed):
+                sh_txt = (
+                    str(int(tr.shares))
+                    if tr.shares == tr.shares.to_integral_value()
+                    else format(tr.shares.normalize(), "f")
+                )
+                cells = (
+                    tr.symbol,
+                    sh_txt,
+                    tr.entry_session_date.isoformat(),
+                    f"${tr.entry_price:.2f}",
+                    tr.exit_session_date.isoformat(),
+                    f"${tr.exit_price:.2f}",
+                    str(tr.trading_days_held),
+                    tr.exit_reason,
+                    f"${tr.realized_pnl_usd:+.2f}",
+                )
+                for col_idx, text in enumerate(cells):
+                    item = QTableWidgetItem(text)
+                    if col_idx == 8:
+                        item.setForeground(
+                            QColor(
+                                "#10b981"
+                                if tr.realized_pnl_usd >= Decimal("0")
+                                else "#ef4444"
+                            )
+                        )
+                    self.closed_trades_table.setItem(row_idx, col_idx, item)
+
+            # History tab — Daily 15:50 ET Cycles
+            eq_by_date = {p.session_date: p for p in curve}
+            runs = snapshot.daily_runs
+            self.daily_runs_table.setRowCount(len(runs))
+            for row_idx, run in enumerate(runs):
+                eq_pt = eq_by_date.get(run.session_date)
+                eq_txt = f"${eq_pt.bot2_equity_usd:,.2f}" if eq_pt is not None else "--"
+                spy_txt = (
+                    f"${eq_pt.spy_price:.2f}"
+                    if eq_pt is not None and eq_pt.spy_price is not None
+                    else "--"
+                )
+                run_cells = (
+                    run.session_date.isoformat(),
+                    run.execution_mode.value,
+                    str(run.exits_executed),
+                    str(run.entries_executed),
+                    f"${run.realized_pnl_usd:+.2f}",
+                    eq_txt,
+                    spy_txt,
+                )
+                for col_idx, text in enumerate(run_cells):
+                    self.daily_runs_table.setItem(
+                        row_idx, col_idx, QTableWidgetItem(text)
+                    )
 
     return PathABot2Window()
 

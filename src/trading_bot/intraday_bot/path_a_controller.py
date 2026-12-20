@@ -145,7 +145,11 @@ class PathADesktopController:
                 sd: date, ts: datetime
             ) -> dict[str, PathASymbolSnapshot]:
                 rh_quotes: Mapping[str, PathAQuoteSnapshot] | None = None
-                if self._quote_fetcher is not None:
+                now_et = datetime.now(UTC).astimezone(_ET)
+                in_regular_hours = sd == now_et.date() and time(
+                    9, 30
+                ) <= now_et.time() <= time(16, 0)
+                if self._quote_fetcher is not None and in_regular_hours:
                     try:
                         rh_quotes = self._quote_fetcher(self._config.universe, ts)
                     except Exception:
@@ -273,6 +277,10 @@ class PathADesktopController:
         stamp = datetime.now(UTC).astimezone(_ET).strftime("%H:%M:%S ET")
         self._headlines.insert(0, f"[{stamp}] {text}")
         del self._headlines[30:]
+
+    def record_error(self, message: str) -> None:
+        """Persist a sanitized worker error into the dashboard activity log."""
+        self._append_headline(message)
 
     def _resolve_equity(self) -> Decimal:
         if self._equity_fetcher is not None:

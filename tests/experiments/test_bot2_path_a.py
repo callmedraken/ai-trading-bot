@@ -884,7 +884,13 @@ def test_robinhood_mcp_data_envelope_and_gui_settings_tab(
 
         def get_portfolio(self, arguments: dict[str, object]) -> dict[str, object]:
             assert arguments["account_number"] == "RH-ENV-77"
-            return {"data": {"equity": "45123.45"}}
+            return {
+                "data": {
+                    "total_value": "45123.45",
+                    "equity_value": "30000.00",
+                    "cash": "15123.45",
+                }
+            }
 
         def get_equity_positions(
             self, arguments: dict[str, object]

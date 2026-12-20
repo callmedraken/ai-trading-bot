@@ -190,11 +190,13 @@ class RobinhoodPathAAdapter:
         body = _unwrap_data(payload)
         for source in (body, payload):
             for key in (
+                "total_value",
                 "equity",
                 "extended_hours_equity",
-                "market_value",
                 "portfolio_equity",
                 "total_equity",
+                "equity_value",
+                "market_value",
             ):
                 if key in source and source[key] is not None:
                     equity = _parse_decimal(source[key], key)

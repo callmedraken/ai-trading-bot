@@ -1260,7 +1260,12 @@ def create_path_a_window(
                 err = self._pending_error
                 self._pending_error = None
                 self.refresh_button.setEnabled(True)
-                self.alerts_list.insertItem(0, err)
+                if self._controller is not None and hasattr(
+                    self._controller, "record_error"
+                ):
+                    self._controller.record_error(err)  # type: ignore[attr-defined]
+                else:
+                    self.alerts_list.insertItem(0, err)
 
             if self._controller is None:
                 return

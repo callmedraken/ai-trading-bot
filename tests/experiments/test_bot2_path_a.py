@@ -294,6 +294,7 @@ def test_path_a_robinhood_live_lot_isolation_and_bot1_overlap(tmp_path: Path) ->
                 account_allocation_fraction=Decimal("0.50"),
                 hard_capital_cap_usd=Decimal("10000.00"),
                 max_positions=4,
+                allow_fractional_shares=False,
             ),
             mode=ExecutionMode.LIVE_ARMED,
             broker_adapter=adapter,
@@ -1147,3 +1148,124 @@ def test_resolve_robinhood_account_strictly_requires_active_agentic_account() ->
     )
     assert acct == "RH-MCP-B"
     assert fp == fp_b
+
+
+def test_path_a_fractional_shares_small_account_and_robinhood_dollar_amount(
+    tmp_path: Path,
+) -> None:
+    """Default fractional shares work on ~$103 equity and match Robinhood MCP schema."""
+    d1 = date(2026, 6, 15)
+    d2 = date(2026, 6, 16)
+    registry = SharedOrderOwnershipRegistry(tmp_path / "order_ownership_frac.sqlite3")
+    transport = _FakeRobinhoodTransport(
+        equity="103.07",
+        positions=[{"symbol": "KRE", "quantity": "5.000000"}],  # Bot 1 PM's 5 shares
+        open_orders=[],
+    )
+    adapter = RobinhoodPathAAdapter(transport=transport, account_number="RH-MCP-1")
+
+    with IntradayStateStore(tmp_path / "bot2_frac.sqlite3") as store:
+        runner = PathADailyRunner(
+            account_fingerprint=_ACCT_FP,
+            state_store=store,
+            order_registry=registry,
+            config=PathAConfig(),  # allow_fractional_shares=True by default
+            mode=ExecutionMode.LIVE_ARMED,
+            broker_adapter=adapter,
+        )
+        snaps_d1 = _universe_snapshots(
+            d1,
+            {
+                "KRE": _snap(
+                    "KRE",
+                    session_date=d1,
+                    low="58.00",
+                    high="62.00",
+                    price="58.20",
+                    prior_high="63.00",
+                ),
+            },
+        )
+        rep1 = runner.run_daily_cycle(
+            session_date=d1,
+            now_utc=datetime(2026, 6, 15, 20, 50, tzinfo=_UTC),
+            account_equity_usd=Decimal("103.07"),
+            snapshots_by_symbol=snaps_d1,
+        )
+        assert rep1.status == "COMPLETED"
+        assert rep1.entries_executed == 1
+        frac_shares = rep1.open_positions_after[0].shares
+        assert Decimal("0") < frac_shares < Decimal("1")
+
+        # Verify Robinhood MCP fractional market dollar_amount payload
+        buy_calls = [
+            args
+            for name, args in transport.calls
+            if name == "place_equity_order" and args.get("side") == "buy"
+        ]
+        assert len(buy_calls) == 1
+        assert buy_calls[0]["type"] == "market"
+        assert "dollar_amount" in buy_calls[0]
+        assert "quantity" not in buy_calls[0]
+        assert Decimal(str(buy_calls[0]["dollar_amount"])) >= Decimal("1.00")
+
+        # Broker now holds 5.0 (Bot 1) + frac_shares (Bot 2)
+        transport.positions = [
+            {"symbol": "KRE", "quantity": format(Decimal("5") + frac_shares, "f")}
+        ]
+        snaps_d2 = _universe_snapshots(
+            d2,
+            {
+                "KRE": _snap(
+                    "KRE",
+                    session_date=d2,
+                    low="59.00",
+                    high="64.00",
+                    price="63.50",
+                    prior_high="62.00",
+                ),
+            },
+        )
+        rep2 = runner.run_daily_cycle(
+            session_date=d2,
+            now_utc=datetime(2026, 6, 16, 20, 50, tzinfo=_UTC),
+            account_equity_usd=Decimal("103.07"),
+            snapshots_by_symbol=snaps_d2,
+        )
+        assert rep2.status == "COMPLETED"
+        assert rep2.exits_executed == 1
+        assert rep2.open_positions_after == ()
+        assert rep2.realized_pnl_usd > Decimal("0")
+
+        # Whole-share order still uses type="limit" + limit_price
+        adapter.submit_buy_limit(
+            ref_id="ref-whole",
+            symbol="SPY",
+            quantity=Decimal("2"),
+            limit_price=Decimal("500.25"),
+            now_utc=datetime(2026, 6, 16, 20, 51, tzinfo=_UTC),
+        )
+        whole_buy = [
+            args
+            for name, args in transport.calls
+            if name == "place_equity_order" and args.get("symbol") == "SPY"
+        ][0]
+        assert whole_buy["type"] == "limit"
+        assert whole_buy["quantity"] == "2"
+        assert whole_buy["limit_price"] == "500.25"
+
+        # Tiny slot budget below $1.00 is rejected cleanly
+        tiny_plan = evaluate_path_a_decision(
+            session_date=d1,
+            evaluated_at_utc=datetime(2026, 6, 15, 20, 50, tzinfo=_UTC),
+            account_equity_usd=Decimal("5.00"),  # 50% / 4 = $0.63/slot < $1.00
+            snapshots_by_symbol=snaps_d1,
+            open_positions=(),
+            config=PathAConfig(),
+        )
+        assert tiny_plan.entry_intents == ()
+        assert any(
+            r.symbol == "KRE"
+            and r.reason == "INSUFFICIENT_SLOT_BUDGET_BELOW_MIN_NOTIONAL"
+            for r in tiny_plan.rejected_candidates
+        )

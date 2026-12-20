@@ -196,7 +196,7 @@ CREATE TABLE IF NOT EXISTS bot2_trades (
 CREATE TABLE IF NOT EXISTS path_a_positions (
     position_id TEXT PRIMARY KEY,
     symbol TEXT NOT NULL,
-    shares INTEGER NOT NULL CHECK (shares > 0),
+    shares TEXT NOT NULL,
     entry_session_date TEXT NOT NULL,
     entry_price TEXT NOT NULL,
     entry_broker_order_id TEXT,
@@ -723,7 +723,7 @@ class IntradayStateStore:
                 (
                     position.position_id,
                     position.symbol,
-                    position.shares,
+                    format(position.shares, "f"),
                     position.entry_session_date.isoformat(),
                     str(position.entry_price),
                     position.entry_broker_order_id,
@@ -791,7 +791,7 @@ class IntradayStateStore:
             PathAOpenPosition(
                 position_id=str(row["position_id"]),
                 symbol=str(row["symbol"]),
-                shares=int(row["shares"]),
+                shares=Decimal(str(row["shares"])),
                 entry_session_date=date.fromisoformat(str(row["entry_session_date"])),
                 entry_price=Decimal(str(row["entry_price"])),
                 entry_broker_order_id=(

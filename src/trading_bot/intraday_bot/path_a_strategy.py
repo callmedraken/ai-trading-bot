@@ -69,6 +69,7 @@ _ONE: Final[Decimal] = Decimal("1")
 _HALF: Final[Decimal] = Decimal("0.5")
 _TEN_THOUSAND: Final[Decimal] = Decimal("10000")
 _PENNY: Final[Decimal] = Decimal("0.01")
+_SHARE_QUANT: Final[Decimal] = Decimal("0.000001")
 
 
 class PathAStrategyError(ValueError):
@@ -120,6 +121,8 @@ class PathAConfig:
     max_hold_trading_days: int = 5
     account_allocation_fraction: Decimal = Decimal("0.50")
     hard_capital_cap_usd: Decimal | None = None
+    allow_fractional_shares: bool = True
+    min_order_notional_usd: Decimal = Decimal("1.00")
     limit_collar_bps: Decimal = Decimal("5")
     max_spread_bps: Decimal = Decimal("15")
     decision_hour_et: int = 15
@@ -149,6 +152,13 @@ class PathAConfig:
             raise PathAStrategyError("ALLOCATION_FRACTION_EXCEEDS_ONE")
         if self.hard_capital_cap_usd is not None:
             _require_finite_decimal(self.hard_capital_cap_usd, "hard_capital_cap_usd")
+        if not isinstance(self.allow_fractional_shares, bool):
+            raise PathAStrategyError("INVALID_ALLOW_FRACTIONAL_SHARES")
+        min_notional = _require_finite_decimal(
+            self.min_order_notional_usd, "min_order_notional_usd"
+        )
+        if min_notional < _ONE:
+            raise PathAStrategyError("MIN_ORDER_NOTIONAL_BELOW_ONE_DOLLAR")
         collar = _require_finite_decimal(
             self.limit_collar_bps, "limit_collar_bps", allow_zero=True
         )
@@ -243,7 +253,7 @@ class PathAOpenPosition:
 
     position_id: str
     symbol: str
-    shares: int
+    shares: Decimal
     entry_session_date: date
     entry_price: Decimal
     entry_broker_order_id: str | None
@@ -259,8 +269,15 @@ class PathAOpenPosition:
             or self.symbol != self.symbol.upper()
         ):
             raise PathAStrategyError("INVALID_POSITION_SYMBOL")
-        if type(self.shares) is not int or self.shares <= 0:
+        if type(self.shares) is int:
+            shares_dec = Decimal(self.shares)
+        elif isinstance(self.shares, Decimal):
+            shares_dec = self.shares
+        else:
             raise PathAStrategyError("INVALID_POSITION_SHARES")
+        if not shares_dec.is_finite() or shares_dec <= _ZERO:
+            raise PathAStrategyError("INVALID_POSITION_SHARES")
+        object.__setattr__(self, "shares", shares_dec)
         _require_finite_decimal(self.entry_price, "entry_price")
         if type(self.trading_days_held) is not int or self.trading_days_held < 0:
             raise PathAStrategyError("INVALID_TRADING_DAYS_HELD")
@@ -273,7 +290,7 @@ class PathAExitIntent:
     intent_id: str
     position_id: str
     symbol: str
-    shares: int
+    shares: Decimal
     reference_price: Decimal
     limit_price: Decimal
     reason: PathAExitReason
@@ -286,7 +303,7 @@ class PathAEntryIntent:
 
     intent_id: str
     symbol: str
-    shares: int
+    shares: Decimal
     reference_price: Decimal
     limit_price: Decimal
     ibs: Decimal
@@ -460,20 +477,42 @@ def evaluate_path_a_decision(
             continue
         with localcontext(_FIXED_DECIMAL_CONTEXT):
             limit_px = _quantize_penny(snap.current_price * collar_mult_buy)
-            shares_dec = (slot_budget / limit_px).to_integral_value(rounding=ROUND_DOWN)
-            shares = int(shares_dec)
-        if shares < 1:
-            rejected.append(
-                PathARejectedCandidate(
-                    symbol=sym,
-                    ibs=ibs_val,
-                    reason="INSUFFICIENT_SLOT_BUDGET_FOR_1_SHARE",
+            if cfg.allow_fractional_shares:
+                if slot_budget < cfg.min_order_notional_usd:
+                    rejected.append(
+                        PathARejectedCandidate(
+                            symbol=sym,
+                            ibs=ibs_val,
+                            reason="INSUFFICIENT_SLOT_BUDGET_BELOW_MIN_NOTIONAL",
+                        )
+                    )
+                    continue
+                shares = (slot_budget / limit_px).quantize(
+                    _SHARE_QUANT, rounding=ROUND_DOWN
                 )
-            )
-            continue
+                if shares <= _ZERO:
+                    rejected.append(
+                        PathARejectedCandidate(
+                            symbol=sym,
+                            ibs=ibs_val,
+                            reason="INSUFFICIENT_SLOT_BUDGET_FOR_FRACTIONAL_SHARE",
+                        )
+                    )
+                    continue
+            else:
+                shares = (slot_budget / limit_px).to_integral_value(rounding=ROUND_DOWN)
+                if shares < _ONE:
+                    rejected.append(
+                        PathARejectedCandidate(
+                            symbol=sym,
+                            ibs=ibs_val,
+                            reason="INSUFFICIENT_SLOT_BUDGET_FOR_1_SHARE",
+                        )
+                    )
+                    continue
         intent_id = _stable_uuid5(
             "entry",
-            (session_date.isoformat(), sym, str(shares), str(limit_px)),
+            (session_date.isoformat(), sym, format(shares, "f"), str(limit_px)),
         )
         entry_intents.append(
             PathAEntryIntent(

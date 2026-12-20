@@ -1321,9 +1321,14 @@ def create_path_a_window(
 
             self.positions_table.setRowCount(len(snapshot.open_positions))
             for row_idx, pos in enumerate(snapshot.open_positions):
+                shares_text = (
+                    str(int(pos.shares))
+                    if pos.shares == pos.shares.to_integral_value()
+                    else format(pos.shares.normalize(), "f")
+                )
                 cells = (
                     pos.symbol,
-                    str(pos.shares),
+                    shares_text,
                     f"${pos.entry_price:.2f}",
                     pos.entry_session_date.isoformat(),
                     str(pos.trading_days_held),

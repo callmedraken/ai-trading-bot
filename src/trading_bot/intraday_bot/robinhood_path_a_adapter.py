@@ -11,7 +11,7 @@ import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from typing import Final, Protocol
 
 from trading_bot.domain._validation import normalize_utc
@@ -378,16 +378,26 @@ class RobinhoodPathAAdapter:
             raise RobinhoodPathAAdapterError("INVALID_ORDER_QTY_OR_PRICE")
         sym = symbol.strip().upper()
         acct = self._ensure_account_number()
+        is_whole = qty == qty.to_integral_value()
         base_args: dict[str, object] = {
             "account_number": acct,
             "symbol": sym,
             "side": side,
-            "type": "limit",
             "market_hours": "regular_hours",
             "time_in_force": "gfd",
-            "quantity": str(qty),
-            "price": str(px),
         }
+        if is_whole:
+            base_args["type"] = "limit"
+            base_args["quantity"] = str(int(qty))
+            base_args["limit_price"] = format(px, "f")
+        else:
+            dollar_amt = (qty * px).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+            if dollar_amt < Decimal("1.00"):
+                raise RobinhoodPathAAdapterError(
+                    f"FRACTIONAL_NOTIONAL_BELOW_ONE_DOLLAR:{sym}"
+                )
+            base_args["type"] = "market"
+            base_args["dollar_amount"] = format(dollar_amt, "f")
         review_resp = _unwrap_data(self._transport.review_equity_order(base_args))  # type: ignore[union-attr]
         if review_resp.get("rejected") is True or review_resp.get("valid") is False:
             raise RobinhoodPathAAdapterError(f"ROBINHOOD_ORDER_REVIEW_REJECTED:{sym}")

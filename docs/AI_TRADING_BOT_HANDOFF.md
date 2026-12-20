@@ -1,6 +1,58 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — BOT2-ISOLATION-CORE-Q1 Bot 1 unattended sync and Bot 1 / Bot 2 multi-bot isolation contract
+## Current transition — BOT2-PATH-A-DESKTOP-Q1 Bot 2 Path A (`E1c_All24`) desktop app, Robinhood OAuth read-only, Discord alerts, and `IntradayBot.exe`
+
+Verified `develop` baseline `436ee4bb3084a909a070e454e58f366537cdebea` / tree
+`207b9f15f127f79eec20d18942e573fe406bfbd7` (hosted FULL CI `50604870540`
+100% green; `21/21` Bot 2 tests passing; **zero changes to
+`src/trading_bot/portfolio_manager/`**) completes the Bot 2 Path A desktop
+implementation:
+
+- **Strategy & Split Locked:** `BOT2_PATH_A_ETF_IBS_V1` (`E1c_All24`: 24-ETF
+  `IBS <= 0.20` mean reversion, 4 whole-share slots, `15:50 ET` execution,
+  exit on `price > prior_day_high` or `5` trading days, 100% long-only
+  `<= 1.0x`), paired `50% / 50%` with Bot 1 PM (`strategy_k`).
+- **Core, Adapter & Isolation (`src/trading_bot/intraday_bot/`):**
+  - `path_a_strategy.py`, `state_store.py` (`path_a_positions` /
+    `path_a_daily_runs` in `F:\AI\intraday_bot_data\intraday_bot.sqlite3`),
+    `path_a_runner.py` (`SharedOrderOwnershipRegistry`, fail-closed lot
+    shortfall & unknown order halts, Bot-2-only emergency flatten), and
+    `path_a_data.py` (Alpaca SIP via Windows Credential Manager).
+  - `robinhood_path_a_adapter.py`: strictly read-only
+    `RobinhoodCurrentReadTransport` in `READ_ONLY_SHADOW` (unwrapping
+    `{"data": ...}`, reading `data.total_value` equity + 20-symbol batched
+    quotes), with regular-hours quote sanity guard and explicit fail-closed
+    `--arm-live` + `--confirm-live-orders` interlock (disarmed by default).
+  - `discord_alerts.py`: isolated `[BOT 2 INTRADAY]` webhook stored in Windows
+    Credential Manager (`AI_TRADING_BOT_BOT2_DISCORD_WEBHOOK_V1`).
+- **Polished Desktop App & Standalone Build:**
+  - `desktop_app.py`, `path_a_controller.py`, `gui_preferences.py`: Dark/Light
+    PySide6 UI with KPI cards, live `15:50 ET` scheduler, Open Lots + 24-ETF
+    IBS Watchlist, and a `Settings` tab (Discord webhook, capital allocation/
+    cap, theme, Robinhood probe).
+  - `launcher.py`, `build_standalone.py`: builds `F:\AI\IntradayBot\IntradayBot.exe`
+    (rebuilt from `develop` after every Bot 2 update).
+
+### Custody & worktree status
+
+All **79 immutable protected custody files**, 4 account-scope transcripts,
+17 canonical untracked artifacts, and **22 retained registered worktrees**
+remain untouched.
+
+### Next boundary
+
+1. Execute the **3–5 trading-day `READ_ONLY_SHADOW` smoke check** via
+   `F:\AI\IntradayBot\IntradayBot.exe` (`Start 15:50 ET Loop`), verifying 1
+   complete entry -> overnight hold -> exit cycle, clean restart
+   reconciliation, and `[BOT 2 INTRADAY]` Discord delivery.
+2. Bot 2 `LIVE_ARMED` remains **NO-GO** until smoke check completion and
+   explicit owner authorization for a small-cap live pilot.
+3. Once no further Bot 2 source edits are pending on
+   `feature/research-arch153-intraday-discovery-current`, retire the temporary
+   feature worktree cleanly per `AGENTS.md` post-integration worktree
+   retirement rules.
+
+## Historical transition — BOT2-ISOLATION-CORE-Q1 Bot 1 unattended sync and Bot 1 / Bot 2 multi-bot isolation contract
 
 Prior `develop` baseline `5659892bf855c943fc7f92dbe226919aa1cbd8d0` / tree
 `151e75a8b6d06ee4744ba69938dae5d101bee9b3` completed Bot 1's unattended desktop

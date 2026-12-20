@@ -1,6 +1,61 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — BOT2-ISOLATION-CORE-Q1 Bot 1 unattended baseline sync and Bot 1 / Bot 2 multi-bot isolation contract
+## Current milestone — BOT2-PATH-A-DESKTOP-Q1 Bot 2 Path A (`E1c_All24`) strategy lock, isolated Robinhood desktop app, and standalone `IntradayBot.exe`
+
+Following Arch 153 intraday research (`2016–2023` development, `2024–2026` sealed
+holdout) and a clean 10-year (`2017–2026`) apples-to-apples allocation audit vs.
+Bot 1 PM (`strategy_k`) and `SPY`, **Bot 2 (`src/trading_bot/intraday_bot/`)**
+has locked its production strategy and completed its standalone Windows desktop
+application through `develop` commit `436ee4bb3084a909a070e454e58f366537cdebea`
+(tree `207b9f15f127f79eec20d18942e573fe406bfbd7`, hosted FULL CI `50604870540`
+100% green) while leaving **Bot 1 (`src/trading_bot/portfolio_manager/`) 100%
+untouched**:
+
+- **Locked Strategy — Path A (`E1c_All24`, `BOT2_PATH_A_ETF_IBS_V1`):**
+  - Diversified 24-ETF `IBS <= 0.20` mean reversion, 4 equal whole-share slots,
+    `15:50 ET` pre-close decision window, exit on `current_price > prior_day_high`
+    or `trading_days_held >= 5`, 100% long-only `<= 1.0x` (obeys all v1 safety
+    rules: no margin, no shorting, no options).
+  - Recommended account split: **`50%` Bot 1 PM (`strategy_k`) / `50%` Bot 2
+    Path A** (`+18.23%` CAGR @ 2 bps / `+15.89%` @ 5 bps over `2017–2026`,
+    `10/10` positive years, `214d` max underwater, `100%` 5y rolling win rate
+    vs. `SPY`).
+- **Isolated Multi-Bot Execution & Data (`src/trading_bot/intraday_bot/`):**
+  - Pure deterministic `path_a_strategy.py` (`Decimal` fixed context, `UUID5`
+    intents, `±5 bps` collar, `15 bps` spread guard), isolated WAL SQLite lot
+    ledger (`F:\AI\intraday_bot_data\intraday_bot.sqlite3`), `path_a_runner.py`
+    with `SharedOrderOwnershipRegistry` reconciliation, fail-closed unknown
+    order & `broker_qty < bot2_shares` lot-shortfall guards, and Bot-2-only
+    emergency kill switch / flatten.
+  - Live Alpaca SIP 24-ETF snapshot fetcher (`path_a_data.py` via Windows
+    Credential Manager) + `robinhood_path_a_adapter.py` (strictly read-only
+    `RobinhoodCurrentReadTransport` in `READ_ONLY_SHADOW` reading `data.total_value`
+    equity & 20-symbol batched live quotes; regular-hours quote sanity guard;
+    explicit fail-closed `--arm-live` + `--confirm-live-orders` interlock for
+    future live use).
+- **Polished Desktop Console, Settings Tab & Standalone `.exe`:**
+  - Dark/Light PySide6 desktop app (`desktop_app.py`, `path_a_controller.py`,
+    `gui_preferences.py`) with KPI cards, live `15:50 ET` holiday-aware
+    countdown, side-by-side Open Lots + 24-ETF IBS Watchlist (`BUY <= 0.20`
+    highlights), and a **`Settings` tab** for isolated `[BOT 2 INTRADAY]`
+    Discord alerts (Windows Credential Manager
+    `AI_TRADING_BOT_BOT2_DISCORD_WEBHOOK_V1`), capital allocation/cap, theme,
+    and read-only Robinhood connection probe.
+  - Standalone PyInstaller packaging (`launcher.py`, `build_standalone.py`)
+    targeting `F:\AI\IntradayBot\IntradayBot.exe` (separate process, single-
+    instance lock, `F:\AI\intraday_bot_data`).
+
+All 79 immutable protected custody files, 4 account-scope transcripts, and 22
+retained registered worktrees remain untouched.
+
+Next: run a **3–5 trading-day `READ_ONLY_SHADOW` smoke check** using
+`F:\AI\IntradayBot\IntradayBot.exe` (observing one complete entry -> overnight
+hold -> exit cycle, clean restart reconciliation, and `[BOT 2 INTRADAY]`
+Discord alerts on real Robinhood equity/quotes with zero live orders). Bot 2
+`LIVE_ARMED` trading remains **NO-GO** until the smoke check completes and the
+owner explicitly authorizes a small-cap live pilot.
+
+## Historical milestone — BOT2-ISOLATION-CORE-Q1 Bot 1 unattended baseline sync and Bot 1 / Bot 2 multi-bot isolation contract
 
 Bot 1 (`portfolio_manager`) has completed its unattended desktop operational
 series through `5659892bf855c943fc7f92dbe226919aa1cbd8d0` (`PM-RESEARCH-DAEMON-Q1`,

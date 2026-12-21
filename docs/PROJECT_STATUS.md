@@ -6,8 +6,8 @@ Following Arch 153 intraday research (`2016–2023` development, `2024–2026` s
 holdout) and a clean 10-year (`2017–2026`) apples-to-apples allocation audit vs.
 Bot 1 PM (`strategy_k`) and `SPY`, **Bot 2 (`src/trading_bot/intraday_bot/`)**
 has locked its production strategy and completed its standalone Windows desktop
-application through `develop` commit `de964f24af8cfc0e3be0399f6fdc86f28c315cdb`
-(tree `18915a56d364e19e96c8ea0488553ccf46663e50`, hosted FULL CI `50616189801`
+application through `develop` commit `ac30163c372c4e9ad49bf1d052abf87183060495`
+(tree `1cea0e50ed40c5898a32743187bd72f92a9d2ea4`, hosted FULL CI `50901497195`
 100% green) while leaving **Bot 1 (`src/trading_bot/portfolio_manager/`) 100%
 untouched**:
 
@@ -29,8 +29,10 @@ untouched**:
     with `SharedOrderOwnershipRegistry` reconciliation, fail-closed unknown
     order & `broker_qty < bot2_shares` lot-shortfall guards, and Bot-2-only
     emergency kill switch / flatten.
-  - Live Alpaca SIP 24-ETF snapshot fetcher (`path_a_data.py` via Windows
-    Credential Manager) + `robinhood_path_a_adapter.py` (strictly requires
+  - Live Alpaca 24-ETF snapshot fetcher (`path_a_data.py` via Windows
+    Credential Manager, with automatic `sip` + real-time `iex` hybrid fallback
+    for free-tier recent-SIP 403, `next_page_token` pagination, and ET `09:30`
+    open) + `robinhood_path_a_adapter.py` (strictly requires
     active `agentic_allowed=True` Robinhood MCP account, failing closed on
     non-agentic brokerage accounts; strictly read-only
     `RobinhoodCurrentReadTransport` in `READ_ONLY_SHADOW` reading `data.total_value`

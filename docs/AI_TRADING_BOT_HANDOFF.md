@@ -2,9 +2,9 @@
 
 ## Current transition — BOT2-PATH-A-DESKTOP-Q1 Bot 2 Path A (`E1c_All24`) desktop app, Robinhood OAuth read-only, Discord alerts, and `IntradayBot.exe`
 
-Verified `develop` baseline `de964f24af8cfc0e3be0399f6fdc86f28c315cdb` / tree
-`18915a56d364e19e96c8ea0488553ccf46663e50` (hosted FULL CI `50616189801`
-100% green; `24/24` Bot 2 tests passing; **zero changes to
+Verified `develop` baseline `ac30163c372c4e9ad49bf1d052abf87183060495` / tree
+`1cea0e50ed40c5898a32743187bd72f92a9d2ea4` (hosted FULL CI `50901497195`
+100% green; `25/25` Bot 2 tests passing; **zero changes to
 `src/trading_bot/portfolio_manager/`**) completes the Bot 2 Path A desktop
 implementation:
 
@@ -18,7 +18,9 @@ implementation:
     `path_a_daily_runs` in `F:\AI\intraday_bot_data\intraday_bot.sqlite3`),
     `path_a_runner.py` (`SharedOrderOwnershipRegistry`, fail-closed lot
     shortfall & unknown order halts, Bot-2-only emergency flatten), and
-    `path_a_data.py` (Alpaca SIP via Windows Credential Manager).
+    `path_a_data.py` (Alpaca via Windows Credential Manager with automatic
+    `sip` + real-time `iex` fallback on free-tier 403, `next_page_token`
+    pagination, and ET `09:30` open).
   - `robinhood_path_a_adapter.py`: strictly requires active
     `agentic_allowed=True` Robinhood MCP account (verified read-only against
     `f377529245bd`, never binding to non-agentic brokerage accounts), strictly

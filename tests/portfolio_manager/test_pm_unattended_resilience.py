@@ -911,3 +911,191 @@ def test_start_continuous_live_button_arms_real_controller_and_disarms(
     finally:
         window.close()
         app.processEvents()
+
+
+def test_spy_benchmark_extraction_cash_flow_comparison_and_backfill(
+    tmp_path: Path,
+) -> None:
+    """SPY tracker parses Robinhood quotes, handles deposits, and backfills."""
+    from trading_bot.portfolio_manager.autonomous_runtime import EquityCurveStore
+    from trading_bot.portfolio_manager.gui_preferences import resolve_data_dirs
+    from trading_bot.portfolio_manager.spy_benchmark_tracker import (
+        backfill_spy_benchmarks_from_runs,
+        compute_spy_benchmark_comparison,
+        extract_spy_benchmark_price,
+    )
+
+    obs_file = tmp_path / "runs" / "shadow-refresh-1" / "rh-shadow-observation.json"
+    obs_file.parent.mkdir(parents=True, exist_ok=True)
+    obs_file.write_text(
+        json.dumps(
+            {
+                "observed_at": "2026-12-16T22:00:31+00:00",
+                "market_quote_payloads": [
+                    {
+                        "data": {
+                            "results": [
+                                {
+                                    "close": {"symbol": "SPY", "price": "697.43"},
+                                    "quote": {
+                                        "symbol": "SPY",
+                                        "last_trade_price": "697.44",
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert extract_spy_benchmark_price(obs_file) == Decimal("697.44")
+
+    fp = "a" * 64
+    dirs = resolve_data_dirs(tmp_path)
+    dirs.ensure_exists()
+    store = EquityCurveStore(dirs.state_dir, fp)
+    # Row 1 missing SPY (simulating pre-v1.1 persisted row)
+    store.record_snapshot(
+        observed_at_utc=datetime(2026, 12, 16, 22, 0, 31, tzinfo=UTC),
+        session_date=date(2026, 12, 16),
+        portfolio_equity=Decimal("100.00"),
+        cash=Decimal("4.32"),
+    )
+    updated = backfill_spy_benchmarks_from_runs(tmp_path, fp)
+    assert updated == 1
+
+    # Row 2 normal market day (+3% PM vs +1% SPY)
+    store.record_snapshot(
+        observed_at_utc=datetime(2026, 12, 17, 22, 0, 0, tzinfo=UTC),
+        session_date=date(2026, 12, 17),
+        portfolio_equity=Decimal("103.00"),
+        cash=Decimal("4.32"),
+        benchmark_symbol="SPY",
+        benchmark_close=Decimal("704.4144"),
+    )
+    # Row 3 external deposit of +$900 cash (total contributed = $1,000)
+    store.record_snapshot(
+        observed_at_utc=datetime(2026, 12, 18, 22, 0, 0, tzinfo=UTC),
+        session_date=date(2026, 12, 18),
+        portfolio_equity=Decimal("1003.00"),
+        cash=Decimal("904.32"),
+        benchmark_symbol="SPY",
+        benchmark_close=Decimal("704.4144"),
+    )
+
+    summary = compute_spy_benchmark_comparison(store.list_points())
+    assert summary is not None
+    assert summary.sessions_compared == 3
+    assert summary.total_net_contributed == Decimal("1000.00")
+    assert summary.points[2].detected_cash_flow == Decimal("900.00")
+    assert abs(summary.latest.spy_hold_value - Decimal("1001.00")) < Decimal("0.05")
+    assert abs(summary.latest.dollar_edge_vs_spy - Decimal("2.00")) < Decimal("0.05")
+    assert "Portfolio Manager: $1,003.00" in summary.summary_text
+    assert "If SPY Buy & Hold:" in summary.summary_text
+    assert "Edge vs SPY:" in summary.summary_text
+
+
+def test_continuous_live_logs_to_diagnostics_records_spy_and_weekly_research(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ContinuousLiveController logs outcomes, saves SPY close, runs weekly research."""
+    from trading_bot.portfolio_manager.autonomous_runtime import EquityCurveStore
+    from trading_bot.portfolio_manager.gui_autonomous_live_loop import (
+        ContinuousLiveConfig,
+        ContinuousLiveController,
+    )
+    from trading_bot.portfolio_manager.gui_desktop_ops import read_recent_log_lines
+    from trading_bot.portfolio_manager.gui_preferences import resolve_data_dirs
+    from trading_bot.portfolio_manager.research_daemon import (
+        LATEST_PIVOT_EVIDENCE_FILENAME,
+    )
+    from trading_bot.portfolio_manager.trading_window import (
+        TradingWindowAssessment,
+        TradingWindowEvaluator,
+    )
+
+    fp = "b" * 64
+    pkt_dir = tmp_path / "pkt"
+    pkt_dir.mkdir(parents=True, exist_ok=True)
+    research_calls: list[Path] = []
+
+    class _FakeAssessment:
+        headline = "strategy_k remains leader"
+        pivot_advisory = False
+
+    class _FakeResearchResult:
+        assessment = _FakeAssessment()
+
+    def _fake_research(data_root: Path, *, packet_dir: Path, active_strategy: str):
+        research_calls.append(packet_dir)
+        ev = resolve_data_dirs(data_root).state_dir / LATEST_PIVOT_EVIDENCE_FILENAME
+        ev.write_text("{}", encoding="utf-8")
+        return _FakeResearchResult()
+
+    monkeypatch.setattr(
+        "trading_bot.portfolio_manager.gui_autonomous_live_loop.run_after_hours_research",
+        _fake_research,
+    )
+
+    t_thu = datetime(2026, 12, 17, 14, 35, 0, tzinfo=UTC)  # Thursday
+    t_fri = datetime(2026, 12, 18, 14, 35, 0, tzinfo=UTC)  # Friday
+    clock_vals = iter([t_thu, t_thu, t_thu, t_fri, t_fri, t_fri])
+    last_t = [t_thu]
+
+    def _clock() -> datetime:
+        try:
+            last_t[0] = next(clock_vals)
+        except StopIteration:
+            pass
+        return last_t[0]
+
+    evaluator = TradingWindowEvaluator()
+
+    def _assess(now: datetime) -> TradingWindowAssessment:
+        return evaluator.evaluate(now)
+
+    controller = ContinuousLiveController(
+        data_root=tmp_path,
+        account_fingerprint=fp,
+        armed_at_utc=datetime(2026, 12, 16, 20, 0, 0, tzinfo=UTC),
+        config=ContinuousLiveConfig(
+            strategy="strategy_k",
+            poll_interval_seconds=0.01,
+            research_cadence="weekly",
+            research_weekday=4,
+        ),
+        execute_session_fn=lambda sess, _now: {
+            "ok": True,
+            "orders_placed": 0,
+            "reconciliation_clean": True,
+            "observed_equity": "101.50" if sess == date(2026, 12, 17) else "103.00",
+            "observed_cash": "4.32",
+            "benchmark_symbol": "SPY",
+            "benchmark_close": "700.00" if sess == date(2026, 12, 17) else "705.00",
+            "packet_dir": str(pkt_dir),
+        },
+        window_assessor=_assess,
+        clock=_clock,
+        max_sessions=2,
+    )
+    snap = controller.run_forever()
+    assert snap.sessions_completed == 2
+
+    # Both Thursday (no baseline yet) and Friday (configured weekday) triggered research
+    assert len(research_calls) == 2
+
+    # Equity curve persisted SPY benchmark closes
+    dirs = resolve_data_dirs(tmp_path)
+    pts = EquityCurveStore(dirs.state_dir, fp).list_points()
+    assert len(pts) == 2
+    assert pts[0].benchmark_symbol == "SPY"
+    assert pts[0].benchmark_close == Decimal("700.00")
+    assert pts[1].benchmark_close == Decimal("705.00")
+
+    # Diagnostics operational log recorded both session completions and weekly research
+    lines = read_recent_log_lines(tmp_path, max_lines=50)
+    assert any("CONTINUOUS_LIVE_SESSION_DONE" in line for line in lines)
+    assert any("WEEKLY_RESEARCH_DONE" in line for line in lines)

@@ -159,10 +159,15 @@ from trading_bot.portfolio_manager.research_daemon import (
     load_latest_pivot_assessment,
     run_after_hours_research,
 )
+from trading_bot.portfolio_manager.spy_benchmark_tracker import (
+    backfill_spy_benchmarks_from_runs,
+    compute_spy_benchmark_comparison,
+)
 from trading_bot.portfolio_manager.strategy_pivot import (
     PivotAssessment,
     format_fixed_decimal,
 )
+from trading_bot.portfolio_manager.trading_window import TradingWindowEvaluator
 from trading_bot.portfolio_manager.windows_resilience import WindowsSleepGuard
 
 _RECOMMENDED_ORDERS_BY_STRATEGY: dict[str, int] = {
@@ -618,6 +623,7 @@ class PortfolioManagerWindow(QMainWindow):
         )
         self._tray_icon: QSystemTrayIcon | None = None
         self._notified_pivot_assessment_id: str | None = None
+        self._spy_backfilled_accounts: set[str] = set()
         self._live_refresh_status = ""
         self._oauth_reconnect_status = ""
         self._closing = False
@@ -3299,23 +3305,40 @@ class PortfolioManagerWindow(QMainWindow):
             if entry.performance is not None
         )
         persisted_points = ()
+        spy_comparison = None
         if not samples and self._data_root is not None:
-            persisted_points = load_persisted_equity_curve(
-                self._data_root, snapshot.account_fingerprint
-            )
+            acct_fp = snapshot.account_fingerprint
+            if acct_fp and acct_fp not in self._spy_backfilled_accounts:
+                self._spy_backfilled_accounts.add(acct_fp)
+                try:
+                    backfill_spy_benchmarks_from_runs(self._data_root, acct_fp)
+                except Exception:  # noqa: BLE001
+                    pass
+            persisted_points = load_persisted_equity_curve(self._data_root, acct_fp)
             if persisted_points:
-                samples = tuple(
-                    (
-                        pt.session_date.isoformat(),
-                        f"{pt.portfolio_return_pct:+.2f}%"
-                        if pt.portfolio_return_pct is not None
-                        else "+0.00%",
-                        f"{pt.benchmark_return_pct:+.2f}%"
-                        if pt.benchmark_return_pct is not None
-                        else "+0.00%",
+                spy_comparison = compute_spy_benchmark_comparison(persisted_points)
+                if spy_comparison is not None:
+                    samples = tuple(
+                        (
+                            pt.session_date.isoformat(),
+                            f"{pt.portfolio_return_pct:+.2f}%",
+                            f"{pt.spy_hold_return_pct:+.2f}%",
+                        )
+                        for pt in spy_comparison.points
                     )
-                    for pt in persisted_points
-                )
+                else:
+                    samples = tuple(
+                        (
+                            pt.session_date.isoformat(),
+                            f"{pt.portfolio_return_pct:+.2f}%"
+                            if pt.portfolio_return_pct is not None
+                            else "+0.00%",
+                            f"{pt.benchmark_return_pct:+.2f}%"
+                            if pt.benchmark_return_pct is not None
+                            else "+0.00%",
+                        )
+                        for pt in persisted_points
+                    )
         if samples != self._last_performance_key:
             self._performance_chart.set_samples(
                 samples,
@@ -3327,7 +3350,9 @@ class PortfolioManagerWindow(QMainWindow):
             self._last_performance_key = samples
         _set_visible(self._performance_chart, self._performance_chart.available)
         if snapshot.performance is None:
-            if persisted_points:
+            if spy_comparison is not None:
+                self._performance_summary.setText(spy_comparison.summary_text)
+            elif persisted_points:
                 latest_pt = persisted_points[-1]
                 port_ret = (
                     f"{latest_pt.portfolio_return_pct:+.2f}%"
@@ -3832,6 +3857,13 @@ class PortfolioManagerWindow(QMainWindow):
         )
         _set_label_text(self._oauth_expiry_label, oauth_text, tooltip=True)
         trading_window = snapshot.trading_window
+        if self._auto_refresh_enabled and (
+            trading_window is None or trading_window.session_date.year < 2025
+        ):
+            try:
+                trading_window = TradingWindowEvaluator().evaluate(datetime.now(UTC))
+            except Exception:  # noqa: BLE001
+                pass
         if trading_window is None:
             window_text = (
                 "NYSE trading window: unavailable (out-of-range synthetic clock)"

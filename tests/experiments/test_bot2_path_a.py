@@ -1374,3 +1374,101 @@ def test_path_a_performance_spy_benchmark_and_history_tabs(
         win.close()  # type: ignore[attr-defined]
     finally:
         ctrl.close()
+
+
+def test_alpaca_fetcher_sip_403_falls_back_to_sip_plus_iex_and_paginates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Free-tier Alpaca SIP 403 triggers delayed SIP + real-time IEX stitching."""
+    import json
+    import urllib.parse
+
+    from trading_bot.intraday_bot import path_a_data as data_mod
+
+    class _FakeSecrets:
+        def use(self, fn: object) -> object:
+            return fn("k", "s")  # type: ignore[operator]
+
+        def close(self) -> None:
+            pass
+
+    requests_seen: list[dict[str, str]] = []
+
+    class _FakeResp:
+        def __init__(self, status: int, payload: dict[str, object]) -> None:
+            self.status = status
+            self._body = json.dumps(payload).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._body
+
+    class _FakeConn:
+        def __init__(self, host: str, timeout: float = 20.0) -> None:
+            del host, timeout
+            self._last_params: dict[str, str] = {}
+
+        def request(
+            self, method: str, path_q: str, headers: dict[str, str] | None = None
+        ) -> None:
+            del method, headers
+            parsed = urllib.parse.urlsplit(path_q)
+            self._last_params = dict(urllib.parse.parse_qsl(parsed.query))
+            requests_seen.append(dict(self._last_params))
+
+        def getresponse(self) -> _FakeResp:
+            p = self._last_params
+            if p.get("timeframe") == "1Day":
+                return _FakeResp(
+                    200,
+                    {"bars": {"SPY": [{"h": 510.0}], "KRE": [{"h": 62.0}]}},
+                )
+            if p.get("feed") == "sip":
+                # First recent-SIP call fails with 403; delayed-SIP call paginates
+                if p.get("end", "").endswith("20:50:00Z"):
+                    return _FakeResp(403, {"message": "recent SIP restricted"})
+                if "page_token" not in p:
+                    return _FakeResp(
+                        200,
+                        {
+                            "bars": {
+                                "SPY": [
+                                    {"o": 500.0, "h": 505.0, "l": 499.0, "c": 503.0}
+                                ]
+                            },
+                            "next_page_token": "tok2",
+                        },
+                    )
+                return _FakeResp(
+                    200,
+                    {"bars": {"KRE": [{"o": 60.0, "h": 61.0, "l": 59.0, "c": 59.5}]}},
+                )
+            # Real-time IEX tail
+            return _FakeResp(
+                200,
+                {
+                    "bars": {
+                        "SPY": [{"o": 503.0, "h": 504.0, "l": 502.5, "c": 503.5}],
+                        "KRE": [{"o": 59.5, "h": 59.6, "l": 58.8, "c": 58.9}],
+                    }
+                },
+            )
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        data_mod, "read_current_product_alpaca_secrets", lambda: _FakeSecrets()
+    )
+    monkeypatch.setattr(data_mod.http.client, "HTTPSConnection", _FakeConn)
+
+    fetcher = data_mod.AlpacaPathASnapshotFetcher(symbols=("SPY", "KRE"))
+    snaps = fetcher.fetch_snapshots(
+        session_date=date(2026, 12, 21),
+        now_utc=datetime(2026, 12, 21, 20, 50, tzinfo=_UTC),
+    )
+    assert snaps["SPY"].day_high == Decimal("505.0")
+    assert snaps["SPY"].current_price == Decimal("503.5")
+    assert snaps["KRE"].day_low == Decimal("58.8")
+    assert snaps["KRE"].current_price == Decimal("58.9")
+    assert any(r.get("feed") == "iex" for r in requests_seen)
+    assert any(r.get("page_token") == "tok2" for r in requests_seen)

@@ -12,9 +12,10 @@ import http.client
 import json
 import urllib.parse
 from collections.abc import Mapping, Sequence
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Final
+from zoneinfo import ZoneInfo
 
 from trading_bot.domain._validation import normalize_utc
 from trading_bot.experiments.arch153_data_operator import ALPACA_DATA_HOST
@@ -28,6 +29,8 @@ from trading_bot.review_paper.alpaca_windows_credentials import (
 )
 
 DEFAULT_QUOTE_SANITY_MAX_DRIFT_BPS: Final[Decimal] = Decimal("50")
+_ET: Final[ZoneInfo] = ZoneInfo("America/New_York")
+_SIP_FREE_DELAY_MINUTES: Final[int] = 16
 
 
 class PathADataError(RuntimeError):
@@ -115,16 +118,23 @@ class AlpacaPathASnapshotFetcher:
         now_utc: datetime,
         robinhood_quotes: Mapping[str, PathAQuoteSnapshot] | None = None,
     ) -> dict[str, PathASymbolSnapshot]:
-        """Fetch prior daily highs and today's 1Min SIP bars via Cred Manager."""
+        """Fetch prior daily highs and today's 1Min bars via Cred Manager.
+
+        Uses full consolidated ``sip`` for prior daily bars and tries ``sip``
+        first for today's intraday bars. If Alpaca returns HTTP 403 for recent
+        SIP bars (free market-data tier 15-minute restriction), automatically
+        stitches ``sip`` (09:30 ET .. now-16m) with real-time ``iex``
+        (now-16m .. now) and follows ``next_page_token`` pagination.
+        """
         obs_utc = normalize_utc(now_utc, "now_utc")
         secrets = read_current_product_alpaca_secrets()
         conn: http.client.HTTPSConnection | None = None
         try:
 
-            def _get(path_q: str) -> dict[str, object]:
+            def _raw_get(path_q: str) -> tuple[int, bytes]:
                 nonlocal conn
 
-                def _send(api_key: str, api_secret: str) -> dict[str, object]:
+                def _send(api_key: str, api_secret: str) -> tuple[int, bytes]:
                     nonlocal conn
                     if conn is None:
                         conn = http.client.HTTPSConnection(
@@ -137,21 +147,50 @@ class AlpacaPathASnapshotFetcher:
                     }
                     conn.request("GET", path_q, headers=headers)
                     resp = conn.getresponse()
-                    body = resp.read()
-                    if resp.status != 200:
-                        raise PathADataError(f"ALPACA_SIP_HTTP_{resp.status}")
-                    parsed = json.loads(body.decode("utf-8"))
-                    if not isinstance(parsed, dict):
-                        raise PathADataError("ALPACA_SIP_INVALID_JSON")
-                    return parsed
+                    return resp.status, resp.read()
 
                 return secrets.use(_send)
+
+            def _fetch_paginated_bars(
+                params: dict[str, str], *, allow_403: bool = False
+            ) -> dict[str, list[Mapping[str, object]]] | None:
+                merged: dict[str, list[Mapping[str, object]]] = {}
+                page_token: str | None = None
+                for _ in range(25):
+                    q_params = dict(params)
+                    if page_token is not None:
+                        q_params["page_token"] = page_token
+                    status, body = _raw_get(
+                        f"/v2/stocks/bars?{urllib.parse.urlencode(q_params)}"
+                    )
+                    if status == 403 and allow_403:
+                        return None
+                    if status != 200:
+                        raise PathADataError(
+                            f"ALPACA_{params.get('feed', 'sip').upper()}_HTTP_{status}"
+                        )
+                    parsed = json.loads(body.decode("utf-8"))
+                    if not isinstance(parsed, dict):
+                        raise PathADataError("ALPACA_BARS_INVALID_JSON")
+                    bars_obj = parsed.get("bars")
+                    if isinstance(bars_obj, Mapping):
+                        for sym, rows in bars_obj.items():
+                            if isinstance(rows, list):
+                                merged.setdefault(str(sym), []).extend(
+                                    r for r in rows if isinstance(r, Mapping)
+                                )
+                    nxt = parsed.get("next_page_token")
+                    if isinstance(nxt, str) and nxt.strip():
+                        page_token = nxt.strip()
+                    else:
+                        break
+                return merged
 
             sym_csv = ",".join(self._symbols)
             # 1. Prior completed daily high (10d lookback covers holidays)
             prior_start = (session_date - timedelta(days=10)).isoformat()
             prior_end = (session_date - timedelta(days=1)).isoformat()
-            daily_q = urllib.parse.urlencode(
+            daily_bars_map = _fetch_paginated_bars(
                 {
                     "symbols": sym_csv,
                     "timeframe": "1Day",
@@ -163,41 +202,77 @@ class AlpacaPathASnapshotFetcher:
                     "sort": "asc",
                 }
             )
-            daily_payload = _get(f"/v2/stocks/bars?{daily_q}")
-            daily_bars_map = daily_payload.get("bars")
-            if not isinstance(daily_bars_map, Mapping):
+            if not daily_bars_map:
                 raise PathADataError("ALPACA_DAILY_BARS_MISSING")
             prior_highs: dict[str, Decimal] = {}
             for sym in self._symbols:
                 sym_bars = daily_bars_map.get(sym)
-                if not isinstance(sym_bars, list) or not sym_bars:
+                if not sym_bars:
                     raise PathADataError(f"MISSING_PRIOR_DAILY_BAR:{sym}")
                 prior_highs[sym] = Decimal(str(sym_bars[-1]["h"]))
 
-            # 2. Today's 1Min SIP bars up to obs_utc (09:30..15:49 ET)
-            day_start_utc = datetime(
-                session_date.year,
-                session_date.month,
-                session_date.day,
-                13,
-                30,
-                tzinfo=UTC,
-            )
-            intra_q = urllib.parse.urlencode(
+            # 2. Today's regular-hours 1Min bars (09:30 ET .. obs_utc)
+            day_start_utc = datetime.combine(
+                session_date, time(9, 30), tzinfo=_ET
+            ).astimezone(UTC)
+            start_iso = day_start_utc.isoformat().replace("+00:00", "Z")
+            end_iso = obs_utc.isoformat().replace("+00:00", "Z")
+            intra_bars_map = _fetch_paginated_bars(
                 {
                     "symbols": sym_csv,
                     "timeframe": "1Min",
-                    "start": day_start_utc.isoformat().replace("+00:00", "Z"),
-                    "end": obs_utc.isoformat().replace("+00:00", "Z"),
+                    "start": start_iso,
+                    "end": end_iso,
                     "adjustment": "all",
                     "feed": "sip",
                     "limit": "10000",
                     "sort": "asc",
-                }
+                },
+                allow_403=True,
             )
-            intra_payload = _get(f"/v2/stocks/bars?{intra_q}")
-            intra_bars_map = intra_payload.get("bars")
-            if not isinstance(intra_bars_map, Mapping):
+            if intra_bars_map is None:
+                # Free-tier Alpaca SIP restricts the last 15 minutes:
+                # stitch full SIP up to now-16m with real-time IEX tail.
+                sip_end = min(obs_utc, datetime.now(UTC)) - timedelta(
+                    minutes=_SIP_FREE_DELAY_MINUTES
+                )
+                intra_bars_map = {}
+                if sip_end > day_start_utc:
+                    sip_part = _fetch_paginated_bars(
+                        {
+                            "symbols": sym_csv,
+                            "timeframe": "1Min",
+                            "start": start_iso,
+                            "end": sip_end.isoformat().replace("+00:00", "Z"),
+                            "adjustment": "all",
+                            "feed": "sip",
+                            "limit": "10000",
+                            "sort": "asc",
+                        },
+                        allow_403=True,
+                    )
+                    if sip_part:
+                        intra_bars_map = sip_part
+                iex_start = (
+                    max(day_start_utc, sip_end) if intra_bars_map else day_start_utc
+                )
+                iex_part = _fetch_paginated_bars(
+                    {
+                        "symbols": sym_csv,
+                        "timeframe": "1Min",
+                        "start": iex_start.isoformat().replace("+00:00", "Z"),
+                        "end": end_iso,
+                        "adjustment": "all",
+                        "feed": "iex",
+                        "limit": "10000",
+                        "sort": "asc",
+                    }
+                )
+                if iex_part:
+                    for sym, rows in iex_part.items():
+                        intra_bars_map.setdefault(sym, []).extend(rows)
+
+            if not intra_bars_map:
                 raise PathADataError("ALPACA_INTRADAY_BARS_MISSING")
             return build_path_a_snapshots(
                 session_date=session_date,

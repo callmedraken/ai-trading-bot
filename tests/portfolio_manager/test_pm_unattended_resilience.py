@@ -223,6 +223,18 @@ def test_discord_alert_notifier_delivery_and_fail_soft() -> None:
     assert res_fail.sent is False and res_fail.skipped is False
     assert res_fail.error is not None and "TimeoutError" in res_fail.error
 
+    # Defense-in-depth under pytest: default store never reads host Windows
+    # Credential Manager, and default HTTP transport never fires live Discord
+    # webhook POSTs.
+    default_store = DiscordWebhookSecretStore()
+    assert default_store.is_configured() is False
+    assert default_store.read_webhook_url() is None
+    default_notifier = DiscordAlertNotifier(secret_store=store)
+    res_blocked = default_notifier.send_test_alert()
+    assert res_blocked.sent is False
+    assert res_blocked.error is not None
+    assert "DiscordAlertError" in res_blocked.error
+
 
 def test_backup_restore_verification_and_redacted_diagnostic_bundle(
     tmp_path: Path,

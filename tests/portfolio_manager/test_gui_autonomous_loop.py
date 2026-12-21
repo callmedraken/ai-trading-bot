@@ -360,9 +360,12 @@ def test_window_continuous_shadow_button_and_persisted_overview_summary(
         assert btn is not None
         assert btn.text() == "Start continuous shadow"
 
-        # Overview performance summary should reflect the persisted live shadow curve.
-        assert "Persisted live shadow" in window._performance_summary.text()
-        assert "2 session(s) recorded" in window._performance_summary.text()
+        # Overview performance summary should reflect the SPY Buy & Hold comparison.
+        perf_text = window._performance_summary.text()
+        assert "Portfolio Manager: $103.50 (+3.50%)" in perf_text
+        assert "If SPY Buy & Hold: $101.00 (+1.00%)" in perf_text
+        assert "Edge vs SPY: +$2.50 (+2.50%)" in perf_text
+        assert "2 session(s)" in perf_text
 
         # Start and stop continuous shadow cleanly.
         btn.click()

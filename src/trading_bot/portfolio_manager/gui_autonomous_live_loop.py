@@ -54,6 +54,7 @@ from trading_bot.portfolio_manager.gui_autonomous_loop import (
     is_fatal_auth_or_safety_error,
     run_post_session_maintenance,
 )
+from trading_bot.portfolio_manager.gui_desktop_ops import DesktopOperationalLogger
 from trading_bot.portfolio_manager.gui_preferences import resolve_data_dirs
 from trading_bot.portfolio_manager.live_graduation_policy import (
     DEFAULT_WEEKLY_ARMING_VALIDITY_DAYS,
@@ -62,6 +63,7 @@ from trading_bot.portfolio_manager.live_graduation_policy import (
     evaluate_drawdown_circuit_breaker,
 )
 from trading_bot.portfolio_manager.research_daemon import (
+    LATEST_PIVOT_EVIDENCE_FILENAME,
     ResearchDaemonError,
     run_after_hours_research,
 )
@@ -128,6 +130,8 @@ class ContinuousLiveConfig:
     max_backups: int = DEFAULT_MAX_BACKUPS
     max_run_dirs: int = DEFAULT_MAX_RUN_DIRS
     actor: str = "owner"
+    research_cadence: str = "weekly"
+    research_weekday: int = 4  # Friday (0=Mon .. 6=Sun)
 
     def __post_init__(self) -> None:
         if self.strategy not in VALID_STRATEGIES:
@@ -167,6 +171,14 @@ class ContinuousLiveConfig:
             raise ContinuousLiveError("INVALID_MAX_TRANSIENT_RETRIES")
         if not self.actor or not self.actor.strip():
             raise ContinuousLiveError("INVALID_ACTOR")
+        if self.research_cadence not in ("weekly", "every_session", "disabled"):
+            raise ContinuousLiveError(
+                f"INVALID_RESEARCH_CADENCE:{self.research_cadence}"
+            )
+        if type(self.research_weekday) is not int or not (
+            0 <= self.research_weekday <= 6
+        ):
+            raise ContinuousLiveError("INVALID_RESEARCH_WEEKDAY")
 
 
 @dataclass(frozen=True, slots=True)
@@ -411,6 +423,35 @@ class ContinuousLiveController:
             self._on_update(snapshot)
         return snapshot
 
+    def _log_ops(
+        self,
+        event: str,
+        message: str,
+        *,
+        level: str = "INFO",
+        at_utc: datetime | None = None,
+    ) -> None:
+        """Append a fail-soft entry to portfolio_manager.log for Diagnostics."""
+        try:
+            logger = DesktopOperationalLogger(self._data_root)
+            try:
+                logger.log(event, message, level=level, at_utc=at_utc)
+            finally:
+                logger.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _should_run_research(self, session_date: date) -> bool:
+        cadence = self._config.research_cadence
+        if cadence == "disabled":
+            return False
+        if cadence == "every_session":
+            return True
+        if session_date.weekday() == self._config.research_weekday:
+            return True
+        evidence_path = self._dirs.state_dir / LATEST_PIVOT_EVIDENCE_FILENAME
+        return not evidence_path.exists()
+
     def _emit_alert(
         self,
         *,
@@ -633,6 +674,12 @@ class ContinuousLiveController:
                         last_result=last_result,
                     )
                 )
+                self._log_ops(
+                    "CONTINUOUS_LIVE_EXPIRED",
+                    snap.message,
+                    level="WARNING",
+                    at_utc=now_utc,
+                )
                 self._emit_alert(
                     category=AlertCategory.ARMING_EXPIRY,
                     severity=AlertSeverity.WARNING,
@@ -813,6 +860,12 @@ class ContinuousLiveController:
                         error=str(exc),
                     )
                 )
+                self._log_ops(
+                    "CONTINUOUS_LIVE_HALT",
+                    snap.message,
+                    level="WARNING",
+                    at_utc=now_utc,
+                )
                 self._emit_alert(
                     category=AlertCategory.CRITICAL_HALT,
                     severity=AlertSeverity.CRITICAL,
@@ -904,6 +957,16 @@ class ContinuousLiveController:
             post_now = normalize_utc(self._clock(), field_name="post_now")
             observed_equity = _optional_decimal(session_result.get("observed_equity"))
             observed_cash = _optional_decimal(session_result.get("observed_cash"))
+            bench_sym_raw = session_result.get("benchmark_symbol")
+            bench_sym = (
+                str(bench_sym_raw).strip()
+                if isinstance(bench_sym_raw, str) and bench_sym_raw.strip()
+                else None
+            )
+            bench_close = _optional_decimal(session_result.get("benchmark_close"))
+            if bench_sym is None or bench_close is None or bench_close <= Decimal("0"):
+                bench_sym = None
+                bench_close = None
             if (
                 observed_equity is not None
                 and observed_equity > Decimal("0")
@@ -916,6 +979,8 @@ class ContinuousLiveController:
                         session_date=current_session,
                         portfolio_equity=observed_equity,
                         cash=observed_cash,
+                        benchmark_symbol=bench_sym,
+                        benchmark_close=bench_close,
                     )
                 except AutonomousRuntimeError as exc:
                     if "strictly greater than prior snapshot" not in str(exc):
@@ -968,15 +1033,37 @@ class ContinuousLiveController:
                 last_pruned_runs = maint["pruned_run_dirs"]
                 packet_dir_raw = session_result.get("packet_dir")
                 if (
-                    isinstance(packet_dir_raw, (str, Path))
+                    self._should_run_research(current_session)
+                    and isinstance(packet_dir_raw, (str, Path))
                     and Path(packet_dir_raw).is_dir()
                 ):
                     try:
-                        run_after_hours_research(
+                        research_res = run_after_hours_research(
                             self._data_root,
                             packet_dir=Path(packet_dir_raw),
                             active_strategy=self._config.strategy,
                         )
+                        self._log_ops(
+                            "WEEKLY_RESEARCH_DONE",
+                            (
+                                "Advisory challenger review: "
+                                f"{research_res.assessment.headline}"
+                            ),
+                            at_utc=post_now,
+                        )
+                        if research_res.assessment.pivot_advisory:
+                            self._emit_alert(
+                                category=AlertCategory.SESSION_SUMMARY,
+                                severity=AlertSeverity.INFO,
+                                title=(
+                                    "Weekly AI Research — "
+                                    "Strategy Pivot Candidate (Advisory)"
+                                ),
+                                message=(
+                                    f"{research_res.assessment.headline} "
+                                    "(Advisory only — active strategy unchanged.)"
+                                ),
+                            )
                     except ResearchDaemonError:
                         pass
             except Exception as exc:  # noqa: BLE001
@@ -1025,6 +1112,11 @@ class ContinuousLiveController:
                     pruned_run_dirs=last_pruned_runs,
                     last_result=last_result,
                 )
+            )
+            self._log_ops(
+                "CONTINUOUS_LIVE_SESSION_DONE",
+                done_snapshot.message,
+                at_utc=post_now,
             )
             self._emit_alert(
                 category=AlertCategory.SESSION_SUMMARY,

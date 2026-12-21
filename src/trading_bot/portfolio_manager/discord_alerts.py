@@ -256,7 +256,7 @@ class DiscordWebhookSecretStore:
     def _resolve_backend(self) -> WebhookSecretBackend | None:
         if self._backend is not None:
             return self._backend
-        if os.name != "nt":
+        if os.name != "nt" or os.environ.get("PYTEST_CURRENT_TEST"):
             return None
         self._backend = WindowsCredentialWebhookBackend()
         return self._backend
@@ -299,6 +299,8 @@ def _default_http_post(
     payload_bytes: bytes,
     timeout_seconds: float,
 ) -> int:
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        raise DiscordAlertError("DISCORD_HTTP_DISABLED_UNDER_PYTEST")
     request = Request(
         url=url,
         data=payload_bytes,

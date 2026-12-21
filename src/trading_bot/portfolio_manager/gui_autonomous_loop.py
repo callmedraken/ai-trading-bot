@@ -45,6 +45,9 @@ from trading_bot.portfolio_manager.research_daemon import (
     ResearchDaemonError,
     run_after_hours_research,
 )
+from trading_bot.portfolio_manager.spy_benchmark_tracker import (
+    extract_spy_benchmark_price,
+)
 from trading_bot.portfolio_manager.supervised_execution import SupervisedExecutionStore
 from trading_bot.portfolio_manager.trading_window import (
     TradingWindowAssessment,
@@ -111,50 +114,7 @@ def is_fatal_auth_or_safety_error(exc: BaseException) -> bool:
 
 def _extract_spy_benchmark_price(observation_file: Path) -> Decimal | None:
     """Extract a positive SPY quote price from a shadow observation JSON file."""
-    if not observation_file.exists() or not observation_file.is_file():
-        return None
-    try:
-        payload = json.loads(observation_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    quotes = payload.get("quotes")
-    if isinstance(quotes, dict):
-        raw = quotes.get("SPY")
-        if isinstance(raw, dict):
-            for key in ("last_trade_price", "price", "bid_price", "ask_price"):
-                val = raw.get(key)
-                if val is not None:
-                    try:
-                        dec = Decimal(str(val))
-                        if dec.is_finite() and dec > 0:
-                            return dec
-                    except InvalidOperation:
-                        continue
-        elif raw is not None:
-            try:
-                dec = Decimal(str(raw))
-                if dec.is_finite() and dec > 0:
-                    return dec
-            except InvalidOperation:
-                return None
-    elif isinstance(quotes, list):
-        for item in quotes:
-            if not isinstance(item, dict):
-                continue
-            if str(item.get("symbol", "")).upper() != "SPY":
-                continue
-            for key in ("last_trade_price", "price", "bid_price", "ask_price"):
-                val = item.get(key)
-                if val is not None:
-                    try:
-                        dec = Decimal(str(val))
-                        if dec.is_finite() and dec > 0:
-                            return dec
-                    except InvalidOperation:
-                        continue
-    return None
+    return extract_spy_benchmark_price(observation_file)
 
 
 def _parse_session_date(raw_session: str, fallback_utc: datetime) -> date:

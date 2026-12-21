@@ -1499,6 +1499,25 @@ def run_supervised_pilot(
         "deferred_buy_count": deferred_buy_count,
         "live_order_dispatch_enabled": True,
     }
+    res_equity = (
+        observation.broker_reported_equity
+        if observation.broker_reported_equity is not None
+        else observation.locally_computed_equity
+    )
+    if res_equity is not None and res_equity > _ZERO:
+        live_result["observed_equity"] = str(res_equity)
+    if observation.cash is not None and observation.cash >= _ZERO:
+        live_result["observed_cash"] = str(observation.cash)
+    from trading_bot.portfolio_manager.spy_benchmark_tracker import (
+        extract_spy_benchmark_price,
+    )
+
+    spy_bench_px = extract_spy_benchmark_price(obs_path)
+    if spy_bench_px is not None:
+        live_result["benchmark_symbol"] = "SPY"
+        live_result["benchmark_close"] = str(spy_bench_px)
+    if packet_dir is not None:
+        live_result["packet_dir"] = str(Path(packet_dir))
     if phase_2_halted_reason is not None:
         live_result["phase_2_halted_reason"] = phase_2_halted_reason
     if sell_lifecycle_report is not None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Callable
 from dataclasses import replace
@@ -63,13 +64,17 @@ from PySide6.QtWidgets import (
 from trading_bot.portfolio_manager.application_service import (
     Arch149PreviewDisplay,
     HistoryEntry,
+    OutcomePresentation,
     PortfolioManagerApplicationService,
     PortfolioManagerSnapshot,
     ServiceLifecycle,
 )
 from trading_bot.portfolio_manager.bot_isolation import (
     INTRADAY_BOT2_DEFAULT_DATA_ROOT,
+    SHARED_ORDER_REGISTRY_ROOT,
+    BotId,
     BotIsolationError,
+    SharedOrderOwnershipRegistry,
     resolve_peer_bot_reserve,
 )
 from trading_bot.portfolio_manager.diagnostics_bundle import (
@@ -147,6 +152,7 @@ from trading_bot.portfolio_manager.models import (
     ObservationProvenance,
     OrderCoverage,
     OrderObservation,
+    OrderOwnership,
     PortfolioObservation,
 )
 from trading_bot.portfolio_manager.operational_composition import (
@@ -1329,12 +1335,12 @@ class PortfolioManagerWindow(QMainWindow):
         )
         self._history = _table(
             (
-                "Decision time",
+                "Time (PST)",
                 "Strategy",
                 "Status",
-                "Recommendations",
-                "Preview legs",
-                "A149 target @ signal",
+                "Target / Signal",
+                "Universe",
+                "Summary",
             ),
             history_card,
         )
@@ -1357,14 +1363,14 @@ class PortfolioManagerWindow(QMainWindow):
         self._orders_heading.setObjectName("portfolioManagerObservedOrdersHeading")
         self._observed_orders = _table(
             (
+                "Time (PST)",
                 "Symbol",
                 "Side",
-                "State",
-                "Resolution",
+                "Status",
                 "Quantity",
                 "Filled",
-                "Ownership",
-                "Created at",
+                "Owner",
+                "Est. Notional",
             ),
             order_card,
         )
@@ -1388,14 +1394,14 @@ class PortfolioManagerWindow(QMainWindow):
         )
         self._supervised_orders = _table(
             (
-                "Updated UTC",
+                "Time (PST)",
                 "Symbol",
                 "Side",
                 "Type",
                 "Qty / Filled",
                 "Notional",
                 "Status",
-                "Reason / Broker ID",
+                "Details",
             ),
             supervised_card,
         )
@@ -3781,14 +3787,16 @@ class PortfolioManagerWindow(QMainWindow):
             if live_fp != account_fingerprint:
                 intents = load_supervised_execution_history(self._data_root, live_fp)
         has_rows = bool(intents)
-        _set_visible(self._supervised_orders, has_rows)
-        _set_visible(self._supervised_orders_empty, not has_rows)
         if not has_rows:
             _set_label_text(
                 self._supervised_orders_summary,
                 "Audit trail for bounded supervised live orders (0 recorded).",
             )
-            self._supervised_orders.setRowCount(0)
+            _set_rows(
+                self._supervised_orders,
+                [],
+                empty_label=self._supervised_orders_empty,
+            )
             return
         filled = sum(1 for item in intents if item.status == "FILLED")
         cancelled = sum(1 for item in intents if item.status == "CANCELLED")
@@ -3801,28 +3809,28 @@ class PortfolioManagerWindow(QMainWindow):
             f"open {open_count} · cancelled {cancelled}.",
         )
         ordered = tuple(reversed(intents))
-        self._supervised_orders.setRowCount(len(ordered))
-        for row_idx, item in enumerate(ordered):
-            qty_text = (
-                f"{item.filled_quantity}/{item.quantity}"
-                if item.quantity is not None
-                else f"fractional (${item.order_notional:.2f})"
-            )
-            detail = item.reason or item.provider_order_id or "—"
-            cells = (
+        rows = [
+            (
                 _format_timestamp(item.updated_at),
                 item.symbol.value,
-                item.side,
+                item.side.upper(),
                 item.order_type.upper(),
-                qty_text,
-                f"${item.order_notional:.2f}",
+                (
+                    f"{item.filled_quantity}/{item.quantity}"
+                    if item.quantity is not None
+                    else f"fractional (${item.order_notional:,.2f})"
+                ),
+                f"${item.order_notional:,.2f}",
                 item.status,
-                detail,
+                item.reason or item.provider_order_id or "—",
             )
-            for col_idx, text in enumerate(cells):
-                self._supervised_orders.setItem(
-                    row_idx, col_idx, QTableWidgetItem(text)
-                )
+            for item in ordered
+        ]
+        _set_rows(
+            self._supervised_orders,
+            rows,
+            empty_label=self._supervised_orders_empty,
+        )
 
     def _render_risk(self, snapshot: PortfolioManagerSnapshot) -> None:
         obs = snapshot.observation
@@ -4307,6 +4315,66 @@ class PortfolioManagerWindow(QMainWindow):
                 _format_countdown(auth_remaining) if authorization is not None else "—",
             )
 
+    def _load_order_attribution_maps(
+        self, account_fingerprint: str
+    ) -> tuple[dict[str, Decimal], frozenset[str], frozenset[str]]:
+        """Return (bot1_notional_by_order_id, bot1_ids, bot2_ids) for display."""
+        bot1_notional: dict[str, Decimal] = {}
+        bot1_ids: set[str] = set()
+        bot2_ids: set[str] = set()
+
+        if self._data_root is not None:
+            try:
+                intents = load_supervised_execution_history(
+                    self._data_root, account_fingerprint
+                )
+                if not intents:
+                    from trading_bot.portfolio_manager.live_shadow_capture import (
+                        q6_accepted_account_scope_attestation,
+                    )
+
+                    live_fp = (
+                        q6_accepted_account_scope_attestation().account_fingerprint
+                    )
+                    if live_fp != account_fingerprint:
+                        intents = load_supervised_execution_history(
+                            self._data_root, live_fp
+                        )
+                for item in intents:
+                    if item.provider_order_id:
+                        bot1_ids.add(item.provider_order_id)
+                        bot1_notional[item.provider_order_id] = item.order_notional
+            except Exception:
+                pass
+
+        registry_roots: list[Path] = []
+        if self._data_root is not None:
+            local_reg = self._data_root / "state" / "shared-order-registry"
+            if local_reg.exists():
+                registry_roots.append(local_reg)
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            registry_roots.append(SHARED_ORDER_REGISTRY_ROOT)
+
+        for reg_root in registry_roots:
+            try:
+                reg = SharedOrderOwnershipRegistry(reg_root)
+                bot1_ids.update(
+                    reg.known_order_ids_for_bot(
+                        account_fingerprint=account_fingerprint,
+                        bot_id=BotId.PORTFOLIO_MANAGER_BOT1,
+                    )
+                )
+                bot2_ids.update(
+                    reg.known_order_ids_for_bot(
+                        account_fingerprint=account_fingerprint,
+                        bot_id=BotId.INTRADAY_BOT2,
+                    )
+                )
+            except Exception:
+                continue
+
+        return bot1_notional, frozenset(bot1_ids), frozenset(bot2_ids)
+
     def _render_observed_orders(self, observation: PortfolioObservation | None) -> None:
         if observation is None:
             self._orders_heading.setText("No order observation is available.")
@@ -4324,35 +4392,52 @@ class PortfolioManagerWindow(QMainWindow):
                 self._observed_orders, [], empty_label=self._observed_orders_empty
             )
             return
+        bot1_notional, bot1_ids, bot2_ids = self._load_order_attribution_maps(
+            observation.account_fingerprint
+        )
         rows = [
             (
+                _format_timestamp(order.created_at),
                 str(order.symbol),
-                order.side.casefold(),
-                order.state,
-                _order_resolution(order),
+                order.side.upper(),
+                _format_observed_order_status(order),
                 _order_quantity(order.quantity),
                 _format_quantity(order.filled_quantity),
-                order.ownership.value,
-                _format_timestamp(order.created_at),
+                _format_observed_order_owner(
+                    order, bot1_ids=bot1_ids, bot2_ids=bot2_ids
+                ),
+                (
+                    f"${bot1_notional[order.order_id]:,.2f}"
+                    if order.order_id in bot1_notional
+                    else "—"
+                ),
             )
             for order in observation.orders
         ]
         _set_rows(self._observed_orders, rows, empty_label=self._observed_orders_empty)
-        self._orders_heading.setText(
-            f"Scope {scope.value} / {observation.provenance.value} · "
-            f"{len(rows)} observed rows; this does not expand source visibility."
-        )
+        if observation.provenance is ObservationProvenance.ROBINHOOD_READ_ONLY:
+            self._orders_heading.setText(
+                f"Robinhood broker order feed · {len(rows)} observed order(s) · "
+                "cross-referenced with Bot 1 & Bot 2 ledgers."
+            )
+        else:
+            self._orders_heading.setText(
+                f"Scope {scope.value} / {observation.provenance.value} · "
+                f"{len(rows)} observed rows; this does not expand source visibility."
+            )
 
     def _render_history(self, history: tuple[HistoryEntry, ...]) -> None:
         rows = [
             (
                 _format_timestamp(entry.presentation.decision_at),
-                f"{entry.presentation.strategy_id} "
-                f"v{entry.presentation.strategy_version}",
-                "Preview ready" if entry.presentation.preview_legs else "Recorded",
-                str(len(entry.presentation.decisions)),
-                str(len(entry.presentation.preview_legs)),
-                _history_a149_target(entry.presentation.arch149_preview),
+                _format_strategy_label(
+                    entry.presentation.strategy_id,
+                    entry.presentation.strategy_version,
+                ),
+                _history_status(entry.presentation),
+                _history_target_signal(entry.presentation),
+                _history_universe_label(entry.presentation),
+                _history_summary(entry.presentation),
             )
             for entry in reversed(history)
         ]
@@ -5008,6 +5093,110 @@ def _format_reason_codes(codes: tuple[str, ...] | list[str]) -> str:
     )
 
 
+_SELECTED_SYMBOLS_RE = re.compile(r"selected\s+([A-Z0-9,\s]+?)(?:[;.]|$)")
+_SIGNAL_DATE_RE = re.compile(r"\((\d{4}-\d{2}-\d{2})\)")
+
+
+def _format_strategy_label(strategy_id: str, strategy_version: str) -> str:
+    upper = strategy_id.upper()
+    if upper == "DUAL_SLEEVE_TREND_SECTOR_MOMENTUM_V1":
+        return "Strategy K (Dual-Sleeve)"
+    if "LOW_TURN_DUAL_TREND" in upper:
+        return "Low-Turn Dual Trend"
+    if "BALANCED_TOP3" in upper:
+        return "Balanced Top-3"
+    if "ARCH149" in upper or upper == "A149":
+        return "A149 Diagnostic"
+    return f"{strategy_id} v{strategy_version}"
+
+
+def _history_status(presentation: OutcomePresentation) -> str:
+    if presentation.preview_legs:
+        return "Preview ready"
+    if any(
+        d.action.upper() in {"BUY", "SELL", "REBALANCE", "ENTER", "EXIT"}
+        for d in presentation.decisions
+    ):
+        return "Actionable"
+    return "Hold / Recorded"
+
+
+def _history_target_signal(presentation: OutcomePresentation) -> str:
+    if presentation.arch149_preview is not None:
+        return _history_a149_target(presentation.arch149_preview)
+    for decision in presentation.decisions:
+        match = _SELECTED_SYMBOLS_RE.search(decision.rationale)
+        if match:
+            symbols = [tok.strip() for tok in match.group(1).split(",") if tok.strip()]
+            if symbols:
+                return ", ".join(symbols)
+    actionable = [
+        f"{d.action.upper()} {d.symbol}"
+        for d in presentation.decisions
+        if d.action.upper() in {"BUY", "SELL"}
+    ]
+    if actionable:
+        return ", ".join(actionable[:4])
+    return "Hold"
+
+
+def _history_universe_label(presentation: OutcomePresentation) -> str:
+    count = len(presentation.decisions)
+    if count == 0:
+        return "—"
+    return f"{count} ETFs" if count > 1 else "1 symbol"
+
+
+def _history_summary(presentation: OutcomePresentation) -> str:
+    if presentation.preview_legs:
+        return f"{len(presentation.preview_legs)} preview leg(s)"
+    signal_date: str | None = None
+    for decision in presentation.decisions:
+        match = _SIGNAL_DATE_RE.search(decision.rationale)
+        if match:
+            signal_date = match.group(1)
+            break
+    actionable_count = sum(
+        1
+        for d in presentation.decisions
+        if d.action.upper() in {"BUY", "SELL", "REBALANCE"}
+    )
+    if signal_date is not None:
+        if actionable_count > 0:
+            return f"Signal {signal_date} · {actionable_count} actionable"
+        return f"Signal {signal_date} · no rebalance needed"
+    if actionable_count > 0:
+        return f"{actionable_count} actionable decision(s)"
+    if presentation.diagnostics:
+        return presentation.diagnostics[0][:80]
+    return "No rebalance needed"
+
+
+def _format_observed_order_status(order: OrderObservation) -> str:
+    label = order.state.replace("_", " ").strip().title()
+    if order.pending:
+        suffix = "Unresolved" if order.state_uncertain else "Pending"
+        return f"{label} ({suffix})"
+    return label
+
+
+def _format_observed_order_owner(
+    order: OrderObservation,
+    *,
+    bot1_ids: frozenset[str],
+    bot2_ids: frozenset[str],
+) -> str:
+    if order.order_id in bot1_ids:
+        return "Bot 1 (PM)"
+    if order.order_id in bot2_ids:
+        return "Bot 2 (Intraday)"
+    if order.ownership is OrderOwnership.BOT:
+        return "Bot 1 (PM)"
+    if order.ownership is OrderOwnership.EXTERNAL:
+        return "Manual / External"
+    return "Unattributed"
+
+
 def _history_a149_target(preview: Arch149PreviewDisplay | None) -> str:
     if preview is None:
         return "—"
@@ -5150,7 +5339,7 @@ def _money(value: Decimal | str | None) -> str:
 def _format_timestamp(value: datetime | None) -> str:
     if value is None:
         return "—"
-    return value.strftime("%Y-%m-%d %H:%M UTC")
+    return _format_pacific_timestamp(value)
 
 
 def _format_countdown(seconds: float | None) -> str:

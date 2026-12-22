@@ -1579,6 +1579,7 @@ class SupervisedExecutionCoordinator:
         *,
         now_utc: datetime,
         now_monotonic_ns: int,
+        peer_bot_order_ids: Collection[str] | None = None,
     ) -> SupervisedDispatchResult:
         if not isinstance(approval, SupervisedApproval):
             raise TypeError("approval must be a SupervisedApproval")
@@ -1627,7 +1628,9 @@ class SupervisedExecutionCoordinator:
             if not window_assessment.is_within_trading_window:
                 return _rejected("OUTSIDE_TRADING_WINDOW")
 
-        report = self.reconcile_broker_state(observation, as_of=now)
+        report = self.reconcile_broker_state(
+            observation, as_of=now, peer_bot_order_ids=peer_bot_order_ids
+        )
         if not report.clean:
             return _rejected(f"RECONCILIATION_BLOCKED:{','.join(report.blockers)}")
 

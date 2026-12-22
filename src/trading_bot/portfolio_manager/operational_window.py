@@ -67,6 +67,11 @@ from trading_bot.portfolio_manager.application_service import (
     PortfolioManagerSnapshot,
     ServiceLifecycle,
 )
+from trading_bot.portfolio_manager.bot_isolation import (
+    INTRADAY_BOT2_DEFAULT_DATA_ROOT,
+    BotIsolationError,
+    resolve_peer_bot_reserve,
+)
 from trading_bot.portfolio_manager.diagnostics_bundle import (
     export_redacted_diagnostic_bundle,
     verify_latest_backup_restore,
@@ -1569,6 +1574,13 @@ class PortfolioManagerWindow(QMainWindow):
                 "Continuous live supervisor disarmed (weekly 7-day re-confirmation)."
             )
             pilot_layout.addWidget(self._continuous_live_status_label)
+            self._risk_peer_reserve_label = self._label(
+                "pmRiskPeerBotReserve", pilot_card
+            )
+            self._risk_peer_reserve_label.setText(
+                self._format_peer_bot_reserve_summary(Decimal("0"))
+            )
+            pilot_layout.addWidget(self._risk_peer_reserve_label)
             layout.addWidget(pilot_card)
         qualification_card, qualification_layout = self._card(
             "Operating composition and qualification", self._pages[4]
@@ -1767,7 +1779,59 @@ class PortfolioManagerWindow(QMainWindow):
             self._pref_whole_shares.setChecked(self._preferences.whole_shares_only)
             pref_grid.addWidget(self._pref_whole_shares, 5, 0, 1, 2)
 
+            pref_grid.addWidget(QLabel("Bot 2 coexistence reserve", pref_card), 6, 0)
+            self._pref_peer_mode = QComboBox(pref_card)
+            self._pref_peer_mode.setObjectName("pmPrefPeerBotReserveMode")
+            self._pref_peer_mode.addItem(
+                "Auto-sync from Bot 2 (bot2_preferences.json)", "auto_bot2"
+            )
+            self._pref_peer_mode.addItem("Manual Bot 2 reserve", "manual")
+            self._pref_peer_mode.addItem("Off (single-bot full account)", "off")
+            peer_mode_idx = self._pref_peer_mode.findData(
+                self._preferences.peer_bot_reserve_mode
+            )
+            if peer_mode_idx >= 0:
+                self._pref_peer_mode.setCurrentIndex(peer_mode_idx)
+            pref_grid.addWidget(self._pref_peer_mode, 6, 1)
+
+            pref_grid.addWidget(QLabel("Manual Bot 2 reserve (%)", pref_card), 7, 0)
+            self._pref_peer_pct = QDoubleSpinBox(pref_card)
+            self._pref_peer_pct.setObjectName("pmPrefPeerBotReservePct")
+            self._pref_peer_pct.setRange(0.0, 90.0)
+            self._pref_peer_pct.setDecimals(1)
+            self._pref_peer_pct.setSingleStep(5.0)
+            self._pref_peer_pct.setSuffix(" %")
+            self._pref_peer_pct.setValue(float(self._preferences.peer_bot_reserve_pct))
+            pref_grid.addWidget(self._pref_peer_pct, 7, 1)
+
+            pref_grid.addWidget(QLabel("Manual Bot 2 cap ($0 = none)", pref_card), 8, 0)
+            self._pref_peer_cap = QDoubleSpinBox(pref_card)
+            self._pref_peer_cap.setObjectName("pmPrefPeerBotReserveCapUsd")
+            self._pref_peer_cap.setRange(0.0, 1_000_000.0)
+            self._pref_peer_cap.setDecimals(2)
+            self._pref_peer_cap.setSingleStep(100.0)
+            self._pref_peer_cap.setPrefix("$")
+            self._pref_peer_cap.setValue(
+                float(self._preferences.peer_bot_reserve_cap_usd)
+                if self._preferences.peer_bot_reserve_cap_usd is not None
+                else 0.0
+            )
+            pref_grid.addWidget(self._pref_peer_cap, 8, 1)
+
+            self._pref_peer_mode.currentIndexChanged.connect(
+                self._sync_peer_reserve_controls
+            )
+            self._pref_peer_pct.valueChanged.connect(
+                lambda _v: self._update_peer_reserve_labels()
+            )
+            self._pref_peer_cap.valueChanged.connect(
+                lambda _v: self._update_peer_reserve_labels()
+            )
+
             pref_layout.addLayout(pref_grid)
+            self._pref_peer_summary = self._label("pmPeerBotReserveSummary", pref_card)
+            pref_layout.addWidget(self._pref_peer_summary)
+            self._sync_peer_reserve_controls()
             self._save_preferences_button = QPushButton("Save preferences", pref_card)
             self._save_preferences_button.setObjectName("pmSavePreferences")
             self._save_preferences_button.clicked.connect(
@@ -2346,10 +2410,84 @@ class PortfolioManagerWindow(QMainWindow):
             self._service.start()
         self._refresh()
 
+    def _format_peer_bot_reserve_summary(
+        self,
+        account_equity: Decimal,
+        prefs: PortfolioManagerPreferences | None = None,
+    ) -> str:
+        active_prefs = self._preferences if prefs is None else prefs
+        try:
+            summary = resolve_peer_bot_reserve(
+                account_equity=max(Decimal("0"), account_equity),
+                mode=active_prefs.peer_bot_reserve_mode,
+                manual_reserve_pct=active_prefs.peer_bot_reserve_pct,
+                manual_reserve_cap_usd=active_prefs.peer_bot_reserve_cap_usd,
+                withdrawal_reserve_pct=active_prefs.withdrawal_reserve_pct,
+                bot2_data_root=INTRADAY_BOT2_DEFAULT_DATA_ROOT,
+            )
+            return summary.status_text
+        except BotIsolationError as exc:
+            return f"Coexistence reserve error (fail-closed): {exc}"
+
+    def _sync_peer_reserve_controls(self) -> None:
+        if not hasattr(self, "_pref_peer_mode"):
+            return
+        is_manual = str(self._pref_peer_mode.currentData()) == "manual"
+        self._pref_peer_pct.setEnabled(is_manual)
+        self._pref_peer_cap.setEnabled(is_manual)
+        self._update_peer_reserve_labels()
+
+    def _update_peer_reserve_labels(
+        self, account_equity: Decimal | None = None
+    ) -> None:
+        equity = account_equity
+        if equity is None:
+            snap = self._service.snapshot()
+            obs = snap.observation
+            obs_eq = (
+                obs.broker_reported_equity
+                if obs is not None and obs.broker_reported_equity is not None
+                else (obs.locally_computed_equity if obs is not None else None)
+            )
+            equity = (
+                obs_eq
+                if obs_eq is not None and obs_eq >= Decimal("0")
+                else Decimal("0")
+            )
+        try:
+            prefs = self._current_preferences_from_ui()
+        except GuiPreferencesError:
+            prefs = self._preferences
+        text = self._format_peer_bot_reserve_summary(equity, prefs)
+        if hasattr(self, "_pref_peer_summary"):
+            self._pref_peer_summary.setText(text)
+        if hasattr(self, "_risk_peer_reserve_label"):
+            self._risk_peer_reserve_label.setText(text)
+
     def _current_preferences_from_ui(self) -> PortfolioManagerPreferences:
         if not hasattr(self, "_pref_strategy"):
             return self._preferences
         universe = parse_universe_text(self._pref_universe.text())
+        peer_mode = (
+            str(self._pref_peer_mode.currentData())
+            if hasattr(self, "_pref_peer_mode")
+            else self._preferences.peer_bot_reserve_mode
+        )
+        peer_pct = (
+            Decimal(f"{self._pref_peer_pct.value():.1f}")
+            if hasattr(self, "_pref_peer_pct")
+            else self._preferences.peer_bot_reserve_pct
+        )
+        peer_cap_val = (
+            self._pref_peer_cap.value()
+            if hasattr(self, "_pref_peer_cap")
+            else (
+                float(self._preferences.peer_bot_reserve_cap_usd)
+                if self._preferences.peer_bot_reserve_cap_usd is not None
+                else 0.0
+            )
+        )
+        peer_cap = Decimal(f"{peer_cap_val:.2f}") if peer_cap_val > 0.0 else None
         return PortfolioManagerPreferences(
             theme=self._theme,
             shadow_strategy=str(self._pref_strategy.currentData()),
@@ -2359,6 +2497,9 @@ class PortfolioManagerWindow(QMainWindow):
             close_buffer_minutes=int(self._pref_close_buffer.value()),
             whole_shares_only=bool(self._pref_whole_shares.isChecked()),
             poll_interval_seconds=self._preferences.poll_interval_seconds,
+            peer_bot_reserve_mode=peer_mode,
+            peer_bot_reserve_pct=peer_pct,
+            peer_bot_reserve_cap_usd=peer_cap,
         )
 
     def _save_preferences_clicked(self) -> None:
@@ -2372,6 +2513,7 @@ class PortfolioManagerWindow(QMainWindow):
                 self._preferences_status.setText(
                     "Preferences applied for this session."
                 )
+            self._update_peer_reserve_labels()
         except (GuiPreferencesError, OSError) as exc:
             self._preferences_status.setText(f"Preferences rejected: {exc}")
 
@@ -2530,6 +2672,10 @@ class PortfolioManagerWindow(QMainWindow):
             open_buffer_minutes=prefs.open_buffer_minutes,
             close_buffer_minutes=prefs.close_buffer_minutes,
             poll_interval_seconds=prefs.poll_interval_seconds,
+            withdrawal_reserve_pct=prefs.withdrawal_reserve_pct,
+            peer_bot_reserve_mode=prefs.peer_bot_reserve_mode,
+            peer_bot_reserve_pct=prefs.peer_bot_reserve_pct,
+            peer_bot_reserve_cap_usd=prefs.peer_bot_reserve_cap_usd,
         )
 
     def _trigger_emergency_kill_switch(self) -> None:
@@ -2859,6 +3005,7 @@ class PortfolioManagerWindow(QMainWindow):
             session_date,  # noqa: ANN001
             session_now_utc: datetime,
         ) -> dict[str, object]:
+            active_prefs = self._preferences
             pilot_cfg = SupervisedPilotGuiConfig(
                 strategy=live_config.strategy,
                 max_order_notional=live_config.graduation_policy.max_order_notional_usd,
@@ -2873,6 +3020,10 @@ class PortfolioManagerWindow(QMainWindow):
                 close_buffer_minutes=live_config.close_buffer_minutes,
                 poll_interval_seconds=live_config.poll_interval_seconds,
                 graduation_policy=live_config.graduation_policy,
+                withdrawal_reserve_pct=active_prefs.withdrawal_reserve_pct,
+                peer_bot_reserve_mode=active_prefs.peer_bot_reserve_mode,
+                peer_bot_reserve_pct=active_prefs.peer_bot_reserve_pct,
+                peer_bot_reserve_cap_usd=active_prefs.peer_bot_reserve_cap_usd,
             )
             _target_date, phrase = compute_prime_live_confirmation(
                 pilot_cfg,
@@ -3674,6 +3825,14 @@ class PortfolioManagerWindow(QMainWindow):
                 )
 
     def _render_risk(self, snapshot: PortfolioManagerSnapshot) -> None:
+        obs = snapshot.observation
+        obs_eq = (
+            obs.broker_reported_equity
+            if obs is not None and obs.broker_reported_equity is not None
+            else (obs.locally_computed_equity if obs is not None else None)
+        )
+        if obs_eq is not None and obs_eq >= Decimal("0"):
+            self._update_peer_reserve_labels(obs_eq)
         risk = snapshot.risk
         self._risk_summary.setText(
             f"Preview {risk.approved} · blocked {risk.blocked} · unavailable "

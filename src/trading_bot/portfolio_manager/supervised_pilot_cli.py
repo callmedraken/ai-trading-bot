@@ -29,6 +29,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import sys
 import time
@@ -47,6 +48,15 @@ if TYPE_CHECKING:
 
 from trading_bot.domain import Symbol
 from trading_bot.domain._validation import normalize_utc
+from trading_bot.portfolio_manager.bot_isolation import (
+    INTRADAY_BOT2_DEFAULT_DATA_ROOT,
+    SHARED_ORDER_REGISTRY_ROOT,
+    BotId,
+    BotIsolationError,
+    SharedOrderOwnershipRegistry,
+    build_bot1_sleeve_adjusted_snapshot,
+    resolve_peer_bot_reserve,
+)
 from trading_bot.portfolio_manager.live_order_lifecycle import (
     LiveOrderLifecycleMonitor,
     LiveOrderLifecyclePolicy,
@@ -689,6 +699,12 @@ def run_supervised_pilot(
     lifecycle_policy: LiveOrderLifecyclePolicy | None = None,
     graduation_policy: LiveGraduationPolicy | None = None,
     high_water_mark_equity: Decimal | None = None,
+    withdrawal_reserve_pct: Decimal = _ZERO,
+    peer_bot_reserve_mode: str = "off",
+    peer_bot_reserve_pct: Decimal = _ZERO,
+    peer_bot_reserve_cap_usd: Decimal | None = None,
+    bot2_data_root: str | Path = INTRADAY_BOT2_DEFAULT_DATA_ROOT,
+    shared_order_registry: SharedOrderOwnershipRegistry | None = None,
 ) -> dict[str, object]:
     """Execute one bounded, fail-closed supervised live-pilot operator action."""
     if action not in VALID_ACTIONS:
@@ -1093,6 +1109,34 @@ def run_supervised_pilot(
 
     packet_universe = tuple(series.symbol for series in packet.signal_bars)
 
+    observed_equity_for_reserve = (
+        observation.broker_reported_equity
+        if observation.broker_reported_equity is not None
+        else (
+            observation.locally_computed_equity
+            if observation.locally_computed_equity is not None
+            else _ZERO
+        )
+    )
+    try:
+        peer_reserve = resolve_peer_bot_reserve(
+            account_equity=max(_ZERO, observed_equity_for_reserve),
+            mode=peer_bot_reserve_mode,
+            manual_reserve_pct=peer_bot_reserve_pct,
+            manual_reserve_cap_usd=peer_bot_reserve_cap_usd,
+            withdrawal_reserve_pct=withdrawal_reserve_pct,
+            bot2_data_root=bot2_data_root,
+        )
+        sizing_snapshot, unallocated_peer_cash = build_bot1_sleeve_adjusted_snapshot(
+            shadow_snapshot,
+            peer_bot_reserved_cash_usd=peer_reserve.reserved_cash_usd,
+            bot1_managed_symbols=packet_universe,
+        )
+    except BotIsolationError as exc:
+        raise SupervisedPilotCliError(f"PEER_BOT_ISOLATION_FAILED:{exc}") from None
+
+    withdrawal_reserve_fraction = withdrawal_reserve_pct / Decimal("100")
+
     market_quotes = None
     try:
         market_quotes = load_market_quotes_from_capture_json(
@@ -1107,31 +1151,34 @@ def run_supervised_pilot(
             pipeline = LowTurnDualTrendShadowStrategyPipeline(
                 packet,
                 admission,
-                policy=low_turn_dual_trend_risk_policy(),
+                policy=low_turn_dual_trend_risk_policy(withdrawal_reserve_fraction),
+                withdrawal_reserve_fraction=withdrawal_reserve_fraction,
                 limit_price_collar_bps=limit_price_collar_bps,
                 allow_fractional_shares=allow_fractional_shares,
                 market_quotes=market_quotes,
             )
-            preview, _lineage = pipeline.preview(shadow_snapshot, decision_at=now)
+            preview, _lineage = pipeline.preview(sizing_snapshot, decision_at=now)
         elif strategy == "strategy_k":
             pipeline_k = StrategyKShadowStrategyPipeline(
                 packet,
                 admission,
-                policy=strategy_k_risk_policy(),
+                policy=strategy_k_risk_policy(withdrawal_reserve_fraction),
+                withdrawal_reserve_fraction=withdrawal_reserve_fraction,
                 limit_price_collar_bps=limit_price_collar_bps,
                 allow_fractional_shares=allow_fractional_shares,
                 market_quotes=market_quotes,
             )
-            preview, _lineage = pipeline_k.preview(shadow_snapshot, decision_at=now)
+            preview, _lineage = pipeline_k.preview(sizing_snapshot, decision_at=now)
         else:
             pipeline_b = BalancedTop3ShadowStrategyPipeline(
                 packet,
                 admission,
+                withdrawal_reserve_fraction=withdrawal_reserve_fraction,
                 limit_price_collar_bps=limit_price_collar_bps,
                 allow_fractional_shares=allow_fractional_shares,
                 market_quotes=market_quotes,
             )
-            preview, _lineage = pipeline_b.preview(shadow_snapshot, decision_at=now)
+            preview, _lineage = pipeline_b.preview(sizing_snapshot, decision_at=now)
     except (ShadowStrategyError, ShadowPreviewError) as exc:
         raise SupervisedPilotCliError(f"STRATEGY_PREVIEW_FAILED:{exc}") from None
 
@@ -1144,6 +1191,11 @@ def run_supervised_pilot(
         hard_max_order_notional=hard_max_order,
         limit_price_collar_bps=limit_price_collar_bps,
     )
+    if sizing_snapshot is not shadow_snapshot:
+        intents = tuple(
+            _rebind_intent_observation(intent, observation.snapshot_id)
+            for intent in intents
+        )
 
     if len(intents) > effective_max_orders:
         raise SupervisedPilotCliError("ORDER_COUNT_EXCEEDS_SESSION_CAP")
@@ -1174,7 +1226,24 @@ def run_supervised_pilot(
         enforce_trading_window=True,
         trading_window_evaluator=window_evaluator,
     )
-    reconciliation = coordinator.reconcile_broker_state(observation, as_of=now)
+    active_registry: SharedOrderOwnershipRegistry = (
+        shared_order_registry
+        if shared_order_registry is not None
+        else SharedOrderOwnershipRegistry(
+            (Path(state_root) / "shared-order-registry").resolve(strict=False)
+            if os.environ.get("PYTEST_CURRENT_TEST")
+            else SHARED_ORDER_REGISTRY_ROOT
+        )
+    )
+    peer_order_ids = active_registry.known_peer_bot_order_ids(
+        account_fingerprint=account_binding.fingerprint,
+        own_bot_id=BotId.PORTFOLIO_MANAGER_BOT1,
+    )
+    reconciliation = coordinator.reconcile_broker_state(
+        observation,
+        as_of=now,
+        peer_bot_order_ids=peer_order_ids,
+    )
 
     if action in {"review-only", "prime-review"}:
         broker_reviews: list[dict[str, object]] = []
@@ -1198,6 +1267,12 @@ def run_supervised_pilot(
             "action": action,
             "account_fingerprint": account_binding.fingerprint,
             "strategy": strategy,
+            "peer_bot_reserve_mode": peer_reserve.mode.value,
+            "peer_bot_reserved_cash_usd": format(peer_reserve.reserved_cash_usd, "f"),
+            "bot1_investable_equity_usd": format(
+                peer_reserve.bot1_investable_equity_usd, "f"
+            ),
+            "peer_bot_order_ids": list(reconciliation.peer_bot_order_ids),
             "evaluated_at_utc": now.isoformat(),
             "trading_window_open": window.is_within_trading_window,
             "trading_window_state": window.state.value,
@@ -1254,8 +1329,21 @@ def run_supervised_pilot(
                     available_bp = _available_unleveraged_buying_power(
                         phase_observation, coordinator.store
                     )
-                    if available_bp is None or available_bp < intent.order_notional:
+                    spendable_bp = (
+                        max(_ZERO, available_bp - unallocated_peer_cash)
+                        if available_bp is not None
+                        else None
+                    )
+                    if spendable_bp is None or spendable_bp < intent.order_notional:
                         deferred_buy_count += 1
+                        defer_reason = (
+                            "PEER_BOT_CASH_RESERVE_PROTECTED"
+                            if (
+                                available_bp is not None
+                                and available_bp >= intent.order_notional
+                            )
+                            else "INSUFFICIENT_UNLEVERAGED_BUYING_POWER"
+                        )
                         dispatch_results.append(
                             {
                                 "intent_id": intent.intent_id,
@@ -1263,7 +1351,7 @@ def run_supervised_pilot(
                                 "ref_id": intent.ref_id,
                                 "symbol": intent.symbol.value,
                                 "status": "DEFERRED_INSUFFICIENT_BUYING_POWER",
-                                "reason": "INSUFFICIENT_UNLEVERAGED_BUYING_POWER",
+                                "reason": defer_reason,
                                 "dispatched": False,
                                 "provider_order_id": None,
                                 "ambiguous_hold_latched": False,
@@ -1324,16 +1412,34 @@ def run_supervised_pilot(
                 halted = True
                 break
 
+            dispatch_peer_ids = active_registry.known_peer_bot_order_ids(
+                account_fingerprint=account_binding.fingerprint,
+                own_bot_id=BotId.PORTFOLIO_MANAGER_BOT1,
+            )
             result = coordinator.dispatch_order(
                 approval,
                 phase_observation,
                 now_utc=now,
                 now_monotonic_ns=now_monotonic_ns_fn(),
+                peer_bot_order_ids=dispatch_peer_ids,
             )
             if result.status == "SUBMITTED":
                 orders_placed += 1
                 phase_placed += 1
                 submitted_keys.append((result.intent_id, result.leg_id))
+                if result.provider_order_id:
+                    try:
+                        active_registry.register_order(
+                            account_fingerprint=account_binding.fingerprint,
+                            broker_order_id=result.provider_order_id,
+                            ref_id=result.ref_id,
+                            bot_id=BotId.PORTFOLIO_MANAGER_BOT1,
+                            symbol=intent.symbol.value,
+                            side=intent.side,
+                            recorded_at=now,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
             dispatch_results.append(
                 {
                     "intent_id": result.intent_id,
@@ -1434,8 +1540,14 @@ def run_supervised_pilot(
                     fresh_observation = observe_after_dispatch_fn()
                     if uses_wall_clock:
                         now = _read_now()
+                    post_sell_peer_ids = active_registry.known_peer_bot_order_ids(
+                        account_fingerprint=account_binding.fingerprint,
+                        own_bot_id=BotId.PORTFOLIO_MANAGER_BOT1,
+                    )
                     post_sell_recon = coordinator.reconcile_broker_state(
-                        fresh_observation, as_of=now
+                        fresh_observation,
+                        as_of=now,
+                        peer_bot_order_ids=post_sell_peer_ids,
                     )
                 except Exception as exc:  # noqa: BLE001
                     phase_2_halted_reason = f"POST_SELL_REOBSERVE_FAILED:{exc}"
@@ -1492,6 +1604,12 @@ def run_supervised_pilot(
         "kill_switch_engaged": ks_state.engaged,
         "reconciliation_clean": reconciliation.clean,
         "reconciliation_blockers": list(reconciliation.blockers),
+        "peer_bot_reserve_mode": peer_reserve.mode.value,
+        "peer_bot_reserved_cash_usd": format(peer_reserve.reserved_cash_usd, "f"),
+        "bot1_investable_equity_usd": format(
+            peer_reserve.bot1_investable_equity_usd, "f"
+        ),
+        "peer_bot_order_ids": list(reconciliation.peer_bot_order_ids),
         "intents": [_intent_summary_dict(intent) for intent in intents],
         "dispatch_results": dispatch_results,
         "orders_placed": orders_placed,

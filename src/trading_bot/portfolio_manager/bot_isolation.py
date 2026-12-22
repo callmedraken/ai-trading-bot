@@ -19,12 +19,14 @@ when both operate against the same Robinhood limited-margin account:
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import ROUND_DOWN, Decimal, localcontext
+from decimal import ROUND_DOWN, Decimal, InvalidOperation, localcontext
 from enum import StrEnum
 from pathlib import Path
 from typing import Final
@@ -43,6 +45,32 @@ SHARED_ORDER_REGISTRY_ROOT: Final[Path] = Path(
     r"F:\AI\portfolio-manager-state\shared-order-registry"
 )
 INTRADAY_BOT2_DEFAULT_DATA_ROOT: Final[Path] = Path(r"F:\AI\intraday_bot_data")
+BOT2_PREFERENCES_FILENAME: Final[str] = "bot2_preferences.json"
+_UNBOUNDED_SLEEVE_CAP: Final[Decimal] = Decimal("1000000000.00")
+
+
+class PeerBotReserveMode(StrEnum):
+    """How Bot 1 reserves capital for peer Bot 2 on a shared brokerage account."""
+
+    AUTO_BOT2 = "auto_bot2"
+    MANUAL = "manual"
+    OFF = "off"
+
+
+@dataclass(frozen=True, slots=True)
+class PeerBotReserveSummary:
+    """Deterministic capital-sleeve breakdown between Bot 1 and peer Bot 2."""
+
+    mode: PeerBotReserveMode
+    source: str
+    account_equity_usd: Decimal
+    peer_allocation_pct: Decimal
+    peer_hard_cap_usd: Decimal | None
+    reserved_cash_usd: Decimal
+    bot1_sleeve_equity_usd: Decimal
+    withdrawal_reserve_usd: Decimal
+    bot1_investable_equity_usd: Decimal
+    status_text: str
 
 
 class BotIsolationError(RuntimeError):
@@ -247,6 +275,318 @@ def default_bot2_micro_pilot_sleeve(
         max_gross_exposure_ratio=_ONE,
         discord_alert_prefix="[BOT 2 INTRADAY]",
     )
+
+
+def _parse_json_decimal(raw: object, field_name: str) -> Decimal:
+    if isinstance(raw, bool):
+        raise BotIsolationError(f"INVALID_{field_name.upper()}")
+    try:
+        value = Decimal(str(raw))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise BotIsolationError(f"INVALID_{field_name.upper()}") from exc
+    if not value.is_finite():
+        raise BotIsolationError(f"NON_FINITE_{field_name.upper()}")
+    return value
+
+
+def load_bot2_peer_sleeve_policy(
+    bot2_data_root: str | Path = INTRADAY_BOT2_DEFAULT_DATA_ROOT,
+) -> BotCapitalSleevePolicy | None:
+    """Load Bot 2's sleeve policy from ``bot2_preferences.json`` (fail-closed).
+
+    Returns ``None`` only when ``bot2_preferences.json`` does not exist yet.
+    Raises ``BotIsolationError`` if the file exists but is unreadable, corrupt,
+    or contains invalid allocation bounds so Bot 1 never silently spends Bot 2's
+    budget.
+    """
+    root = Path(bot2_data_root)
+    prefs_file = root / BOT2_PREFERENCES_FILENAME
+    if not prefs_file.exists():
+        return None
+    try:
+        raw = json.loads(prefs_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise BotIsolationError("BOT2_PREFERENCES_CORRUPT_OR_UNREADABLE") from exc
+    if not isinstance(raw, dict):
+        raise BotIsolationError("BOT2_PREFERENCES_NOT_OBJECT")
+    alloc_raw = raw.get("allocation_pct")
+    if alloc_raw is None:
+        raise BotIsolationError("BOT2_PREFERENCES_MISSING_ALLOCATION_PCT")
+    alloc_pct = _parse_json_decimal(alloc_raw, "bot2_allocation_pct")
+    if alloc_pct <= _ZERO or alloc_pct > _HUNDRED:
+        raise BotIsolationError("BOT2_ALLOCATION_PCT_OUT_OF_RANGE")
+    cap_raw = raw.get("hard_cap_usd")
+    cap_usd = _UNBOUNDED_SLEEVE_CAP
+    if cap_raw not in (None, ""):
+        cap_usd = _parse_json_decimal(cap_raw, "bot2_hard_cap_usd")
+        if cap_usd <= _ZERO:
+            raise BotIsolationError("BOT2_HARD_CAP_USD_OUT_OF_RANGE")
+    resolved_root = root.resolve(strict=False)
+    return BotCapitalSleevePolicy(
+        bot_id=BotId.INTRADAY_BOT2,
+        max_sleeve_usd=cap_usd,
+        max_sleeve_equity_pct=alloc_pct,
+        state_root=resolved_root,
+        account_mode=AccountMode.LIMITED_MARGIN_NO_PDT,
+        borrow_allowed=False,
+        short_selling_allowed=False,
+        max_gross_exposure_ratio=_ONE,
+        discord_alert_prefix="[BOT 2 INTRADAY]",
+    )
+
+
+def resolve_peer_bot_reserve(
+    *,
+    account_equity: Decimal,
+    mode: PeerBotReserveMode | str = PeerBotReserveMode.AUTO_BOT2,
+    manual_reserve_pct: Decimal = _ZERO,
+    manual_reserve_cap_usd: Decimal | None = None,
+    withdrawal_reserve_pct: Decimal = _ZERO,
+    bot2_data_root: str | Path = INTRADAY_BOT2_DEFAULT_DATA_ROOT,
+) -> PeerBotReserveSummary:
+    """Compute exact Bot 2 reserved cash and Bot 1's resulting investable sleeve."""
+    equity = _require_finite_decimal(account_equity, "account_equity", allow_zero=True)
+    if isinstance(mode, str):
+        try:
+            resolved_mode = PeerBotReserveMode(mode.strip().lower())
+        except ValueError as exc:
+            raise BotIsolationError(f"INVALID_PEER_BOT_RESERVE_MODE:{mode!r}") from exc
+    elif isinstance(mode, PeerBotReserveMode):
+        resolved_mode = mode
+    else:
+        raise BotIsolationError("INVALID_PEER_BOT_RESERVE_MODE")
+
+    wd_pct = _require_finite_decimal(
+        withdrawal_reserve_pct, "withdrawal_reserve_pct", allow_zero=True
+    )
+    if wd_pct > Decimal("50"):
+        raise BotIsolationError("WITHDRAWAL_RESERVE_PCT_EXCEEDS_50")
+
+    peer_alloc_pct = _ZERO
+    peer_cap: Decimal | None = None
+    reserved_cash = _ZERO
+    source = "off"
+
+    if resolved_mode is PeerBotReserveMode.AUTO_BOT2:
+        policy = load_bot2_peer_sleeve_policy(bot2_data_root)
+        if policy is None:
+            source = "bot2_preferences_absent"
+        else:
+            source = "bot2_preferences"
+            peer_alloc_pct = policy.max_sleeve_equity_pct
+            peer_cap = (
+                None
+                if policy.max_sleeve_usd == _UNBOUNDED_SLEEVE_CAP
+                else policy.max_sleeve_usd
+            )
+            reserved_cash = compute_peer_reserved_cash(
+                account_equity=equity,
+                peer_sleeve_policy=policy,
+            )
+    elif resolved_mode is PeerBotReserveMode.MANUAL:
+        source = "manual"
+        pct = _require_finite_decimal(
+            manual_reserve_pct, "manual_reserve_pct", allow_zero=True
+        )
+        if pct > Decimal("90"):
+            raise BotIsolationError("MANUAL_PEER_RESERVE_PCT_EXCEEDS_90")
+        peer_alloc_pct = pct
+        if manual_reserve_cap_usd is not None:
+            peer_cap = _require_finite_decimal(
+                manual_reserve_cap_usd, "manual_reserve_cap_usd", allow_zero=False
+            )
+        if pct > _ZERO and equity > _ZERO:
+            policy = BotCapitalSleevePolicy(
+                bot_id=BotId.INTRADAY_BOT2,
+                max_sleeve_usd=(
+                    _UNBOUNDED_SLEEVE_CAP if peer_cap is None else peer_cap
+                ),
+                max_sleeve_equity_pct=pct,
+                state_root=Path(bot2_data_root).resolve(strict=False),
+            )
+            reserved_cash = compute_peer_reserved_cash(
+                account_equity=equity,
+                peer_sleeve_policy=policy,
+            )
+
+    with localcontext() as ctx:
+        ctx.prec = 28
+        if reserved_cash > equity:
+            reserved_cash = equity.quantize(_CENT, rounding=ROUND_DOWN)
+        bot1_sleeve_equity = max(_ZERO, equity - reserved_cash).quantize(
+            _CENT, rounding=ROUND_DOWN
+        )
+        withdrawal_reserve_usd = ((bot1_sleeve_equity * wd_pct) / _HUNDRED).quantize(
+            _CENT, rounding=ROUND_DOWN
+        )
+        bot1_investable = max(
+            _ZERO, bot1_sleeve_equity - withdrawal_reserve_usd
+        ).quantize(_CENT, rounding=ROUND_DOWN)
+
+    if resolved_mode is PeerBotReserveMode.OFF:
+        status_text = (
+            f"Coexistence reserve OFF — Bot 1 sleeve: ${bot1_sleeve_equity:,.2f} "
+            f"(investable: ${bot1_investable:,.2f})"
+        )
+    elif source == "bot2_preferences_absent":
+        status_text = (
+            f"Auto-sync: Bot 2 preferences not found yet — reserving $0.00 · "
+            f"Bot 1 sleeve: ${bot1_sleeve_equity:,.2f}"
+        )
+    else:
+        cap_note = f", cap ${peer_cap:,.2f}" if peer_cap is not None else ""
+        src_label = (
+            "Auto-synced Bot 2" if source == "bot2_preferences" else "Manual Bot 2"
+        )
+        status_text = (
+            f"{src_label}: {peer_alloc_pct:.1f}%{cap_note} -> "
+            f"reserving ${reserved_cash:,.2f} of ${equity:,.2f} · "
+            f"Bot 1 sleeve: ${bot1_sleeve_equity:,.2f} "
+            f"(investable: ${bot1_investable:,.2f})"
+        )
+
+    return PeerBotReserveSummary(
+        mode=resolved_mode,
+        source=source,
+        account_equity_usd=equity.quantize(_CENT, rounding=ROUND_DOWN),
+        peer_allocation_pct=peer_alloc_pct,
+        peer_hard_cap_usd=peer_cap,
+        reserved_cash_usd=reserved_cash,
+        bot1_sleeve_equity_usd=bot1_sleeve_equity,
+        withdrawal_reserve_usd=withdrawal_reserve_usd,
+        bot1_investable_equity_usd=bot1_investable,
+        status_text=status_text,
+    )
+
+
+def compute_unallocated_peer_cash(
+    *,
+    reserved_cash_usd: Decimal,
+    positions: Collection[object],
+    bot1_managed_symbols: Collection[str],
+) -> Decimal:
+    """Return Bot 2's remaining cash reserve not already held in non-Bot-1 symbols."""
+    reserved = _require_finite_decimal(
+        reserved_cash_usd, "reserved_cash_usd", allow_zero=True
+    )
+    if reserved == _ZERO:
+        return _ZERO
+    managed = {str(sym).strip().upper() for sym in bot1_managed_symbols}
+    non_bot1_market_value = _ZERO
+    with localcontext() as ctx:
+        ctx.prec = 28
+        for pos in positions:
+            sym_obj = getattr(pos, "symbol", None)
+            sym_str = (
+                getattr(sym_obj, "value", str(sym_obj)).strip().upper()
+                if sym_obj is not None
+                else ""
+            )
+            if sym_str and sym_str in managed:
+                continue
+            mv = getattr(pos, "market_value", None)
+            if isinstance(mv, Decimal) and mv.is_finite() and mv > _ZERO:
+                non_bot1_market_value += mv
+        return max(_ZERO, reserved - non_bot1_market_value).quantize(
+            _CENT, rounding=ROUND_DOWN
+        )
+
+
+def build_bot1_sleeve_adjusted_snapshot(
+    shadow_snapshot: object,
+    *,
+    peer_bot_reserved_cash_usd: Decimal,
+    bot1_managed_symbols: Collection[str],
+) -> tuple[object, Decimal]:
+    """Return ``(sizing_snapshot, unallocated_peer_cash_usd)`` for Bot 1 sizing.
+
+    Reduces ``cash``, ``unleveraged_buying_power``, and ``equity`` on the sizing
+    snapshot by Bot 2's reserved slice while preserving Bot 1's positions and
+    attestation bindings. The original broker observation remains untouched for
+    reconciliation.
+    """
+    from trading_bot.portfolio_manager.models import PortfolioObservation
+    from trading_bot.portfolio_manager.shadow_preview import (
+        ShadowPortfolioSnapshot,
+        adopt_shadow_observation,
+    )
+
+    if not isinstance(shadow_snapshot, ShadowPortfolioSnapshot):
+        raise BotIsolationError("INVALID_SHADOW_SNAPSHOT")
+    reserved = _require_finite_decimal(
+        peer_bot_reserved_cash_usd, "peer_bot_reserved_cash_usd", allow_zero=True
+    )
+    obs = shadow_snapshot.observation
+    if reserved == _ZERO:
+        return shadow_snapshot, _ZERO
+
+    unallocated_peer_cash = compute_unallocated_peer_cash(
+        reserved_cash_usd=reserved,
+        positions=obs.positions,
+        bot1_managed_symbols=bot1_managed_symbols,
+    )
+    managed = {str(sym).strip().upper() for sym in bot1_managed_symbols}
+    bot1_positions = tuple(
+        pos
+        for pos in obs.positions
+        if getattr(getattr(pos, "symbol", None), "value", str(pos.symbol))
+        .strip()
+        .upper()
+        in managed
+    )
+    with localcontext() as ctx:
+        ctx.prec = 28
+        adj_cash = (
+            max(_ZERO, obs.cash - unallocated_peer_cash).quantize(
+                _CENT, rounding=ROUND_DOWN
+            )
+            if obs.cash is not None
+            else None
+        )
+        adj_buying_power = (
+            max(_ZERO, obs.buying_power - unallocated_peer_cash).quantize(
+                _CENT, rounding=ROUND_DOWN
+            )
+            if obs.buying_power is not None
+            else None
+        )
+        adj_bp = (
+            max(_ZERO, obs.unleveraged_buying_power - unallocated_peer_cash).quantize(
+                _CENT, rounding=ROUND_DOWN
+            )
+            if obs.unleveraged_buying_power is not None
+            else None
+        )
+        adj_broker_equity = (
+            max(_ZERO, obs.broker_reported_equity - reserved).quantize(
+                _CENT, rounding=ROUND_DOWN
+            )
+            if obs.broker_reported_equity is not None
+            else None
+        )
+
+    adj_obs = PortfolioObservation(
+        account_fingerprint=obs.account_fingerprint,
+        observed_account_fingerprint=obs.observed_account_fingerprint,
+        observed_at=obs.observed_at,
+        provenance=obs.provenance,
+        coverage=obs.coverage,
+        cash=adj_cash,
+        buying_power=adj_buying_power,
+        unleveraged_buying_power=adj_bp,
+        broker_reported_equity=adj_broker_equity,
+        positions=bot1_positions,
+        orders=obs.orders,
+        conditions=obs.conditions,
+    )
+    adj_snapshot = adopt_shadow_observation(
+        adj_obs,
+        shadow_snapshot.account_binding,
+        attestation=shadow_snapshot.attestation,
+        as_of=shadow_snapshot.adopted_at,
+        allow_live_positions=True,
+    )
+    return adj_snapshot, unallocated_peer_cash
 
 
 @dataclass(frozen=True, slots=True)

@@ -21,6 +21,9 @@ VALID_THEMES: Final[frozenset[str]] = frozenset({"light", "dark"})
 VALID_SHADOW_STRATEGIES: Final[frozenset[str]] = frozenset(
     {"a149", "balanced_top3", "low_turn_dual_trend", "strategy_k"}
 )
+VALID_PEER_BOT_RESERVE_MODES: Final[frozenset[str]] = frozenset(
+    {"auto_bot2", "manual", "off"}
+)
 DEFAULT_UNIVERSE: Final[tuple[str, ...]] = ("SPY", "QQQ", "SHY", "IEF")
 _SYMBOL_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Z][A-Z0-9.-]{0,9}$")
 
@@ -103,6 +106,9 @@ class PortfolioManagerPreferences:
     close_buffer_minutes: int = 5
     whole_shares_only: bool = False
     poll_interval_seconds: float = 30.0
+    peer_bot_reserve_mode: str = "auto_bot2"
+    peer_bot_reserve_pct: Decimal = Decimal("0")
+    peer_bot_reserve_cap_usd: Decimal | None = None
 
     def __post_init__(self) -> None:
         if self.theme not in VALID_THEMES:
@@ -145,6 +151,26 @@ class PortfolioManagerPreferences:
             or self.poll_interval_seconds > 3600.0
         ):
             raise GuiPreferencesError("POLL_INTERVAL_SECONDS_OUT_OF_RANGE")
+        if self.peer_bot_reserve_mode not in VALID_PEER_BOT_RESERVE_MODES:
+            raise GuiPreferencesError(
+                f"INVALID_PEER_BOT_RESERVE_MODE:{self.peer_bot_reserve_mode!r}"
+            )
+        if not isinstance(self.peer_bot_reserve_pct, Decimal):
+            raise GuiPreferencesError("INVALID_PEER_BOT_RESERVE_PCT")
+        if (
+            not self.peer_bot_reserve_pct.is_finite()
+            or self.peer_bot_reserve_pct < Decimal("0")
+            or self.peer_bot_reserve_pct > Decimal("90")
+        ):
+            raise GuiPreferencesError("PEER_BOT_RESERVE_PCT_OUT_OF_RANGE")
+        if self.peer_bot_reserve_cap_usd is not None:
+            if not isinstance(self.peer_bot_reserve_cap_usd, Decimal):
+                raise GuiPreferencesError("INVALID_PEER_BOT_RESERVE_CAP_USD")
+            if (
+                not self.peer_bot_reserve_cap_usd.is_finite()
+                or self.peer_bot_reserve_cap_usd <= Decimal("0")
+            ):
+                raise GuiPreferencesError("PEER_BOT_RESERVE_CAP_USD_OUT_OF_RANGE")
 
     @property
     def universe_csv(self) -> str:
@@ -161,6 +187,13 @@ class PortfolioManagerPreferences:
             "close_buffer_minutes": self.close_buffer_minutes,
             "whole_shares_only": self.whole_shares_only,
             "poll_interval_seconds": float(self.poll_interval_seconds),
+            "peer_bot_reserve_mode": self.peer_bot_reserve_mode,
+            "peer_bot_reserve_pct": format(self.peer_bot_reserve_pct, "f"),
+            "peer_bot_reserve_cap_usd": (
+                format(self.peer_bot_reserve_cap_usd, "f")
+                if self.peer_bot_reserve_cap_usd is not None
+                else None
+            ),
         }
 
     @classmethod
@@ -182,6 +215,18 @@ class PortfolioManagerPreferences:
         raw_poll = payload.get("poll_interval_seconds", 30.0)
         if isinstance(raw_poll, bool) or not isinstance(raw_poll, (int, float)):
             raise GuiPreferencesError("INVALID_POLL_INTERVAL_SECONDS")
+        raw_peer_pct = payload.get("peer_bot_reserve_pct", "0")
+        try:
+            peer_pct = Decimal(str(raw_peer_pct))
+        except (InvalidOperation, ValueError, TypeError) as exc:
+            raise GuiPreferencesError("INVALID_PEER_BOT_RESERVE_PCT") from exc
+        raw_peer_cap = payload.get("peer_bot_reserve_cap_usd")
+        peer_cap: Decimal | None = None
+        if raw_peer_cap not in (None, ""):
+            try:
+                peer_cap = Decimal(str(raw_peer_cap))
+            except (InvalidOperation, ValueError, TypeError) as exc:
+                raise GuiPreferencesError("INVALID_PEER_BOT_RESERVE_CAP_USD") from exc
         return cls(
             theme=str(payload.get("theme", "dark")),
             shadow_strategy=str(payload.get("shadow_strategy", "low_turn_dual_trend")),
@@ -191,6 +236,11 @@ class PortfolioManagerPreferences:
             close_buffer_minutes=payload.get("close_buffer_minutes", 5),
             whole_shares_only=payload.get("whole_shares_only", False),
             poll_interval_seconds=float(raw_poll),
+            peer_bot_reserve_mode=str(
+                payload.get("peer_bot_reserve_mode", "auto_bot2")
+            ),
+            peer_bot_reserve_pct=peer_pct,
+            peer_bot_reserve_cap_usd=peer_cap,
         )
 
 
@@ -233,6 +283,7 @@ __all__ = [
     "PREFERENCES_SCHEMA",
     "PortfolioManagerDataDirs",
     "PortfolioManagerPreferences",
+    "VALID_PEER_BOT_RESERVE_MODES",
     "VALID_SHADOW_STRATEGIES",
     "VALID_THEMES",
     "load_preferences",

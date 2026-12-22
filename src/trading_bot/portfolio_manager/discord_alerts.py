@@ -323,6 +323,7 @@ class DiscordAlertNotifier:
         secret_store: DiscordWebhookSecretStore | None = None,
         http_post_fn: Callable[[str, bytes, float], int] | None = None,
         timeout_seconds: float = DEFAULT_DISCORD_TIMEOUT_SECONDS,
+        bot_tag: str = "[BOT 1 PM]",
     ) -> None:
         self._secret_store = (
             DiscordWebhookSecretStore() if secret_store is None else secret_store
@@ -331,10 +332,12 @@ class DiscordAlertNotifier:
             _default_http_post if http_post_fn is None else http_post_fn
         )
         self._timeout_seconds = float(timeout_seconds)
+        self._bot_tag = bot_tag.strip()
 
     def format_content(self, event: AlertEvent) -> str:
         """Build a secret-scrubbed, length-bounded Discord message body."""
-        prefix = f"[{event.severity.value} | {event.category.value}]"
+        tag_prefix = f"{self._bot_tag} " if self._bot_tag else ""
+        prefix = f"{tag_prefix}[{event.severity.value} | {event.category.value}]"
         title = sanitize_alert_text(event.title).strip()
         body = sanitize_alert_text(event.message).strip()
         combined = f"**{prefix} {title}**\n{body}"

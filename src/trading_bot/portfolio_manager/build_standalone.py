@@ -56,17 +56,25 @@ def write_quick_start_readme(output_dir: Path, data_root: Path) -> Path:
     """Write an offline quick-start guide inside the standalone app folder."""
     readme = output_dir / "README-QuickStart.txt"
     readme.write_text(
-        "Portfolio Manager Trading Bot — Quick Start\n"
-        "===========================================\n"
+        "Portfolio Manager Trading Bot (Bot 1) — Quick Start\n"
+        "===================================================\n"
         "1. Double-click PortfolioManager.exe to open the desktop app.\n"
-        "2. Default mode is Read-Only / Shadow (zero real-money orders).\n"
+        "2. Safety invariant: every launch or PC reboot starts safely disarmed in\n"
+        "   Read-Only / Shadow mode (zero automatic real-money orders).\n"
         '3. Click "Refresh live data" to fetch settled Alpaca bars and read-only\n'
-        "   Robinhood account balances & live quotes.\n"
-        '4. Click "Prime dry-run" to wait for the next NYSE open\n'
-        "   (09:35 ET / 06:35 PT).\n"
-        "5. Bounded supervised live pilot controls and the emergency Kill Switch are\n"
-        "   available under Risk & Safety (and the red Kill Switch header button).\n"
-        "6. Durable user preferences, SQLite state, and run artifacts are stored\n"
+        "   Robinhood account balances, holdings, & live quotes.\n"
+        "4. Under Risk & Safety:\n"
+        "   - Configure Live Graduation Policy (Micro-Pilot or Scaled Portfolio),\n"
+        "     drawdown circuit breaker, and weekly check-in cadence (1-30 days).\n"
+        '   - Click "Start continuous live" for unattended daily NYSE-open sessions\n'
+        "     with 30-min pre-open health checks, SPY benchmark tracking, weekly\n"
+        "     Friday challenger research, and automatic SQLite backups.\n"
+        "   - Use the red Kill Switch button at any time for immediate durable halt.\n"
+        "5. Under Settings:\n"
+        "   - Configure Bot 2 coexistence reserve (Auto-sync, Manual, or Off),\n"
+        "     Discord [BOT 1 PM] alerts (stored in Windows Credential Manager), and\n"
+        "     optional Launch at Windows Login (starts safely disarmed).\n"
+        "6. Durable preferences, SQLite state, backups, and run artifacts live\n"
         f"   outside this folder in: {data_root}\n",
         encoding="utf-8",
     )

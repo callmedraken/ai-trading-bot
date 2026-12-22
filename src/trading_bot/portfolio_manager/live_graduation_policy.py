@@ -341,7 +341,9 @@ def load_graduation_policy(
             raw.get("drawdown_circuit_breaker_pct", "10.0"),
             "drawdown_circuit_breaker_pct",
         ),
-        arming_validity_days=int(raw.get("arming_validity_days", 1)),
+        arming_validity_days=int(
+            raw.get("arming_validity_days", DEFAULT_WEEKLY_ARMING_VALIDITY_DAYS)
+        ),
     )
 
 

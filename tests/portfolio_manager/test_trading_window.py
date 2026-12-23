@@ -375,6 +375,11 @@ def test_early_close_propagation_to_lifecycle_sleep_guard_and_runtime(
     assert nyse_session_close_utc(date(2026, 12, 24), calendar=cal) == datetime(
         2026, 12, 24, 18, 0, tzinfo=UTC
     )
+    # Day after Thanksgiving 2026-11-27 (Friday, EST): 13:00 ET = 18:00 UTC.
+    assert nyse_session_close_local(date(2026, 11, 27)).hour == 13
+    assert _session_pre_close_cutoff_utc(
+        datetime(2026, 11, 27, 15, 0, tzinfo=UTC), cal, 15
+    ) == datetime(2026, 11, 27, 17, 45, tzinfo=UTC)
     # Regular session 2026-12-23 (Wednesday, EST): 16:00 ET = 21:00 UTC.
     assert nyse_session_close_local(date(2026, 12, 23)).hour == 16
     assert nyse_session_close_utc(date(2026, 12, 23), calendar=cal) == datetime(

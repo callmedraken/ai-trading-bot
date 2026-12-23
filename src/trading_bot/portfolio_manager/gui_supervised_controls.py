@@ -15,7 +15,13 @@ from pathlib import Path
 from uuid import uuid4
 
 from trading_bot.domain._validation import normalize_utc
-from trading_bot.portfolio_manager.gui_preferences import resolve_data_dirs
+from trading_bot.portfolio_manager.bot_isolation import (
+    INTRADAY_BOT2_DEFAULT_DATA_ROOT,
+)
+from trading_bot.portfolio_manager.gui_preferences import (
+    VALID_PEER_BOT_RESERVE_MODES,
+    resolve_data_dirs,
+)
 from trading_bot.portfolio_manager.live_graduation_policy import (
     SCALED_HARD_MAX_ORDER_NOTIONAL,
     SCALED_HARD_MAX_ORDERS_PER_SESSION,
@@ -73,6 +79,11 @@ class SupervisedPilotGuiConfig:
     close_buffer_minutes: int = 5
     poll_interval_seconds: float = 30.0
     graduation_policy: LiveGraduationPolicy | None = None
+    withdrawal_reserve_pct: Decimal = Decimal("0")
+    peer_bot_reserve_mode: str = "auto_bot2"
+    peer_bot_reserve_pct: Decimal = Decimal("0")
+    peer_bot_reserve_cap_usd: Decimal | None = None
+    bot2_data_root: Path = INTRADAY_BOT2_DEFAULT_DATA_ROOT
 
     def __post_init__(self) -> None:
         if self.strategy not in VALID_STRATEGIES:
@@ -127,6 +138,28 @@ class SupervisedPilotGuiConfig:
             or self.min_trade_notional > self.max_order_notional
         ):
             raise GuiSupervisedControlError("MIN_TRADE_NOTIONAL_OUT_OF_BOUNDS")
+        if (
+            not isinstance(self.withdrawal_reserve_pct, Decimal)
+            or not self.withdrawal_reserve_pct.is_finite()
+            or self.withdrawal_reserve_pct < Decimal("0")
+            or self.withdrawal_reserve_pct > Decimal("50")
+        ):
+            raise GuiSupervisedControlError("WITHDRAWAL_RESERVE_PCT_OUT_OF_BOUNDS")
+        if self.peer_bot_reserve_mode not in VALID_PEER_BOT_RESERVE_MODES:
+            raise GuiSupervisedControlError("INVALID_PEER_BOT_RESERVE_MODE")
+        if (
+            not isinstance(self.peer_bot_reserve_pct, Decimal)
+            or not self.peer_bot_reserve_pct.is_finite()
+            or self.peer_bot_reserve_pct < Decimal("0")
+            or self.peer_bot_reserve_pct > Decimal("90")
+        ):
+            raise GuiSupervisedControlError("PEER_BOT_RESERVE_PCT_OUT_OF_BOUNDS")
+        if self.peer_bot_reserve_cap_usd is not None and (
+            not isinstance(self.peer_bot_reserve_cap_usd, Decimal)
+            or not self.peer_bot_reserve_cap_usd.is_finite()
+            or self.peer_bot_reserve_cap_usd <= Decimal("0")
+        ):
+            raise GuiSupervisedControlError("PEER_BOT_RESERVE_CAP_USD_OUT_OF_BOUNDS")
         if type(self.open_buffer_minutes) is not int or not (
             0 <= self.open_buffer_minutes <= 179
         ):
@@ -412,6 +445,11 @@ def execute_pilot_prime_live(
             monitor_lifecycle=effective_monitor,
             observe_after_dispatch_fn=effective_observer,
             graduation_policy=config.graduation_policy,
+            withdrawal_reserve_pct=config.withdrawal_reserve_pct,
+            peer_bot_reserve_mode=config.peer_bot_reserve_mode,
+            peer_bot_reserve_pct=config.peer_bot_reserve_pct,
+            peer_bot_reserve_cap_usd=config.peer_bot_reserve_cap_usd,
+            bot2_data_root=config.bot2_data_root,
         )
     except SupervisedPilotCliError as exc:
         raise GuiSupervisedControlError(str(exc)) from exc

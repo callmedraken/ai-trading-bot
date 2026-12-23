@@ -14,10 +14,15 @@ from trading_bot.portfolio_manager.bot_isolation import (
     BotCapitalSleevePolicy,
     BotId,
     BotIsolationError,
+    PeerBotReserveMode,
     SharedOrderOwnershipRegistry,
+    build_bot1_sleeve_adjusted_snapshot,
     compute_peer_reserved_cash,
+    compute_unallocated_peer_cash,
     default_bot1_core_sleeve,
     default_bot2_micro_pilot_sleeve,
+    load_bot2_peer_sleeve_policy,
+    resolve_peer_bot_reserve,
     validate_peer_sleeve_isolation,
 )
 from trading_bot.portfolio_manager.models import (
@@ -303,3 +308,168 @@ def test_reconcile_recognizes_verified_peer_bot_orders_and_blocks_external(
     )
     assert manual_report.clean is False
     assert "OUT_OF_BAND_OR_UNKNOWN_ORDERS" in manual_report.blockers
+
+
+def test_peer_bot2_preferences_auto_sync_manual_and_fail_closed(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from trading_bot.portfolio_manager.gui_preferences import (
+        PortfolioManagerPreferences,
+        load_preferences,
+        save_preferences,
+    )
+
+    bot2_root = tmp_path / "bot2-data"
+    # Absent bot2_preferences.json -> cleanly reserves $0.00
+    assert load_bot2_peer_sleeve_policy(bot2_root) is None
+    absent = resolve_peer_bot_reserve(
+        account_equity=Decimal("1000.00"),
+        mode=PeerBotReserveMode.AUTO_BOT2,
+        bot2_data_root=bot2_root,
+    )
+    assert absent.source == "bot2_preferences_absent"
+    assert absent.reserved_cash_usd == Decimal("0.00")
+    assert absent.bot1_investable_equity_usd == Decimal("1000.00")
+
+    # Present bot2_preferences.json (20% with $150 hard cap) -> cap-bounded $150.00
+    bot2_root.mkdir(parents=True, exist_ok=True)
+    prefs_file = bot2_root / "bot2_preferences.json"
+    prefs_file.write_text(
+        json.dumps(
+            {
+                "schema": "bot2-path-a-preferences/v1",
+                "allocation_pct": "20",
+                "hard_cap_usd": "150.00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    synced = resolve_peer_bot_reserve(
+        account_equity=Decimal("1000.00"),
+        mode=PeerBotReserveMode.AUTO_BOT2,
+        withdrawal_reserve_pct=Decimal("10"),
+        bot2_data_root=bot2_root,
+    )
+    assert synced.source == "bot2_preferences"
+    assert synced.reserved_cash_usd == Decimal("150.00")
+    assert synced.bot1_sleeve_equity_usd == Decimal("850.00")
+    assert synced.withdrawal_reserve_usd == Decimal("85.00")
+    assert synced.bot1_investable_equity_usd == Decimal("765.00")
+
+    # Corrupt bot2_preferences.json -> fails closed instead of spending Bot 2 cash
+    prefs_file.write_text("{corrupt-json", encoding="utf-8")
+    with pytest.raises(BotIsolationError, match="BOT2_PREFERENCES_CORRUPT"):
+        resolve_peer_bot_reserve(
+            account_equity=Decimal("1000.00"),
+            mode=PeerBotReserveMode.AUTO_BOT2,
+            bot2_data_root=bot2_root,
+        )
+
+    # Manual mode with % and cap
+    manual = resolve_peer_bot_reserve(
+        account_equity=Decimal("1000.00"),
+        mode=PeerBotReserveMode.MANUAL,
+        manual_reserve_pct=Decimal("30"),
+        manual_reserve_cap_usd=Decimal("500.00"),
+        bot2_data_root=bot2_root,
+    )
+    assert manual.source == "manual"
+    assert manual.reserved_cash_usd == Decimal("300.00")
+    assert manual.bot1_investable_equity_usd == Decimal("700.00")
+
+    # Off mode ignores corrupt bot2_preferences.json
+    off = resolve_peer_bot_reserve(
+        account_equity=Decimal("1000.00"),
+        mode=PeerBotReserveMode.OFF,
+        bot2_data_root=bot2_root,
+    )
+    assert off.reserved_cash_usd == Decimal("0.00")
+    assert off.bot1_investable_equity_usd == Decimal("1000.00")
+
+    # Preferences round-trip + legacy backward compatibility
+    pm_root = tmp_path / "pm-data"
+    prefs = PortfolioManagerPreferences(
+        peer_bot_reserve_mode="manual",
+        peer_bot_reserve_pct=Decimal("25"),
+        peer_bot_reserve_cap_usd=Decimal("500.00"),
+    )
+    save_preferences(prefs, pm_root)
+    loaded = load_preferences(pm_root)
+    assert loaded.peer_bot_reserve_mode == "manual"
+    assert loaded.peer_bot_reserve_pct == Decimal("25")
+    assert loaded.peer_bot_reserve_cap_usd == Decimal("500.00")
+
+
+def test_build_bot1_sleeve_adjusted_snapshot_accounts_for_peer_positions() -> None:
+    from trading_bot.portfolio_manager.live_shadow_capture import (
+        q6_accepted_account_scope_attestation,
+    )
+    from trading_bot.portfolio_manager.models import PositionObservation
+    from trading_bot.portfolio_manager.shadow_preview import adopt_shadow_observation
+
+    att = q6_accepted_account_scope_attestation()
+    binding = AccountBinding(att.account_fingerprint)
+    # Total account = $1,000: Bot 1 holds $800 SPY, Bot 2 holds $150 NVDA + $50 cash.
+    obs = PortfolioObservation(
+        account_fingerprint=att.account_fingerprint,
+        observed_account_fingerprint=att.account_fingerprint,
+        observed_at=_NOW,
+        provenance=ObservationProvenance.ROBINHOOD_READ_ONLY,
+        cash=Decimal("50.00"),
+        buying_power=Decimal("50.00"),
+        unleveraged_buying_power=Decimal("50.00"),
+        broker_reported_equity=Decimal("1000.00"),
+        positions=(
+            PositionObservation(
+                symbol=Symbol("SPY"),
+                quantity=Decimal("2"),
+                available_to_sell=Decimal("2"),
+                average_cost=Decimal("400.00"),
+                current_price=Decimal("400.00"),
+                price_observed_at=_NOW,
+            ),
+            PositionObservation(
+                symbol=Symbol("NVDA"),
+                quantity=Decimal("1"),
+                available_to_sell=Decimal("1"),
+                average_cost=Decimal("150.00"),
+                current_price=Decimal("150.00"),
+                price_observed_at=_NOW,
+            ),
+        ),
+        orders=(),
+        coverage=ObservationCoverage(
+            account_bound=True,
+            portfolio_complete=True,
+            positions_complete=True,
+            quotes_complete=True,
+            pagination_complete=True,
+            order_scope=OrderCoverage.ROBINHOOD_ACCOUNT_SCOPE_UNQUALIFIED,
+        ),
+    )
+    unalloc = compute_unallocated_peer_cash(
+        reserved_cash_usd=Decimal("200.00"),
+        positions=obs.positions,
+        bot1_managed_symbols=("SPY", "QQQ", "SHY", "IEF"),
+    )
+    assert unalloc == Decimal("50.00")
+
+    snap = adopt_shadow_observation(
+        obs,
+        binding,
+        attestation=att,
+        as_of=_NOW,
+        allow_live_positions=True,
+    )
+    adj_snap, returned_unalloc = build_bot1_sleeve_adjusted_snapshot(
+        snap,
+        peer_bot_reserved_cash_usd=Decimal("200.00"),
+        bot1_managed_symbols=("SPY", "QQQ", "SHY", "IEF"),
+    )
+    assert returned_unalloc == Decimal("50.00")
+    assert adj_snap.observation.broker_reported_equity == Decimal("800.00")
+    assert adj_snap.observation.locally_computed_equity == Decimal("800.00")
+    assert adj_snap.observation.cash == Decimal("0.00")
+    assert adj_snap.observation.unleveraged_buying_power == Decimal("0.00")

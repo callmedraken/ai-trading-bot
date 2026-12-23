@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Callable
 from dataclasses import replace
@@ -63,9 +64,18 @@ from PySide6.QtWidgets import (
 from trading_bot.portfolio_manager.application_service import (
     Arch149PreviewDisplay,
     HistoryEntry,
+    OutcomePresentation,
     PortfolioManagerApplicationService,
     PortfolioManagerSnapshot,
     ServiceLifecycle,
+)
+from trading_bot.portfolio_manager.bot_isolation import (
+    INTRADAY_BOT2_DEFAULT_DATA_ROOT,
+    SHARED_ORDER_REGISTRY_ROOT,
+    BotId,
+    BotIsolationError,
+    SharedOrderOwnershipRegistry,
+    resolve_peer_bot_reserve,
 )
 from trading_bot.portfolio_manager.diagnostics_bundle import (
     export_redacted_diagnostic_bundle,
@@ -102,7 +112,10 @@ from trading_bot.portfolio_manager.gui_autonomous_loop import (
 )
 from trading_bot.portfolio_manager.gui_desktop_ops import (
     DesktopOperationalLogger,
+    install_startup_shortcut,
+    is_startup_shortcut_installed,
     read_recent_log_lines,
+    remove_startup_shortcut,
 )
 from trading_bot.portfolio_manager.gui_preferences import (
     GuiPreferencesError,
@@ -132,6 +145,7 @@ from trading_bot.portfolio_manager.live_graduation_policy import (
     LiveGraduationPolicy,
     LiveGraduationPolicyError,
     LivePolicyTier,
+    evaluate_drawdown_circuit_breaker,
     load_graduation_policy,
     save_graduation_policy,
 )
@@ -142,6 +156,7 @@ from trading_bot.portfolio_manager.models import (
     ObservationProvenance,
     OrderCoverage,
     OrderObservation,
+    OrderOwnership,
     PortfolioObservation,
 )
 from trading_bot.portfolio_manager.operational_composition import (
@@ -175,6 +190,18 @@ _RECOMMENDED_ORDERS_BY_STRATEGY: dict[str, int] = {
     "balanced_top3": 3,
     "low_turn_dual_trend": 2,
     "a149": 2,
+}
+_SCALED_RECOMMENDED_ORDERS_BY_STRATEGY: dict[str, int] = {
+    "strategy_k": 8,
+    "balanced_top3": 6,
+    "low_turn_dual_trend": 2,
+    "a149": 2,
+}
+_STRATEGY_DROPDOWN_LABELS: dict[str, str] = {
+    "strategy_k": "Strategy K (Dual-Sleeve)",
+    "low_turn_dual_trend": "Low-Turn Dual Trend",
+    "balanced_top3": "Balanced Top-3",
+    "a149": "A149 Diagnostic (Legacy)",
 }
 
 _LOG_LINE_UTC_RE = re.compile(
@@ -1014,6 +1041,8 @@ class PortfolioManagerWindow(QMainWindow):
                 "Available to sell",
                 "Average cost",
                 "Price",
+                "Market value",
+                "Weight",
                 "Unrealized P&L",
             ),
             card,
@@ -1324,12 +1353,12 @@ class PortfolioManagerWindow(QMainWindow):
         )
         self._history = _table(
             (
-                "Decision time",
+                "Time (PST)",
                 "Strategy",
                 "Status",
-                "Recommendations",
-                "Preview legs",
-                "A149 target @ signal",
+                "Target / Signal",
+                "Universe",
+                "Summary",
             ),
             history_card,
         )
@@ -1352,14 +1381,14 @@ class PortfolioManagerWindow(QMainWindow):
         self._orders_heading.setObjectName("portfolioManagerObservedOrdersHeading")
         self._observed_orders = _table(
             (
+                "Time (PST)",
                 "Symbol",
                 "Side",
-                "State",
-                "Resolution",
+                "Status",
                 "Quantity",
                 "Filled",
-                "Ownership",
-                "Created at",
+                "Owner",
+                "Est. Notional",
             ),
             order_card,
         )
@@ -1383,14 +1412,14 @@ class PortfolioManagerWindow(QMainWindow):
         )
         self._supervised_orders = _table(
             (
-                "Updated UTC",
+                "Time (PST)",
                 "Symbol",
                 "Side",
                 "Type",
                 "Qty / Filled",
                 "Notional",
                 "Status",
-                "Reason / Broker ID",
+                "Details",
             ),
             supervised_card,
         )
@@ -1441,10 +1470,11 @@ class PortfolioManagerWindow(QMainWindow):
         layout.addWidget(risk_card)
         if self._auto_refresh_enabled:
             pilot_card, pilot_layout = self._card(
-                "Supervised live pilot (bounded)", self._pages[4]
+                "Live execution controls", self._pages[4]
             )
+            pilot_card.setObjectName("pmPilotCard")
             pilot_note = QLabel(
-                "Real-money execution remains fail-closed. Priming live execution "
+                "Real-money execution remains fail-closed. Arming live execution "
                 "requires explicit hard caps, NYSE trading-window validation, "
                 "clear kill switch, and confirmation before arming.",
                 pilot_card,
@@ -1455,11 +1485,13 @@ class PortfolioManagerWindow(QMainWindow):
             pilot_grid.setHorizontalSpacing(10)
             pilot_grid.setVerticalSpacing(6)
 
-            pilot_grid.addWidget(QLabel("Pilot strategy", pilot_card), 0, 0)
+            pilot_grid.addWidget(QLabel("Live strategy", pilot_card), 0, 0)
             self._pilot_strategy = QComboBox(pilot_card)
             self._pilot_strategy.setObjectName("pmPilotStrategy")
             for strat in ("low_turn_dual_trend", "strategy_k", "balanced_top3"):
-                self._pilot_strategy.addItem(strat, strat)
+                self._pilot_strategy.addItem(
+                    _STRATEGY_DROPDOWN_LABELS.get(strat, strat), strat
+                )
             pidx = self._pilot_strategy.findData(self._preferences.shadow_strategy)
             if pidx >= 0:
                 self._pilot_strategy.setCurrentIndex(pidx)
@@ -1559,16 +1591,23 @@ class PortfolioManagerWindow(QMainWindow):
 
             self._pilot_status_label = self._label("pmPilotStatus", pilot_card)
             self._pilot_status_label.setText(
-                "Supervised live pilot disarmed (0 orders placed)."
+                "Live execution disarmed (0 orders placed)."
             )
             pilot_layout.addWidget(self._pilot_status_label)
             self._continuous_live_status_label = self._label(
                 "pmContinuousLiveStatus", pilot_card
             )
             self._continuous_live_status_label.setText(
-                "Continuous live supervisor disarmed (weekly 7-day re-confirmation)."
+                f"Continuous live supervisor disarmed ({days}-day re-confirmation)."
             )
             pilot_layout.addWidget(self._continuous_live_status_label)
+            self._risk_peer_reserve_label = self._label(
+                "pmRiskPeerBotReserve", pilot_card
+            )
+            self._risk_peer_reserve_label.setText(
+                self._format_peer_bot_reserve_summary(Decimal("0"))
+            )
+            pilot_layout.addWidget(self._risk_peer_reserve_label)
             layout.addWidget(pilot_card)
         qualification_card, qualification_layout = self._card(
             "Operating composition and qualification", self._pages[4]
@@ -1648,6 +1687,22 @@ class PortfolioManagerWindow(QMainWindow):
             self._grad_order_pct_spin.setValue(float(grad_policy.max_order_equity_pct))
             grad_grid.addWidget(self._grad_order_pct_spin, 3, 1)
 
+            grad_grid.addWidget(
+                QLabel("Max daily turnover (% equity)", grad_card), 4, 0
+            )
+            self._grad_turnover_pct_spin = QDoubleSpinBox(grad_card)
+            self._grad_turnover_pct_spin.setObjectName("pmGradTurnoverPctSpin")
+            self._grad_turnover_pct_spin.setRange(1.0, 100.0)
+            self._grad_turnover_pct_spin.setDecimals(1)
+            self._grad_turnover_pct_spin.setValue(
+                float(grad_policy.max_daily_turnover_pct)
+            )
+            grad_grid.addWidget(self._grad_turnover_pct_spin, 4, 1)
+
+            self._grad_tier_combo.currentIndexChanged.connect(
+                self._on_grad_tier_combo_changed
+            )
+
             grad_layout.addLayout(grad_grid)
             self._save_grad_policy_button = QPushButton(
                 "Save graduation policy", grad_card
@@ -1659,13 +1714,23 @@ class PortfolioManagerWindow(QMainWindow):
             grad_layout.addWidget(self._save_grad_policy_button)
             self._grad_policy_status = self._label("pmGradPolicyStatus", grad_card)
             self._grad_policy_status.setText(
-                f"Active policy: {grad_policy.tier.value} · breaker "
+                f"Active policy: {grad_policy.tier.value} · caps "
+                f"${grad_policy.max_order_notional_usd:,.2f}/order, "
+                f"${grad_policy.max_session_notional_usd:,.2f}/session, "
+                f"max {grad_policy.max_orders_per_session} orders · breaker "
                 f"{grad_policy.drawdown_circuit_breaker_pct}% · arming "
-                f"{grad_policy.arming_validity_days}d (config only, disarmed)."
+                f"{grad_policy.arming_validity_days}d."
             )
             grad_layout.addWidget(self._grad_policy_status)
+            self._grad_breaker_live_status = self._label(
+                "pmGradBreakerLiveStatus", grad_card
+            )
+            self._grad_breaker_live_status.setText(
+                "Drawdown monitor: awaiting live equity observation."
+            )
+            grad_layout.addWidget(self._grad_breaker_live_status)
             layout.addWidget(grad_card)
-            self._apply_graduation_cap_ceilings(grad_policy)
+            self._apply_graduation_cap_ceilings(grad_policy, restore_values=True)
 
         layout.addStretch(1)
 
@@ -1725,7 +1790,9 @@ class PortfolioManagerWindow(QMainWindow):
                 "balanced_top3",
                 "a149",
             ):
-                self._pref_strategy.addItem(strat, strat)
+                self._pref_strategy.addItem(
+                    _STRATEGY_DROPDOWN_LABELS.get(strat, strat), strat
+                )
             strat_idx = self._pref_strategy.findData(self._preferences.shadow_strategy)
             if strat_idx >= 0:
                 self._pref_strategy.setCurrentIndex(strat_idx)
@@ -1767,7 +1834,59 @@ class PortfolioManagerWindow(QMainWindow):
             self._pref_whole_shares.setChecked(self._preferences.whole_shares_only)
             pref_grid.addWidget(self._pref_whole_shares, 5, 0, 1, 2)
 
+            pref_grid.addWidget(QLabel("Bot 2 coexistence reserve", pref_card), 6, 0)
+            self._pref_peer_mode = QComboBox(pref_card)
+            self._pref_peer_mode.setObjectName("pmPrefPeerBotReserveMode")
+            self._pref_peer_mode.addItem(
+                "Auto-sync from Bot 2 (bot2_preferences.json)", "auto_bot2"
+            )
+            self._pref_peer_mode.addItem("Manual Bot 2 reserve", "manual")
+            self._pref_peer_mode.addItem("Off (single-bot full account)", "off")
+            peer_mode_idx = self._pref_peer_mode.findData(
+                self._preferences.peer_bot_reserve_mode
+            )
+            if peer_mode_idx >= 0:
+                self._pref_peer_mode.setCurrentIndex(peer_mode_idx)
+            pref_grid.addWidget(self._pref_peer_mode, 6, 1)
+
+            pref_grid.addWidget(QLabel("Manual Bot 2 reserve (%)", pref_card), 7, 0)
+            self._pref_peer_pct = QDoubleSpinBox(pref_card)
+            self._pref_peer_pct.setObjectName("pmPrefPeerBotReservePct")
+            self._pref_peer_pct.setRange(0.0, 90.0)
+            self._pref_peer_pct.setDecimals(1)
+            self._pref_peer_pct.setSingleStep(5.0)
+            self._pref_peer_pct.setSuffix(" %")
+            self._pref_peer_pct.setValue(float(self._preferences.peer_bot_reserve_pct))
+            pref_grid.addWidget(self._pref_peer_pct, 7, 1)
+
+            pref_grid.addWidget(QLabel("Manual Bot 2 cap ($0 = none)", pref_card), 8, 0)
+            self._pref_peer_cap = QDoubleSpinBox(pref_card)
+            self._pref_peer_cap.setObjectName("pmPrefPeerBotReserveCapUsd")
+            self._pref_peer_cap.setRange(0.0, 1_000_000.0)
+            self._pref_peer_cap.setDecimals(2)
+            self._pref_peer_cap.setSingleStep(100.0)
+            self._pref_peer_cap.setPrefix("$")
+            self._pref_peer_cap.setValue(
+                float(self._preferences.peer_bot_reserve_cap_usd)
+                if self._preferences.peer_bot_reserve_cap_usd is not None
+                else 0.0
+            )
+            pref_grid.addWidget(self._pref_peer_cap, 8, 1)
+
+            self._pref_peer_mode.currentIndexChanged.connect(
+                self._sync_peer_reserve_controls
+            )
+            self._pref_peer_pct.valueChanged.connect(
+                lambda _v: self._update_peer_reserve_labels()
+            )
+            self._pref_peer_cap.valueChanged.connect(
+                lambda _v: self._update_peer_reserve_labels()
+            )
+
             pref_layout.addLayout(pref_grid)
+            self._pref_peer_summary = self._label("pmPeerBotReserveSummary", pref_card)
+            pref_layout.addWidget(self._pref_peer_summary)
+            self._sync_peer_reserve_controls()
             self._save_preferences_button = QPushButton("Save preferences", pref_card)
             self._save_preferences_button.setObjectName("pmSavePreferences")
             self._save_preferences_button.clicked.connect(
@@ -1781,7 +1900,7 @@ class PortfolioManagerWindow(QMainWindow):
             discord_card, discord_layout = self._card(
                 "Discord alerts (optional)", self._pages[5]
             )
-            discord_card.setObjectName("pmDiscordAlertsCard")
+            discord_card.setObjectName("pmDiscordAlertCard")
             discord_help = self._label("pmDiscordAlertsHelp", discord_card)
             discord_help.setText(
                 "Optional off-desk alerts for daily summaries, pre-open OAuth "
@@ -1833,6 +1952,39 @@ class PortfolioManagerWindow(QMainWindow):
             )
             discord_layout.addWidget(self._discord_status_label)
             layout.addWidget(discord_card)
+
+            startup_card, startup_layout = self._card(
+                "Windows startup (optional)", self._pages[5]
+            )
+            startup_card.setObjectName("pmStartupCard")
+            startup_help = self._label("pmStartupHelp", startup_card)
+            startup_help.setText(
+                "Optionally launch Portfolio Manager automatically when you sign "
+                "into Windows. Always boots safely disarmed in Read-Only / Shadow "
+                "mode (never auto-arms live execution)."
+            )
+            startup_layout.addWidget(startup_help)
+            self._startup_toggle_checkbox = QCheckBox(
+                "Launch at Windows login (Read-Only / Shadow)", startup_card
+            )
+            self._startup_toggle_checkbox.setObjectName("pmStartupToggle")
+            try:
+                startup_installed = is_startup_shortcut_installed()
+            except Exception:  # noqa: BLE001
+                startup_installed = False
+            self._startup_toggle_checkbox.setChecked(startup_installed)
+            self._startup_toggle_checkbox.toggled.connect(
+                self._on_windows_startup_toggled
+            )
+            startup_layout.addWidget(self._startup_toggle_checkbox)
+            self._startup_status_label = self._label("pmStartupStatus", startup_card)
+            self._startup_status_label.setText(
+                "Status: Enabled (starts safely disarmed at login)."
+                if startup_installed
+                else "Status: Disabled."
+            )
+            startup_layout.addWidget(self._startup_status_label)
+            layout.addWidget(startup_card)
         layout.addStretch(1)
 
     def _build_diagnostics_page(self) -> None:
@@ -2006,11 +2158,62 @@ class PortfolioManagerWindow(QMainWindow):
         ):
             return
         strat = str(self._pilot_strategy.currentData() or "")
-        recommended = _RECOMMENDED_ORDERS_BY_STRATEGY.get(strat)
+        ceiling = self._pilot_max_orders.maximum()
+        is_scaled = ceiling > PILOT_HARD_MAX_ORDERS_PER_SESSION
+        rec_map = (
+            _SCALED_RECOMMENDED_ORDERS_BY_STRATEGY
+            if is_scaled
+            else _RECOMMENDED_ORDERS_BY_STRATEGY
+        )
+        recommended = rec_map.get(strat)
         if recommended is not None:
-            self._pilot_max_orders.setValue(
-                min(PILOT_HARD_MAX_ORDERS_PER_SESSION, recommended)
+            self._pilot_max_orders.setValue(min(ceiling, recommended))
+
+    def _on_grad_tier_combo_changed(self) -> None:
+        if not hasattr(self, "_grad_tier_combo") or not hasattr(
+            self, "_pilot_max_order"
+        ):
+            return
+        try:
+            selected_tier = LivePolicyTier(str(self._grad_tier_combo.currentData()))
+        except ValueError:
+            return
+        preview_policy = (
+            LiveGraduationPolicy(
+                tier=LivePolicyTier.SCALED_PORTFOLIO,
+                max_order_notional_usd=Decimal("5000.00"),
+                max_session_notional_usd=Decimal("10000.00"),
+                max_orders_per_session=8,
+                arming_validity_days=int(self._grad_arming_days_spin.value()),
             )
+            if selected_tier is LivePolicyTier.SCALED_PORTFOLIO
+            else LiveGraduationPolicy(
+                tier=LivePolicyTier.MICRO_PILOT,
+                max_order_notional_usd=Decimal("50.00"),
+                max_session_notional_usd=Decimal("100.00"),
+                max_orders_per_session=4,
+                arming_validity_days=int(self._grad_arming_days_spin.value()),
+            )
+        )
+        self._apply_graduation_cap_ceilings(preview_policy, restore_values=False)
+
+    def _on_windows_startup_toggled(self, checked: bool) -> None:
+        if self._data_root is None:
+            return
+        try:
+            if checked:
+                install_startup_shortcut(data_root=self._data_root)
+                self._startup_status_label.setText(
+                    "Status: Enabled (starts safely disarmed at login)."
+                )
+            else:
+                remove_startup_shortcut()
+                self._startup_status_label.setText("Status: Disabled.")
+        except Exception as exc:  # noqa: BLE001
+            self._startup_status_label.setText(f"Startup update failed: {exc}")
+            self._startup_toggle_checkbox.blockSignals(True)
+            self._startup_toggle_checkbox.setChecked(not checked)
+            self._startup_toggle_checkbox.blockSignals(False)
 
     def _save_discord_webhook_clicked(self) -> None:
         raw = self._discord_webhook_input.text().strip()
@@ -2073,7 +2276,12 @@ class PortfolioManagerWindow(QMainWindow):
             f"({len(result.included_entries)} file(s), {result.size_bytes} bytes)."
         )
 
-    def _apply_graduation_cap_ceilings(self, policy: LiveGraduationPolicy) -> None:
+    def _apply_graduation_cap_ceilings(
+        self,
+        policy: LiveGraduationPolicy,
+        *,
+        restore_values: bool = False,
+    ) -> None:
         if not hasattr(self, "_pilot_max_order"):
             return
         if policy.tier is LivePolicyTier.SCALED_PORTFOLIO:
@@ -2105,11 +2313,29 @@ class PortfolioManagerWindow(QMainWindow):
         self._pilot_max_order.setRange(1.0, order_max)
         self._pilot_max_session.setRange(1.0, session_max)
         self._pilot_max_orders.setRange(1, orders_max)
+        if restore_values:
+            self._pilot_max_order.setValue(
+                min(order_max, float(policy.max_order_notional_usd))
+            )
+            self._pilot_max_session.setValue(
+                min(session_max, float(policy.max_session_notional_usd))
+            )
+            self._pilot_max_orders.setValue(
+                min(orders_max, int(policy.max_orders_per_session))
+            )
         if hasattr(self, "_continuous_live_button") and (
             self._continuous_live_controller is None
         ):
             self._continuous_live_button.setText(
                 f"Start continuous live ({policy.arming_validity_days}-day check-in)"
+            )
+        if hasattr(self, "_continuous_live_status_label") and (
+            self._continuous_live_controller is None
+            and self._continuous_live_snapshot is None
+        ):
+            self._continuous_live_status_label.setText(
+                f"Continuous live supervisor disarmed "
+                f"({policy.arming_validity_days}-day re-confirmation)."
             )
 
     def _save_graduation_policy_clicked(self) -> None:
@@ -2117,24 +2343,46 @@ class PortfolioManagerWindow(QMainWindow):
             return
         try:
             tier = LivePolicyTier(str(self._grad_tier_combo.currentData()))
-            order_cap = (
-                Decimal("50.00")
+            max_order_bound = (
+                PILOT_HARD_MAX_ORDER_NOTIONAL
                 if tier is LivePolicyTier.MICRO_PILOT
-                else Decimal("5000.00")
+                else SCALED_HARD_MAX_ORDER_NOTIONAL
             )
-            session_cap = (
-                Decimal("100.00")
+            max_session_bound = (
+                PILOT_HARD_MAX_SESSION_NOTIONAL
                 if tier is LivePolicyTier.MICRO_PILOT
-                else Decimal("10000.00")
+                else SCALED_HARD_MAX_SESSION_NOTIONAL
+            )
+            max_orders_bound = (
+                PILOT_HARD_MAX_ORDERS_PER_SESSION
+                if tier is LivePolicyTier.MICRO_PILOT
+                else SCALED_HARD_MAX_ORDERS_PER_SESSION
+            )
+            order_cap = min(
+                Decimal(f"{self._pilot_max_order.value():.2f}"),
+                max_order_bound,
+            )
+            session_cap = min(
+                Decimal(f"{self._pilot_max_session.value():.2f}"),
+                max_session_bound,
+            )
+            if order_cap > session_cap:
+                session_cap = order_cap
+            orders_cap = min(int(self._pilot_max_orders.value()), max_orders_bound)
+            turnover_pct = (
+                Decimal(f"{self._grad_turnover_pct_spin.value():.1f}")
+                if hasattr(self, "_grad_turnover_pct_spin")
+                else Decimal("50.0")
             )
             policy = LiveGraduationPolicy(
                 tier=tier,
                 max_order_notional_usd=order_cap,
                 max_session_notional_usd=session_cap,
-                max_orders_per_session=4 if tier is LivePolicyTier.MICRO_PILOT else 8,
+                max_orders_per_session=orders_cap,
                 max_order_equity_pct=Decimal(
                     f"{self._grad_order_pct_spin.value():.1f}"
                 ),
+                max_daily_turnover_pct=turnover_pct,
                 drawdown_circuit_breaker_pct=Decimal(
                     f"{self._grad_breaker_spin.value():.1f}"
                 ),
@@ -2144,9 +2392,12 @@ class PortfolioManagerWindow(QMainWindow):
         except (LiveGraduationPolicyError, OSError) as exc:
             self._grad_policy_status.setText(f"Policy rejected: {exc}")
             return
-        self._apply_graduation_cap_ceilings(policy)
+        self._apply_graduation_cap_ceilings(policy, restore_values=True)
         self._grad_policy_status.setText(
-            f"Saved: {policy.tier.value} · breaker "
+            f"Saved: {policy.tier.value} · caps "
+            f"${policy.max_order_notional_usd:,.2f}/order, "
+            f"${policy.max_session_notional_usd:,.2f}/session, "
+            f"max {policy.max_orders_per_session} orders · breaker "
             f"{policy.drawdown_circuit_breaker_pct}% · arming "
             f"{policy.arming_validity_days}d (disarmed until primed)."
         )
@@ -2154,6 +2405,9 @@ class PortfolioManagerWindow(QMainWindow):
             self._ops_logger.log(
                 "POLICY_SAVED",
                 f"Saved graduation policy tier={policy.tier.value} "
+                f"order_cap=${policy.max_order_notional_usd:,.2f} "
+                f"session_cap=${policy.max_session_notional_usd:,.2f} "
+                f"max_orders={policy.max_orders_per_session} "
                 f"breaker={policy.drawdown_circuit_breaker_pct}% "
                 f"arming_days={policy.arming_validity_days}.",
             )
@@ -2346,10 +2600,84 @@ class PortfolioManagerWindow(QMainWindow):
             self._service.start()
         self._refresh()
 
+    def _format_peer_bot_reserve_summary(
+        self,
+        account_equity: Decimal,
+        prefs: PortfolioManagerPreferences | None = None,
+    ) -> str:
+        active_prefs = self._preferences if prefs is None else prefs
+        try:
+            summary = resolve_peer_bot_reserve(
+                account_equity=max(Decimal("0"), account_equity),
+                mode=active_prefs.peer_bot_reserve_mode,
+                manual_reserve_pct=active_prefs.peer_bot_reserve_pct,
+                manual_reserve_cap_usd=active_prefs.peer_bot_reserve_cap_usd,
+                withdrawal_reserve_pct=active_prefs.withdrawal_reserve_pct,
+                bot2_data_root=INTRADAY_BOT2_DEFAULT_DATA_ROOT,
+            )
+            return summary.status_text
+        except BotIsolationError as exc:
+            return f"Coexistence reserve error (fail-closed): {exc}"
+
+    def _sync_peer_reserve_controls(self) -> None:
+        if not hasattr(self, "_pref_peer_mode"):
+            return
+        is_manual = str(self._pref_peer_mode.currentData()) == "manual"
+        self._pref_peer_pct.setEnabled(is_manual)
+        self._pref_peer_cap.setEnabled(is_manual)
+        self._update_peer_reserve_labels()
+
+    def _update_peer_reserve_labels(
+        self, account_equity: Decimal | None = None
+    ) -> None:
+        equity = account_equity
+        if equity is None:
+            snap = self._service.snapshot()
+            obs = snap.observation
+            obs_eq = (
+                obs.broker_reported_equity
+                if obs is not None and obs.broker_reported_equity is not None
+                else (obs.locally_computed_equity if obs is not None else None)
+            )
+            equity = (
+                obs_eq
+                if obs_eq is not None and obs_eq >= Decimal("0")
+                else Decimal("0")
+            )
+        try:
+            prefs = self._current_preferences_from_ui()
+        except GuiPreferencesError:
+            prefs = self._preferences
+        text = self._format_peer_bot_reserve_summary(equity, prefs)
+        if hasattr(self, "_pref_peer_summary"):
+            self._pref_peer_summary.setText(text)
+        if hasattr(self, "_risk_peer_reserve_label"):
+            self._risk_peer_reserve_label.setText(text)
+
     def _current_preferences_from_ui(self) -> PortfolioManagerPreferences:
         if not hasattr(self, "_pref_strategy"):
             return self._preferences
         universe = parse_universe_text(self._pref_universe.text())
+        peer_mode = (
+            str(self._pref_peer_mode.currentData())
+            if hasattr(self, "_pref_peer_mode")
+            else self._preferences.peer_bot_reserve_mode
+        )
+        peer_pct = (
+            Decimal(f"{self._pref_peer_pct.value():.1f}")
+            if hasattr(self, "_pref_peer_pct")
+            else self._preferences.peer_bot_reserve_pct
+        )
+        peer_cap_val = (
+            self._pref_peer_cap.value()
+            if hasattr(self, "_pref_peer_cap")
+            else (
+                float(self._preferences.peer_bot_reserve_cap_usd)
+                if self._preferences.peer_bot_reserve_cap_usd is not None
+                else 0.0
+            )
+        )
+        peer_cap = Decimal(f"{peer_cap_val:.2f}") if peer_cap_val > 0.0 else None
         return PortfolioManagerPreferences(
             theme=self._theme,
             shadow_strategy=str(self._pref_strategy.currentData()),
@@ -2359,6 +2687,9 @@ class PortfolioManagerWindow(QMainWindow):
             close_buffer_minutes=int(self._pref_close_buffer.value()),
             whole_shares_only=bool(self._pref_whole_shares.isChecked()),
             poll_interval_seconds=self._preferences.poll_interval_seconds,
+            peer_bot_reserve_mode=peer_mode,
+            peer_bot_reserve_pct=peer_pct,
+            peer_bot_reserve_cap_usd=peer_cap,
         )
 
     def _save_preferences_clicked(self) -> None:
@@ -2372,6 +2703,7 @@ class PortfolioManagerWindow(QMainWindow):
                 self._preferences_status.setText(
                     "Preferences applied for this session."
                 )
+            self._update_peer_reserve_labels()
         except (GuiPreferencesError, OSError) as exc:
             self._preferences_status.setText(f"Preferences rejected: {exc}")
 
@@ -2521,6 +2853,12 @@ class PortfolioManagerWindow(QMainWindow):
 
     def _build_pilot_gui_config(self) -> SupervisedPilotGuiConfig:
         prefs = self._current_preferences_from_ui()
+        grad_policy: LiveGraduationPolicy | None = None
+        if self._data_root is not None:
+            try:
+                grad_policy = load_graduation_policy(self._data_root)
+            except LiveGraduationPolicyError:
+                grad_policy = None
         return SupervisedPilotGuiConfig(
             strategy=str(self._pilot_strategy.currentData()),
             max_order_notional=Decimal(f"{self._pilot_max_order.value():.2f}"),
@@ -2530,6 +2868,11 @@ class PortfolioManagerWindow(QMainWindow):
             open_buffer_minutes=prefs.open_buffer_minutes,
             close_buffer_minutes=prefs.close_buffer_minutes,
             poll_interval_seconds=prefs.poll_interval_seconds,
+            graduation_policy=grad_policy,
+            withdrawal_reserve_pct=prefs.withdrawal_reserve_pct,
+            peer_bot_reserve_mode=prefs.peer_bot_reserve_mode,
+            peer_bot_reserve_pct=prefs.peer_bot_reserve_pct,
+            peer_bot_reserve_cap_usd=prefs.peer_bot_reserve_cap_usd,
         )
 
     def _trigger_emergency_kill_switch(self) -> None:
@@ -2859,6 +3202,7 @@ class PortfolioManagerWindow(QMainWindow):
             session_date,  # noqa: ANN001
             session_now_utc: datetime,
         ) -> dict[str, object]:
+            active_prefs = self._preferences
             pilot_cfg = SupervisedPilotGuiConfig(
                 strategy=live_config.strategy,
                 max_order_notional=live_config.graduation_policy.max_order_notional_usd,
@@ -2873,6 +3217,10 @@ class PortfolioManagerWindow(QMainWindow):
                 close_buffer_minutes=live_config.close_buffer_minutes,
                 poll_interval_seconds=live_config.poll_interval_seconds,
                 graduation_policy=live_config.graduation_policy,
+                withdrawal_reserve_pct=active_prefs.withdrawal_reserve_pct,
+                peer_bot_reserve_mode=active_prefs.peer_bot_reserve_mode,
+                peer_bot_reserve_pct=active_prefs.peer_bot_reserve_pct,
+                peer_bot_reserve_cap_usd=active_prefs.peer_bot_reserve_cap_usd,
             )
             _target_date, phrase = compute_prime_live_confirmation(
                 pilot_cfg,
@@ -2887,6 +3235,27 @@ class PortfolioManagerWindow(QMainWindow):
                 confirmed_phrase=phrase,
                 clock=self._standby_clock,
             )
+
+        def _pre_open_health_check(_probe_now_utc: datetime) -> dict[str, object]:
+            assert self._data_root is not None
+            ks = read_pilot_kill_switch_state(self._data_root)
+            if ks.engaged:
+                return {
+                    "ok": False,
+                    "kill_switch_engaged": True,
+                    "error": f"KILL_SWITCH_ENGAGED:{ks.reason or 'engaged'}",
+                }
+            refresh_res = (
+                self._auto_refresh_fn(prefs)
+                if self._auto_refresh_fn is not None
+                else refresh_live_shadow_inputs(prefs, data_root=self._data_root)
+            )
+            return {
+                "ok": True,
+                "kill_switch_engaged": False,
+                "quotes_count": refresh_res.quotes_count,
+                "valuation_session": refresh_res.valuation_session,
+            }
 
         if self._continuous_live_factory is not None:
             controller = self._continuous_live_factory(
@@ -2904,6 +3273,7 @@ class PortfolioManagerWindow(QMainWindow):
                 armed_at_utc=now_utc,
                 config=live_config,
                 execute_session_fn=_execute_one_session,
+                pre_open_check_fn=_pre_open_health_check,
                 clock=self._standby_clock,
                 on_update=_on_live_update,
                 sleep_guard=WindowsSleepGuard(),
@@ -3156,6 +3526,12 @@ class PortfolioManagerWindow(QMainWindow):
             else self._safety_text(snapshot),
         )
         self._set_live_armed_style(self._safety, armed_display is not None)
+        if self._tray_icon is not None:
+            self._tray_icon.setToolTip(
+                "Portfolio Manager (Bot 1) — Continuous Live ARMED"
+                if armed_display is not None
+                else "Portfolio Manager (Bot 1) — Read-Only Shadow"
+            )
         _set_label_text(
             self._mode_summary,
             f"Selected composition: "
@@ -3401,7 +3777,36 @@ class PortfolioManagerWindow(QMainWindow):
         }
         rows = []
         if observation is not None:
+            total_equity = (
+                observation.broker_reported_equity
+                if observation.broker_reported_equity is not None
+                and observation.broker_reported_equity > Decimal("0")
+                else (
+                    observation.locally_computed_equity
+                    if observation.locally_computed_equity is not None
+                    and observation.locally_computed_equity > Decimal("0")
+                    else None
+                )
+            )
             for position in observation.positions:
+                weight_text = "—"
+                if total_equity is not None and position.market_value is not None:
+                    weight_pct = (position.market_value / total_equity) * Decimal("100")
+                    weight_text = f"{weight_pct:.1f}%"
+                pnl_text = _money(position.unrealized_pnl)
+                if (
+                    position.unrealized_pnl is not None
+                    and position.average_cost is not None
+                    and position.average_cost > Decimal("0")
+                    and position.quantity > Decimal("0")
+                ):
+                    cost_basis = position.average_cost * position.quantity
+                    if cost_basis > Decimal("0"):
+                        pnl_pct = (position.unrealized_pnl / cost_basis) * Decimal(
+                            "100"
+                        )
+                        sign = "+" if pnl_pct >= Decimal("0") else ""
+                        pnl_text = f"{pnl_text} ({sign}{pnl_pct:.1f}%)"
                 rows.append(
                     (
                         str(position.symbol),
@@ -3409,7 +3814,9 @@ class PortfolioManagerWindow(QMainWindow):
                         _format_quantity(position.available_to_sell),
                         _money(position.average_cost),
                         _money(position.current_price),
-                        _money(position.unrealized_pnl),
+                        _money(position.market_value),
+                        weight_text,
+                        pnl_text,
                     )
                 )
         if observation is None:
@@ -3630,14 +4037,16 @@ class PortfolioManagerWindow(QMainWindow):
             if live_fp != account_fingerprint:
                 intents = load_supervised_execution_history(self._data_root, live_fp)
         has_rows = bool(intents)
-        _set_visible(self._supervised_orders, has_rows)
-        _set_visible(self._supervised_orders_empty, not has_rows)
         if not has_rows:
             _set_label_text(
                 self._supervised_orders_summary,
                 "Audit trail for bounded supervised live orders (0 recorded).",
             )
-            self._supervised_orders.setRowCount(0)
+            _set_rows(
+                self._supervised_orders,
+                [],
+                empty_label=self._supervised_orders_empty,
+            )
             return
         filled = sum(1 for item in intents if item.status == "FILLED")
         cancelled = sum(1 for item in intents if item.status == "CANCELLED")
@@ -3650,30 +4059,80 @@ class PortfolioManagerWindow(QMainWindow):
             f"open {open_count} · cancelled {cancelled}.",
         )
         ordered = tuple(reversed(intents))
-        self._supervised_orders.setRowCount(len(ordered))
-        for row_idx, item in enumerate(ordered):
-            qty_text = (
-                f"{item.filled_quantity}/{item.quantity}"
-                if item.quantity is not None
-                else f"fractional (${item.order_notional:.2f})"
-            )
-            detail = item.reason or item.provider_order_id or "—"
-            cells = (
+        rows = [
+            (
                 _format_timestamp(item.updated_at),
                 item.symbol.value,
-                item.side,
+                item.side.upper(),
                 item.order_type.upper(),
-                qty_text,
-                f"${item.order_notional:.2f}",
+                (
+                    f"{item.filled_quantity}/{item.quantity}"
+                    if item.quantity is not None
+                    else f"fractional (${item.order_notional:,.2f})"
+                ),
+                f"${item.order_notional:,.2f}",
                 item.status,
-                detail,
+                item.reason or item.provider_order_id or "—",
             )
-            for col_idx, text in enumerate(cells):
-                self._supervised_orders.setItem(
-                    row_idx, col_idx, QTableWidgetItem(text)
-                )
+            for item in ordered
+        ]
+        _set_rows(
+            self._supervised_orders,
+            rows,
+            empty_label=self._supervised_orders_empty,
+        )
+
+    def _update_drawdown_monitor_label(
+        self,
+        snapshot: PortfolioManagerSnapshot,
+        current_equity: Decimal | None,
+    ) -> None:
+        if not hasattr(self, "_grad_breaker_live_status") or self._data_root is None:
+            return
+        if current_equity is None or current_equity <= Decimal("0"):
+            _set_label_text(
+                self._grad_breaker_live_status,
+                "Drawdown monitor: awaiting live equity observation.",
+            )
+            return
+        try:
+            policy = load_graduation_policy(self._data_root)
+            curve = load_persisted_equity_curve(
+                self._data_root, snapshot.account_fingerprint
+            )
+            hwm = current_equity
+            for pt in curve:
+                if pt.equity > hwm:
+                    hwm = pt.equity
+            ev = evaluate_drawdown_circuit_breaker(
+                current_equity=current_equity,
+                high_water_mark_equity=hwm,
+                policy=policy,
+            )
+            headroom = max(Decimal("0.00"), ev.threshold_pct - ev.drawdown_pct)
+            state_tag = "TRIPPED" if ev.tripped else "OK"
+            _set_label_text(
+                self._grad_breaker_live_status,
+                f"Drawdown monitor [{state_tag}]: HWM ${hwm:,.2f} · "
+                f"Current ${current_equity:,.2f} · Drawdown {ev.drawdown_pct:.2f}% / "
+                f"{ev.threshold_pct:.1f}% limit ({headroom:.2f}% headroom).",
+            )
+        except Exception:  # noqa: BLE001
+            _set_label_text(
+                self._grad_breaker_live_status,
+                "Drawdown monitor: unavailable.",
+            )
 
     def _render_risk(self, snapshot: PortfolioManagerSnapshot) -> None:
+        obs = snapshot.observation
+        obs_eq = (
+            obs.broker_reported_equity
+            if obs is not None and obs.broker_reported_equity is not None
+            else (obs.locally_computed_equity if obs is not None else None)
+        )
+        if obs_eq is not None and obs_eq >= Decimal("0"):
+            self._update_peer_reserve_labels(obs_eq)
+        self._update_drawdown_monitor_label(snapshot, obs_eq)
         risk = snapshot.risk
         self._risk_summary.setText(
             f"Preview {risk.approved} · blocked {risk.blocked} · unavailable "
@@ -4148,6 +4607,66 @@ class PortfolioManagerWindow(QMainWindow):
                 _format_countdown(auth_remaining) if authorization is not None else "—",
             )
 
+    def _load_order_attribution_maps(
+        self, account_fingerprint: str
+    ) -> tuple[dict[str, Decimal], frozenset[str], frozenset[str]]:
+        """Return (bot1_notional_by_order_id, bot1_ids, bot2_ids) for display."""
+        bot1_notional: dict[str, Decimal] = {}
+        bot1_ids: set[str] = set()
+        bot2_ids: set[str] = set()
+
+        if self._data_root is not None:
+            try:
+                intents = load_supervised_execution_history(
+                    self._data_root, account_fingerprint
+                )
+                if not intents:
+                    from trading_bot.portfolio_manager.live_shadow_capture import (
+                        q6_accepted_account_scope_attestation,
+                    )
+
+                    live_fp = (
+                        q6_accepted_account_scope_attestation().account_fingerprint
+                    )
+                    if live_fp != account_fingerprint:
+                        intents = load_supervised_execution_history(
+                            self._data_root, live_fp
+                        )
+                for item in intents:
+                    if item.provider_order_id:
+                        bot1_ids.add(item.provider_order_id)
+                        bot1_notional[item.provider_order_id] = item.order_notional
+            except Exception:
+                pass
+
+        registry_roots: list[Path] = []
+        if self._data_root is not None:
+            local_reg = self._data_root / "state" / "shared-order-registry"
+            if local_reg.exists():
+                registry_roots.append(local_reg)
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            registry_roots.append(SHARED_ORDER_REGISTRY_ROOT)
+
+        for reg_root in registry_roots:
+            try:
+                reg = SharedOrderOwnershipRegistry(reg_root)
+                bot1_ids.update(
+                    reg.known_order_ids_for_bot(
+                        account_fingerprint=account_fingerprint,
+                        bot_id=BotId.PORTFOLIO_MANAGER_BOT1,
+                    )
+                )
+                bot2_ids.update(
+                    reg.known_order_ids_for_bot(
+                        account_fingerprint=account_fingerprint,
+                        bot_id=BotId.INTRADAY_BOT2,
+                    )
+                )
+            except Exception:
+                continue
+
+        return bot1_notional, frozenset(bot1_ids), frozenset(bot2_ids)
+
     def _render_observed_orders(self, observation: PortfolioObservation | None) -> None:
         if observation is None:
             self._orders_heading.setText("No order observation is available.")
@@ -4165,35 +4684,52 @@ class PortfolioManagerWindow(QMainWindow):
                 self._observed_orders, [], empty_label=self._observed_orders_empty
             )
             return
+        bot1_notional, bot1_ids, bot2_ids = self._load_order_attribution_maps(
+            observation.account_fingerprint
+        )
         rows = [
             (
+                _format_timestamp(order.created_at),
                 str(order.symbol),
-                order.side.casefold(),
-                order.state,
-                _order_resolution(order),
+                order.side.upper(),
+                _format_observed_order_status(order),
                 _order_quantity(order.quantity),
                 _format_quantity(order.filled_quantity),
-                order.ownership.value,
-                _format_timestamp(order.created_at),
+                _format_observed_order_owner(
+                    order, bot1_ids=bot1_ids, bot2_ids=bot2_ids
+                ),
+                (
+                    f"${bot1_notional[order.order_id]:,.2f}"
+                    if order.order_id in bot1_notional
+                    else "—"
+                ),
             )
             for order in observation.orders
         ]
         _set_rows(self._observed_orders, rows, empty_label=self._observed_orders_empty)
-        self._orders_heading.setText(
-            f"Scope {scope.value} / {observation.provenance.value} · "
-            f"{len(rows)} observed rows; this does not expand source visibility."
-        )
+        if observation.provenance is ObservationProvenance.ROBINHOOD_READ_ONLY:
+            self._orders_heading.setText(
+                f"Robinhood broker order feed · {len(rows)} observed order(s) · "
+                "cross-referenced with Bot 1 & Bot 2 ledgers."
+            )
+        else:
+            self._orders_heading.setText(
+                f"Scope {scope.value} / {observation.provenance.value} · "
+                f"{len(rows)} observed rows; this does not expand source visibility."
+            )
 
     def _render_history(self, history: tuple[HistoryEntry, ...]) -> None:
         rows = [
             (
                 _format_timestamp(entry.presentation.decision_at),
-                f"{entry.presentation.strategy_id} "
-                f"v{entry.presentation.strategy_version}",
-                "Preview ready" if entry.presentation.preview_legs else "Recorded",
-                str(len(entry.presentation.decisions)),
-                str(len(entry.presentation.preview_legs)),
-                _history_a149_target(entry.presentation.arch149_preview),
+                _format_strategy_label(
+                    entry.presentation.strategy_id,
+                    entry.presentation.strategy_version,
+                ),
+                _history_status(entry.presentation),
+                _history_target_signal(entry.presentation),
+                _history_universe_label(entry.presentation),
+                _history_summary(entry.presentation),
             )
             for entry in reversed(history)
         ]
@@ -4637,6 +5173,8 @@ class PortfolioManagerWindow(QMainWindow):
                         "Continuous Live Check-In Due",
                         "Arming window expired cleanly; re-confirm when ready.",
                     )
+                if result.sessions_completed > 0 and self._auto_refresh_enabled:
+                    self._trigger_auto_refresh()
             self._refresh()
             return
         if error is not None:
@@ -4849,6 +5387,110 @@ def _format_reason_codes(codes: tuple[str, ...] | list[str]) -> str:
     )
 
 
+_SELECTED_SYMBOLS_RE = re.compile(r"selected\s+([A-Z0-9,\s]+?)(?:[;.]|$)")
+_SIGNAL_DATE_RE = re.compile(r"\((\d{4}-\d{2}-\d{2})\)")
+
+
+def _format_strategy_label(strategy_id: str, strategy_version: str) -> str:
+    upper = strategy_id.upper()
+    if upper == "DUAL_SLEEVE_TREND_SECTOR_MOMENTUM_V1":
+        return "Strategy K (Dual-Sleeve)"
+    if "LOW_TURN_DUAL_TREND" in upper:
+        return "Low-Turn Dual Trend"
+    if "BALANCED_TOP3" in upper:
+        return "Balanced Top-3"
+    if "ARCH149" in upper or upper == "A149":
+        return "A149 Diagnostic"
+    return f"{strategy_id} v{strategy_version}"
+
+
+def _history_status(presentation: OutcomePresentation) -> str:
+    if presentation.preview_legs:
+        return "Preview ready"
+    if any(
+        d.action.upper() in {"BUY", "SELL", "REBALANCE", "ENTER", "EXIT"}
+        for d in presentation.decisions
+    ):
+        return "Actionable"
+    return "Hold / Recorded"
+
+
+def _history_target_signal(presentation: OutcomePresentation) -> str:
+    if presentation.arch149_preview is not None:
+        return _history_a149_target(presentation.arch149_preview)
+    for decision in presentation.decisions:
+        match = _SELECTED_SYMBOLS_RE.search(decision.rationale)
+        if match:
+            symbols = [tok.strip() for tok in match.group(1).split(",") if tok.strip()]
+            if symbols:
+                return ", ".join(symbols)
+    actionable = [
+        f"{d.action.upper()} {d.symbol}"
+        for d in presentation.decisions
+        if d.action.upper() in {"BUY", "SELL"}
+    ]
+    if actionable:
+        return ", ".join(actionable[:4])
+    return "Hold"
+
+
+def _history_universe_label(presentation: OutcomePresentation) -> str:
+    count = len(presentation.decisions)
+    if count == 0:
+        return "—"
+    return f"{count} ETFs" if count > 1 else "1 symbol"
+
+
+def _history_summary(presentation: OutcomePresentation) -> str:
+    if presentation.preview_legs:
+        return f"{len(presentation.preview_legs)} preview leg(s)"
+    signal_date: str | None = None
+    for decision in presentation.decisions:
+        match = _SIGNAL_DATE_RE.search(decision.rationale)
+        if match:
+            signal_date = match.group(1)
+            break
+    actionable_count = sum(
+        1
+        for d in presentation.decisions
+        if d.action.upper() in {"BUY", "SELL", "REBALANCE"}
+    )
+    if signal_date is not None:
+        if actionable_count > 0:
+            return f"Signal {signal_date} · {actionable_count} actionable"
+        return f"Signal {signal_date} · no rebalance needed"
+    if actionable_count > 0:
+        return f"{actionable_count} actionable decision(s)"
+    if presentation.diagnostics:
+        return presentation.diagnostics[0][:80]
+    return "No rebalance needed"
+
+
+def _format_observed_order_status(order: OrderObservation) -> str:
+    label = order.state.replace("_", " ").strip().title()
+    if order.pending:
+        suffix = "Unresolved" if order.state_uncertain else "Pending"
+        return f"{label} ({suffix})"
+    return label
+
+
+def _format_observed_order_owner(
+    order: OrderObservation,
+    *,
+    bot1_ids: frozenset[str],
+    bot2_ids: frozenset[str],
+) -> str:
+    if order.order_id in bot1_ids:
+        return "Bot 1 (PM)"
+    if order.order_id in bot2_ids:
+        return "Bot 2 (Intraday)"
+    if order.ownership is OrderOwnership.BOT:
+        return "Bot 1 (PM)"
+    if order.ownership is OrderOwnership.EXTERNAL:
+        return "Manual / External"
+    return "Unattributed"
+
+
 def _history_a149_target(preview: Arch149PreviewDisplay | None) -> str:
     if preview is None:
         return "—"
@@ -4991,7 +5633,7 @@ def _money(value: Decimal | str | None) -> str:
 def _format_timestamp(value: datetime | None) -> str:
     if value is None:
         return "—"
-    return value.strftime("%Y-%m-%d %H:%M UTC")
+    return _format_pacific_timestamp(value)
 
 
 def _format_countdown(seconds: float | None) -> str:

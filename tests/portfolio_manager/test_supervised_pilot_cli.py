@@ -1813,3 +1813,140 @@ def test_two_phase_rebalance_halts_phase_2_on_sell_reconciliation_mismatch(
     assert [(c["side"], c["symbol"]) for c in transport.place_calls] == [
         ("SELL", "QQQ")
     ]
+
+
+def test_supervised_pilot_coexistence_reserves_bot2_budget_and_syncs_shared_registry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trading_bot.portfolio_manager.bot_isolation import (
+        BotId,
+        SharedOrderOwnershipRegistry,
+    )
+
+    _patch_packet_admission(monkeypatch)
+    packet_dir = tmp_path / "packet"
+    packet_dir.mkdir(parents=True, exist_ok=True)
+    # $100 cash account; Bot 2 configured to 50% ($50 reserved -> Bot 1 sleeve $50)
+    obs_file = _write_shadow_observation_json(
+        tmp_path / "obs.json",
+        observed_at=_IN_WINDOW_UTC,
+        cash="100.00",
+    )
+    raw_obs = json.loads(obs_file.read_text(encoding="utf-8"))
+    bot2_order_id = "11111111-2222-3333-4444-555555555555"
+    raw_obs["order_pages"] = [
+        {
+            "data": {
+                "orders": [
+                    {
+                        "agent_initiated": True,
+                        "average_price": None,
+                        "created_at": _IN_WINDOW_UTC.isoformat().replace("+00:00", "Z"),
+                        "cumulative_quantity": "0",
+                        "dollar_based_amount": None,
+                        "executions": [],
+                        "fees": "0.00",
+                        "id": bot2_order_id,
+                        "instrument_id": "inst-NVDA",
+                        "last_transaction_at": None,
+                        "market_hours": "regular_hours",
+                        "placed_agent": "agent",
+                        "price": None,
+                        "quantity": "0.10",
+                        "ref_id": None,
+                        "reject_reason": None,
+                        "side": "buy",
+                        "state": "queued",
+                        "stop_price": None,
+                        "symbol": "NVDA",
+                        "time_in_force": "gfd",
+                        "trigger": "immediate",
+                        "type": "market",
+                    }
+                ],
+                "next": None,
+            }
+        }
+    ]
+    obs_file.write_text(json.dumps(raw_obs), encoding="utf-8")
+    bot2_root = tmp_path / "bot2-data"
+    bot2_root.mkdir(parents=True, exist_ok=True)
+    (bot2_root / "bot2_preferences.json").write_text(
+        json.dumps(
+            {
+                "schema": "bot2-path-a-preferences/v1",
+                "allocation_pct": "50",
+                "hard_cap_usd": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    registry = SharedOrderOwnershipRegistry(tmp_path / "shared-registry")
+    registry.register_order(
+        account_fingerprint=_ACCOUNT_FINGERPRINT,
+        broker_order_id=bot2_order_id,
+        ref_id="bot2-ref-1",
+        bot_id=BotId.INTRADAY_BOT2,
+        symbol="NVDA",
+        side="BUY",
+        recorded_at=_IN_WINDOW_UTC,
+    )
+
+    transport = FakeBrokerTransport()
+    result = pilot.run_supervised_pilot(
+        action="execute-live",
+        state_root=tmp_path / "state",
+        packet_dir=packet_dir,
+        observation_file=obs_file,
+        max_order_notional=Decimal("100.00"),
+        max_session_notional=Decimal("100.00"),
+        execute_live_orders=True,
+        owner_live_consent=True,
+        live_order_dispatch_enabled=True,
+        now_utc=_IN_WINDOW_UTC,
+        transport=transport,
+        confirm_order_fn=lambda intent, _rev: pilot.expected_confirmation_phrase(
+            intent
+        ),
+        peer_bot_reserve_mode="auto_bot2",
+        bot2_data_root=bot2_root,
+        shared_order_registry=registry,
+    )
+
+    assert result["ok"] is True
+    assert result["reconciliation_clean"] is True
+    assert result["peer_bot_order_ids"] == [bot2_order_id]
+    assert result["peer_bot_reserved_cash_usd"] == "50.00"
+    assert result["bot1_investable_equity_usd"] == "50.00"
+    # Total Bot 1 BUY notional stays within Bot 1's $50 sleeve (leaving $50 for Bot 2)
+    total_buy_notional = sum(
+        Decimal(str(c["dollar_amount"])) for c in transport.place_calls
+    )
+    assert Decimal("0") < total_buy_notional <= Decimal("50.00")
+    # Bot 1 must have registered its submitted order IDs for Bot 2 to recognize
+    bot1_registered = registry.known_order_ids_for_bot(
+        account_fingerprint=_ACCOUNT_FINGERPRINT,
+        bot_id=BotId.PORTFOLIO_MANAGER_BOT1,
+    )
+    assert len(bot1_registered) == result["orders_placed"]
+    assert bot1_registered == {
+        f"rh-pilot-order-{idx}" for idx in range(1, int(result["orders_placed"]) + 1)
+    }
+
+    # Corrupt bot2_preferences.json must fail closed
+    (bot2_root / "bot2_preferences.json").write_text("{bad-json", encoding="utf-8")
+    with pytest.raises(
+        pilot.SupervisedPilotCliError, match="PEER_BOT_ISOLATION_FAILED"
+    ):
+        pilot.run_supervised_pilot(
+            action="review-only",
+            state_root=tmp_path / "state-corrupt",
+            packet_dir=packet_dir,
+            observation_file=obs_file,
+            now_utc=_IN_WINDOW_UTC,
+            peer_bot_reserve_mode="auto_bot2",
+            bot2_data_root=bot2_root,
+            shared_order_registry=registry,
+        )

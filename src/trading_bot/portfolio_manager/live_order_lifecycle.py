@@ -29,7 +29,6 @@ from zoneinfo import ZoneInfo
 from trading_bot.domain._validation import normalize_utc
 from trading_bot.market_calendar.nyse import NYSEMarketCalendar
 from trading_bot.portfolio_manager.gui_preferences import resolve_data_dirs
-from trading_bot.portfolio_manager.market_data import XNYS_REGULAR_CLOSE_LOCAL
 from trading_bot.portfolio_manager.models import OrderObservation, PortfolioObservation
 from trading_bot.portfolio_manager.supervised_execution import (
     StoredExecutionIntent,
@@ -37,6 +36,7 @@ from trading_bot.portfolio_manager.supervised_execution import (
     SupervisedExecutionError,
     SupervisedExecutionStore,
 )
+from trading_bot.portfolio_manager.trading_window import nyse_session_close_utc
 
 _NEW_YORK: Final[ZoneInfo] = ZoneInfo("America/New_York")
 _HEX64: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
@@ -139,17 +139,14 @@ def _session_pre_close_cutoff_utc(
     calendar: NYSEMarketCalendar,
     cutoff_minutes: int,
 ) -> datetime:
-    """Return the pre-close cancellation cutoff UTC timestamp for ``now_utc``."""
+    """Return the pre-close cancellation cutoff UTC timestamp for ``now_utc``.
+
+    Accounts for NYSE 13:00 ET early-close sessions (e.g. Christmas Eve,
+    day after Thanksgiving, July 3 when a trading day) as well as any custom
+    ``calendar.session_close_utc`` override.
+    """
     ny_date = now_utc.astimezone(_NEW_YORK).date()
-    custom = getattr(calendar, "session_close_utc", None)
-    if callable(custom):
-        close_utc = normalize_utc(custom(ny_date), "session_close_utc")
-    else:
-        close_utc = datetime.combine(
-            ny_date,
-            XNYS_REGULAR_CLOSE_LOCAL,
-            tzinfo=_NEW_YORK,
-        ).astimezone(UTC)
+    close_utc = nyse_session_close_utc(ny_date, calendar=calendar)
     return close_utc - timedelta(minutes=cutoff_minutes)
 
 

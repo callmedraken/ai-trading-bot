@@ -72,7 +72,7 @@ def _fourth_thursday_of_november(year: int) -> date:
     return first + timedelta(days=offset + 21)
 
 
-def _is_nyse_early_close(session_date: date) -> bool:
+def is_nyse_early_close(session_date: date) -> bool:
     """Return True for standard NYSE 13:00 ET early-close trading sessions.
 
     Assumes ``session_date`` is already confirmed to be a valid NYSE trading
@@ -91,6 +91,36 @@ def _is_nyse_early_close(session_date: date) -> bool:
     if session_date.month == 7 and session_date.day == 3:
         return True
     return False
+
+
+_is_nyse_early_close = is_nyse_early_close
+
+
+def nyse_session_close_local(session_date: date) -> time:
+    """Return the local ``America/New_York`` close time for an NYSE session."""
+    return (
+        XNYS_EARLY_CLOSE_LOCAL
+        if is_nyse_early_close(session_date)
+        else XNYS_REGULAR_CLOSE_LOCAL
+    )
+
+
+def nyse_session_close_utc(
+    session_date: date,
+    *,
+    calendar: NYSEMarketCalendar | None = None,
+) -> datetime:
+    """Return the UTC close timestamp for an NYSE session (early-close aware)."""
+    custom = (
+        getattr(calendar, "session_close_utc", None) if calendar is not None else None
+    )
+    if callable(custom):
+        return normalize_utc(custom(session_date), "session_close_utc")
+    return datetime.combine(
+        session_date,
+        nyse_session_close_local(session_date),
+        tzinfo=_NEW_YORK,
+    ).astimezone(UTC)
 
 
 class TradingWindowEvaluator:
@@ -191,11 +221,7 @@ class TradingWindowEvaluator:
         )
 
     def _session_window_bounds(self, session_date: date) -> tuple[datetime, datetime]:
-        close_local_time = (
-            XNYS_EARLY_CLOSE_LOCAL
-            if _is_nyse_early_close(session_date)
-            else XNYS_REGULAR_CLOSE_LOCAL
-        )
+        close_local_time = nyse_session_close_local(session_date)
         open_utc = datetime.combine(
             session_date, XNYS_REGULAR_OPEN_LOCAL, tzinfo=_NEW_YORK
         ).astimezone(UTC) + timedelta(minutes=self._open_buffer_minutes)
@@ -259,5 +285,8 @@ __all__ = [
     "TradingWindowState",
     "XNYS_EARLY_CLOSE_LOCAL",
     "XNYS_REGULAR_OPEN_LOCAL",
+    "is_nyse_early_close",
+    "nyse_session_close_local",
+    "nyse_session_close_utc",
     "resolve_latest_settled_session",
 ]

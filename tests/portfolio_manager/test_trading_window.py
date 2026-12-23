@@ -349,3 +349,104 @@ def test_resolve_latest_settled_session_fail_closed() -> None:
 
     with pytest.raises(TradingWindowError):
         resolve_latest_settled_session(datetime(2101, 1, 1, 0, 5, tzinfo=UTC))
+
+
+def test_early_close_propagation_to_lifecycle_sleep_guard_and_runtime(
+    tmp_path,
+) -> None:
+    """Verify 13:00 ET early closes propagate across lifecycle, sleep guard, runtime."""
+    from trading_bot.portfolio_manager.autonomous_runtime import (
+        _session_close_utc as runtime_session_close_utc,
+    )
+    from trading_bot.portfolio_manager.live_order_lifecycle import (
+        _session_pre_close_cutoff_utc,
+    )
+    from trading_bot.portfolio_manager.trading_window import (
+        nyse_session_close_local,
+        nyse_session_close_utc,
+    )
+    from trading_bot.portfolio_manager.windows_resilience import (
+        is_market_sleep_guard_window,
+    )
+
+    cal = NYSEMarketCalendar()
+    # Christmas Eve 2026-12-24 (Thursday, EST): 13:00 ET = 18:00 UTC.
+    assert nyse_session_close_local(date(2026, 12, 24)).hour == 13
+    assert nyse_session_close_utc(date(2026, 12, 24), calendar=cal) == datetime(
+        2026, 12, 24, 18, 0, tzinfo=UTC
+    )
+    # Regular session 2026-12-23 (Wednesday, EST): 16:00 ET = 21:00 UTC.
+    assert nyse_session_close_local(date(2026, 12, 23)).hour == 16
+    assert nyse_session_close_utc(date(2026, 12, 23), calendar=cal) == datetime(
+        2026, 12, 23, 21, 0, tzinfo=UTC
+    )
+
+    # Pre-close auto-cancel cutoff (15 min before close):
+    # Dec 24 -> 12:45 ET (17:45 UTC); Dec 23 -> 15:45 ET (20:45 UTC).
+    assert _session_pre_close_cutoff_utc(
+        datetime(2026, 12, 24, 15, 0, tzinfo=UTC), cal, 15
+    ) == datetime(2026, 12, 24, 17, 45, tzinfo=UTC)
+    assert _session_pre_close_cutoff_utc(
+        datetime(2026, 12, 23, 15, 0, tzinfo=UTC), cal, 15
+    ) == datetime(2026, 12, 23, 20, 45, tzinfo=UTC)
+
+    # Autonomous runtime session close rolls over at 13:00 ET on Dec 24.
+    assert runtime_session_close_utc(date(2026, 12, 24), cal) == datetime(
+        2026, 12, 24, 18, 0, tzinfo=UTC
+    )
+
+    # Windows sleep guard releases at 13:10 ET on Dec 24, and is off on Dec 25.
+    assert (
+        is_market_sleep_guard_window(
+            datetime(2026, 12, 24, 18, 5, tzinfo=UTC), calendar=cal
+        )
+        is True
+    )
+    assert (
+        is_market_sleep_guard_window(
+            datetime(2026, 12, 24, 18, 15, tzinfo=UTC), calendar=cal
+        )
+        is False
+    )
+    assert (
+        is_market_sleep_guard_window(
+            datetime(2026, 12, 25, 16, 0, tzinfo=UTC), calendar=cal
+        )
+        is False
+    )
+
+
+def test_weekly_research_runs_on_last_session_before_holiday_friday(tmp_path) -> None:
+    """When Friday is an NYSE holiday (e.g. Christmas), run weekly research Thu."""
+    from trading_bot.portfolio_manager.gui_autonomous_live_loop import (
+        ContinuousLiveConfig,
+        ContinuousLiveController,
+    )
+    from trading_bot.portfolio_manager.gui_preferences import resolve_data_dirs
+    from trading_bot.portfolio_manager.research_daemon import (
+        LATEST_PIVOT_EVIDENCE_FILENAME,
+    )
+
+    fp = "a" * 64
+    dirs = resolve_data_dirs(tmp_path)
+    dirs.ensure_exists()
+    (dirs.state_dir / LATEST_PIVOT_EVIDENCE_FILENAME).write_text("{}", encoding="utf-8")
+
+    ctrl = ContinuousLiveController(
+        data_root=tmp_path,
+        account_fingerprint=fp,
+        armed_at_utc=datetime(2026, 12, 23, 14, 0, tzinfo=UTC),
+        config=ContinuousLiveConfig(research_cadence="weekly", research_weekday=4),
+        execute_session_fn=lambda: {},
+    )
+    # Normal week (Fri 2026-12-18 is a trading session): Thu False, Fri True.
+    assert ctrl._should_run_research(date(2026, 12, 17)) is False
+    assert ctrl._should_run_research(date(2026, 12, 18)) is True
+
+    # Christmas week (Fri 2026-12-25 is a holiday): Wed False, Thu True.
+    assert ctrl._should_run_research(date(2026, 12, 23)) is False
+    assert ctrl._should_run_research(date(2026, 12, 24)) is True
+
+    # Good Friday week (Fri 2026-04-03 is a holiday): Wed False, Thu True.
+    assert ctrl._should_run_research(date(2026, 4, 1)) is False
+    assert ctrl._should_run_research(date(2026, 4, 2)) is True

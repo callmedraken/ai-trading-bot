@@ -26,11 +26,13 @@ from zoneinfo import ZoneInfo
 from trading_bot.domain._validation import normalize_utc
 from trading_bot.market_calendar.nyse import NYSEMarketCalendar
 from trading_bot.portfolio_manager.gui_preferences import resolve_data_dirs
+from trading_bot.portfolio_manager.trading_window import is_nyse_early_close
 
 ES_CONTINUOUS: Final[int] = 0x80000000
 ES_SYSTEM_REQUIRED: Final[int] = 0x00000001
 SLEEP_GUARD_START_ET: Final[time] = time(8, 55)
 SLEEP_GUARD_END_ET: Final[time] = time(16, 10)
+SLEEP_GUARD_EARLY_CLOSE_END_ET: Final[time] = time(13, 10)
 ARMED_MARKER_SCHEMA: Final[str] = "pm-armed-session-marker/v1"
 ARMED_MARKER_FILENAME: Final[str] = "continuous-live-armed-marker.json"
 _NEW_YORK: Final[ZoneInfo] = ZoneInfo("America/New_York")
@@ -42,14 +44,23 @@ def is_market_sleep_guard_window(
     *,
     calendar: NYSEMarketCalendar | None = None,
 ) -> bool:
-    """Return True if ``now_utc`` falls in the NYSE ``08:55–16:10 ET`` window."""
+    """Return True if ``now_utc`` falls in the NYSE market sleep-guard window.
+
+    Uses ``08:55–16:10 ET`` on regular NYSE sessions and ``08:55–13:10 ET`` on
+    standard NYSE 13:00 ET early-close sessions.
+    """
     utc_dt = normalize_utc(now_utc, field_name="now_utc")
     ny_dt = utc_dt.astimezone(_NEW_YORK)
     cal = NYSEMarketCalendar() if calendar is None else calendar
     if not cal.is_trading_session(utc_dt):
         return False
     local_t = ny_dt.time()
-    return SLEEP_GUARD_START_ET <= local_t <= SLEEP_GUARD_END_ET
+    end_et = (
+        SLEEP_GUARD_EARLY_CLOSE_END_ET
+        if is_nyse_early_close(ny_dt.date())
+        else SLEEP_GUARD_END_ET
+    )
+    return SLEEP_GUARD_START_ET <= local_t <= end_et
 
 
 def _default_win32_set_thread_execution_state(flags: int) -> bool:
@@ -244,6 +255,7 @@ __all__ = [
     "ES_CONTINUOUS",
     "ES_SYSTEM_REQUIRED",
     "PostRebootDisarmedNotice",
+    "SLEEP_GUARD_EARLY_CLOSE_END_ET",
     "SLEEP_GUARD_END_ET",
     "SLEEP_GUARD_START_ET",
     "WindowsSleepGuard",

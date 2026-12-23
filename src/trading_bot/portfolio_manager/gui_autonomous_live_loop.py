@@ -27,14 +27,16 @@ import re
 import sqlite3
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from pathlib import Path
 from threading import Event, Lock
 from typing import Final
+from zoneinfo import ZoneInfo
 
 from trading_bot.domain._validation import normalize_utc
+from trading_bot.market_calendar.nyse import NYSEMarketCalendar
 from trading_bot.portfolio_manager.autonomous_runtime import (
     AutonomousRuntimeError,
     EquityCurveStore,
@@ -84,6 +86,7 @@ from trading_bot.portfolio_manager.windows_resilience import (
 
 DEFAULT_PRE_OPEN_CHECK_MINUTES: Final[int] = 30
 LIVE_SESSION_LEDGER_FILENAME: Final[str] = "continuous-live-sessions.sqlite3"
+_NEW_YORK: Final[ZoneInfo] = ZoneInfo("America/New_York")
 _HEX64: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -447,8 +450,21 @@ class ContinuousLiveController:
             return False
         if cadence == "every_session":
             return True
-        if session_date.weekday() == self._config.research_weekday:
+        target_weekday = self._config.research_weekday
+        if session_date.weekday() == target_weekday:
             return True
+        if session_date.weekday() < target_weekday:
+            target_date = session_date + timedelta(
+                days=target_weekday - session_date.weekday()
+            )
+            cal = NYSEMarketCalendar()
+            target_noon = datetime.combine(
+                target_date, time(12, 0), tzinfo=_NEW_YORK
+            ).astimezone(UTC)
+            if not cal.is_trading_session(target_noon):
+                prev_session = cal.previous_session(target_noon).session_date
+                if session_date == prev_session:
+                    return True
         evidence_path = self._dirs.state_dir / LATEST_PIVOT_EVIDENCE_FILENAME
         return not evidence_path.exists()
 

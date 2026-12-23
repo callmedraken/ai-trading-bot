@@ -33,7 +33,6 @@ from trading_bot.market_calendar.exceptions import (
     InvalidCalendarInputError,
 )
 from trading_bot.market_calendar.nyse import NYSEMarketCalendar
-from trading_bot.portfolio_manager.market_data import XNYS_REGULAR_CLOSE_LOCAL
 from trading_bot.portfolio_manager.models import (
     AccountBinding,
     PortfolioObservation,
@@ -46,6 +45,7 @@ from trading_bot.portfolio_manager.trading_window import (
     TradingWindowAssessment,
     TradingWindowEvaluator,
     TradingWindowState,
+    nyse_session_close_utc,
 )
 
 _NEW_YORK: Final[ZoneInfo] = ZoneInfo("America/New_York")
@@ -172,14 +172,7 @@ def _session_close_utc(
     session_date: date,
     calendar: NYSEMarketCalendar,
 ) -> datetime:
-    custom = getattr(calendar, "session_close_utc", None)
-    if callable(custom):
-        return normalize_utc(custom(session_date), "session_close_utc")
-    return datetime.combine(
-        session_date,
-        XNYS_REGULAR_CLOSE_LOCAL,
-        tzinfo=_NEW_YORK,
-    ).astimezone(UTC)
+    return nyse_session_close_utc(session_date, calendar=calendar)
 
 
 def _normalize_benchmark_pair(

@@ -1472,3 +1472,116 @@ def test_alpaca_fetcher_sip_403_falls_back_to_sip_plus_iex_and_paginates(
     assert snaps["KRE"].current_price == Decimal("58.9")
     assert any(r.get("feed") == "iex" for r in requests_seen)
     assert any(r.get("page_token") == "tok2" for r in requests_seen)
+
+
+def test_us_market_schedule_all_early_closes_and_special_holidays(
+    tmp_path: Path,
+) -> None:
+    """Verify deterministic early closes, special closures, live calendar & clock."""
+    from datetime import time
+    from zoneinfo import ZoneInfo
+
+    from trading_bot.intraday_bot import (
+        MarketClockStatus,
+        MarketSessionSchedule,
+        USMarketScheduleProvider,
+        deterministic_us_early_close_dates,
+        deterministic_us_market_session,
+        latest_reference_session_date,
+    )
+
+    et = ZoneInfo("America/New_York")
+
+    # 1. All 3 annual early closes (2025: July 3 Thu, Black Friday Nov 28, Dec 24 Wed)
+    early_2025 = deterministic_us_early_close_dates(2025)
+    assert early_2025 == frozenset(
+        {date(2025, 7, 3), date(2025, 11, 28), date(2025, 12, 24)}
+    )
+    # 2026: July 4 is Saturday -> July 3 is a FULL observed holiday, NOT early close!
+    early_2026 = deterministic_us_early_close_dates(2026)
+    assert early_2026 == frozenset({date(2026, 11, 27), date(2026, 12, 24)})
+    assert deterministic_us_market_session(date(2026, 7, 3)) is None
+
+    # 2. Christmas Eve 2026-12-24 schedules at 12:50 ET (close 13:00 ET)
+    xmas_eve_morning = datetime(2026, 12, 24, 10, 0, tzinfo=et).astimezone(_UTC)
+    sd, dec_utc, close_utc = next_path_a_decision_window(xmas_eve_morning)
+    assert sd == date(2026, 12, 24)
+    assert dec_utc.astimezone(et).time() == time(12, 50)
+    assert close_utc.astimezone(et).time() == time(13, 0)
+
+    # After 13:00 ET on 2026-12-24 -> skips Christmas (12-25) & weekend -> Mon 12-28
+    xmas_eve_after = datetime(2026, 12, 24, 13, 5, tzinfo=et).astimezone(_UTC)
+    sd2, dec2_utc, close2_utc = next_path_a_decision_window(xmas_eve_after)
+    assert sd2 == date(2026, 12, 28)
+    assert dec2_utc.astimezone(et).time() == time(15, 50)
+    assert close2_utc.astimezone(et).time() == time(16, 0)
+
+    # 3. Known special closure: 2025-01-09 (Jimmy Carter National Day of Mourning)
+    assert deterministic_us_market_session(date(2025, 1, 9)) is None
+    mourning_noon = datetime(2025, 1, 9, 12, 0, tzinfo=et).astimezone(_UTC)
+    sd_m, _, _ = next_path_a_decision_window(mourning_noon)
+    assert sd_m == date(2025, 1, 10)
+    assert latest_reference_session_date(mourning_noon) == date(2025, 1, 8)
+
+    # 4. Live exchange calendar catches brand-new unscheduled special closure
+    #    & ad-hoc 14:00 ET early close automatically.
+    def _live_cal(start: date, end: date) -> dict[date, MarketSessionSchedule]:
+        del start, end
+        return {
+            # Suppose 2027-04-14 is omitted (unscheduled special holiday)
+            # and 2027-04-15 has an ad-hoc 14:00 ET close.
+            date(2027, 4, 13): MarketSessionSchedule(
+                date(2027, 4, 13), time(9, 30), time(16, 0), "ALPACA_LIVE"
+            ),
+            date(2027, 4, 15): MarketSessionSchedule(
+                date(2027, 4, 15), time(9, 30), time(14, 0), "ALPACA_LIVE"
+            ),
+        }
+
+    live_provider = USMarketScheduleProvider(live_calendar_fetcher=_live_cal)
+    unscheduled_day = datetime(2027, 4, 14, 11, 0, tzinfo=et).astimezone(_UTC)
+    sd_u, dec_u, close_u = next_path_a_decision_window(
+        unscheduled_day, schedule=live_provider
+    )
+    assert sd_u == date(2027, 4, 15)
+    assert dec_u.astimezone(et).time() == time(13, 50)
+    assert close_u.astimezone(et).time() == time(14, 0)
+
+    # 5. Live calendar outage cleanly falls back to deterministic layer
+    def _failing_cal(start: date, end: date) -> dict[date, MarketSessionSchedule]:
+        del start, end
+        raise RuntimeError("offline")
+
+    fallback_provider = USMarketScheduleProvider(live_calendar_fetcher=_failing_cal)
+    sd_fb, dec_fb, _ = next_path_a_decision_window(
+        xmas_eve_morning, schedule=fallback_provider
+    )
+    assert sd_fb == date(2026, 12, 24)
+    assert dec_fb.astimezone(et).time() == time(12, 50)
+    assert fallback_provider.last_live_error is not None
+
+    # 6. Live /v2/clock fail-closed guard skips cycle on surprise market halt
+    #    & dashboard countdown clearly shows Early Close label.
+    halted_provider = USMarketScheduleProvider(
+        live_clock_fetcher=lambda: MarketClockStatus(
+            is_open=False,
+            timestamp_utc=datetime(2026, 12, 24, 12, 51, tzinfo=et).astimezone(_UTC),
+        )
+    )
+    ctrl = PathADesktopController(
+        data_root=tmp_path / "bot2_holiday_test",
+        snapshot_fetcher=lambda sd, ts: _universe_snapshots(sd),
+        schedule_provider=halted_provider,
+    )
+    try:
+        ctrl.start_loop()
+        snap = ctrl.build_snapshot(xmas_eve_morning)
+        assert "12:50 ET (Early Close)" in snap.countdown_text
+        at_early_window = datetime(2026, 12, 24, 12, 51, tzinfo=et).astimezone(_UTC)
+        assert ctrl.maybe_run_scheduled_cycle(at_early_window) is None
+        assert any(
+            "EXCHANGE_CLOCK_CLOSED" in h
+            for h in ctrl.build_snapshot(at_early_window).recent_alert_headlines
+        )
+    finally:
+        ctrl.close()

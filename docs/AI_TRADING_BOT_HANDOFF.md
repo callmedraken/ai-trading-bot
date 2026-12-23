@@ -2,9 +2,9 @@
 
 ## Current transition — BOT2-PATH-A-DESKTOP-Q1 Bot 2 Path A (`E1c_All24`) desktop app, Robinhood OAuth read-only, Discord alerts, and `IntradayBot.exe`
 
-Verified `develop` baseline `ac30163c372c4e9ad49bf1d052abf87183060495` / tree
-`1cea0e50ed40c5898a32743187bd72f92a9d2ea4` (hosted FULL CI `50901497195`
-100% green; `25/25` Bot 2 tests passing; **zero changes to
+Verified `develop` baseline `5e9b3fada88fcd78c708706f1af2ae14247158d5` / tree
+`e94c2985388e84e41d2122d8817b07a62bace783` (hosted FULL CI `51306075384`
+100% green; `26/26` Bot 2 tests passing; **zero changes to
 `src/trading_bot/portfolio_manager/`**) completes the Bot 2 Path A desktop
 implementation:
 
@@ -31,9 +31,13 @@ implementation:
   - `discord_alerts.py`: isolated `[BOT 2 INTRADAY]` webhook stored in Windows
     Credential Manager (`AI_TRADING_BOT_BOT2_DISCORD_WEBHOOK_V1`).
 - **Polished Desktop App & Standalone Build:**
-  - `desktop_app.py`, `path_a_controller.py`, `gui_preferences.py`: Dark/Light
-    PySide6 UI with 4 tabs — `Dashboard` (KPI cards, live `15:50 ET` scheduler,
-    Open Lots + 24-ETF IBS Watchlist), `Performance` (Bot 2 Path A vs. `SPY`
+  - `desktop_app.py`, `path_a_controller.py`, `market_schedule.py`,
+    `gui_preferences.py`: Dark/Light PySide6 UI with 4 tabs — `Dashboard`
+    (KPI cards, two-layer US equity holiday / early-close / live Alpaca
+    `/v2/calendar` & `/v2/clock` schedule guard handling all 10 annual US
+    holidays, all 3 annual `13:00 ET` half-days at `12:50 ET`, known &
+    unscheduled special closures, and fail-closed live clock halts; Open Lots
+    + 24-ETF IBS Watchlist), `Performance` (Bot 2 Path A vs. `SPY`
     Buy & Hold chart + Return/Alpha/Win-Rate KPIs backed by
     `path_a_equity_curve`), `History` (Closed Trades + Daily 15:50 ET Cycles),
     and `Settings` (Discord webhook, capital allocation/cap, theme, Robinhood

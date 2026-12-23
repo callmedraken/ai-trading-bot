@@ -6,8 +6,8 @@ Following Arch 153 intraday research (`2016–2023` development, `2024–2026` s
 holdout) and a clean 10-year (`2017–2026`) apples-to-apples allocation audit vs.
 Bot 1 PM (`strategy_k`) and `SPY`, **Bot 2 (`src/trading_bot/intraday_bot/`)**
 has locked its production strategy and completed its standalone Windows desktop
-application through `develop` commit `ac30163c372c4e9ad49bf1d052abf87183060495`
-(tree `1cea0e50ed40c5898a32743187bd72f92a9d2ea4`, hosted FULL CI `50901497195`
+application through `develop` commit `5e9b3fada88fcd78c708706f1af2ae14247158d5`
+(tree `e94c2985388e84e41d2122d8817b07a62bace783`, hosted FULL CI `51306075384`
 100% green) while leaving **Bot 1 (`src/trading_bot/portfolio_manager/`) 100%
 untouched**:
 
@@ -41,8 +41,11 @@ untouched**:
     future live use).
 - **Polished Desktop Console, Settings Tab & Standalone `.exe`:**
   - Dark/Light PySide6 desktop app (`desktop_app.py`, `path_a_controller.py`,
-    `gui_preferences.py`) with 4 tabs: **`Dashboard`** (KPI cards, live
-    `15:50 ET` holiday-aware countdown, Open Lots + 24-ETF IBS Watchlist),
+    `market_schedule.py`, `gui_preferences.py`) with 4 tabs: **`Dashboard`**
+    (KPI cards, two-layer US equity holiday / early-close / live Alpaca
+    `/v2/calendar` & `/v2/clock` schedule guard that automatically shifts
+    decision time to `12:50 ET (Early Close)` on half-days and skips all
+    annual & unscheduled special closures, Open Lots + 24-ETF IBS Watchlist),
     **`Performance`** (Bot 2 Path A vs. `SPY` Buy & Hold dual-line chart,
     Return/Alpha/Win-Rate KPIs backed by `path_a_equity_curve` in SQLite),
     **`History`** (Closed Trades + Daily 15:50 ET Cycles), and **`Settings`**

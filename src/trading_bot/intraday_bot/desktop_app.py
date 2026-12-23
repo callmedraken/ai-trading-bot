@@ -440,14 +440,15 @@ def compute_path_a_countdown(
     *,
     now_utc: datetime,
     decision_at_utc: datetime,
+    decision_label: str = "15:50 ET",
 ) -> str:
-    """Return human-readable countdown text to the daily 15:50 ET Path A window."""
+    """Return human-readable countdown text to the daily Path A decision window."""
     now_norm = normalize_utc(now_utc, "now_utc")
     dec_norm = normalize_utc(decision_at_utc, "decision_at_utc")
     remaining = int((dec_norm - now_norm).total_seconds())
     if remaining <= 0:
-        return "15:50 ET Decision Window: READY / COMPLETED"
-    return f"Next 15:50 ET Decision in {_format_hms(remaining)}"
+        return f"{decision_label} Decision Window: READY / COMPLETED"
+    return f"Next {decision_label} Decision in {_format_hms(remaining)}"
 
 
 def build_path_a_stylesheet(theme: str = "dark") -> str:

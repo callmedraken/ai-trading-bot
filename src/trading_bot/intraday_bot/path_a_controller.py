@@ -20,6 +20,11 @@ from trading_bot.intraday_bot.desktop_app import (
     compute_path_a_countdown,
 )
 from trading_bot.intraday_bot.execution_engine import ExecutionMode
+from trading_bot.intraday_bot.market_schedule import (
+    AlpacaMarketCalendarClient,
+    MarketSessionSchedule,
+    USMarketScheduleProvider,
+)
 from trading_bot.intraday_bot.path_a_data import AlpacaPathASnapshotFetcher
 from trading_bot.intraday_bot.path_a_runner import (
     PathABrokerAdapterProtocol,
@@ -46,50 +51,65 @@ _ET = ZoneInfo("America/New_York")
 _DEFAULT_SHADOW_ACCOUNT_FP = "0" * 64
 
 
+def _minutes_before_close(hour_et: int, minute_et: int) -> int:
+    return max(1, (16 * 60) - (hour_et * 60 + minute_et))
+
+
+def resolve_next_path_a_session(
+    now_utc: datetime,
+    *,
+    calendar: NYSEMarketCalendar | None = None,
+    schedule: USMarketScheduleProvider | None = None,
+) -> MarketSessionSchedule:
+    """Return active or next open US equity session (early-close & holiday aware)."""
+    provider = schedule or USMarketScheduleProvider(calendar=calendar)
+    now_norm = normalize_utc(now_utc, "now_utc")
+    today_et = now_norm.astimezone(_ET).date()
+    today_sess = provider.session_for_date(today_et, now_utc=now_norm)
+    if today_sess is not None and now_norm < today_sess.close_utc:
+        return today_sess
+    return provider.next_session(today_et, now_utc=now_norm)
+
+
 def next_path_a_decision_window(
     now_utc: datetime,
     *,
     hour_et: int = 15,
     minute_et: int = 50,
     calendar: NYSEMarketCalendar | None = None,
+    schedule: USMarketScheduleProvider | None = None,
 ) -> tuple[date, datetime, datetime]:
-    """Return ``(session_date, decision_at_utc, close_at_utc)`` for next 15:50 ET."""
-    cal = calendar or NYSEMarketCalendar()
-    now_norm = normalize_utc(now_utc, "now_utc")
-    now_et = now_norm.astimezone(_ET)
+    """Return ``(session_date, decision_at_utc, close_at_utc)`` for next decision.
 
-    if cal.is_trading_session(now_norm):
-        today_close_et = datetime.combine(now_et.date(), time(16, 0), tzinfo=_ET)
-        if now_et < today_close_et:
-            dec_et = datetime.combine(
-                now_et.date(), time(hour_et, minute_et), tzinfo=_ET
-            )
-            return (
-                now_et.date(),
-                dec_et.astimezone(UTC),
-                today_close_et.astimezone(UTC),
-            )
-
-    nxt = cal.next_session(now_norm).session_date
-    dec_et = datetime.combine(nxt, time(hour_et, minute_et), tzinfo=_ET)
-    close_et = datetime.combine(nxt, time(16, 0), tzinfo=_ET)
-    return nxt, dec_et.astimezone(UTC), close_et.astimezone(UTC)
+    Automatically adjusts to ``close - 10 min`` (e.g. ``12:50 ET``) on US equity
+    early-close days (July 3, Black Friday, Christmas Eve, or exchange-announced
+    half-days) and skips all annual & special/unscheduled market closures.
+    """
+    sess = resolve_next_path_a_session(now_utc, calendar=calendar, schedule=schedule)
+    lead_min = _minutes_before_close(hour_et, minute_et)
+    return (
+        sess.session_date,
+        sess.decision_utc(minutes_before_close=lead_min),
+        sess.close_utc,
+    )
 
 
 def latest_reference_session_date(
     now_utc: datetime,
     *,
     calendar: NYSEMarketCalendar | None = None,
+    schedule: USMarketScheduleProvider | None = None,
 ) -> date:
-    """Return today's date if market has opened today, else prior NYSE trading date."""
-    cal = calendar or NYSEMarketCalendar()
+    """Return today's date if market has opened today, else prior open session."""
+    provider = schedule or USMarketScheduleProvider(calendar=calendar)
     now_norm = normalize_utc(now_utc, "now_utc")
-    now_et = now_norm.astimezone(_ET)
-    if cal.is_trading_session(now_norm):
-        open_et = datetime.combine(now_et.date(), time(9, 31), tzinfo=_ET)
-        if now_et >= open_et:
-            return now_et.date()
-    return cal.previous_session(now_norm).session_date
+    today_et = now_norm.astimezone(_ET).date()
+    today_sess = provider.session_for_date(today_et, now_utc=now_norm)
+    if today_sess is not None and now_norm >= today_sess.open_utc + timedelta(
+        minutes=1
+    ):
+        return today_et
+    return provider.previous_session(today_et, now_utc=now_norm).session_date
 
 
 class PathADesktopController:
@@ -113,6 +133,7 @@ class PathADesktopController:
         | None = None,
         alert_sink: IntradayAlertSinkProtocol | None = None,
         calendar: NYSEMarketCalendar | None = None,
+        schedule_provider: USMarketScheduleProvider | None = None,
         robinhood_status_label: str = "OFF",
         discord_enabled: bool = False,
     ) -> None:
@@ -123,6 +144,17 @@ class PathADesktopController:
         self._equity_fetcher = equity_fetcher
         self._quote_fetcher = quote_fetcher
         self._calendar = calendar or NYSEMarketCalendar()
+        if schedule_provider is not None:
+            self._schedule = schedule_provider
+        elif snapshot_fetcher is None:
+            cal_client = AlpacaMarketCalendarClient()
+            self._schedule = USMarketScheduleProvider(
+                calendar=self._calendar,
+                live_calendar_fetcher=cal_client.fetch_calendar,
+                live_clock_fetcher=cal_client.fetch_clock,
+            )
+        else:
+            self._schedule = USMarketScheduleProvider(calendar=self._calendar)
         self._store = IntradayStateStore(default_bot2_db_path(data_root))
         self._registry = SharedOrderOwnershipRegistry(
             data_root / "order_ownership.sqlite3"
@@ -297,12 +329,15 @@ class PathADesktopController:
     def build_snapshot(self, now_utc: datetime) -> PathADashboardSnapshot:
         """Build an immutable dashboard snapshot without blocking on network I/O."""
         now_norm = normalize_utc(now_utc, "now_utc")
-        session_date, decision_utc, _ = next_path_a_decision_window(
-            now_norm,
-            hour_et=self._config.decision_hour_et,
-            minute_et=self._config.decision_minute_et,
-            calendar=self._calendar,
+        lead_min = _minutes_before_close(
+            self._config.decision_hour_et, self._config.decision_minute_et
         )
+        sess = resolve_next_path_a_session(
+            now_norm, calendar=self._calendar, schedule=self._schedule
+        )
+        session_date = sess.session_date
+        decision_utc = sess.decision_utc(minutes_before_close=lead_min)
+        decision_label = sess.decision_label_et(minutes_before_close=lead_min)
         shadow_only = self._mode is ExecutionMode.READ_ONLY_SHADOW
         open_pos = self._store.list_open_path_a_positions(shadow_only=shadow_only)
         latched, latch_reason = self._store.get_kill_switch_latched()
@@ -311,11 +346,13 @@ class PathADesktopController:
             config=self._config,
         )
         if self._store.has_completed_path_a_run(session_date):
-            countdown = f"{session_date.isoformat()} 15:50 ET Cycle: COMPLETED"
+            countdown = f"{session_date.isoformat()} {decision_label} Cycle: COMPLETED"
         else:
             prefix = "[RUNNING] " if self._loop_running else "[STOPPED] "
             countdown = prefix + compute_path_a_countdown(
-                now_utc=now_norm, decision_at_utc=decision_utc
+                now_utc=now_norm,
+                decision_at_utc=decision_utc,
+                decision_label=decision_label,
             )
         return PathADashboardSnapshot(
             execution_mode=self._mode,
@@ -340,11 +377,19 @@ class PathADesktopController:
     def refresh_watchlist(self, now_utc: datetime) -> PathADashboardSnapshot:
         """Fetch latest 24-ETF SIP snapshots (read-only) and update IBS watchlist."""
         now_norm = normalize_utc(now_utc, "now_utc")
-        ref_date = latest_reference_session_date(now_norm, calendar=self._calendar)
-        query_end = (
-            now_norm
-            if ref_date == now_norm.astimezone(_ET).date()
+        ref_date = latest_reference_session_date(
+            now_norm, calendar=self._calendar, schedule=self._schedule
+        )
+        ref_sess = self._schedule.session_for_date(ref_date, now_utc=now_norm)
+        ref_close_utc = (
+            ref_sess.close_utc
+            if ref_sess is not None
             else datetime.combine(ref_date, time(16, 0), tzinfo=_ET).astimezone(UTC)
+        )
+        query_end = (
+            min(now_norm, ref_close_utc)
+            if ref_date == now_norm.astimezone(_ET).date()
+            else ref_close_utc
         )
         equity = self._resolve_equity()
         snapshots = self._snapshot_fetcher(ref_date, query_end)
@@ -374,21 +419,30 @@ class PathADesktopController:
     def maybe_run_scheduled_cycle(
         self, now_utc: datetime
     ) -> PathADailyRunReport | None:
-        """Execute today's 15:50 ET cycle if loop is running and inside window."""
+        """Execute today's decision cycle if loop is running and inside window."""
         if not self._loop_running:
             return None
         now_norm = normalize_utc(now_utc, "now_utc")
-        if not self._calendar.is_trading_session(now_norm):
+        if not self._schedule.is_trading_day(now_norm):
             return None
         session_date, decision_utc, close_utc = next_path_a_decision_window(
             now_norm,
             hour_et=self._config.decision_hour_et,
             minute_et=self._config.decision_minute_et,
             calendar=self._calendar,
+            schedule=self._schedule,
         )
         if not (decision_utc <= now_norm < close_utc - timedelta(seconds=30)):
             return None
         if self._store.has_completed_path_a_run(session_date):
+            return None
+        is_open, clock_reason = self._schedule.verify_market_open_for_execution(
+            require_live_clock=self._mode is ExecutionMode.LIVE_ARMED,
+        )
+        if not is_open:
+            self._append_headline(
+                f"Cycle {session_date.isoformat()} SKIPPED ({clock_reason})"
+            )
             return None
 
         equity = self._resolve_equity()
@@ -413,7 +467,9 @@ class PathADesktopController:
         """Latch kill switch, stop loop, and flatten ONLY Bot 2's tracked lots."""
         now_norm = normalize_utc(now_utc, "now_utc")
         self._loop_running = False
-        ref_date = latest_reference_session_date(now_norm, calendar=self._calendar)
+        ref_date = latest_reference_session_date(
+            now_norm, calendar=self._calendar, schedule=self._schedule
+        )
         closed = self._runner.trigger_emergency_flatten(
             session_date=ref_date,
             now_utc=now_norm,

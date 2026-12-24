@@ -650,9 +650,10 @@ def create_path_a_window(
 ) -> object:
     """Instantiate the polished PySide6 Path A (`E1c_All24`) Bot 2 window."""
     from PySide6.QtCore import QPointF, Qt, QTimer
-    from PySide6.QtGui import QColor, QPainter, QPen
+    from PySide6.QtGui import QCloseEvent, QColor, QFont, QIcon, QPainter, QPen, QPixmap
     from PySide6.QtWidgets import (
         QAbstractItemView,
+        QApplication,
         QComboBox,
         QDoubleSpinBox,
         QFormLayout,
@@ -664,7 +665,9 @@ def create_path_a_window(
         QLineEdit,
         QListWidget,
         QMainWindow,
+        QMenu,
         QPushButton,
+        QSystemTrayIcon,
         QTableWidget,
         QTableWidgetItem,
         QTabWidget,
@@ -822,6 +825,22 @@ def create_path_a_window(
             painter.drawText(left + plot_w - 72, rect.height() - 8, end_lbl)
             painter.end()
 
+    def _build_bot2_icon() -> QIcon:
+        """Render a crisp B2 badge icon for the taskbar & Windows system tray."""
+        pix = QPixmap(64, 64)
+        pix.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setBrush(QColor("#0f766e"))
+        painter.setPen(QPen(QColor("#34d399"), 3))
+        painter.drawRoundedRect(3, 3, 58, 58, 12, 12)
+        font = QFont("Segoe UI", 26, QFont.Weight.Bold)
+        painter.setFont(font)
+        painter.setPen(QColor("#ffffff"))
+        painter.drawText(pix.rect(), Qt.AlignmentFlag.AlignCenter, "B2")
+        painter.end()
+        return QIcon(pix)
+
     class PathABot2Window(QMainWindow):
         """Standalone desktop console for Bot 2 Path A (`E1c_All24` on Robinhood)."""
 
@@ -837,7 +856,14 @@ def create_path_a_window(
             self._pending_snapshot: PathADashboardSnapshot | None = None
             self._pending_error: str | None = None
             self._pending_rh_status: tuple[bool, str] | None = None
+            self._pending_tray_toast: tuple[str, str, bool] | None = None
             self._tick_count = 0
+            self._force_quit = False
+            self._minimized_to_tray_notified = False
+            self.tray_icon: QSystemTrayIcon | None = None
+            self._tray_loop_action: object | None = None
+            self._app_icon = _build_bot2_icon()
+            self.setWindowIcon(self._app_icon)
             self.setWindowTitle(f"{APP_DISPLAY_NAME} — Path A ({PATH_A_STRATEGY_ID})")
             self.resize(1060, 760)
             self.setStyleSheet(build_path_a_stylesheet(self._theme))
@@ -1192,6 +1218,7 @@ def create_path_a_window(
 
             self._sync_settings_from_controller()
             self._refresh_discord_status()
+            self._init_system_tray()
 
             self._timer = QTimer(self)
             self._timer.setInterval(1000)
@@ -1203,6 +1230,85 @@ def create_path_a_window(
                 snap = self._controller.build_snapshot(datetime.now(UTC))  # type: ignore[attr-defined]
                 self.apply_snapshot(snap)
                 self._timer.start()
+
+        def _init_system_tray(self) -> None:
+            if not QSystemTrayIcon.isSystemTrayAvailable():
+                return
+            tray = QSystemTrayIcon(self._app_icon, self)
+            tray.setToolTip("Bot 2 — Path A (READ_ONLY_SHADOW)")
+            menu = QMenu(self)
+            open_act = menu.addAction("Open Bot 2 Dashboard")
+            open_act.triggered.connect(self._restore_from_tray)
+            loop_act = menu.addAction("Start 15:50 ET Loop")
+            loop_act.triggered.connect(self._handle_start_stop_click)
+            self._tray_loop_action = loop_act
+            refresh_act = menu.addAction("Refresh Watchlist Now")
+            refresh_act.triggered.connect(self._handle_refresh_click)
+            menu.addSeparator()
+            exit_act = menu.addAction("Exit Bot 2")
+            exit_act.triggered.connect(self._exit_from_tray)
+            tray.setContextMenu(menu)
+            tray.activated.connect(self._handle_tray_activated)
+            tray.show()
+            self.tray_icon = tray
+
+        def _handle_tray_activated(self, reason: object) -> None:
+            if reason in (
+                QSystemTrayIcon.ActivationReason.Trigger,
+                QSystemTrayIcon.ActivationReason.DoubleClick,
+            ):
+                self._restore_from_tray()
+
+        def _restore_from_tray(self) -> None:
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+
+        def _exit_from_tray(self) -> None:
+            self._force_quit = True
+            if self.tray_icon is not None:
+                self.tray_icon.hide()
+            self.close()
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
+
+        def _notify_tray(
+            self, title: str, message: str, *, critical: bool = False
+        ) -> None:
+            if self.tray_icon is None or not self.tray_icon.isVisible():
+                return
+            icon = (
+                QSystemTrayIcon.MessageIcon.Critical
+                if critical
+                else QSystemTrayIcon.MessageIcon.Information
+            )
+            self.tray_icon.showMessage(title, message, icon, 5000)
+
+        def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+            loop_on = bool(
+                self._controller is not None
+                and getattr(self._controller, "loop_running", False)
+            )
+            if (
+                not self._force_quit
+                and loop_on
+                and self.tray_icon is not None
+                and self.tray_icon.isVisible()
+            ):
+                event.ignore()
+                self.hide()
+                if not self._minimized_to_tray_notified:
+                    self._minimized_to_tray_notified = True
+                    self._notify_tray(
+                        "Bot 2 Running in Tray",
+                        "Daily loop is active in the background. Double-click the "
+                        "B2 tray icon to reopen, or right-click to Exit Bot 2.",
+                    )
+                return
+            if self.tray_icon is not None:
+                self.tray_icon.hide()
+            super().closeEvent(event)
 
         def _data_root(self) -> Path:
             if self._controller is not None and hasattr(self._controller, "data_root"):
@@ -1412,12 +1518,16 @@ def create_path_a_window(
                     "background-color: #b45309; color: white; border: none; "
                     "font-weight: bold; padding: 9px 16px; border-radius: 6px;"
                 )
+                if self._tray_loop_action is not None:
+                    self._tray_loop_action.setText("Stop 15:50 ET Loop")  # type: ignore[attr-defined]
             else:
                 self.start_stop_button.setText("Start 15:50 ET Loop")
                 self.start_stop_button.setStyleSheet(
                     "background-color: #15803d; color: white; border: none; "
                     "font-weight: bold; padding: 9px 16px; border-radius: 6px;"
                 )
+                if self._tray_loop_action is not None:
+                    self._tray_loop_action.setText("Start 15:50 ET Loop")  # type: ignore[attr-defined]
 
         def _run_in_background(
             self, work: Callable[[], PathADashboardSnapshot]
@@ -1504,6 +1614,12 @@ def create_path_a_window(
                     self._controller.record_error(err)  # type: ignore[attr-defined]
                 else:
                     self.alerts_list.insertItem(0, err)
+                self._notify_tray("Bot 2 Worker Error", err, critical=True)
+
+            if self._pending_tray_toast is not None:
+                title, msg, crit = self._pending_tray_toast
+                self._pending_tray_toast = None
+                self._notify_tray(title, msg, critical=crit)
 
             if self._controller is None:
                 return
@@ -1515,7 +1631,15 @@ def create_path_a_window(
                     ctrl = self._controller
 
                     def _maybe_run() -> PathADashboardSnapshot:
-                        ctrl.maybe_run_scheduled_cycle(datetime.now(UTC))  # type: ignore[attr-defined]
+                        rep = ctrl.maybe_run_scheduled_cycle(datetime.now(UTC))  # type: ignore[attr-defined]
+                        if rep is not None:
+                            self._pending_tray_toast = (
+                                f"Bot 2 Cycle {rep.status}",
+                                f"{rep.session_date.isoformat()}: "
+                                f"exits={rep.exits_executed}, "
+                                f"entries={rep.entries_executed}",
+                                rep.status != "COMPLETED",
+                            )
                         return ctrl.build_snapshot(datetime.now(UTC))  # type: ignore[attr-defined]
 
                     self._run_in_background(_maybe_run)
@@ -1556,6 +1680,20 @@ def create_path_a_window(
             )
             self.countdown_label.setText(snapshot.countdown_text)
             self._update_connections_card()
+            if self.tray_icon is not None:
+                loop_tag = (
+                    "RUNNING"
+                    if (
+                        self._controller is not None
+                        and getattr(self._controller, "loop_running", False)
+                    )
+                    else "STOPPED"
+                )
+                self.tray_icon.setToolTip(
+                    f"Bot 2 — Path A ({snapshot.execution_mode.value}) | "
+                    f"{loop_tag} | Slots: {len(snapshot.open_positions)}/"
+                    f"{snapshot.max_positions}"
+                )
 
             self.positions_table.setRowCount(len(snapshot.open_positions))
             for row_idx, pos in enumerate(snapshot.open_positions):

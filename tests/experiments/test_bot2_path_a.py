@@ -1585,3 +1585,61 @@ def test_us_market_schedule_all_early_closes_and_special_holidays(
         )
     finally:
         ctrl.close()
+
+
+def test_path_a_window_has_b2_icon_and_tray_close_behavior(tmp_path: Path) -> None:
+    """Verify Path A window renders B2 badge icon and cleanly handles tray close."""
+    from PySide6.QtGui import QCloseEvent
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    del app
+    ctrl = PathADesktopController(
+        data_root=tmp_path / "bot2_tray_test",
+        snapshot_fetcher=lambda sd, ts: _universe_snapshots(sd),
+    )
+    try:
+        win = create_path_a_window(controller=ctrl)
+        assert not win.windowIcon().isNull()  # type: ignore[attr-defined]
+
+        # When loop is running and tray is visible, closeEvent minimizes to tray.
+        class _FakeTray:
+            def __init__(self) -> None:
+                self.visible = True
+                self.messages: list[tuple[str, str]] = []
+                self.tooltip = ""
+
+            def isVisible(self) -> bool:  # noqa: N802
+                return self.visible
+
+            def hide(self) -> None:
+                self.visible = False
+
+            def showMessage(self, title: str, msg: str, *args: object) -> None:  # noqa: N802
+                del args
+                self.messages.append((title, msg))
+
+            def setToolTip(self, tip: str) -> None:  # noqa: N802
+                self.tooltip = tip
+
+        fake_tray = _FakeTray()
+        win.tray_icon = fake_tray  # type: ignore[attr-defined]
+        ctrl.start_loop()
+        win.apply_snapshot(
+            ctrl.build_snapshot(datetime(2026, 12, 23, 15, 0, tzinfo=_UTC))
+        )  # type: ignore[attr-defined]
+        assert "RUNNING" in fake_tray.tooltip
+
+        ev1 = QCloseEvent()
+        win.closeEvent(ev1)  # type: ignore[attr-defined]
+        assert not ev1.isAccepted()
+        assert len(fake_tray.messages) == 1
+
+        # Stopping loop lets closeEvent accept and hide the tray icon.
+        ctrl.stop_loop()
+        ev2 = QCloseEvent()
+        win.closeEvent(ev2)  # type: ignore[attr-defined]
+        assert ev2.isAccepted()
+        assert fake_tray.visible is False
+    finally:
+        ctrl.close()

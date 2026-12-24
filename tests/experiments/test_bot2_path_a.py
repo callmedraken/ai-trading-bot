@@ -1744,3 +1744,52 @@ def test_path_a_controller_supervised_arm_disarm_and_shared_registry(
             win.close()  # type: ignore[attr-defined]
     finally:
         ctrl.close()
+
+
+def test_bot2_composite_live_transport_and_nested_order_id() -> None:
+    """Verify composite live transport routing and nested order ID unwrapping."""
+    from trading_bot.intraday_bot.robinhood_path_a_adapter import (
+        _Bot2CompositeRobinhoodLiveTransport,
+    )
+
+    read_t = _FakeRobinhoodTransport(equity="2616.50")
+    order_calls: list[str] = []
+
+    class _FakeOrderTransport:
+        def discover_required_capabilities(self) -> tuple[object, ...]:
+            order_calls.append("discover")
+            return ()
+
+        def review_equity_order(
+            self, arguments: dict[str, object]
+        ) -> dict[str, object]:
+            order_calls.append(f"review:{arguments['symbol']}")
+            return {"data": {"valid": True}}
+
+        def place_equity_order(self, arguments: dict[str, object]) -> dict[str, object]:
+            order_calls.append(f"place:{arguments['symbol']}")
+            return {"data": {"order": {"id": "rh-nested-order-77"}}}
+
+        def cancel_equity_order(
+            self, arguments: dict[str, object]
+        ) -> dict[str, object]:
+            order_calls.append(f"cancel:{arguments['order_id']}")
+            return {"data": {"cancelled": True}}
+
+    composite = _Bot2CompositeRobinhoodLiveTransport(
+        read_transport=read_t,
+        order_transport=_FakeOrderTransport(),
+    )
+    adapter = RobinhoodPathAAdapter(
+        transport=composite, account_number="RH-MCP-001", read_only=False
+    )
+    assert adapter.fetch_account_equity_usd() == Decimal("2616.50")
+    receipt = adapter.submit_buy_limit(
+        symbol="IWM",
+        quantity=Decimal("0.50"),
+        limit_price=Decimal("265.00"),
+        ref_id="ref-nested-1",
+        now_utc=datetime(2026, 12, 24, 17, 50, tzinfo=_UTC),
+    )
+    assert receipt.broker_order_id == "rh-nested-order-77"
+    assert order_calls == ["review:IWM", "place:IWM"]

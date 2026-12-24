@@ -405,7 +405,14 @@ class RobinhoodPathAAdapter:
         place_args = dict(base_args)
         place_args["ref_id"] = ref_id
         place_resp = _unwrap_data(self._transport.place_equity_order(place_args))  # type: ignore[union-attr]
-        broker_order_id = place_resp.get("order_id") or place_resp.get("id")
+        nested_order = place_resp.get("order")
+        nested_map = nested_order if isinstance(nested_order, Mapping) else {}
+        broker_order_id = (
+            place_resp.get("order_id")
+            or place_resp.get("id")
+            or nested_map.get("id")
+            or nested_map.get("order_id")
+        )
         if not isinstance(broker_order_id, str) or not broker_order_id.strip():
             raise RobinhoodPathAAdapterError(f"ROBINHOOD_ORDER_ID_MISSING:{sym}")
         return BrokerOrderReceipt(
@@ -419,6 +426,64 @@ class RobinhoodPathAAdapter:
         )
 
 
+class _Bot2CompositeRobinhoodLiveTransport:
+    """Route reads to ReadTransport and orders to Bot 1's live order transport.
+
+    Matches Bot 1's proven live Robinhood MCP architecture: read endpoints use
+    ``RobinhoodCurrentReadTransport`` and equity order review/place/cancel use
+    ``RobinhoodLimitOrderLiveTransport`` (which validates the current Robinhood
+    MCP schema where ``account_number`` is optional in ``required``).
+    """
+
+    def __init__(
+        self,
+        *,
+        read_transport: RobinhoodReadTransportProtocol,
+        order_transport: object,
+    ) -> None:
+        self._read = read_transport
+        self._order = order_transport
+
+    def get_accounts(self) -> Mapping[str, object]:
+        return self._read.get_accounts()
+
+    def get_portfolio(self, arguments: Mapping[str, object]) -> Mapping[str, object]:
+        return self._read.get_portfolio(arguments)
+
+    def get_equity_positions(
+        self, arguments: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        return self._read.get_equity_positions(arguments)
+
+    def get_equity_quotes(
+        self, arguments: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        return self._read.get_equity_quotes(arguments)
+
+    def get_equity_orders(
+        self, arguments: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        return self._read.get_equity_orders(arguments)
+
+    def discover_required_capabilities(self) -> tuple[object, ...]:
+        return tuple(self._order.discover_required_capabilities())  # type: ignore[attr-defined]
+
+    def review_equity_order(
+        self, arguments: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        return self._order.review_equity_order(arguments)  # type: ignore[attr-defined]
+
+    def place_equity_order(
+        self, arguments: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        return self._order.place_equity_order(arguments)  # type: ignore[attr-defined]
+
+    def cancel_equity_order(
+        self, arguments: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        return self._order.cancel_equity_order(arguments)  # type: ignore[attr-defined]
+
+
 def build_windows_robinhood_path_a_adapter(
     *,
     live_orders_enabled: bool = False,
@@ -429,9 +494,12 @@ def build_windows_robinhood_path_a_adapter(
     """Inertly compose a Windows-OAuth-backed Robinhood Path A adapter.
 
     Defaults to ``RobinhoodCurrentReadTransport`` (strictly read-only, zero
-    order-mutation methods). Only constructs ``RobinhoodCurrentLiveTransport``
+    order-mutation methods). Only attaches ``RobinhoodLimitOrderLiveTransport``
     when ``live_orders_enabled=True`` is explicitly passed.
     """
+    from trading_bot.robinhood_mcp.current_read_transport import (
+        RobinhoodCurrentReadTransport,
+    )
     from trading_bot.robinhood_mcp.windows_oauth import (
         create_windows_robinhood_oauth_factory,
     )
@@ -440,13 +508,18 @@ def build_windows_robinhood_path_a_adapter(
         redirect_uri=redirect_uri,
         timeout_seconds=timeout_seconds,
     )
+    read_transport = RobinhoodCurrentReadTransport(oauth_factory)
     if live_orders_enabled:
-        from trading_bot.robinhood_mcp.current_live_transport import (
-            RobinhoodCurrentLiveTransport,
+        from trading_bot.portfolio_manager.supervised_robinhood_adapter import (
+            RobinhoodLimitOrderLiveTransport,
         )
 
+        order_transport = RobinhoodLimitOrderLiveTransport(oauth_factory)
         transport: RobinhoodReadTransportProtocol | RobinhoodLiveTransportProtocol = (
-            RobinhoodCurrentLiveTransport(oauth_factory)
+            _Bot2CompositeRobinhoodLiveTransport(
+                read_transport=read_transport,
+                order_transport=order_transport,
+            )
         )
         return RobinhoodPathAAdapter(
             transport=transport,
@@ -454,12 +527,8 @@ def build_windows_robinhood_path_a_adapter(
             read_only=False,
         )
 
-    from trading_bot.robinhood_mcp.current_read_transport import (
-        RobinhoodCurrentReadTransport,
-    )
-
     return RobinhoodPathAAdapter(
-        transport=RobinhoodCurrentReadTransport(oauth_factory),
+        transport=read_transport,
         account_number=account_number,
         read_only=True,
     )

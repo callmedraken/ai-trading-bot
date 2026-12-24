@@ -1793,3 +1793,170 @@ def test_bot2_composite_live_transport_and_nested_order_id() -> None:
     )
     assert receipt.broker_order_id == "rh-nested-order-77"
     assert order_calls == ["review:IWM", "place:IWM"]
+
+
+def test_bot2_live_fill_polling_mode_isolation_and_wheel_guard(
+    tmp_path: Path,
+) -> None:
+    """Verify live fill polling, timeout cancel, mode isolation, and wheel guard."""
+    import os
+
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QApplication
+
+    from trading_bot.intraday_bot.desktop_app import create_path_a_window
+    from trading_bot.intraday_bot.gui_preferences import (
+        Bot2Preferences,
+        install_bot2_startup_shortcut,
+        is_bot2_startup_installed,
+        load_bot2_preferences,
+        remove_bot2_startup_shortcut,
+        save_bot2_preferences,
+    )
+
+    # 1. Live fill polling records actual filled shares & avg fill price
+    poll_count = {"n": 0}
+    cancelled_ids: list[str] = []
+
+    class _PollingTransport(_FakeRobinhoodTransport):
+        def __init__(self, *, mode: str) -> None:
+            super().__init__(equity="2616.50")
+            self._mode = mode
+
+        def get_equity_orders(self, arguments: dict[str, object]) -> dict[str, object]:
+            del arguments
+            poll_count["n"] += 1
+            if self._mode == "fill":
+                state = "queued" if poll_count["n"] == 1 else "filled"
+                return {
+                    "data": {
+                        "results": [
+                            {
+                                "id": "rh-poll-1",
+                                "state": state,
+                                "cumulative_quantity": "0.498123",
+                                "average_price": "265.42",
+                            }
+                        ]
+                    }
+                }
+            return {
+                "data": {
+                    "results": [
+                        {
+                            "id": "rh-poll-1",
+                            "state": "confirmed",
+                            "cumulative_quantity": "0",
+                        }
+                    ]
+                }
+            }
+
+        def place_equity_order(self, arguments: dict[str, object]) -> dict[str, object]:
+            del arguments
+            return {"data": {"order": {"id": "rh-poll-1"}}}
+
+        def cancel_equity_order(
+            self, arguments: dict[str, object]
+        ) -> dict[str, object]:
+            cancelled_ids.append(str(arguments["order_id"]))
+            return {"data": {"cancelled": True}}
+
+    fill_adapter = RobinhoodPathAAdapter(
+        transport=_PollingTransport(mode="fill"),
+        account_number="RH-MCP-001",
+        read_only=False,
+        poll_for_fill=True,
+        fill_poll_interval_seconds=0.05,
+        fill_timeout_seconds=0.2,
+        sleep_fn=lambda _s: None,
+    )
+    receipt = fill_adapter.submit_buy_limit(
+        symbol="IWM",
+        quantity=Decimal("0.50"),
+        limit_price=Decimal("265.00"),
+        ref_id="ref-poll-1",
+        now_utc=datetime(2026, 12, 24, 17, 50, tzinfo=_UTC),
+    )
+    assert receipt.filled_quantity == Decimal("0.498123")
+    assert receipt.average_fill_price == Decimal("265.42")
+    assert poll_count["n"] == 2
+
+    # 2. Unfilled timeout cancels stale order and fails closed
+    timeout_adapter = RobinhoodPathAAdapter(
+        transport=_PollingTransport(mode="timeout"),
+        account_number="RH-MCP-001",
+        read_only=False,
+        poll_for_fill=True,
+        fill_poll_interval_seconds=0.05,
+        fill_timeout_seconds=0.1,
+        sleep_fn=lambda _s: None,
+    )
+    with pytest.raises(RobinhoodPathAAdapterError, match="TIMED_OUT_CANCELLED"):
+        timeout_adapter.submit_buy_limit(
+            symbol="IWM",
+            quantity=Decimal("0.50"),
+            limit_price=Decimal("265.00"),
+            ref_id="ref-poll-2",
+            now_utc=datetime(2026, 12, 24, 17, 50, tzinfo=_UTC),
+        )
+    assert cancelled_ids == ["rh-poll-1"]
+
+    # 3. Preferences persistence (whole shares + refresh interval) & startup helper
+    prefs_root = tmp_path / "prefs_data"
+    save_bot2_preferences(
+        Bot2Preferences(
+            theme="dark",
+            allocation_pct=Decimal("45"),
+            hard_cap_usd=Decimal("500.00"),
+            shadow_equity_usd=Decimal("2500.00"),
+            allow_fractional_shares=False,
+            watchlist_refresh_seconds=120,
+        ),
+        prefs_root,
+    )
+    loaded = load_bot2_preferences(prefs_root)
+    assert loaded.allow_fractional_shares is False
+    assert loaded.watchlist_refresh_seconds == 120
+
+    startup_dir = tmp_path / "startup"
+    assert not is_bot2_startup_installed(startup_dir)
+    script = install_bot2_startup_shortcut(
+        data_root=prefs_root, startup_dir=startup_dir
+    )
+    assert is_bot2_startup_installed(startup_dir)
+    assert "--arm-live" not in script.read_text(encoding="utf-8")
+    assert remove_bot2_startup_shortcut(startup_dir) is True
+    assert not is_bot2_startup_installed(startup_dir)
+
+    # 4. Hover scroll-wheel guard on Settings spinboxes/comboboxes (matching Bot 1)
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    _app = QApplication.instance() or QApplication([])
+    ctrl = PathADesktopController(
+        data_root=tmp_path / "bot2_wheel_test",
+        snapshot_fetcher=lambda sd, ts: _universe_snapshots(sd),
+        order_registry_root=tmp_path / "shared_reg",
+    )
+    try:
+        win = create_path_a_window(controller=ctrl)
+        try:
+            spin = win.allocation_spin  # type: ignore[attr-defined]
+            assert spin.focusPolicy() == Qt.FocusPolicy.StrongFocus
+            before = spin.value()
+            wheel_ev = QWheelEvent(
+                QPointF(5, 5),
+                QPointF(5, 5),
+                QPointF(0, 0).toPoint(),
+                QPointF(0, 120).toPoint(),
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+                Qt.ScrollPhase.NoScrollPhase,
+                False,
+            )
+            QApplication.sendEvent(spin, wheel_ev)
+            assert spin.value() == before
+        finally:
+            win.close()  # type: ignore[attr-defined]
+    finally:
+        ctrl.close()

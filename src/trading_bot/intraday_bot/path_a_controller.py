@@ -220,6 +220,8 @@ class PathADesktopController:
         self._discord_enabled = discord_enabled
         self._last_watchlist: tuple[tuple[str, Decimal], ...] = ()
         self._last_prices: dict[str, Decimal] = {}
+        self._watchlist_refresh_seconds = 0
+        self._last_health_check_date: date | None = None
         discord_tag = "ON" if discord_enabled else "OFF"
         self._headlines: list[str] = [
             f"Initialized Path A ({mode.value}) | RH={robinhood_status_label} | "
@@ -263,6 +265,10 @@ class PathADesktopController:
     @property
     def store(self) -> IntradayStateStore:
         return self._store
+
+    @property
+    def watchlist_refresh_seconds(self) -> int:
+        return self._watchlist_refresh_seconds
 
     def arm_live_mode(
         self,
@@ -351,21 +357,59 @@ class PathADesktopController:
         allocation_pct: Decimal,
         hard_cap_usd: Decimal | None,
         shadow_equity_usd: Decimal,
+        allow_fractional_shares: bool | None = None,
+        watchlist_refresh_seconds: int | None = None,
     ) -> None:
-        """Apply updated capital & allocation settings live without restart."""
+        """Apply updated capital & execution settings live without restart."""
+        frac = (
+            self._config.allow_fractional_shares
+            if allow_fractional_shares is None
+            else bool(allow_fractional_shares)
+        )
         self._config = PathAConfig(
             account_allocation_fraction=allocation_pct / Decimal("100"),
             hard_capital_cap_usd=hard_cap_usd,
+            allow_fractional_shares=frac,
         )
         self._runner._config = self._config  # noqa: SLF001
         self._shadow_equity = shadow_equity_usd
         if self._equity_fetcher is None:
             self._last_equity = shadow_equity_usd
+        if watchlist_refresh_seconds is not None:
+            self._watchlist_refresh_seconds = max(0, int(watchlist_refresh_seconds))
         cap_str = f"${hard_cap_usd:.2f}" if hard_cap_usd is not None else "None"
+        frac_str = "fractional" if frac else "whole-only"
         self._append_headline(
             f"Settings updated: allocation={allocation_pct:.0f}% | "
-            f"cap={cap_str} | shadow_fallback=${shadow_equity_usd:.2f}"
+            f"cap={cap_str} | {frac_str} | "
+            f"refresh={self._watchlist_refresh_seconds}s"
         )
+
+    def reconnect_robinhood_oauth(self) -> tuple[bool, str]:
+        """Trigger a read-only Robinhood OAuth login/refresh (0 orders)."""
+        from trading_bot.intraday_bot.robinhood_path_a_adapter import (
+            build_windows_robinhood_path_a_adapter,
+        )
+
+        try:
+            adapter = build_windows_robinhood_path_a_adapter(live_orders_enabled=False)
+            equity = adapter.fetch_account_equity_usd()
+            fp12 = adapter.account_fingerprint[:12]
+            self._equity_fetcher = adapter.fetch_account_equity_usd
+            self._quote_fetcher = lambda syms, ts: adapter.fetch_live_quotes(  # noqa: E731
+                syms, observed_at_utc=ts
+            )
+            self._last_equity = equity
+            if self._mode is ExecutionMode.READ_ONLY_SHADOW:
+                self._robinhood_status_label = "READ_ONLY"
+            self._append_headline(
+                f"Robinhood OAuth reconnected (FP12={fp12}, equity=${equity:,.2f})"
+            )
+            return True, f"Reconnected (FP12={fp12}) — Equity: ${equity:,.2f}"
+        except Exception as exc:
+            code = f"{type(exc).__name__}: {exc}"
+            self._append_headline(f"Robinhood OAuth reconnect failed: {code}")
+            return False, f"Reconnect failed ({type(exc).__name__})"
 
     def reload_discord_notifier(
         self,
@@ -418,8 +462,61 @@ class PathADesktopController:
         del self._headlines[30:]
 
     def record_error(self, message: str) -> None:
-        """Persist a sanitized worker error into the dashboard activity log."""
+        """Persist a sanitized worker error and alert Discord if LIVE_ARMED."""
         self._append_headline(message)
+        if self._mode is ExecutionMode.LIVE_ARMED and self._runner._alerts is not None:  # noqa: SLF001
+            try:
+                self._runner._alerts.notify(  # noqa: SLF001
+                    message=f"LIVE WORKER ERROR: {message}",
+                    timestamp_utc=datetime.now(UTC),
+                    severity="CRITICAL",
+                )
+            except Exception:
+                pass
+
+    def maybe_run_pre_decision_health_check(
+        self, now_utc: datetime
+    ) -> tuple[bool, str] | None:
+        """Run one pre-decision health probe ~15m before daily execution."""
+        if not self._loop_running:
+            return None
+        now_norm = normalize_utc(now_utc, "now_utc")
+        if not self._schedule.is_trading_day(now_norm):
+            return None
+        session_date, decision_utc, _ = next_path_a_decision_window(
+            now_norm,
+            hour_et=self._config.decision_hour_et,
+            minute_et=self._config.decision_minute_et,
+            calendar=self._calendar,
+            schedule=self._schedule,
+        )
+        if self._last_health_check_date == session_date:
+            return None
+        if not (decision_utc - timedelta(minutes=15) <= now_norm < decision_utc):
+            return None
+        self._last_health_check_date = session_date
+        issues: list[str] = []
+        if self._equity_fetcher is not None:
+            try:
+                self._last_equity = self._equity_fetcher()
+            except Exception as exc:
+                issues.append(f"Robinhood OAuth/equity ({type(exc).__name__})")
+        if issues:
+            msg = f"Pre-decision health warning ({session_date}): {', '.join(issues)}"
+            self._append_headline(msg)
+            if self._runner._alerts is not None:  # noqa: SLF001
+                try:
+                    self._runner._alerts.notify(  # noqa: SLF001
+                        message=msg,
+                        timestamp_utc=now_norm,
+                        severity="WARNING",
+                    )
+                except Exception:
+                    pass
+            return False, msg
+        msg = f"Pre-decision health OK ({session_date.isoformat()})"
+        self._append_headline(msg)
+        return True, msg
 
     def _resolve_equity(self) -> Decimal:
         if self._equity_fetcher is not None:
@@ -474,11 +571,13 @@ class PathADesktopController:
             open_positions=open_pos,
             watchlist_ibs=self._last_watchlist,
             recent_alert_headlines=tuple(self._headlines),
-            equity_curve=self._store.list_path_a_equity_curve(),
+            equity_curve=self._store.list_path_a_equity_curve(
+                execution_mode=self._mode
+            ),
             closed_positions=self._store.list_closed_path_a_positions(
                 shadow_only=shadow_only
             ),
-            daily_runs=self._store.list_path_a_daily_runs(),
+            daily_runs=self._store.list_path_a_daily_runs(execution_mode=self._mode),
         )
 
     def refresh_watchlist(self, now_utc: datetime) -> PathADashboardSnapshot:
@@ -577,10 +676,22 @@ class PathADesktopController:
         ref_date = latest_reference_session_date(
             now_norm, calendar=self._calendar, schedule=self._schedule
         )
+        prices = dict(self._last_prices)
+        if self._mode is ExecutionMode.LIVE_ARMED and self._quote_fetcher is not None:
+            open_live = self._store.list_open_path_a_positions(shadow_only=False)
+            if open_live:
+                try:
+                    fresh = self._quote_fetcher(
+                        tuple(p.symbol for p in open_live), now_norm
+                    )
+                    for sym, q in fresh.items():
+                        prices[sym] = q.last_price
+                except Exception:
+                    pass
         closed = self._runner.trigger_emergency_flatten(
             session_date=ref_date,
             now_utc=now_norm,
-            reference_prices=self._last_prices,
+            reference_prices=prices,
             reason="OPERATOR_KILL_SWITCH",
         )
         self._append_headline(

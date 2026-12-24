@@ -997,11 +997,22 @@ class IntradayStateStore:
                 ),
             )
 
-    def list_path_a_equity_curve(self) -> tuple[PathAEquityPoint, ...]:
+    def list_path_a_equity_curve(
+        self,
+        *,
+        execution_mode: ExecutionMode | None = None,
+    ) -> tuple[PathAEquityPoint, ...]:
         """Return persisted Bot 2 equity & SPY benchmark points chronologically."""
-        rows = self._conn.execute(
-            "SELECT * FROM path_a_equity_curve ORDER BY session_date ASC"
-        ).fetchall()
+        if execution_mode is None:
+            rows = self._conn.execute(
+                "SELECT * FROM path_a_equity_curve ORDER BY session_date ASC"
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM path_a_equity_curve "
+                "WHERE execution_mode = ? ORDER BY session_date ASC",
+                (execution_mode.value,),
+            ).fetchall()
         return tuple(
             PathAEquityPoint(
                 session_date=date.fromisoformat(str(row["session_date"])),
@@ -1059,13 +1070,23 @@ class IntradayStateStore:
         )
 
     def list_path_a_daily_runs(
-        self, *, limit: int = 200
+        self,
+        *,
+        execution_mode: ExecutionMode | None = None,
+        limit: int = 200,
     ) -> tuple[PathADailyRunRecord, ...]:
         """Return completed daily Path A cycle logs ordered newest first."""
-        rows = self._conn.execute(
-            "SELECT * FROM path_a_daily_runs ORDER BY session_date DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
+        if execution_mode is None:
+            rows = self._conn.execute(
+                "SELECT * FROM path_a_daily_runs ORDER BY session_date DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM path_a_daily_runs "
+                "WHERE execution_mode = ? ORDER BY session_date DESC LIMIT ?",
+                (execution_mode.value, limit),
+            ).fetchall()
         return tuple(
             PathADailyRunRecord(
                 session_date=date.fromisoformat(str(row["session_date"])),

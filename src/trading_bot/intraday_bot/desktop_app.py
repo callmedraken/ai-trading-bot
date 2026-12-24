@@ -650,11 +650,21 @@ def create_path_a_window(
     confirm_arm_live_fn: Callable[[str], bool] | None = None,
 ) -> object:
     """Instantiate the polished PySide6 Path A (`E1c_All24`) Bot 2 window."""
-    from PySide6.QtCore import QPointF, Qt, QTimer
-    from PySide6.QtGui import QCloseEvent, QColor, QFont, QIcon, QPainter, QPen, QPixmap
+    from PySide6.QtCore import QEvent, QObject, QPointF, Qt, QTimer, QUrl
+    from PySide6.QtGui import (
+        QCloseEvent,
+        QColor,
+        QDesktopServices,
+        QFont,
+        QIcon,
+        QPainter,
+        QPen,
+        QPixmap,
+    )
     from PySide6.QtWidgets import (
         QAbstractItemView,
         QApplication,
+        QCheckBox,
         QComboBox,
         QDoubleSpinBox,
         QFormLayout,
@@ -669,6 +679,8 @@ def create_path_a_window(
         QMenu,
         QMessageBox,
         QPushButton,
+        QScrollArea,
+        QSpinBox,
         QSystemTrayIcon,
         QTableWidget,
         QTableWidgetItem,
@@ -685,8 +697,23 @@ def create_path_a_window(
     )
     from trading_bot.intraday_bot.gui_preferences import (
         Bot2Preferences,
+        install_bot2_startup_shortcut,
+        is_bot2_startup_installed,
+        remove_bot2_startup_shortcut,
         save_bot2_preferences,
     )
+
+    class _NoHoverWheelFilter(QObject):
+        """Prevent unfocused dropdowns/spinboxes from mutating on scroll wheel."""
+
+        def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+            if event.type() == QEvent.Type.Wheel and isinstance(
+                obj, (QComboBox, QSpinBox, QDoubleSpinBox)
+            ):
+                if not obj.hasFocus():
+                    event.ignore()
+                    return True
+            return super().eventFilter(obj, event)
 
     class PathAPerformanceChart(QWidget):
         """Dual-line QPainter chart comparing Bot 2 Path A vs. SPY Buy & Hold."""
@@ -1104,8 +1131,11 @@ def create_path_a_window(
 
             self.tabs.addTab(hist_tab, "History")
 
-            # --- Tab 4: Settings ---
-            settings_tab = QWidget(self.tabs)
+            # --- Tab 4: Settings (Scrollable, hover-wheel protected like Bot 1) ---
+            settings_scroll = QScrollArea(self.tabs)
+            settings_scroll.setWidgetResizable(True)
+            settings_scroll.setFrameShape(QFrame.Shape.NoFrame)
+            settings_tab = QWidget(settings_scroll)
             settings_layout = QVBoxLayout(settings_tab)
             settings_layout.setContentsMargins(16, 16, 16, 16)
             settings_layout.setSpacing(14)
@@ -1162,6 +1192,20 @@ def create_path_a_window(
             self.hard_cap_input = QLineEdit(cap_group)
             self.hard_cap_input.setPlaceholderText("Optional USD cap (blank = none)")
 
+            self.whole_shares_checkbox = QCheckBox(
+                "Whole shares only (disable fractional shares)", cap_group
+            )
+            self.whole_shares_checkbox.setChecked(False)
+
+            self.refresh_interval_spin = QSpinBox(cap_group)
+            self.refresh_interval_spin.setRange(0, 3600)
+            self.refresh_interval_spin.setSingleStep(30)
+            self.refresh_interval_spin.setSuffix(" s")
+            self.refresh_interval_spin.setSpecialValueText(
+                "0 s (Manual / Scheduled Only)"
+            )
+            self.refresh_interval_spin.setValue(0)
+
             self.shadow_equity_spin = QDoubleSpinBox(cap_group)
             self.shadow_equity_spin.setRange(100.0, 10_000_000.0)
             self.shadow_equity_spin.setDecimals(2)
@@ -1180,6 +1224,8 @@ def create_path_a_window(
 
             cap_form.addRow("Account Allocation %:", self.allocation_spin)
             cap_form.addRow("Hard Capital Cap (USD):", self.hard_cap_input)
+            cap_form.addRow("Order Sizing:", self.whole_shares_checkbox)
+            cap_form.addRow("Watchlist Auto-Refresh (s):", self.refresh_interval_spin)
             cap_form.addRow("Shadow Fallback Equity:", self.shadow_equity_spin)
             cap_form.addRow("", self.save_settings_button)
             cap_form.addRow("", self.settings_feedback_label)
@@ -1199,12 +1245,15 @@ def create_path_a_window(
 
             rh_row = QHBoxLayout()
             self.rh_status_label = QLabel("Robinhood MCP: --", conn_group)
-            self.test_rh_button = QPushButton(
-                "Test Robinhood Read-Only Connection", conn_group
-            )
+            self.test_rh_button = QPushButton("Test Robinhood Read-Only", conn_group)
             self.test_rh_button.clicked.connect(self._handle_test_robinhood)
+            self.reconnect_rh_button = QPushButton(
+                "Reconnect Robinhood OAuth", conn_group
+            )
+            self.reconnect_rh_button.clicked.connect(self._handle_reconnect_robinhood)
             rh_row.addWidget(self.rh_status_label, stretch=1)
             rh_row.addWidget(self.test_rh_button)
+            rh_row.addWidget(self.reconnect_rh_button)
 
             self.isolation_note = QLabel(
                 "Bot 2 runs in an isolated process & SQLite ledger. "
@@ -1215,9 +1264,42 @@ def create_path_a_window(
             conn_form.addRow("Robinhood:", rh_row)
             conn_form.addRow("Isolation:", self.isolation_note)
             settings_layout.addWidget(conn_group)
-            settings_layout.addStretch(1)
 
-            self.tabs.addTab(settings_tab, "Settings")
+            # Group 4: Windows Startup & Data Folder (matching Bot 1)
+            sys_group = QGroupBox("Windows Startup & Data Folder", settings_tab)
+            sys_box = QVBoxLayout(sys_group)
+            sys_box.setSpacing(8)
+            self.startup_checkbox = QCheckBox(
+                "Launch at Windows login (Read-Only / Shadow — never auto-arms)",
+                sys_group,
+            )
+            try:
+                startup_on = is_bot2_startup_installed()
+            except Exception:
+                startup_on = False
+            self.startup_checkbox.setChecked(startup_on)
+            self.startup_checkbox.toggled.connect(self._handle_startup_toggle)
+            self.startup_status_label = QLabel(
+                "Status: Enabled (starts safely disarmed at login)."
+                if startup_on
+                else "Status: Disabled.",
+                sys_group,
+            )
+            sys_btn_row = QHBoxLayout()
+            self.open_data_folder_button = QPushButton(
+                "Open Bot 2 Data Folder", sys_group
+            )
+            self.open_data_folder_button.clicked.connect(self._handle_open_data_folder)
+            sys_btn_row.addWidget(self.open_data_folder_button)
+            sys_btn_row.addStretch(1)
+            sys_box.addWidget(self.startup_checkbox)
+            sys_box.addWidget(self.startup_status_label)
+            sys_box.addLayout(sys_btn_row)
+            settings_layout.addWidget(sys_group)
+
+            settings_layout.addStretch(1)
+            settings_scroll.setWidget(settings_tab)
+            self.tabs.addTab(settings_scroll, "Settings")
 
             # Persistent Kill Switch Footer
             self.kill_switch_button = QPushButton(
@@ -1231,6 +1313,9 @@ def create_path_a_window(
             root.addWidget(self.kill_switch_button)
 
             self.setCentralWidget(central)
+
+            self._no_hover_wheel_filter = _NoHoverWheelFilter(self)
+            self._disable_hover_wheel()
 
             self._sync_settings_from_controller()
             self._refresh_discord_status()
@@ -1331,6 +1416,13 @@ def create_path_a_window(
                 return Path(self._controller.data_root)  # type: ignore[attr-defined]
             return DEFAULT_BOT2_DATA_ROOT
 
+        def _disable_hover_wheel(self) -> None:
+            """Disable hover-only wheel mutation on all dropdowns & spinboxes."""
+            for widget_cls in (QComboBox, QSpinBox, QDoubleSpinBox):
+                for widget in self.findChildren(widget_cls):
+                    widget.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+                    widget.installEventFilter(self._no_hover_wheel_filter)
+
         def _sync_settings_from_controller(self) -> None:
             if self._controller is None:
                 return
@@ -1341,6 +1433,9 @@ def create_path_a_window(
                 )
                 if cfg.hard_capital_cap_usd is not None:
                     self.hard_cap_input.setText(f"{cfg.hard_capital_cap_usd:.2f}")
+                self.whole_shares_checkbox.setChecked(not cfg.allow_fractional_shares)
+            refresh_s = getattr(self._controller, "watchlist_refresh_seconds", 0)
+            self.refresh_interval_spin.setValue(int(refresh_s))
             shadow_eq = getattr(self._controller, "shadow_equity", None)
             if shadow_eq is not None:
                 self.shadow_equity_spin.setValue(float(shadow_eq))
@@ -1448,6 +1543,8 @@ def create_path_a_window(
         def _handle_save_settings(self) -> None:
             alloc = Decimal(f"{self.allocation_spin.value():.1f}")
             shadow_eq = Decimal(f"{self.shadow_equity_spin.value():.2f}")
+            allow_frac = not self.whole_shares_checkbox.isChecked()
+            refresh_s = int(self.refresh_interval_spin.value())
             cap_text = self.hard_cap_input.text().strip()
             hard_cap: Decimal | None = None
             if cap_text:
@@ -1463,6 +1560,8 @@ def create_path_a_window(
                     allocation_pct=alloc,
                     hard_cap_usd=hard_cap,
                     shadow_equity_usd=shadow_eq,
+                    allow_fractional_shares=allow_frac,
+                    watchlist_refresh_seconds=refresh_s,
                 )
                 save_bot2_preferences(prefs, self._data_root())
             except Exception as exc:
@@ -1476,6 +1575,8 @@ def create_path_a_window(
                     allocation_pct=alloc,
                     hard_cap_usd=hard_cap,
                     shadow_equity_usd=shadow_eq,
+                    allow_fractional_shares=allow_frac,
+                    watchlist_refresh_seconds=refresh_s,
                 )
                 self.apply_snapshot(
                     self._controller.build_snapshot(datetime.now(UTC))  # type: ignore[attr-defined]
@@ -1503,6 +1604,12 @@ def create_path_a_window(
                         allocation_pct=alloc,
                         hard_cap_usd=hard_cap,
                         shadow_equity_usd=shadow_eq,
+                        allow_fractional_shares=not (
+                            self.whole_shares_checkbox.isChecked()
+                        ),
+                        watchlist_refresh_seconds=int(
+                            self.refresh_interval_spin.value()
+                        ),
                     ),
                     self._data_root(),
                 )
@@ -1516,6 +1623,7 @@ def create_path_a_window(
                 self.rh_status_label.setText("No controller attached")
                 return
             self.test_rh_button.setEnabled(False)
+            self.reconnect_rh_button.setEnabled(False)
             self.rh_status_label.setText("Testing Robinhood MCP...")
             ctrl = self._controller
 
@@ -1523,6 +1631,40 @@ def create_path_a_window(
                 self._pending_rh_status = ctrl.test_robinhood_connection()  # type: ignore[attr-defined]
 
             threading.Thread(target=_probe, daemon=True).start()
+
+        def _handle_reconnect_robinhood(self) -> None:
+            if self._controller is None or not hasattr(
+                self._controller, "reconnect_robinhood_oauth"
+            ):
+                self.rh_status_label.setText("No controller attached")
+                return
+            self.test_rh_button.setEnabled(False)
+            self.reconnect_rh_button.setEnabled(False)
+            self.rh_status_label.setText("Reconnecting Robinhood OAuth...")
+            ctrl = self._controller
+
+            def _reconnect() -> None:
+                self._pending_rh_status = ctrl.reconnect_robinhood_oauth()  # type: ignore[attr-defined]
+
+            threading.Thread(target=_reconnect, daemon=True).start()
+
+        def _handle_startup_toggle(self, checked: bool) -> None:
+            try:
+                if checked:
+                    install_bot2_startup_shortcut(data_root=self._data_root())
+                    self.startup_status_label.setText(
+                        "Status: Enabled (starts safely disarmed at login)."
+                    )
+                else:
+                    remove_bot2_startup_shortcut()
+                    self.startup_status_label.setText("Status: Disabled.")
+            except Exception as exc:
+                self.startup_status_label.setText(f"Startup update failed: {exc}")
+
+        def _handle_open_data_folder(self) -> None:
+            data_dir = self._data_root()
+            data_dir.mkdir(parents=True, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(data_dir)))
 
         def _sync_loop_button(self) -> None:
             running = bool(
@@ -1701,6 +1843,7 @@ def create_path_a_window(
                 ok, msg = self._pending_rh_status
                 self._pending_rh_status = None
                 self.test_rh_button.setEnabled(True)
+                self.reconnect_rh_button.setEnabled(True)
                 self.rh_status_label.setText(msg)
                 self.rh_status_label.setStyleSheet(
                     "color: #10b981; font-weight: bold;"
@@ -1736,10 +1879,24 @@ def create_path_a_window(
             self._tick_count += 1
             if not self._busy:
                 self.apply_snapshot(self._controller.build_snapshot(now))  # type: ignore[attr-defined]
-                if self._controller.loop_running and self._tick_count % 15 == 0:  # type: ignore[attr-defined]
+                refresh_s = int(
+                    getattr(self._controller, "watchlist_refresh_seconds", 0)
+                )
+                if (
+                    self._controller.loop_running  # type: ignore[attr-defined]
+                    and refresh_s > 0
+                    and self._tick_count % refresh_s == 0
+                ):
+                    ctrl = self._controller
+                    self._run_in_background(
+                        lambda: ctrl.refresh_watchlist(datetime.now(UTC))  # type: ignore[attr-defined]
+                    )
+                elif self._controller.loop_running and self._tick_count % 15 == 0:  # type: ignore[attr-defined]
                     ctrl = self._controller
 
                     def _maybe_run() -> PathADashboardSnapshot:
+                        if hasattr(ctrl, "maybe_run_pre_decision_health_check"):
+                            ctrl.maybe_run_pre_decision_health_check(datetime.now(UTC))  # type: ignore[attr-defined]
                         rep = ctrl.maybe_run_scheduled_cycle(datetime.now(UTC))  # type: ignore[attr-defined]
                         if rep is not None:
                             self._pending_tray_toast = (
@@ -2165,6 +2322,7 @@ def main(argv: list[str] | None = None) -> int:
             cfg = PathAConfig(
                 account_allocation_fraction=alloc_pct / Decimal("100"),
                 hard_capital_cap_usd=hard_cap,
+                allow_fractional_shares=prefs.allow_fractional_shares,
             )
             discord_configured = read_bot2_discord_webhook() is not None
             notifier = create_bot2_discord_notifier_from_credential_store()
@@ -2209,6 +2367,13 @@ def main(argv: list[str] | None = None) -> int:
                 live_adapter_factory=live_factory,
                 robinhood_status_label=rh_label,
                 discord_enabled=discord_configured,
+            )
+            controller.update_capital_settings(
+                allocation_pct=alloc_pct,
+                hard_cap_usd=hard_cap,
+                shadow_equity_usd=shadow_eq,
+                allow_fractional_shares=prefs.allow_fractional_shares,
+                watchlist_refresh_seconds=prefs.watchlist_refresh_seconds,
             )
             window = create_path_a_window(
                 controller=controller,

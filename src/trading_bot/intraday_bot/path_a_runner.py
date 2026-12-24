@@ -238,6 +238,7 @@ class PathADailyRunner:
             pos = pos_by_id[ex.position_id]
             broker_oid: str | None = None
             fill_px = ex.reference_price
+            fill_qty = Decimal(ex.shares)
             if not shadow_only:
                 assert self._broker is not None
                 held_at_broker = broker_quantities.get(ex.symbol, _ZERO)
@@ -270,8 +271,9 @@ class PathADailyRunner:
                 )
                 broker_oid = receipt.broker_order_id
                 fill_px = receipt.average_fill_price
+                fill_qty = receipt.filled_quantity
 
-            pnl = (fill_px - pos.entry_price) * Decimal(ex.shares)
+            pnl = (fill_px - pos.entry_price) * fill_qty
             self._store.close_path_a_position(
                 position_id=ex.position_id,
                 exit_session_date=session_date,
@@ -283,11 +285,36 @@ class PathADailyRunner:
             realized_pnl += pnl
             exits_done += 1
 
-        # 2. Execute entries second
+        # 2. Execute entries second (guarded by live available cash when armed)
+        available_cash: Decimal | None = None
+        if (
+            not shadow_only
+            and plan.entry_intents
+            and hasattr(self._broker, "fetch_available_cash_usd")
+        ):
+            try:
+                available_cash = self._broker.fetch_available_cash_usd()  # type: ignore[union-attr]
+            except Exception:
+                available_cash = None
+
         entries_done = 0
         for ent in plan.entry_intents:
             broker_oid = None
             fill_px = ent.reference_price
+            fill_shares = ent.shares
+            est_notional = ent.shares * ent.limit_price
+            if (
+                not shadow_only
+                and available_cash is not None
+                and est_notional > available_cash
+            ):
+                self._notify(
+                    f"SKIPPED BUY {ent.symbol}: notional=${est_notional:.2f} "
+                    f"exceeds available cash=${available_cash:.2f}",
+                    ts_utc,
+                    severity="WARNING",
+                )
+                continue
             if not shadow_only:
                 assert self._broker is not None
                 receipt = self._broker.submit_buy_limit(
@@ -308,12 +335,17 @@ class PathADailyRunner:
                 )
                 broker_oid = receipt.broker_order_id
                 fill_px = receipt.average_fill_price
+                fill_shares = receipt.filled_quantity
+                if available_cash is not None:
+                    available_cash = max(
+                        _ZERO, available_cash - (fill_shares * fill_px)
+                    )
 
             self._store.open_path_a_position(
                 PathAOpenPosition(
                     position_id=ent.intent_id,
                     symbol=ent.symbol,
-                    shares=ent.shares,
+                    shares=fill_shares,
                     entry_session_date=session_date,
                     entry_price=fill_px,
                     entry_broker_order_id=broker_oid,
@@ -344,11 +376,14 @@ class PathADailyRunner:
             snap = snapshots_by_symbol.get(pos.symbol)
             if snap is not None:
                 unrealized += (snap.current_price - pos.entry_price) * pos.shares
-        bot2_equity = (
-            plan.allocated_budget_usd + cum_realized + unrealized
-            if shadow_only
+        existing_curve = self._store.list_path_a_equity_curve(execution_mode=self._mode)
+        base_budget = (
+            existing_curve[0].bot2_equity_usd
+            - existing_curve[0].cumulative_realized_pnl_usd
+            if existing_curve
             else plan.allocated_budget_usd
         )
+        bot2_equity = base_budget + cum_realized + unrealized
         spy_snap = snapshots_by_symbol.get("SPY")
         spy_px = spy_snap.current_price if spy_snap is not None else None
         self._store.record_path_a_equity_point(

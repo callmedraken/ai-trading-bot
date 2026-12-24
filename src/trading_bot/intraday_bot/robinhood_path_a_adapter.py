@@ -8,7 +8,8 @@ position quantity, and live quote lookups used for Bot 1 / Bot 2 lot isolation.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
@@ -19,6 +20,12 @@ from trading_bot.intraday_bot.execution_engine import BrokerOrderReceipt
 
 DEFAULT_ROBINHOOD_REDIRECT_URI: Final[str] = "http://127.0.0.1:8765/robinhood/callback"
 _QUOTE_BATCH_SIZE: Final[int] = 20
+_FILLED_ORDER_STATES: Final[frozenset[str]] = frozenset(
+    {"filled", "executed", "complete", "completed"}
+)
+_TERMINAL_UNFILLED_STATES: Final[frozenset[str]] = frozenset(
+    {"cancelled", "canceled", "expired", "rejected", "failed", "denied"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,6 +192,10 @@ class RobinhoodPathAAdapter:
         transport: RobinhoodReadTransportProtocol | RobinhoodLiveTransportProtocol,
         account_number: str | None = None,
         read_only: bool = False,
+        poll_for_fill: bool = False,
+        fill_poll_interval_seconds: float = 1.5,
+        fill_timeout_seconds: float = 30.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         if account_number is not None:
             if not isinstance(account_number, str) or not account_number.strip():
@@ -195,6 +206,10 @@ class RobinhoodPathAAdapter:
         self._transport = transport
         self._account_number = clean_acct
         self._read_only = read_only
+        self._poll_for_fill = poll_for_fill
+        self._fill_poll_interval_seconds = max(0.05, float(fill_poll_interval_seconds))
+        self._fill_timeout_seconds = max(0.1, float(fill_timeout_seconds))
+        self._sleep_fn = sleep_fn
 
     @property
     def read_only(self) -> bool:
@@ -236,6 +251,25 @@ class RobinhoodPathAAdapter:
                         raise RobinhoodPathAAdapterError("NON_POSITIVE_ACCOUNT_EQUITY")
                     return equity
         raise RobinhoodPathAAdapterError("ACCOUNT_EQUITY_MISSING")
+
+    def fetch_available_cash_usd(self) -> Decimal | None:
+        """Return available Robinhood cash / buying power in USD if advertised."""
+        payload = self._transport.get_portfolio(
+            {"account_number": self._ensure_account_number()}
+        )
+        body = _unwrap_data(payload)
+        for source in (body, payload):
+            for key in (
+                "cash",
+                "buying_power",
+                "cash_available_for_withdrawal",
+                "settled_cash",
+            ):
+                if key in source and source[key] is not None:
+                    val = _parse_decimal(source[key], key)
+                    if val >= Decimal("0"):
+                        return val
+        return None
 
     def fetch_broker_share_quantities(self) -> dict[str, Decimal]:
         """Return total Robinhood share quantities keyed by uppercase symbol."""
@@ -415,14 +449,126 @@ class RobinhoodPathAAdapter:
         )
         if not isinstance(broker_order_id, str) or not broker_order_id.strip():
             raise RobinhoodPathAAdapterError(f"ROBINHOOD_ORDER_ID_MISSING:{sym}")
+        oid = broker_order_id.strip()
+        filled_qty = qty
+        fill_px = px
+        if self._poll_for_fill:
+            filled_qty, fill_px = self._await_order_fill(
+                account_number=acct,
+                broker_order_id=oid,
+                symbol=sym,
+                expected_qty=qty,
+                fallback_price=px,
+            )
         return BrokerOrderReceipt(
-            broker_order_id=broker_order_id.strip(),
+            broker_order_id=oid,
             ref_id=ref_id,
             symbol=sym,
             side=side.upper(),
-            filled_quantity=qty,
-            average_fill_price=px,
+            filled_quantity=filled_qty,
+            average_fill_price=fill_px,
             recorded_at_utc=ts_utc,
+        )
+
+    def _find_order_row(
+        self, account_number: str, broker_order_id: str
+    ) -> Mapping[str, object] | None:
+        payload = self._transport.get_equity_orders({"account_number": account_number})
+        rows = _extract_rows(payload, ("orders", "results", "equity_orders"))
+        for row in rows:
+            nested = row.get("order")
+            cand = nested if isinstance(nested, Mapping) else row
+            oid = cand.get("order_id") or cand.get("id") or row.get("id")
+            if isinstance(oid, str) and oid.strip() == broker_order_id:
+                return cand
+        return None
+
+    def _extract_fill_fields(
+        self,
+        row: Mapping[str, object],
+        *,
+        expected_qty: Decimal,
+        fallback_price: Decimal,
+    ) -> tuple[str, Decimal, Decimal]:
+        state = str(row.get("state") or row.get("status") or "").strip().lower()
+        raw_qty = (
+            row.get("cumulative_quantity")
+            or row.get("filled_quantity")
+            or row.get("executed_quantity")
+        )
+        filled_qty = (
+            _parse_decimal(raw_qty, "filled_quantity")
+            if raw_qty not in (None, "")
+            else Decimal("0")
+        )
+        raw_px = (
+            row.get("average_price")
+            or row.get("avg_fill_price")
+            or row.get("average_fill_price")
+            or row.get("price")
+        )
+        fill_px = (
+            _parse_decimal(raw_px, "average_price")
+            if raw_px not in (None, "")
+            else fallback_price
+        )
+        if state in _FILLED_ORDER_STATES and filled_qty <= Decimal("0"):
+            filled_qty = expected_qty
+        if fill_px <= Decimal("0"):
+            fill_px = fallback_price
+        return state, filled_qty, fill_px
+
+    def _await_order_fill(
+        self,
+        *,
+        account_number: str,
+        broker_order_id: str,
+        symbol: str,
+        expected_qty: Decimal,
+        fallback_price: Decimal,
+    ) -> tuple[Decimal, Decimal]:
+        """Poll get_equity_orders until filled or terminal; cancel stale on timeout."""
+        max_polls = max(
+            1, int(self._fill_timeout_seconds / self._fill_poll_interval_seconds) + 1
+        )
+        last_state = "unknown"
+        last_qty = Decimal("0")
+        last_px = fallback_price
+        for poll_idx in range(max_polls):
+            row = self._find_order_row(account_number, broker_order_id)
+            if row is not None:
+                last_state, last_qty, last_px = self._extract_fill_fields(
+                    row,
+                    expected_qty=expected_qty,
+                    fallback_price=fallback_price,
+                )
+                if last_state in _FILLED_ORDER_STATES:
+                    return last_qty, last_px
+                if last_state in _TERMINAL_UNFILLED_STATES:
+                    if last_qty > Decimal("0"):
+                        return last_qty, last_px
+                    raise RobinhoodPathAAdapterError(
+                        f"ROBINHOOD_ORDER_NOT_FILLED:{symbol}:{last_state}"
+                    )
+            if poll_idx + 1 < max_polls:
+                self._sleep_fn(self._fill_poll_interval_seconds)
+
+        # Timed out still open: attempt cancel so zero stale limit orders linger
+        try:
+            self._transport.cancel_equity_order(  # type: ignore[union-attr]
+                {"account_number": account_number, "order_id": broker_order_id}
+            )
+        except Exception:
+            pass
+        row = self._find_order_row(account_number, broker_order_id)
+        if row is not None:
+            _, last_qty, last_px = self._extract_fill_fields(
+                row, expected_qty=expected_qty, fallback_price=fallback_price
+            )
+        if last_qty > Decimal("0"):
+            return last_qty, last_px
+        raise RobinhoodPathAAdapterError(
+            f"ROBINHOOD_ORDER_TIMED_OUT_CANCELLED:{symbol}:{last_state}"
         )
 
 
@@ -525,6 +671,7 @@ def build_windows_robinhood_path_a_adapter(
             transport=transport,
             account_number=account_number,
             read_only=False,
+            poll_for_fill=True,
         )
 
     return RobinhoodPathAAdapter(

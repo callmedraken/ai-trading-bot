@@ -6,8 +6,8 @@ Following Arch 153 intraday research (`2016–2023` development, `2024–2026` s
 holdout) and a clean 10-year (`2017–2026`) apples-to-apples allocation audit vs.
 Bot 1 PM (`strategy_k`) and `SPY`, **Bot 2 (`src/trading_bot/intraday_bot/`)**
 has locked its production strategy and completed its standalone Windows desktop
-application through `develop` commit `291e41e8fc9de06f5b352e19c2887204faa31436`
-(tree `e88fdc6f8aca95182f167680c3ba9b8e8db6330a`, hosted FULL CI `51572327119`
+application through `develop` commit `424afdcd3262c5934a1e715d412db99deb00e13f`
+(tree `e92c0532766e710deee56bd29a99c33628d7417f`, hosted FULL CI `51576539926`
 100% green) while leaving **Bot 1 (`src/trading_bot/portfolio_manager/`) 100%
 untouched**:
 
@@ -48,14 +48,19 @@ untouched**:
     annual & unscheduled special closures, Open Lots + 24-ETF IBS Watchlist),
     **`Performance`** (Bot 2 Path A vs. `SPY` Buy & Hold dual-line chart,
     Return/Alpha/Win-Rate KPIs backed by `path_a_equity_curve` in SQLite),
-    **`History`** (Closed Trades + Daily 15:50 ET Cycles), and **`Settings`**
+    **`History`** (Closed Trades + Daily Cycle History), and **`Settings`**
     (isolated `[BOT 2 INTRADAY]` Discord alerts in Windows Credential Manager
-    `AI_TRADING_BOT_BOT2_DISCORD_WEBHOOK_V1`, capital allocation/cap, theme,
-    and read-only Robinhood connection probe), a dedicated **`B2` Windows
-    system tray & taskbar icon** (`QSystemTrayIcon`, live tooltip, quick menu,
+    `AI_TRADING_BOT_BOT2_DISCORD_WEBHOOK_V1`, capital allocation/cap,
+    whole-share opt-out, watchlist auto-refresh interval, theme, read-only
+    Robinhood probe + OAuth reconnect, Windows login disarmed startup toggle,
+    and hover-wheel protection), a dedicated **`B2` Windows system tray &
+    taskbar icon** (`QSystemTrayIcon`, live tooltip, quick menu,
     minimize-to-tray while loop is active, and cycle toast notifications),
-    in-app supervised **Arm Live Pilot / Disarm to Shadow** confirmation
-    interlock (always boots disarmed in `READ_ONLY_SHADOW`), and Bot 1 / Bot 2
+    in-app supervised **Arm Live Trading / Disarm to Shadow** Yes/No
+    confirmation modal (always boots disarmed in `READ_ONLY_SHADOW`), composite
+    live Robinhood MCP transport (`RobinhoodCurrentReadTransport` +
+    `RobinhoodLimitOrderLiveTransport`) with live fill polling, available-cash
+    guard, mode-isolated daily runs/equity curves, and Bot 1 / Bot 2
     co-resident `SharedOrderOwnershipRegistry` alignment at
     `F:\AI\portfolio-manager-state\shared-order-registry\shared_order_ownership.sqlite3`.
   - Standalone PyInstaller packaging (`launcher.py`, `build_standalone.py`)
@@ -65,12 +70,11 @@ untouched**:
 All 79 immutable protected custody files, 4 account-scope transcripts, and 22
 retained registered worktrees remain untouched.
 
-Next: run a **3–5 trading-day `READ_ONLY_SHADOW` smoke check** using
-`F:\AI\IntradayBot\IntradayBot.exe` (observing one complete entry -> overnight
-hold -> exit cycle, clean restart reconciliation, and `[BOT 2 INTRADAY]`
-Discord alerts on real Robinhood equity/quotes with zero live orders). Bot 2
-`LIVE_ARMED` trading remains **NO-GO** until the smoke check completes and the
-owner explicitly authorizes a small-cap live pilot.
+Next: observe Bot 2's first `LIVE_ARMED` cycle on `2026-12-24` (`12:50 ET`
+Christmas Eve early close) on the currently running `F:\AI\IntradayBot\IntradayBot.exe`
+(built from `291e41e8`), then rebuild `IntradayBot.exe` from `develop`
+(`424afdcd` or after optional crash-marker / sleep-guard follow-up) once Bot 2
+is stopped.
 
 ## Historical milestone — BOT2-ISOLATION-CORE-Q1 Bot 1 unattended baseline sync and Bot 1 / Bot 2 multi-bot isolation contract
 

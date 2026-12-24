@@ -2,11 +2,11 @@
 
 ## Current transition — BOT2-PATH-A-DESKTOP-Q1 Bot 2 Path A (`E1c_All24`) desktop app, Robinhood OAuth read-only, Discord alerts, and `IntradayBot.exe`
 
-Verified `develop` baseline `291e41e8fc9de06f5b352e19c2887204faa31436` / tree
-`e88fdc6f8aca95182f167680c3ba9b8e8db6330a` (hosted FULL CI `51572327119`
-100% green; `30/30` Bot 2 tests passing; **zero changes to
+Verified `develop` baseline `424afdcd3262c5934a1e715d412db99deb00e13f` / tree
+`e92c0532766e710deee56bd29a99c33628d7417f` (hosted FULL CI `51576539926`
+100% green; `31/31` Bot 2 tests passing; **zero changes to
 `src/trading_bot/portfolio_manager/`**) completes the Bot 2 Path A desktop
-implementation:
+implementation and post-audit hardening:
 
 - **Strategy & Split Locked:** `BOT2_PATH_A_ETF_IBS_V1` (`E1c_All24`: 24-ETF
   `IBS <= 0.20` mean reversion, 4 equal slots with fractional shares enabled
@@ -39,13 +39,17 @@ implementation:
     unscheduled special closures, and fail-closed live clock halts; Open Lots
     + 24-ETF IBS Watchlist), `Performance` (Bot 2 Path A vs. `SPY`
     Buy & Hold chart + Return/Alpha/Win-Rate KPIs backed by
-    `path_a_equity_curve`), `History` (Closed Trades + Daily 15:50 ET Cycles),
-    and `Settings` (Discord webhook, capital allocation/cap, theme, Robinhood
-    probe), a dedicated `B2` Windows system tray & taskbar icon
-    (`QSystemTrayIcon`, quick menu, minimize-to-tray when loop is active, and
-    cycle toast notifications), in-app supervised **Arm Live Pilot / Disarm to
-    Shadow** confirmation interlock (always boots disarmed), and Bot 1 / Bot 2
-    shared `SHARED_ORDER_REGISTRY_ROOT` order-ownership reconciliation.
+    `path_a_equity_curve`), `History` (Closed Trades + Daily Cycle History),
+    and `Settings` (Discord webhook, capital allocation/cap, whole-share
+    opt-out, watchlist auto-refresh interval, theme, Robinhood probe + OAuth
+    reconnect, Windows login disarmed startup toggle, hover-wheel guard), a
+    dedicated `B2` Windows system tray & taskbar icon (`QSystemTrayIcon`, quick
+    menu, minimize-to-tray when loop is active, and cycle toast notifications),
+    in-app supervised **Arm Live Trading / Disarm to Shadow** Yes/No
+    confirmation modal (always boots disarmed), composite live Robinhood MCP
+    transport with fill polling, mode-isolated daily runs/equity curves, and
+    Bot 1 / Bot 2 shared `SHARED_ORDER_REGISTRY_ROOT` order-ownership
+    reconciliation.
   - `launcher.py`, `build_standalone.py`: builds `F:\AI\IntradayBot\IntradayBot.exe`
     (rebuilt from `develop` after every Bot 2 update).
 
@@ -57,12 +61,12 @@ remain untouched.
 
 ### Next boundary
 
-1. Execute the **3–5 trading-day `READ_ONLY_SHADOW` smoke check** via
-   `F:\AI\IntradayBot\IntradayBot.exe` (`Start 15:50 ET Loop`), verifying 1
-   complete entry -> overnight hold -> exit cycle, clean restart
-   reconciliation, and `[BOT 2 INTRADAY]` Discord delivery.
-2. Bot 2 `LIVE_ARMED` remains **NO-GO** until smoke check completion and
-   explicit owner authorization for a small-cap live pilot.
+1. Observe today's `2026-12-24` (`12:50 ET` Christmas Eve early close) first
+   `LIVE_ARMED` execution cycle on the running `F:\AI\IntradayBot\IntradayBot.exe`
+   (built from `291e41e8`, intentionally left running without rebuild).
+2. After market close (`13:00 ET`), stop Bot 2, optionally add Bot 1-matched
+   unclean-shutdown armed-marker + startup Discord alert + `WindowsSleepGuard`,
+   and rebuild `F:\AI\IntradayBot\IntradayBot.exe` from `develop`.
 3. Once no further Bot 2 source edits are pending on
    `feature/research-arch153-intraday-discovery-current`, retire the temporary
    feature worktree cleanly per `AGENTS.md` post-integration worktree

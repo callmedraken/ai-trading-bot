@@ -907,3 +907,56 @@ def test_capture_fetches_quotes_for_held_peer_bot_symbols_outside_universe(
     )
     assert {str(pos.symbol) for pos in obs.positions} == {"SHY", "GLD", "TLT"}
     assert all(pos.market_value is not None for pos in obs.positions)
+
+
+def test_capture_fetches_quotes_for_held_symbols_when_universe_omitted(
+    tmp_path: Path,
+) -> None:
+    """Held positions are still quoted when caller passes symbols=None."""
+    calls: list[tuple[str, dict[str, object]]] = []
+    quote_ts = "2026-04-20T15:29:55Z"
+    positions_page: dict[str, object] = {
+        "data": {
+            "positions": [
+                {
+                    "symbol": "GLD",
+                    "type": "long",
+                    "quantity": "1.0",
+                    "average_buy_price": "220.00",
+                    "shares_available_for_sells": "1.0",
+                }
+            ]
+        }
+    }
+    responses: dict[tuple[str, str | None], Mapping[str, object]] = {
+        ("get_accounts", None): _accounts_payload(),
+        ("get_portfolio", None): _cash_only_portfolio_payload(),
+        ("get_equity_positions", None): positions_page,
+        ("get_equity_orders", None): _empty_orders_page(),
+        ("get_equity_quotes", None): _quotes_payload(
+            [_quote_entry("GLD", "225.50", quote_ts)]
+        ),
+    }
+
+    @asynccontextmanager
+    async def session_factory():
+        yield _FakeMcpClient(responses, calls=calls)
+
+    transport = RobinhoodReadOnlyShadowTransport.for_test(session_factory)
+    out_file = tmp_path / "held_only.json"
+    summary = capture_live_shadow_observation_json(
+        output_file=out_file,
+        transport=transport,
+        attestation=_test_attestation(),
+        observed_at=datetime(2026, 4, 20, 15, 30, 0, tzinfo=UTC),
+        symbols=None,
+    )
+    assert summary.positions_count == 1
+    assert load_market_quotes_from_capture_json(out_file) == ()
+    obs = load_shadow_observation_from_json(
+        out_file,
+        account_binding=AccountBinding(_test_attestation().account_fingerprint),
+        attestation=_test_attestation(),
+    )
+    assert [str(pos.symbol) for pos in obs.positions] == ["GLD"]
+    assert obs.positions[0].market_value == Decimal("225.50")

@@ -32,6 +32,7 @@ from trading_bot.intraday_bot.path_a_runner import (
     PathADailyRunReport,
 )
 from trading_bot.intraday_bot.path_a_strategy import (
+    PATH_A_STRATEGY_ID,
     PathAConfig,
     PathASymbolSnapshot,
     compute_allocated_budget,
@@ -43,6 +44,13 @@ from trading_bot.intraday_bot.state_store import (
     DEFAULT_BOT2_DATA_ROOT,
     IntradayStateStore,
     default_bot2_db_path,
+)
+from trading_bot.intraday_bot.windows_resilience import (
+    Bot2PostRebootDisarmedNotice,
+    Bot2WindowsSleepGuard,
+    clear_bot2_armed_marker,
+    consume_bot2_unclean_shutdown_notice,
+    write_bot2_armed_marker,
 )
 from trading_bot.market_calendar import NYSEMarketCalendar
 from trading_bot.portfolio_manager.bot_isolation import (
@@ -141,6 +149,7 @@ class PathADesktopController:
         live_adapter_factory: Callable[[], object] | None = None,
         robinhood_status_label: str = "OFF",
         discord_enabled: bool = False,
+        sleep_guard: Bot2WindowsSleepGuard | None = None,
     ) -> None:
         self._data_root = data_root
         self._config = config or PathAConfig()
@@ -222,11 +231,56 @@ class PathADesktopController:
         self._last_prices: dict[str, Decimal] = {}
         self._watchlist_refresh_seconds = 0
         self._last_health_check_date: date | None = None
+        self._sleep_guard = sleep_guard or Bot2WindowsSleepGuard(
+            schedule=self._schedule
+        )
+        self._unclean_shutdown_notice: Bot2PostRebootDisarmedNotice | None = None
         discord_tag = "ON" if discord_enabled else "OFF"
         self._headlines: list[str] = [
             f"Initialized Path A ({mode.value}) | RH={robinhood_status_label} | "
             f"Discord={discord_tag} | DB={self._store.db_path}"
         ]
+        now_init = datetime.now(UTC)
+        if mode is ExecutionMode.READ_ONLY_SHADOW:
+            notice = consume_bot2_unclean_shutdown_notice(data_root)
+            if notice is not None and notice.detected:
+                self._unclean_shutdown_notice = notice
+                self._append_headline(notice.message)
+                self._store.record_path_a_lifecycle_event(
+                    event_type="UNEXPECTED_SHUTDOWN_DISARMED",
+                    execution_mode=ExecutionMode.READ_ONLY_SHADOW,
+                    summary=notice.message,
+                    recorded_at_utc=now_init,
+                )
+                if alert_sink is not None:
+                    try:
+                        alert_sink.emit(
+                            event_type="UNEXPECTED_SHUTDOWN_DISARMED",
+                            severity="WARNING",
+                            summary=notice.message,
+                            details={
+                                "mode": ExecutionMode.READ_ONLY_SHADOW.value,
+                                "recorded_at_utc": now_init.isoformat(),
+                            },
+                        )
+                    except Exception:
+                        pass
+        else:
+            try:
+                write_bot2_armed_marker(
+                    data_root,
+                    armed_at_utc=now_init,
+                    strategy=PATH_A_STRATEGY_ID,
+                    account_fingerprint=account_fingerprint,
+                )
+            except Exception:
+                pass
+            self._store.record_path_a_lifecycle_event(
+                event_type="LIVE_ARMED",
+                execution_mode=ExecutionMode.LIVE_ARMED,
+                summary=f"Booted LIVE_ARMED (FP12={account_fingerprint[:12]})",
+                recorded_at_utc=now_init,
+            )
 
     @property
     def data_root(self) -> Path:
@@ -269,6 +323,14 @@ class PathADesktopController:
     @property
     def watchlist_refresh_seconds(self) -> int:
         return self._watchlist_refresh_seconds
+
+    @property
+    def unclean_shutdown_notice(self) -> Bot2PostRebootDisarmedNotice | None:
+        return self._unclean_shutdown_notice
+
+    @property
+    def sleep_guard(self) -> Bot2WindowsSleepGuard:
+        return self._sleep_guard
 
     def arm_live_mode(
         self,
@@ -325,10 +387,27 @@ class PathADesktopController:
             account_equity_usd=equity, config=self._config
         )
         fp12 = acct_fp[:12]
-        self._append_headline(
+        now_armed = datetime.now(UTC)
+        try:
+            write_bot2_armed_marker(
+                self._data_root,
+                armed_at_utc=now_armed,
+                strategy=PATH_A_STRATEGY_ID,
+                account_fingerprint=acct_fp,
+            )
+        except Exception:
+            pass
+        arm_summary = (
             f"LIVE ARMED on Robinhood MCP (FP12={fp12}) | "
             f"Budget=${allocated:,.2f} (of ${equity:,.2f})"
         )
+        self._store.record_path_a_lifecycle_event(
+            event_type="LIVE_ARMED",
+            execution_mode=ExecutionMode.LIVE_ARMED,
+            summary=arm_summary,
+            recorded_at_utc=now_armed,
+        )
+        self._append_headline(arm_summary)
         return True, f"Armed LIVE on Robinhood MCP (FP12={fp12})"
 
     def disarm_to_shadow_mode(self) -> None:
@@ -348,6 +427,13 @@ class PathADesktopController:
             mode=ExecutionMode.READ_ONLY_SHADOW,
             broker_adapter=None,
             alert_sink=self._runner._alerts,  # noqa: SLF001
+        )
+        clear_bot2_armed_marker(self._data_root)
+        self._store.record_path_a_lifecycle_event(
+            event_type="DISARMED",
+            execution_mode=ExecutionMode.READ_ONLY_SHADOW,
+            summary="DISARMED back to READ_ONLY_SHADOW (zero live orders)",
+            recorded_at_utc=datetime.now(UTC),
         )
         self._append_headline("DISARMED back to READ_ONLY_SHADOW (zero live orders)")
 
@@ -440,19 +526,29 @@ class PathADesktopController:
             return False, f"Unavailable ({code})"
 
     def close(self) -> None:
+        self._sleep_guard.release()
+        clear_bot2_armed_marker(self._data_root)
         self._store.close()
 
     def start_loop(self) -> None:
         self._loop_running = True
-        self._append_headline("15:50 ET daily loop STARTED (manual Start)")
+        self._sleep_guard.sync_for_active_loop(datetime.now(UTC), loop_running=True)
+        self._append_headline("Daily loop STARTED (manual Start)")
 
     def stop_loop(self) -> None:
         self._loop_running = False
-        self._append_headline("15:50 ET daily loop STOPPED (manual Stop)")
+        self._sleep_guard.release()
+        self._append_headline("Daily loop STOPPED (manual Stop)")
 
     def clear_kill_switch(self, now_utc: datetime) -> None:
         self._store.set_kill_switch_latched(
             False, reason="OPERATOR_CLEARED", now_utc=now_utc
+        )
+        self._store.record_path_a_lifecycle_event(
+            event_type="KILL_SWITCH_CLEARED",
+            execution_mode=self._mode,
+            summary="Kill switch cleared by operator",
+            recorded_at_utc=now_utc,
         )
         self._append_headline("Kill switch cleared by operator")
 
@@ -542,6 +638,9 @@ class PathADesktopController:
     def build_snapshot(self, now_utc: datetime) -> PathADashboardSnapshot:
         """Build an immutable dashboard snapshot without blocking on network I/O."""
         now_norm = normalize_utc(now_utc, "now_utc")
+        self._sleep_guard.sync_for_active_loop(
+            now_norm, loop_running=self._loop_running
+        )
         lead_min = _minutes_before_close(
             self._config.decision_hour_et, self._config.decision_minute_et
         )
@@ -686,6 +785,8 @@ class PathADesktopController:
         """Latch kill switch, stop loop, and flatten ONLY Bot 2's tracked lots."""
         now_norm = normalize_utc(now_utc, "now_utc")
         self._loop_running = False
+        self._sleep_guard.release()
+        clear_bot2_armed_marker(self._data_root)
         ref_date = latest_reference_session_date(
             now_norm, calendar=self._calendar, schedule=self._schedule
         )
@@ -706,6 +807,12 @@ class PathADesktopController:
             now_utc=now_norm,
             reference_prices=prices,
             reason="OPERATOR_KILL_SWITCH",
+        )
+        self._store.record_path_a_lifecycle_event(
+            event_type="KILL_SWITCH_LATCHED",
+            execution_mode=self._mode,
+            summary=f"KILL SWITCH LATCHED: flattened {closed} Bot 2 Path A lots",
+            recorded_at_utc=now_norm,
         )
         self._append_headline(
             f"KILL SWITCH LATCHED: flattened {closed} Bot 2 Path A lots"

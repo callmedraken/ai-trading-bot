@@ -2172,3 +2172,107 @@ def test_bot2_post_audit_fixes_discord_mode_idempotency_flatten_and_ui(
             win.close()  # type: ignore[attr-defined]
     finally:
         ctrl.close()
+
+
+def test_bot2_windows_resilience_crash_marker_discord_and_sleep_guard(
+    tmp_path: Path,
+) -> None:
+    """Verify armed-session crash marker, post-reboot Discord alert, and sleep guard."""
+    from trading_bot.intraday_bot.desktop_app import LIVE_ARM_INTERLOCK_PHRASE
+    from trading_bot.intraday_bot.windows_resilience import (
+        ES_CONTINUOUS,
+        ES_SYSTEM_REQUIRED,
+        Bot2WindowsSleepGuard,
+        bot2_armed_marker_path,
+        is_bot2_market_sleep_guard_window,
+    )
+
+    data_root = tmp_path / "bot2_resilience"
+    shared_reg = tmp_path / "shared_reg_resilience"
+    fake_transport = _FakeRobinhoodTransport(equity="2616.55")
+    live_adapter = RobinhoodPathAAdapter(
+        transport=fake_transport, account_number="RH-MCP-001", read_only=False
+    )
+
+    # 1. Sleep guard acquires during market hours (including early close) & releases off
+    flags_seen: list[int] = []
+    guard = Bot2WindowsSleepGuard(
+        set_state_fn=lambda flags: (flags_seen.append(flags), True)[1]
+    )
+    # 2026-12-24 10:00 ET (15:00 UTC) -> inside Christmas Eve early-close window
+    in_window = datetime(2026, 12, 24, 15, 0, tzinfo=_UTC)
+    after_early_close = datetime(2026, 12, 24, 18, 20, tzinfo=_UTC)
+    assert is_bot2_market_sleep_guard_window(in_window) is True
+    assert is_bot2_market_sleep_guard_window(after_early_close) is False
+    assert guard.sync_for_active_loop(in_window, loop_running=True) is True
+    assert guard.active is True
+    assert flags_seen[-1] == (ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+    assert guard.sync_for_active_loop(after_early_close, loop_running=True) is True
+    assert guard.active is False
+    assert flags_seen[-1] == ES_CONTINUOUS
+
+    # 2. Arming writes atomic marker + lifecycle event; simulated crash leaves marker
+    ctrl1 = PathADesktopController(
+        data_root=data_root,
+        snapshot_fetcher=lambda sd, ts: _universe_snapshots(sd),
+        order_registry_root=shared_reg,
+        live_adapter_factory=lambda: live_adapter,
+        robinhood_status_label="READ_ONLY",
+        sleep_guard=guard,
+    )
+    ok, _ = ctrl1.arm_live_mode(confirmation_phrase=LIVE_ARM_INTERLOCK_PHRASE)
+    assert ok is True
+    marker = bot2_armed_marker_path(data_root)
+    assert marker.exists()
+    # Close DB directly without clean ctrl1.close() to simulate Windows reboot/crash
+    ctrl1.store.close()
+    assert marker.exists()
+
+    # 3. Relaunch in safe default READ_ONLY_SHADOW detects marker, clears it,
+    #    records durable audit event, and emits Discord WARNING alert
+    emitted: list[tuple[str, str, str]] = []
+
+    class _FakeSink:
+        def emit(
+            self,
+            *,
+            event_type: str,
+            severity: str,
+            summary: str,
+            details: dict[str, str] | None = None,
+        ) -> bool:
+            del details
+            emitted.append((event_type, severity, summary))
+            return True
+
+    ctrl2 = PathADesktopController(
+        data_root=data_root,
+        snapshot_fetcher=lambda sd, ts: _universe_snapshots(sd),
+        order_registry_root=shared_reg,
+        live_adapter_factory=lambda: live_adapter,
+        alert_sink=_FakeSink(),
+        robinhood_status_label="READ_ONLY",
+        sleep_guard=guard,
+    )
+    try:
+        assert ctrl2.execution_mode is ExecutionMode.READ_ONLY_SHADOW
+        assert not marker.exists()
+        assert ctrl2.unclean_shutdown_notice is not None
+        assert ctrl2.unclean_shutdown_notice.detected is True
+        assert any(
+            ev[0] == "UNEXPECTED_SHUTDOWN_DISARMED" and ev[1] == "WARNING"
+            for ev in emitted
+        )
+        events = ctrl2.store.list_path_a_lifecycle_events()
+        ev_types = [e.event_type for e in events]
+        assert "UNEXPECTED_SHUTDOWN_DISARMED" in ev_types
+        assert "LIVE_ARMED" in ev_types
+
+        # Clean arm -> disarm removes marker cleanly so next launch has no warning
+        ok2, _ = ctrl2.arm_live_mode(confirmation_phrase=LIVE_ARM_INTERLOCK_PHRASE)
+        assert ok2 is True
+        assert marker.exists()
+        ctrl2.disarm_to_shadow_mode()
+        assert not marker.exists()
+    finally:
+        ctrl2.close()

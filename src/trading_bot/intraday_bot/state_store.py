@@ -167,6 +167,17 @@ class ShadowBurnInVerdict:
     reasons: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class PathALifecycleEvent:
+    """Durable on-disk audit record for arm/disarm/shutdown/kill-switch events."""
+
+    event_id: int
+    recorded_at_utc: datetime
+    event_type: str
+    execution_mode: ExecutionMode
+    summary: str
+
+
 _SCHEMA_SQL: Final[str] = """
 CREATE TABLE IF NOT EXISTS bot2_runtime_state (
     singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
@@ -276,6 +287,14 @@ CREATE TABLE IF NOT EXISTS path_a_equity_curve (
     open_positions_count INTEGER NOT NULL DEFAULT 0,
     cumulative_realized_pnl_usd TEXT NOT NULL DEFAULT '0',
     PRIMARY KEY (session_date, execution_mode)
+);
+
+CREATE TABLE IF NOT EXISTS path_a_lifecycle_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    recorded_at_utc TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    execution_mode TEXT NOT NULL,
+    summary TEXT NOT NULL
 );
 """
 
@@ -1183,6 +1202,50 @@ class IntradayStateStore:
                 entries_executed=int(row["entries_executed"]),
                 realized_pnl_usd=Decimal(str(row["realized_pnl_usd"])),
                 notes=str(row["notes"] or ""),
+            )
+            for row in rows
+        )
+
+    def record_path_a_lifecycle_event(
+        self,
+        *,
+        event_type: str,
+        execution_mode: ExecutionMode,
+        summary: str,
+        recorded_at_utc: datetime,
+    ) -> None:
+        """Persist a durable audit event (arm/disarm/unclean-shutdown/kill)."""
+        rec_utc = normalize_utc(recorded_at_utc, "recorded_at_utc")
+        with self._write_tx() as cur:
+            cur.execute(
+                """
+                INSERT INTO path_a_lifecycle_events (
+                    recorded_at_utc, event_type, execution_mode, summary
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (
+                    rec_utc.isoformat(),
+                    event_type.strip(),
+                    execution_mode.value,
+                    summary.strip(),
+                ),
+            )
+
+    def list_path_a_lifecycle_events(
+        self, *, limit: int = 200
+    ) -> tuple[PathALifecycleEvent, ...]:
+        """Return durable lifecycle audit events ordered newest first."""
+        rows = self._conn.execute(
+            "SELECT * FROM path_a_lifecycle_events ORDER BY event_id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return tuple(
+            PathALifecycleEvent(
+                event_id=int(row["event_id"]),
+                recorded_at_utc=datetime.fromisoformat(str(row["recorded_at_utc"])),
+                event_type=str(row["event_type"]),
+                execution_mode=ExecutionMode(str(row["execution_mode"])),
+                summary=str(row["summary"]),
             )
             for row in rows
         )

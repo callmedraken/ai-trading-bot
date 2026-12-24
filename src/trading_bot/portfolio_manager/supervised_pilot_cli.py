@@ -80,7 +80,7 @@ from trading_bot.portfolio_manager.pm_shadow_strategy import (
     low_turn_dual_trend_risk_policy,
     strategy_k_risk_policy,
 )
-from trading_bot.portfolio_manager.risk import RiskDisposition
+from trading_bot.portfolio_manager.risk import RiskDisposition, RiskPolicy
 from trading_bot.portfolio_manager.shadow_preview import (
     ShadowObservationAttestation,
     ShadowPreviewError,
@@ -1170,10 +1170,15 @@ def run_supervised_pilot(
             )
             preview, _lineage = pipeline_k.preview(sizing_snapshot, decision_at=now)
         else:
+            balanced_policy = (
+                RiskPolicy(minimum_cash_reserve_weight=withdrawal_reserve_fraction)
+                if withdrawal_reserve_fraction > Decimal("0")
+                else None
+            )
             pipeline_b = BalancedTop3ShadowStrategyPipeline(
                 packet,
                 admission,
-                withdrawal_reserve_fraction=withdrawal_reserve_fraction,
+                policy=balanced_policy,
                 limit_price_collar_bps=limit_price_collar_bps,
                 allow_fractional_shares=allow_fractional_shares,
                 market_quotes=market_quotes,

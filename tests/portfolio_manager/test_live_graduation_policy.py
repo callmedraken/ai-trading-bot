@@ -356,3 +356,158 @@ def test_scaled_portfolio_caps_roundtrip_strategy_k_8_orders_and_prod_ui(
     finally:
         window2.close()
         app.processEvents()
+
+
+def test_all_portfolio_manager_direct_calls_match_signatures() -> None:
+    """AST invariant: direct calls to trading_bot callables match signatures."""
+    import ast
+    import importlib
+    import inspect
+
+    import trading_bot.portfolio_manager as pm_pkg
+
+    pm_dir = Path(pm_pkg.__file__).resolve().parent
+    mismatches: list[tuple[str, int, str, str]] = []
+    checked = 0
+    for py_path in sorted(pm_dir.glob("*.py")):
+        if py_path.stem == "__init__":
+            continue
+        mod = importlib.import_module(f"trading_bot.portfolio_manager.{py_path.stem}")
+        tree = ast.parse(py_path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+                continue
+            fn = getattr(mod, node.func.id, None)
+            if not (
+                callable(fn)
+                and getattr(fn, "__module__", "").startswith("trading_bot.")
+            ):
+                continue
+            if any(isinstance(a, ast.Starred) for a in node.args) or any(
+                k.arg is None for k in node.keywords
+            ):
+                continue
+            try:
+                sig = inspect.signature(fn)
+            except (ValueError, TypeError):
+                continue
+            checked += 1
+            pos = [object() for _ in node.args]
+            kw = {k.arg: object() for k in node.keywords if k.arg is not None}
+            try:
+                sig.bind(*pos, **kw)
+            except TypeError as exc:
+                mismatches.append((py_path.name, node.lineno, node.func.id, str(exc)))
+    assert checked > 100
+    assert mismatches == [], f"Call-signature mismatches found: {mismatches}"
+
+
+def test_pre_open_health_check_uses_keyword_only_refresh_and_live_prefs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pre-open health check calls keyword-only refresh_live_shadow_inputs."""
+    from argparse import Namespace
+    from types import SimpleNamespace
+
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    import trading_bot.portfolio_manager.operational_window as ow
+    from trading_bot.portfolio_manager.application import build_application_service
+    from trading_bot.portfolio_manager.gui_autonomous_live_loop import (
+        ContinuousLiveSnapshot,
+        ContinuousLiveState,
+    )
+    from trading_bot.portfolio_manager.gui_preferences import (
+        PortfolioManagerPreferences,
+    )
+    from trading_bot.portfolio_manager.operational_window import (
+        PortfolioManagerWindow,
+    )
+
+    app = QApplication.instance() or QApplication([])
+    initial_prefs = PortfolioManagerPreferences(
+        shadow_strategy="strategy_k",
+        withdrawal_reserve_pct=Decimal("10.0"),
+    )
+
+    captured: dict[str, object] = {}
+
+    class _DummyController:
+        def __init__(self, **kwargs: object) -> None:
+            captured["pre_open_check_fn"] = kwargs["pre_open_check_fn"]
+            self.snapshot = ContinuousLiveSnapshot(
+                state=ContinuousLiveState.WAITING_FOR_OPEN,
+                armed=True,
+                message="armed",
+            )
+
+        def run_forever(self) -> None:
+            return None
+
+        def request_stop(self) -> None:
+            return None
+
+    refresh_calls: list[dict[str, object]] = []
+
+    def _strict_kwonly_refresh(
+        *, data_root: Path, preferences: PortfolioManagerPreferences
+    ) -> SimpleNamespace:
+        refresh_calls.append({"data_root": data_root, "preferences": preferences})
+        return SimpleNamespace(quotes_count=14, valuation_session="2026-12-23")
+
+    monkeypatch.setattr(ow, "ContinuousLiveController", _DummyController)
+    monkeypatch.setattr(ow, "refresh_live_shadow_inputs", _strict_kwonly_refresh)
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        staticmethod(lambda *args, **kwargs: QMessageBox.StandardButton.Yes),
+    )
+
+    args = Namespace(
+        demo="pm1",
+        mode="shadow",
+        state_root=tmp_path / "state",
+        research_interval=0.0,
+        theme="dark",
+        market_inputs_dir=None,
+        shadow_observation_json=None,
+        shadow_strategy="strategy_k",
+        withdrawal_reserve_pct=Decimal("10"),
+        universe="SPY,QQQ,SHY,IEF",
+        open_buffer_minutes=5,
+        close_buffer_minutes=5,
+        whole_shares_only=False,
+        pivot_evidence_json=None,
+    )
+    service = build_application_service(args)
+    window = PortfolioManagerWindow(
+        service,
+        data_root=tmp_path,
+        preferences=initial_prefs,
+        auto_refresh_fn=None,
+    )
+    try:
+        window._toggle_continuous_live()
+        app.processEvents()
+        pre_open_fn = captured["pre_open_check_fn"]
+        assert callable(pre_open_fn)
+
+        # Update live preferences after arming and verify pre-open uses them
+        window._preferences = PortfolioManagerPreferences(
+            shadow_strategy="strategy_k",
+            withdrawal_reserve_pct=Decimal("2.0"),
+        )
+
+        result = pre_open_fn(datetime(2026, 12, 24, 14, 0, tzinfo=UTC))
+        assert result == {
+            "ok": True,
+            "kill_switch_engaged": False,
+            "quotes_count": 14,
+            "valuation_session": "2026-12-23",
+        }
+        assert len(refresh_calls) == 1
+        assert refresh_calls[0]["data_root"] == tmp_path
+        assert refresh_calls[0]["preferences"].withdrawal_reserve_pct == Decimal("2.0")
+    finally:
+        window.close()
+        app.processEvents()

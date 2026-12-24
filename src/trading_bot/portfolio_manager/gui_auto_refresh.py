@@ -257,7 +257,7 @@ def refresh_live_shadow_inputs(
         demo="pm1",
         mode="shadow",
         state_root=dirs.state_dir,
-        research_interval=0.0,
+        research_interval=preferences.research_interval_seconds,
         theme=preferences.theme,
         market_inputs_dir=packet_dir,
         shadow_observation_json=observation_file,

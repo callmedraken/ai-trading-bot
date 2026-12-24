@@ -511,3 +511,77 @@ def test_pre_open_health_check_uses_keyword_only_refresh_and_live_prefs(
     finally:
         window.close()
         app.processEvents()
+
+
+def test_local_ui_poll_interval_persists_across_replace_service_and_restart(
+    tmp_path: Path,
+) -> None:
+    """Setting Local UI poll interval persists across refresh and restart."""
+    from argparse import Namespace
+
+    from PySide6.QtWidgets import QApplication, QDoubleSpinBox
+
+    from trading_bot.portfolio_manager.application import build_application_service
+    from trading_bot.portfolio_manager.gui_preferences import (
+        PortfolioManagerPreferences,
+        load_preferences,
+    )
+    from trading_bot.portfolio_manager.operational_window import PortfolioManagerWindow
+
+    app = QApplication.instance() or QApplication([])
+    args = Namespace(
+        demo="pm1",
+        mode="shadow",
+        state_root=tmp_path / "state",
+        research_interval=0.0,
+        theme="dark",
+        market_inputs_dir=None,
+        shadow_observation_json=None,
+        shadow_strategy="strategy_k",
+        withdrawal_reserve_pct=Decimal("10"),
+        universe="SPY,QQQ,SHY,IEF",
+        open_buffer_minutes=5,
+        close_buffer_minutes=5,
+        whole_shares_only=False,
+        pivot_evidence_json=None,
+    )
+    service1 = build_application_service(args)
+    window1 = PortfolioManagerWindow(
+        service1,
+        data_root=tmp_path,
+        preferences=PortfolioManagerPreferences(shadow_strategy="strategy_k"),
+    )
+    try:
+        spin = window1.findChild(QDoubleSpinBox, "portfolioManagerResearchInterval")
+        assert spin is not None
+        spin.setValue(45.0)
+        app.processEvents()
+        assert service1.research_interval == 45.0
+        assert load_preferences(tmp_path).research_interval_seconds == 45.0
+
+        # Swapping in a fresh service (like Refresh live data) preserves interval
+        service2 = build_application_service(args)
+        assert service2.research_interval == 0.0
+        window1.replace_service(service2, start_immediately=False)
+        assert service2.research_interval == 45.0
+        assert spin.value() == 45.0
+    finally:
+        window1.close()
+        app.processEvents()
+
+    # Re-opening window restores persisted interval instead of resetting to 0
+    reloaded_prefs = load_preferences(tmp_path)
+    service3 = build_application_service(args)
+    window2 = PortfolioManagerWindow(
+        service3,
+        data_root=tmp_path,
+        preferences=reloaded_prefs,
+    )
+    try:
+        spin2 = window2.findChild(QDoubleSpinBox, "portfolioManagerResearchInterval")
+        assert spin2 is not None
+        assert spin2.value() == 45.0
+        assert service3.research_interval == 45.0
+    finally:
+        window2.close()
+        app.processEvents()

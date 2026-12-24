@@ -829,3 +829,81 @@ def test_cli_symbols_parsing_and_summary_quotes_count(
     assert summary["quotes_count"] == 4
     assert summary["read_only"] is True
     assert summary["orders_placed"] == 0
+
+
+def test_capture_fetches_quotes_for_held_peer_bot_symbols_outside_universe(
+    tmp_path: Path,
+) -> None:
+    """Held positions outside Bot 1's universe (e.g. Bot 2 GLD/TLT) are quoted."""
+    calls: list[tuple[str, dict[str, object]]] = []
+    quote_ts = "2026-04-20T15:29:55Z"
+    positions_page: dict[str, object] = {
+        "data": {
+            "positions": [
+                {
+                    "symbol": "SHY",
+                    "type": "long",
+                    "quantity": "1.0",
+                    "average_buy_price": "82.00",
+                    "shares_available_for_sells": "1.0",
+                },
+                {
+                    "symbol": "GLD",
+                    "type": "long",
+                    "quantity": "1.0",
+                    "average_buy_price": "220.00",
+                    "shares_available_for_sells": "1.0",
+                },
+                {
+                    "symbol": "TLT",
+                    "type": "long",
+                    "quantity": "2.0",
+                    "average_buy_price": "90.00",
+                    "shares_available_for_sells": "2.0",
+                },
+            ]
+        }
+    }
+    responses: dict[tuple[str, str | None], Mapping[str, object]] = {
+        ("get_accounts", None): _accounts_payload(),
+        ("get_portfolio", None): _cash_only_portfolio_payload(),
+        ("get_equity_positions", None): positions_page,
+        ("get_equity_orders", None): _empty_orders_page(),
+        ("get_equity_quotes", None): _quotes_payload(
+            [
+                _quote_entry("SPY", "512.34", quote_ts),
+                _quote_entry("SHY", "82.15", quote_ts),
+                _quote_entry("GLD", "225.50", quote_ts),
+                _quote_entry("TLT", "91.25", quote_ts),
+            ]
+        ),
+    }
+
+    @asynccontextmanager
+    async def session_factory():
+        yield _FakeMcpClient(responses, calls=calls)
+
+    transport = RobinhoodReadOnlyShadowTransport.for_test(session_factory)
+    out_file = tmp_path / "peer_bot_positions.json"
+    summary = capture_live_shadow_observation_json(
+        output_file=out_file,
+        transport=transport,
+        attestation=_test_attestation(),
+        observed_at=datetime(2026, 4, 20, 15, 30, 0, tzinfo=UTC),
+        symbols=["SPY", "SHY"],
+    )
+    assert summary.positions_count == 3
+    # get_equity_quotes was asked for both universe symbols AND held peer symbols
+    quote_calls = [args for name, args in calls if name == "get_equity_quotes"]
+    assert len(quote_calls) == 1
+    assert set(quote_calls[0]["symbols"]) == {"SPY", "SHY", "GLD", "TLT"}
+    # Market quotes stay scoped to requested universe; position quotes cover held
+    market_quotes = load_market_quotes_from_capture_json(out_file)
+    assert [str(q.symbol) for q in market_quotes] == ["SPY", "SHY"]
+    obs = load_shadow_observation_from_json(
+        out_file,
+        account_binding=AccountBinding(_test_attestation().account_fingerprint),
+        attestation=_test_attestation(),
+    )
+    assert {str(pos.symbol) for pos in obs.positions} == {"SHY", "GLD", "TLT"}
+    assert all(pos.market_value is not None for pos in obs.positions)

@@ -2,9 +2,9 @@
 
 ## Current transition — BOT2-PATH-A-DESKTOP-Q1 Bot 2 Path A (`E1c_All24`) desktop app, Robinhood OAuth read-only, Discord alerts, and `IntradayBot.exe`
 
-Verified `develop` baseline `31ab530232e273516783e0fe2be4a35661f3b304` / tree
-`a899f807e9507d2739bb49c8d535e18aff5299af` (hosted FULL CI `51564666747`
-100% green; `28/28` Bot 2 tests passing; **zero changes to
+Verified `develop` baseline `8823ce2c4590a62fe04fbecd5d5167f0785cefe5` / tree
+`4af6d393927110bd30aa84677dd9850a4392ae74` (hosted FULL CI `51567912027`
+100% green; `29/29` Bot 2 tests passing; **zero changes to
 `src/trading_bot/portfolio_manager/`**) completes the Bot 2 Path A desktop
 implementation:
 

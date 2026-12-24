@@ -655,6 +655,7 @@ def create_path_a_window(
         QAbstractItemView,
         QApplication,
         QComboBox,
+        QDialog,
         QDoubleSpinBox,
         QFormLayout,
         QFrame,
@@ -666,6 +667,7 @@ def create_path_a_window(
         QListWidget,
         QMainWindow,
         QMenu,
+        QMessageBox,
         QPushButton,
         QSystemTrayIcon,
         QTableWidget,
@@ -943,8 +945,22 @@ def create_path_a_window(
             self.clear_kill_button.setEnabled(False)
             self.clear_kill_button.clicked.connect(self._handle_clear_kill_click)
 
+            self.arm_live_button = QPushButton("Arm Live Pilot", dash_tab)
+            self.arm_live_button.setEnabled(
+                bool(
+                    self._controller is not None
+                    and getattr(self._controller, "can_arm_live", False)
+                )
+            )
+            self.arm_live_button.setStyleSheet(
+                "background-color: #0f766e; color: white; border: none; "
+                "font-weight: bold; padding: 9px 14px; border-radius: 6px;"
+            )
+            self.arm_live_button.clicked.connect(self._handle_arm_live_click)
+
             action_row.addWidget(self.start_stop_button, stretch=2)
             action_row.addWidget(self.refresh_button, stretch=2)
+            action_row.addWidget(self.arm_live_button, stretch=2)
             action_row.addWidget(self.clear_kill_button, stretch=1)
             dash_layout.addLayout(action_row)
 
@@ -1547,6 +1563,113 @@ def create_path_a_window(
 
             threading.Thread(target=_worker, daemon=True).start()
 
+        def _sync_arm_button(self) -> None:
+            if self._controller is None:
+                self.arm_live_button.setEnabled(False)
+                return
+            is_live = (
+                getattr(self._controller, "execution_mode", None)
+                is ExecutionMode.LIVE_ARMED
+            )
+            if is_live:
+                self.arm_live_button.setEnabled(True)
+                self.arm_live_button.setText("Disarm to Shadow")
+                self.arm_live_button.setStyleSheet(
+                    "background-color: #1d4ed8; color: white; border: none; "
+                    "font-weight: bold; padding: 9px 14px; border-radius: 6px;"
+                )
+            else:
+                self.arm_live_button.setEnabled(
+                    bool(getattr(self._controller, "can_arm_live", False))
+                )
+                self.arm_live_button.setText("Arm Live Pilot")
+                self.arm_live_button.setStyleSheet(
+                    "background-color: #0f766e; color: white; border: none; "
+                    "font-weight: bold; padding: 9px 14px; border-radius: 6px;"
+                )
+
+        def _handle_arm_live_click(self) -> None:
+            if self._controller is None:
+                return
+            is_live = (
+                getattr(self._controller, "execution_mode", None)
+                is ExecutionMode.LIVE_ARMED
+            )
+            if is_live:
+                self._controller.disarm_to_shadow_mode()  # type: ignore[attr-defined]
+                self._sync_arm_button()
+                self.apply_snapshot(
+                    self._controller.build_snapshot(datetime.now(UTC))  # type: ignore[attr-defined]
+                )
+                self._notify_tray(
+                    "Bot 2 Disarmed",
+                    "Returned to READ_ONLY_SHADOW mode (zero live orders).",
+                )
+                return
+
+            dlg = QDialog(self)
+            dlg.setWindowTitle("Arm Bot 2 Path A — Live Robinhood Pilot")
+            dlg.setMinimumWidth(480)
+            vlay = QVBoxLayout(dlg)
+            vlay.setSpacing(10)
+            cfg = getattr(self._controller, "config", None)
+            cap_str = (
+                f"${cfg.hard_capital_cap_usd:,.2f}"
+                if cfg is not None and cfg.hard_capital_cap_usd is not None
+                else "No hard cap (sleeve %)"
+            )
+            info = QLabel(
+                f"You are about to arm LIVE real-money orders on your Robinhood "
+                f"Agentic (MCP) account.\n\n"
+                f"Current Budget: {self.budget_label.text()}\n"
+                f"Hard USD Cap: {cap_str}\n"
+                f"Bot 2 starts with an isolated live ledger (0/4 slots) and shares "
+                f"order-ownership reconciliation with Bot 1.\n\n"
+                f"Type the exact phrase below to confirm:\n"
+                f"{LIVE_ARM_INTERLOCK_PHRASE}",
+                dlg,
+            )
+            info.setWordWrap(True)
+            vlay.addWidget(info)
+
+            phrase_input = QLineEdit(dlg)
+            phrase_input.setPlaceholderText(LIVE_ARM_INTERLOCK_PHRASE)
+            vlay.addWidget(phrase_input)
+
+            btn_row = QHBoxLayout()
+            cancel_btn = QPushButton("Cancel", dlg)
+            confirm_btn = QPushButton("Arm LIVE Orders", dlg)
+            confirm_btn.setEnabled(False)
+            confirm_btn.setStyleSheet(
+                "background-color: #166534; color: white; border: none; "
+                "font-weight: bold; padding: 8px 14px; border-radius: 6px;"
+            )
+            phrase_input.textChanged.connect(
+                lambda txt: confirm_btn.setEnabled(
+                    txt.strip() == LIVE_ARM_INTERLOCK_PHRASE
+                )
+            )
+            cancel_btn.clicked.connect(dlg.reject)
+            confirm_btn.clicked.connect(dlg.accept)
+            btn_row.addWidget(cancel_btn)
+            btn_row.addWidget(confirm_btn)
+            vlay.addLayout(btn_row)
+
+            if dlg.exec() != int(QDialog.DialogCode.Accepted):
+                return
+            ok, msg = self._controller.arm_live_mode(  # type: ignore[attr-defined]
+                confirmation_phrase=phrase_input.text().strip(),
+                expected_phrase=LIVE_ARM_INTERLOCK_PHRASE,
+            )
+            self._sync_arm_button()
+            self.apply_snapshot(
+                self._controller.build_snapshot(datetime.now(UTC))  # type: ignore[attr-defined]
+            )
+            if ok:
+                self._notify_tray("Bot 2 LIVE ARMED", msg)
+            else:
+                QMessageBox.warning(self, "Live Arming Blocked", msg)
+
         def _handle_start_stop_click(self) -> None:
             if self._controller is None:
                 return
@@ -1680,6 +1803,7 @@ def create_path_a_window(
             )
             self.countdown_label.setText(snapshot.countdown_text)
             self._update_connections_card()
+            self._sync_arm_button()
             if self.tray_icon is not None:
                 loop_tag = (
                     "RUNNING"
@@ -2064,6 +2188,7 @@ def main(argv: list[str] | None = None) -> int:
             quote_fetcher = None
             account_fp = "0" * 64
             rh_label = "OFF"
+            live_factory = None
             if args.use_robinhood:
                 live_orders = mode is ExecutionMode.LIVE_ARMED
                 rh_adapter = build_windows_robinhood_path_a_adapter(
@@ -2073,6 +2198,10 @@ def main(argv: list[str] | None = None) -> int:
                 equity_fetcher = rh_adapter.fetch_account_equity_usd
                 quote_fetcher = lambda syms, ts: rh_adapter.fetch_live_quotes(  # noqa: E731
                     syms, observed_at_utc=ts
+                )
+                live_factory = lambda: build_windows_robinhood_path_a_adapter(  # noqa: E731
+                    live_orders_enabled=True,
+                    account_number=args.robinhood_account,
                 )
                 if live_orders:
                     account_fp = rh_adapter.account_fingerprint
@@ -2091,6 +2220,7 @@ def main(argv: list[str] | None = None) -> int:
                 equity_fetcher=equity_fetcher,
                 quote_fetcher=quote_fetcher,
                 alert_sink=notifier if discord_configured else None,
+                live_adapter_factory=live_factory,
                 robinhood_status_label=rh_label,
                 discord_enabled=discord_configured,
             )

@@ -45,7 +45,10 @@ from trading_bot.intraday_bot.state_store import (
     default_bot2_db_path,
 )
 from trading_bot.market_calendar import NYSEMarketCalendar
-from trading_bot.portfolio_manager.bot_isolation import SharedOrderOwnershipRegistry
+from trading_bot.portfolio_manager.bot_isolation import (
+    SHARED_ORDER_REGISTRY_ROOT,
+    SharedOrderOwnershipRegistry,
+)
 
 _ET = ZoneInfo("America/New_York")
 _DEFAULT_SHADOW_ACCOUNT_FP = "0" * 64
@@ -134,6 +137,8 @@ class PathADesktopController:
         alert_sink: IntradayAlertSinkProtocol | None = None,
         calendar: NYSEMarketCalendar | None = None,
         schedule_provider: USMarketScheduleProvider | None = None,
+        order_registry_root: Path | None = None,
+        live_adapter_factory: Callable[[], object] | None = None,
         robinhood_status_label: str = "OFF",
         discord_enabled: bool = False,
     ) -> None:
@@ -141,6 +146,10 @@ class PathADesktopController:
         self._config = config or PathAConfig()
         self._mode = mode
         self._shadow_equity = shadow_account_equity_usd
+        self._account_fingerprint = account_fingerprint
+        self._broker_adapter = broker_adapter
+        self._live_adapter_factory = live_adapter_factory
+        self._alert_sink = alert_sink
         self._equity_fetcher = equity_fetcher
         self._quote_fetcher = quote_fetcher
         self._calendar = calendar or NYSEMarketCalendar()
@@ -156,9 +165,16 @@ class PathADesktopController:
         else:
             self._schedule = USMarketScheduleProvider(calendar=self._calendar)
         self._store = IntradayStateStore(default_bot2_db_path(data_root))
-        self._registry = SharedOrderOwnershipRegistry(
-            data_root / "order_ownership.sqlite3"
+        reg_root = (
+            order_registry_root
+            if order_registry_root is not None
+            else (
+                SHARED_ORDER_REGISTRY_ROOT
+                if snapshot_fetcher is None
+                else data_root / "shared_order_registry"
+            )
         )
+        self._registry = SharedOrderOwnershipRegistry(reg_root)
         self._runner = PathADailyRunner(
             account_fingerprint=account_fingerprint,
             state_store=self._store,
@@ -235,8 +251,99 @@ class PathADesktopController:
         return self._loop_running
 
     @property
+    def execution_mode(self) -> ExecutionMode:
+        return self._mode
+
+    @property
+    def can_arm_live(self) -> bool:
+        return (
+            self._live_adapter_factory is not None or self._broker_adapter is not None
+        )
+
+    @property
     def store(self) -> IntradayStateStore:
         return self._store
+
+    def arm_live_mode(
+        self,
+        *,
+        confirmation_phrase: str,
+        expected_phrase: str = "ARM BOT2 PATH A LIVE ROBINHOOD ORDERS",
+    ) -> tuple[bool, str]:
+        """Fail-closed transition from READ_ONLY_SHADOW to LIVE_ARMED."""
+        if confirmation_phrase.strip() != expected_phrase:
+            return False, "Confirmation phrase did not match."
+        latched, reason = self._store.get_kill_switch_latched()
+        if latched:
+            return False, f"Cannot arm while kill switch is latched ({reason})."
+        if self._mode is ExecutionMode.LIVE_ARMED:
+            return True, "Already armed in LIVE_ARMED mode."
+        adapter: object | None = self._broker_adapter
+        if adapter is None:
+            if self._live_adapter_factory is None:
+                return False, "Robinhood live adapter unavailable (offline mode)."
+            try:
+                adapter = self._live_adapter_factory()
+            except Exception as exc:
+                msg = f"Live Robinhood arming failed: {type(exc).__name__}: {exc}"
+                self._append_headline(msg)
+                return False, msg
+        try:
+            equity = adapter.fetch_account_equity_usd()  # type: ignore[attr-defined]
+            acct_fp = str(adapter.account_fingerprint)  # type: ignore[attr-defined]
+        except Exception as exc:
+            msg = f"Live Robinhood pre-check failed: {type(exc).__name__}: {exc}"
+            self._append_headline(msg)
+            return False, msg
+
+        self._broker_adapter = adapter  # type: ignore[assignment]
+        self._account_fingerprint = acct_fp
+        self._last_equity = equity
+        self._equity_fetcher = adapter.fetch_account_equity_usd  # type: ignore[attr-defined]
+        if hasattr(adapter, "fetch_live_quotes"):
+            self._quote_fetcher = lambda syms, ts: adapter.fetch_live_quotes(  # noqa: E731
+                syms, observed_at_utc=ts
+            )  # type: ignore[attr-defined]
+        self._mode = ExecutionMode.LIVE_ARMED
+        self._robinhood_status_label = "LIVE_ARMED"
+        self._runner = PathADailyRunner(
+            account_fingerprint=acct_fp,
+            state_store=self._store,
+            order_registry=self._registry,
+            config=self._config,
+            mode=ExecutionMode.LIVE_ARMED,
+            broker_adapter=self._broker_adapter,
+            alert_sink=self._runner._alerts,  # noqa: SLF001
+        )
+        allocated, _ = compute_allocated_budget(
+            account_equity_usd=equity, config=self._config
+        )
+        fp12 = acct_fp[:12]
+        self._append_headline(
+            f"LIVE ARMED on Robinhood MCP (FP12={fp12}) | "
+            f"Budget=${allocated:,.2f} (of ${equity:,.2f})"
+        )
+        return True, f"Armed LIVE on Robinhood MCP (FP12={fp12})"
+
+    def disarm_to_shadow_mode(self) -> None:
+        """Safely disarm from LIVE_ARMED back to READ_ONLY_SHADOW."""
+        if self._mode is ExecutionMode.READ_ONLY_SHADOW:
+            return
+        self._mode = ExecutionMode.READ_ONLY_SHADOW
+        self._broker_adapter = None
+        self._robinhood_status_label = (
+            "READ_ONLY" if self._equity_fetcher is not None else "OFF"
+        )
+        self._runner = PathADailyRunner(
+            account_fingerprint=self._account_fingerprint,
+            state_store=self._store,
+            order_registry=self._registry,
+            config=self._config,
+            mode=ExecutionMode.READ_ONLY_SHADOW,
+            broker_adapter=None,
+            alert_sink=self._runner._alerts,  # noqa: SLF001
+        )
+        self._append_headline("DISARMED back to READ_ONLY_SHADOW (zero live orders)")
 
     def update_capital_settings(
         self,

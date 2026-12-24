@@ -1643,3 +1643,67 @@ def test_path_a_window_has_b2_icon_and_tray_close_behavior(tmp_path: Path) -> No
         assert fake_tray.visible is False
     finally:
         ctrl.close()
+
+
+def test_path_a_controller_supervised_arm_disarm_and_shared_registry(
+    tmp_path: Path,
+) -> None:
+    """Verify fail-closed in-app LIVE arming, disarming, and shared order registry."""
+    from trading_bot.intraday_bot.desktop_app import LIVE_ARM_INTERLOCK_PHRASE
+
+    shared_reg_dir = tmp_path / "shared_registry"
+    fake_transport = _FakeRobinhoodTransport(equity="105.00")
+    live_adapter = RobinhoodPathAAdapter(
+        transport=fake_transport, account_number="RH-MCP-001", read_only=False
+    )
+
+    ctrl = PathADesktopController(
+        data_root=tmp_path / "bot2_arm_test",
+        snapshot_fetcher=lambda sd, ts: _universe_snapshots(sd),
+        order_registry_root=shared_reg_dir,
+        live_adapter_factory=lambda: live_adapter,
+        robinhood_status_label="READ_ONLY",
+    )
+    try:
+        assert ctrl.execution_mode is ExecutionMode.READ_ONLY_SHADOW
+        assert ctrl.can_arm_live is True
+        assert ctrl._registry._db_path == (  # noqa: SLF001
+            shared_reg_dir / "shared_order_ownership.sqlite3"
+        )
+
+        # Wrong confirmation phrase must fail closed
+        ok_bad, _ = ctrl.arm_live_mode(confirmation_phrase="wrong phrase")
+        assert ok_bad is False
+        assert ctrl.execution_mode is ExecutionMode.READ_ONLY_SHADOW
+
+        # Latched kill switch must block arming
+        ctrl.store.set_kill_switch_latched(
+            True,
+            reason="TEST_LATCH",
+            now_utc=datetime(2026, 12, 24, 15, 0, tzinfo=_UTC),
+        )
+        ok_kill, msg_kill = ctrl.arm_live_mode(
+            confirmation_phrase=LIVE_ARM_INTERLOCK_PHRASE
+        )
+        assert ok_kill is False
+        assert "kill switch" in msg_kill.lower()
+        ctrl.clear_kill_switch(datetime(2026, 12, 24, 15, 1, tzinfo=_UTC))
+
+        # Exact phrase transitions cleanly to LIVE_ARMED
+        ok_live, msg_live = ctrl.arm_live_mode(
+            confirmation_phrase=LIVE_ARM_INTERLOCK_PHRASE
+        )
+        assert ok_live is True
+        assert "FP12=" in msg_live
+        assert ctrl.execution_mode is ExecutionMode.LIVE_ARMED
+        assert ctrl.robinhood_status_label == "LIVE_ARMED"
+        snap_live = ctrl.build_snapshot(datetime(2026, 12, 24, 15, 5, tzinfo=_UTC))
+        assert snap_live.execution_mode is ExecutionMode.LIVE_ARMED
+        assert snap_live.account_equity_usd == Decimal("105.00")
+
+        # Disarming returns safely to READ_ONLY_SHADOW
+        ctrl.disarm_to_shadow_mode()
+        assert ctrl.execution_mode is ExecutionMode.READ_ONLY_SHADOW
+        assert ctrl.robinhood_status_label == "READ_ONLY"
+    finally:
+        ctrl.close()

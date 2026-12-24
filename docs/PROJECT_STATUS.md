@@ -6,8 +6,8 @@ Following Arch 153 intraday research (`2016–2023` development, `2024–2026` s
 holdout) and a clean 10-year (`2017–2026`) apples-to-apples allocation audit vs.
 Bot 1 PM (`strategy_k`) and `SPY`, **Bot 2 (`src/trading_bot/intraday_bot/`)**
 has locked its production strategy and completed its standalone Windows desktop
-application through `develop` commit `8823ce2c4590a62fe04fbecd5d5167f0785cefe5`
-(tree `4af6d393927110bd30aa84677dd9850a4392ae74`, hosted FULL CI `51567912027`
+application through `develop` commit `291e41e8fc9de06f5b352e19c2887204faa31436`
+(tree `e88fdc6f8aca95182f167680c3ba9b8e8db6330a`, hosted FULL CI `51572327119`
 100% green) while leaving **Bot 1 (`src/trading_bot/portfolio_manager/`) 100%
 untouched**:
 

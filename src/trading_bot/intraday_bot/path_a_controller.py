@@ -202,10 +202,11 @@ class PathADesktopController:
                 sd: date, ts: datetime
             ) -> dict[str, PathASymbolSnapshot]:
                 rh_quotes: Mapping[str, PathAQuoteSnapshot] | None = None
-                now_et = datetime.now(UTC).astimezone(_ET)
-                in_regular_hours = sd == now_et.date() and time(
-                    9, 30
-                ) <= now_et.time() <= time(16, 0)
+                now_utc = datetime.now(UTC)
+                sess = self._schedule.session_for_date(sd, now_utc=now_utc)
+                in_regular_hours = (
+                    sess is not None and sess.open_utc <= now_utc < sess.close_utc
+                )
                 if self._quote_fetcher is not None and in_regular_hours:
                     try:
                         rh_quotes = self._quote_fetcher(self._config.universe, ts)
@@ -331,6 +332,13 @@ class PathADesktopController:
     @property
     def sleep_guard(self) -> Bot2WindowsSleepGuard:
         return self._sleep_guard
+
+    def is_in_regular_market_hours(self, now_utc: datetime) -> bool:
+        """Return True only while today's US equity session is actively open."""
+        now_norm = normalize_utc(now_utc, "now_utc")
+        today_et = now_norm.astimezone(_ET).date()
+        sess = self._schedule.session_for_date(today_et, now_utc=now_norm)
+        return sess is not None and sess.open_utc <= now_norm < sess.close_utc
 
     def arm_live_mode(
         self,

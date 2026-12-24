@@ -64,7 +64,7 @@ def write_quick_start_readme(output_dir: Path, data_root: Path) -> Path:
         "   It reads live Alpaca SIP 24-ETF data and read-only Robinhood\n"
         "   account equity & live quotes via Windows Credential Manager.\n"
         '3. Click "Refresh Watchlist Now" to inspect current IBS rankings.\n'
-        '4. Click "Start 15:50 ET Loop" to run daily 15:50 ET decisions.\n'
+        '4. Click "Start Daily Loop" to run daily pre-close decisions.\n'
         "5. Bot 2 tracks its own isolated lots in SQLite and never touches\n"
         "   Bot 1 (Portfolio Manager) shares or orders.\n"
         "6. Durable SQLite state, single-instance lock, and order ownership\n"

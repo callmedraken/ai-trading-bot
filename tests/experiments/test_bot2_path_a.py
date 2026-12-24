@@ -2274,5 +2274,16 @@ def test_bot2_windows_resilience_crash_marker_discord_and_sleep_guard(
         assert marker.exists()
         ctrl2.disarm_to_shadow_mode()
         assert not marker.exists()
+
+        # Early-close regular market hours check: 2026-12-24 closes at 13:00 ET
+        assert ctrl2.is_in_regular_market_hours(
+            datetime(2026, 12, 24, 17, 50, tzinfo=_UTC)  # 12:50 ET
+        )
+        assert not ctrl2.is_in_regular_market_hours(
+            datetime(2026, 12, 24, 18, 21, tzinfo=_UTC)  # 13:21 ET (post early close)
+        )
+        assert not ctrl2.is_in_regular_market_hours(
+            datetime(2026, 12, 25, 16, 0, tzinfo=_UTC)  # Christmas Day
+        )
     finally:
         ctrl2.close()

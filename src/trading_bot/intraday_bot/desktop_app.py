@@ -752,7 +752,7 @@ def create_path_a_window(
             if len(self._points) < 2:
                 painter.setPen(text_col)
                 msg = (
-                    "Waiting for 2+ daily 15:50 ET sessions to plot "
+                    "Waiting for 2+ daily sessions to plot "
                     "Bot 2 Path A vs. SPY Buy & Hold."
                 )
                 if len(self._points) == 1:
@@ -1884,8 +1884,14 @@ def create_path_a_window(
                 refresh_s = int(
                     getattr(self._controller, "watchlist_refresh_seconds", 0)
                 )
+                in_mkt = (
+                    self._controller.is_in_regular_market_hours(now)  # type: ignore[attr-defined]
+                    if hasattr(self._controller, "is_in_regular_market_hours")
+                    else True
+                )
                 if (
                     self._controller.loop_running  # type: ignore[attr-defined]
+                    and in_mkt
                     and refresh_s > 0
                     and self._tick_count % refresh_s == 0
                 ):

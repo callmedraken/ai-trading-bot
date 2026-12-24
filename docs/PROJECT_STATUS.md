@@ -6,8 +6,8 @@ Following Arch 153 intraday research (`2016–2023` development, `2024–2026` s
 holdout) and a clean 10-year (`2017–2026`) apples-to-apples allocation audit vs.
 Bot 1 PM (`strategy_k`) and `SPY`, **Bot 2 (`src/trading_bot/intraday_bot/`)**
 has locked its production strategy and completed its standalone Windows desktop
-application through `develop` commit `32fab3cbfb9bbe38e27fd85c1383cefa6b8a5b79`
-(tree `1a83416542c6a2e803d476ddec732b27abf7c01e`, hosted FULL CI `51523422528`
+application through `develop` commit `7f437e682da72375a91427117dc4cb483205e984`
+(tree `bac0c26450ebccaa6298027c11f9ea0428555966`, hosted FULL CI `51552420188`
 100% green) while leaving **Bot 1 (`src/trading_bot/portfolio_manager/`) 100%
 untouched**:
 
@@ -51,9 +51,13 @@ untouched**:
     **`History`** (Closed Trades + Daily 15:50 ET Cycles), and **`Settings`**
     (isolated `[BOT 2 INTRADAY]` Discord alerts in Windows Credential Manager
     `AI_TRADING_BOT_BOT2_DISCORD_WEBHOOK_V1`, capital allocation/cap, theme,
-    and read-only Robinhood connection probe), plus a dedicated **`B2` Windows
+    and read-only Robinhood connection probe), a dedicated **`B2` Windows
     system tray & taskbar icon** (`QSystemTrayIcon`, live tooltip, quick menu,
-    minimize-to-tray while loop is active, and cycle toast notifications).
+    minimize-to-tray while loop is active, and cycle toast notifications),
+    in-app supervised **Arm Live Pilot / Disarm to Shadow** confirmation
+    interlock (always boots disarmed in `READ_ONLY_SHADOW`), and Bot 1 / Bot 2
+    co-resident `SharedOrderOwnershipRegistry` alignment at
+    `F:\AI\portfolio-manager-state\shared-order-registry\shared_order_ownership.sqlite3`.
   - Standalone PyInstaller packaging (`launcher.py`, `build_standalone.py`)
     targeting `F:\AI\IntradayBot\IntradayBot.exe` (separate process, single-
     instance lock, `F:\AI\intraday_bot_data`).

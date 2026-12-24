@@ -6,8 +6,8 @@ Following Arch 153 intraday research (`2016–2023` development, `2024–2026` s
 holdout) and a clean 10-year (`2017–2026`) apples-to-apples allocation audit vs.
 Bot 1 PM (`strategy_k`) and `SPY`, **Bot 2 (`src/trading_bot/intraday_bot/`)**
 has locked its production strategy and completed its standalone Windows desktop
-application through `develop` commit `424afdcd3262c5934a1e715d412db99deb00e13f`
-(tree `e92c0532766e710deee56bd29a99c33628d7417f`, hosted FULL CI `51576539926`
+application through `develop` commit `0597f760e5dfb3d1ef643554ca4341dd7002b552`
+(tree `3ab8189a9497efc5879a15ca80a1638e111e34b5`, hosted FULL CI `51580576097`
 100% green) while leaving **Bot 1 (`src/trading_bot/portfolio_manager/`) 100%
 untouched**:
 
@@ -60,8 +60,12 @@ untouched**:
     confirmation modal (always boots disarmed in `READ_ONLY_SHADOW`), composite
     live Robinhood MCP transport (`RobinhoodCurrentReadTransport` +
     `RobinhoodLimitOrderLiveTransport`) with live fill polling, available-cash
-    guard, mode-isolated daily runs/equity curves, and Bot 1 / Bot 2
-    co-resident `SharedOrderOwnershipRegistry` alignment at
+    guard, mode-isolated daily runs/equity curves, Bot 1-matched Windows
+    resilience (`windows_resilience.py`: atomic armed-session crash marker,
+    startup `UNEXPECTED_SHUTDOWN_DISARMED` Discord `WARNING` alert, durable
+    `path_a_lifecycle_events` SQLite audit log, and market-hours
+    `Bot2WindowsSleepGuard`), and Bot 1 / Bot 2 co-resident
+    `SharedOrderOwnershipRegistry` alignment at
     `F:\AI\portfolio-manager-state\shared-order-registry\shared_order_ownership.sqlite3`.
   - Standalone PyInstaller packaging (`launcher.py`, `build_standalone.py`)
     targeting `F:\AI\IntradayBot\IntradayBot.exe` (separate process, single-
@@ -72,9 +76,9 @@ retained registered worktrees remain untouched.
 
 Next: observe Bot 2's first `LIVE_ARMED` cycle on `2026-12-24` (`12:50 ET`
 Christmas Eve early close) on the currently running `F:\AI\IntradayBot\IntradayBot.exe`
-(built from `291e41e8`), then rebuild `IntradayBot.exe` from `develop`
-(`424afdcd` or after optional crash-marker / sleep-guard follow-up) once Bot 2
-is stopped.
+(built from `291e41e8`), then stop Bot 2 after market close (`13:00 ET`) and
+rebuild `IntradayBot.exe` from `develop` (`0597f760`) to ship all post-audit
+fixes and Windows resilience upgrades.
 
 ## Historical milestone — BOT2-ISOLATION-CORE-Q1 Bot 1 unattended baseline sync and Bot 1 / Bot 2 multi-bot isolation contract
 

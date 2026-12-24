@@ -2,11 +2,11 @@
 
 ## Current transition — BOT2-PATH-A-DESKTOP-Q1 Bot 2 Path A (`E1c_All24`) desktop app, Robinhood OAuth read-only, Discord alerts, and `IntradayBot.exe`
 
-Verified `develop` baseline `424afdcd3262c5934a1e715d412db99deb00e13f` / tree
-`e92c0532766e710deee56bd29a99c33628d7417f` (hosted FULL CI `51576539926`
-100% green; `31/31` Bot 2 tests passing; **zero changes to
+Verified `develop` baseline `0597f760e5dfb3d1ef643554ca4341dd7002b552` / tree
+`3ab8189a9497efc5879a15ca80a1638e111e34b5` (hosted FULL CI `51580576097`
+100% green; `32/32` Bot 2 tests passing; **zero changes to
 `src/trading_bot/portfolio_manager/`**) completes the Bot 2 Path A desktop
-implementation and post-audit hardening:
+implementation, post-audit hardening, and Bot 1-matched Windows resilience:
 
 - **Strategy & Split Locked:** `BOT2_PATH_A_ETF_IBS_V1` (`E1c_All24`: 24-ETF
   `IBS <= 0.20` mean reversion, 4 equal slots with fractional shares enabled
@@ -47,9 +47,13 @@ implementation and post-audit hardening:
     menu, minimize-to-tray when loop is active, and cycle toast notifications),
     in-app supervised **Arm Live Trading / Disarm to Shadow** Yes/No
     confirmation modal (always boots disarmed), composite live Robinhood MCP
-    transport with fill polling, mode-isolated daily runs/equity curves, and
-    Bot 1 / Bot 2 shared `SHARED_ORDER_REGISTRY_ROOT` order-ownership
-    reconciliation.
+    transport with fill polling, mode-isolated daily runs/equity curves,
+    Bot 1-matched Windows resilience (`windows_resilience.py`: atomic
+    `bot2-live-armed-marker.json` crash breadcrumb, startup
+    `UNEXPECTED_SHUTDOWN_DISARMED` Discord `WARNING` alert, durable
+    `path_a_lifecycle_events` SQLite audit log, and market-hours
+    `Bot2WindowsSleepGuard`), and Bot 1 / Bot 2 shared
+    `SHARED_ORDER_REGISTRY_ROOT` order-ownership reconciliation.
   - `launcher.py`, `build_standalone.py`: builds `F:\AI\IntradayBot\IntradayBot.exe`
     (rebuilt from `develop` after every Bot 2 update).
 
@@ -64,9 +68,9 @@ remain untouched.
 1. Observe today's `2026-12-24` (`12:50 ET` Christmas Eve early close) first
    `LIVE_ARMED` execution cycle on the running `F:\AI\IntradayBot\IntradayBot.exe`
    (built from `291e41e8`, intentionally left running without rebuild).
-2. After market close (`13:00 ET`), stop Bot 2, optionally add Bot 1-matched
-   unclean-shutdown armed-marker + startup Discord alert + `WindowsSleepGuard`,
-   and rebuild `F:\AI\IntradayBot\IntradayBot.exe` from `develop`.
+2. After market close (`13:00 ET`), stop Bot 2 and rebuild
+   `F:\AI\IntradayBot\IntradayBot.exe` from `develop` (`0597f760`) to ship all
+   post-audit fixes and Windows resilience upgrades.
 3. Once no further Bot 2 source edits are pending on
    `feature/research-arch153-intraday-discovery-current`, retire the temporary
    feature worktree cleanly per `AGENTS.md` post-integration worktree

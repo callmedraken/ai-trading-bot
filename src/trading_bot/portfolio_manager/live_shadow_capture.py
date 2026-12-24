@@ -661,22 +661,30 @@ def capture_live_shadow_observation_json(
             max_pages=max_pages,
             limit_error_code="ORDER_PAGE_LIMIT_EXCEEDED",
         )
-        market_quote_payloads: list[dict[str, object]] = []
-        if normalized_symbols:
-            market_quote_payloads = transport.get_equity_quotes(normalized_symbols)
-            _validate_captured_quotes(market_quote_payloads, normalized_symbols)
+        held_symbols: set[str] = set()
+        for page in position_pages:
+            try:
+                held_symbols.update(
+                    position_page_symbols(page, allow_missing_cursor=True)
+                )
+            except AccountScopeObservationError:
+                pass
+        all_quote_symbols = tuple(
+            dict.fromkeys((*normalized_symbols, *sorted(held_symbols)))
+        )
+        all_quote_payloads: list[dict[str, object]] = []
+        if all_quote_symbols:
+            all_quote_payloads = transport.get_equity_quotes(all_quote_symbols)
+            _validate_captured_quotes(all_quote_payloads, all_quote_symbols)
 
     if stamp is None:
         stamp = normalize_utc(datetime.now(UTC), "observed_at")
 
-    held_symbols: set[str] = set()
-    for page in position_pages:
-        try:
-            held_symbols.update(position_page_symbols(page, allow_missing_cursor=True))
-        except AccountScopeObservationError:
-            pass
+    market_quote_payloads = _filter_quote_payloads_for_symbols(
+        all_quote_payloads, frozenset(normalized_symbols)
+    )
     position_quote_payloads = _filter_quote_payloads_for_symbols(
-        market_quote_payloads, frozenset(held_symbols)
+        all_quote_payloads, frozenset(held_symbols)
     )
 
     observed_at_iso = stamp.isoformat().replace("+00:00", "Z")

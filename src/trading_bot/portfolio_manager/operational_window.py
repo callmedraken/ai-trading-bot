@@ -1798,7 +1798,14 @@ class PortfolioManagerWindow(QMainWindow):
         self._research_interval.setDecimals(2)
         self._research_interval.setSingleStep(1.0)
         self._research_interval.setSuffix(" s")
-        self._research_interval.setValue(self._service.research_interval)
+        initial_interval = (
+            self._service.research_interval
+            if self._service.research_interval > 0.0
+            else self._preferences.research_interval_seconds
+        )
+        if initial_interval != self._service.research_interval:
+            self._service.set_research_interval(initial_interval)
+        self._research_interval.setValue(initial_interval)
         self._research_interval.setAccessibleName(
             "Process-local research cadence in seconds"
         )
@@ -2645,6 +2652,8 @@ class PortfolioManagerWindow(QMainWindow):
         if not isinstance(new_service, PortfolioManagerApplicationService):
             raise TypeError("PortfolioManagerApplicationService required")
         self._service.stop()
+        if hasattr(self, "_research_interval"):
+            new_service.set_research_interval(float(self._research_interval.value()))
         self._service = new_service
         self._last_render_state = None
         self._last_allocation_key = None
@@ -2740,6 +2749,11 @@ class PortfolioManagerWindow(QMainWindow):
             close_buffer_minutes=int(self._pref_close_buffer.value()),
             whole_shares_only=bool(self._pref_whole_shares.isChecked()),
             poll_interval_seconds=self._preferences.poll_interval_seconds,
+            research_interval_seconds=(
+                float(self._research_interval.value())
+                if hasattr(self, "_research_interval")
+                else self._preferences.research_interval_seconds
+            ),
             peer_bot_reserve_mode=peer_mode,
             peer_bot_reserve_pct=peer_pct,
             peer_bot_reserve_cap_usd=peer_cap,
@@ -3395,6 +3409,13 @@ class PortfolioManagerWindow(QMainWindow):
 
     def _set_research_interval(self, value: float) -> None:
         self._service.set_research_interval(value)
+        try:
+            updated = replace(self._preferences, research_interval_seconds=float(value))
+            self._preferences = updated
+            if self._data_root is not None:
+                save_preferences(updated, self._data_root)
+        except (GuiPreferencesError, OSError):
+            pass
 
     def _capture_page_scroll_positions(self) -> tuple[int, ...]:
         return tuple(

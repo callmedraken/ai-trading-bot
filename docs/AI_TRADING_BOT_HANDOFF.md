@@ -2,9 +2,9 @@
 
 ## Current transition — BOT2-PATH-A-DESKTOP-Q1 Bot 2 Path A (`E1c_All24`) desktop app, Robinhood OAuth read-only, Discord alerts, and `IntradayBot.exe`
 
-Verified `develop` baseline `5e9b3fada88fcd78c708706f1af2ae14247158d5` / tree
-`e94c2985388e84e41d2122d8817b07a62bace783` (hosted FULL CI `51306075384`
-100% green; `26/26` Bot 2 tests passing; **zero changes to
+Verified `develop` baseline `32fab3cbfb9bbe38e27fd85c1383cefa6b8a5b79` / tree
+`1a83416542c6a2e803d476ddec732b27abf7c01e` (hosted FULL CI `51523422528`
+100% green; `27/27` Bot 2 tests passing; **zero changes to
 `src/trading_bot/portfolio_manager/`**) completes the Bot 2 Path A desktop
 implementation:
 
@@ -41,7 +41,9 @@ implementation:
     Buy & Hold chart + Return/Alpha/Win-Rate KPIs backed by
     `path_a_equity_curve`), `History` (Closed Trades + Daily 15:50 ET Cycles),
     and `Settings` (Discord webhook, capital allocation/cap, theme, Robinhood
-    probe).
+    probe), plus a dedicated `B2` Windows system tray & taskbar icon
+    (`QSystemTrayIcon`, quick menu, minimize-to-tray when loop is active, and
+    cycle toast notifications).
   - `launcher.py`, `build_standalone.py`: builds `F:\AI\IntradayBot\IntradayBot.exe`
     (rebuilt from `develop` after every Bot 2 update).
 

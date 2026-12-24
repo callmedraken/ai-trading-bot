@@ -343,6 +343,16 @@ def test_scaled_portfolio_caps_roundtrip_strategy_k_8_orders_and_prod_ui(
         assert window2.findChild(QDoubleSpinBox, "pmPilotMaxOrder").value() == 1500.0
         assert window2.findChild(QDoubleSpinBox, "pmPilotMaxSession").value() == 6000.0
         assert window2.findChild(QSpinBox, "pmPilotMaxOrders").value() == 8
+
+        # Live execution controls' own Save caps button persists updates too
+        window2.findChild(QDoubleSpinBox, "pmPilotMaxOrder").setValue(2500.0)
+        pilot_save_btn = window2.findChild(QPushButton, "pmPilotSaveCaps")
+        assert pilot_save_btn is not None and pilot_save_btn.isEnabled()
+        pilot_save_btn.click()
+        app.processEvents()
+        assert load_graduation_policy(tmp_path).max_order_notional_usd == Decimal(
+            "2500.00"
+        )
     finally:
         window2.close()
         app.processEvents()

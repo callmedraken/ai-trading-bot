@@ -1610,6 +1610,18 @@ class PortfolioManagerWindow(QMainWindow):
                 self._trigger_pilot_cancel_orders
             )
             pilot_btn_row.addWidget(self._pilot_cancel_orders_button)
+
+            self._pilot_save_caps_button = QPushButton("Save caps", pilot_card)
+            self._pilot_save_caps_button.setObjectName("pmPilotSaveCaps")
+            self._pilot_save_caps_button.setToolTip(
+                "Save per-order cap, per-session cap, max orders, and "
+                "graduation policy to disk."
+            )
+            self._pilot_save_caps_button.setEnabled(self._data_root is not None)
+            self._pilot_save_caps_button.clicked.connect(
+                self._save_graduation_policy_clicked
+            )
+            pilot_btn_row.addWidget(self._pilot_save_caps_button)
             pilot_btn_row.addStretch(1)
             pilot_layout.addLayout(pilot_btn_row)
 
@@ -2422,6 +2434,12 @@ class PortfolioManagerWindow(QMainWindow):
             self._grad_policy_status.setText(f"Policy rejected: {exc}")
             return
         self._apply_graduation_cap_ceilings(policy, restore_values=True)
+        if hasattr(self, "_pilot_status_label") and self._armed_live_display() is None:
+            self._pilot_status_label.setText(
+                f"Saved caps: ${policy.max_order_notional_usd:,.2f}/order, "
+                f"${policy.max_session_notional_usd:,.2f}/session, "
+                f"max {policy.max_orders_per_session} orders."
+            )
         self._grad_policy_status.setText(
             f"Saved: {policy.tier.value} · caps "
             f"${policy.max_order_notional_usd:,.2f}/order, "

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone, tzinfo
@@ -2243,7 +2244,12 @@ class PortfolioManagerWindow(QMainWindow):
             return
         try:
             if checked:
-                install_startup_shortcut(data_root=self._data_root)
+                exe_path = (
+                    Path(sys.executable)
+                    if getattr(sys, "frozen", False)
+                    else Path(r"F:\AI\PortfolioManager\PortfolioManager.exe")
+                )
+                install_startup_shortcut(exe_path, data_root=self._data_root)
                 self._startup_status_label.setText(
                     "Status: Enabled (starts safely disarmed at login)."
                 )
@@ -3292,11 +3298,8 @@ class PortfolioManagerWindow(QMainWindow):
                     "kill_switch_engaged": True,
                     "error": f"KILL_SWITCH_ENGAGED:{ks.reason or 'engaged'}",
                 }
-            refresh_res = (
-                self._auto_refresh_fn(prefs)
-                if self._auto_refresh_fn is not None
-                else refresh_live_shadow_inputs(prefs, data_root=self._data_root)
-            )
+            active_prefs = self._preferences
+            refresh_res = self._run_live_shadow_refresh(active_prefs)
             return {
                 "ok": True,
                 "kill_switch_engaged": False,

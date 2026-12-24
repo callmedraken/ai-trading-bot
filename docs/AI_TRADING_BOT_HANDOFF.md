@@ -2,11 +2,12 @@
 
 ## Current transition — BOT2-PATH-A-DESKTOP-Q1 Bot 2 Path A (`E1c_All24`) desktop app, Robinhood OAuth read-only, Discord alerts, and `IntradayBot.exe`
 
-Verified `develop` baseline `0597f760e5dfb3d1ef643554ca4341dd7002b552` / tree
-`3ab8189a9497efc5879a15ca80a1638e111e34b5` (hosted FULL CI `51580576097`
+Verified `develop` baseline `3589109dad92456dd90489f42245ef02403b58c2` / tree
+`b85588ba65c3bb6cbda5ec3a2ce58d768c44c5ca` (hosted FULL CI `51661207395`
 100% green; `32/32` Bot 2 tests passing; **zero changes to
 `src/trading_bot/portfolio_manager/`**) completes the Bot 2 Path A desktop
-implementation, post-audit hardening, and Bot 1-matched Windows resilience:
+implementation, post-audit hardening, Windows resilience, and early-close
+hygiene fixes:
 
 - **Strategy & Split Locked:** `BOT2_PATH_A_ETF_IBS_V1` (`E1c_All24`: 24-ETF
   `IBS <= 0.20` mean reversion, 4 equal slots with fractional shares enabled
@@ -65,12 +66,12 @@ remain untouched.
 
 ### Next boundary
 
-1. Observe today's `2026-12-24` (`12:50 ET` Christmas Eve early close) first
-   `LIVE_ARMED` execution cycle on the running `F:\AI\IntradayBot\IntradayBot.exe`
-   (built from `291e41e8`, intentionally left running without rebuild).
-2. After market close (`13:00 ET`), stop Bot 2 and rebuild
-   `F:\AI\IntradayBot\IntradayBot.exe` from `develop` (`0597f760`) to ship all
-   post-audit fixes and Windows resilience upgrades.
+1. First `LIVE_ARMED` cycle on `2026-12-24` (`12:50 ET` Christmas Eve early
+   close) succeeded cleanly (`GLD`, `SMH`, `TLT` filled & registered in
+   `shared_order_ownership.sqlite3`).
+2. Ship the rebuilt `F:\AI\IntradayBot\IntradayBot.exe` from `develop`
+   (`3589109d`) for Monday `2026-12-28` (`15:50 ET`), verifying clean exit/entry
+   management on the 3 open live lots.
 3. Once no further Bot 2 source edits are pending on
    `feature/research-arch153-intraday-discovery-current`, retire the temporary
    feature worktree cleanly per `AGENTS.md` post-integration worktree

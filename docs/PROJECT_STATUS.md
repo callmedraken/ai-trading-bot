@@ -6,8 +6,8 @@ Following Arch 153 intraday research (`2016–2023` development, `2024–2026` s
 holdout) and a clean 10-year (`2017–2026`) apples-to-apples allocation audit vs.
 Bot 1 PM (`strategy_k`) and `SPY`, **Bot 2 (`src/trading_bot/intraday_bot/`)**
 has locked its production strategy and completed its standalone Windows desktop
-application through `develop` commit `0597f760e5dfb3d1ef643554ca4341dd7002b552`
-(tree `3ab8189a9497efc5879a15ca80a1638e111e34b5`, hosted FULL CI `51580576097`
+application through `develop` commit `3589109dad92456dd90489f42245ef02403b58c2`
+(tree `b85588ba65c3bb6cbda5ec3a2ce58d768c44c5ca`, hosted FULL CI `51661207395`
 100% green) while leaving **Bot 1 (`src/trading_bot/portfolio_manager/`) 100%
 untouched**:
 
@@ -64,7 +64,8 @@ untouched**:
     resilience (`windows_resilience.py`: atomic armed-session crash marker,
     startup `UNEXPECTED_SHUTDOWN_DISARMED` Discord `WARNING` alert, durable
     `path_a_lifecycle_events` SQLite audit log, and market-hours
-    `Bot2WindowsSleepGuard`), and Bot 1 / Bot 2 co-resident
+    `Bot2WindowsSleepGuard`), early-close-aware regular-hours quote guard &
+    market-hours-only watchlist auto-refresh, and Bot 1 / Bot 2 co-resident
     `SharedOrderOwnershipRegistry` alignment at
     `F:\AI\portfolio-manager-state\shared-order-registry\shared_order_ownership.sqlite3`.
   - Standalone PyInstaller packaging (`launcher.py`, `build_standalone.py`)
@@ -74,11 +75,11 @@ untouched**:
 All 79 immutable protected custody files, 4 account-scope transcripts, and 22
 retained registered worktrees remain untouched.
 
-Next: observe Bot 2's first `LIVE_ARMED` cycle on `2026-12-24` (`12:50 ET`
-Christmas Eve early close) on the currently running `F:\AI\IntradayBot\IntradayBot.exe`
-(built from `291e41e8`), then stop Bot 2 after market close (`13:00 ET`) and
-rebuild `IntradayBot.exe` from `develop` (`0597f760`) to ship all post-audit
-fixes and Windows resilience upgrades.
+First `LIVE_ARMED` execution cycle completed cleanly on `2026-12-24` (`12:50 ET`
+Christmas Eve early close: `GLD`, `SMH`, `TLT` filled and registered in both
+`intraday_bot.sqlite3` and `shared_order_ownership.sqlite3`). Next: run the
+rebuilt `F:\AI\IntradayBot\IntradayBot.exe` (`3589109d`) for Monday `2026-12-28`
+`15:50 ET` and retire the temporary feature worktree when ready.
 
 ## Historical milestone — BOT2-ISOLATION-CORE-Q1 Bot 1 unattended baseline sync and Bot 1 / Bot 2 multi-bot isolation contract
 

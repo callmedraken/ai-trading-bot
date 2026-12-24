@@ -174,7 +174,9 @@ class PathADailyRunner:
                 notes=latch_reason,
             )
 
-        if self._store.has_completed_path_a_run(session_date):
+        if self._store.has_completed_path_a_run(
+            session_date, execution_mode=self._mode
+        ):
             return PathADailyRunReport(
                 session_date=session_date,
                 executed_at_utc=ts_utc,
@@ -438,6 +440,8 @@ class PathADailyRunner:
         for pos in open_positions:
             ref_px = reference_prices.get(pos.symbol, pos.entry_price)
             broker_oid: str | None = None
+            fill_px = ref_px
+            fill_qty = Decimal(pos.shares)
             if not shadow_only:
                 assert self._broker is not None
                 held = broker_quantities.get(pos.symbol, _ZERO)
@@ -464,11 +468,13 @@ class PathADailyRunner:
                     recorded_at=receipt.recorded_at_utc,
                 )
                 broker_oid = receipt.broker_order_id
-            pnl = (ref_px - pos.entry_price) * Decimal(pos.shares)
+                fill_px = receipt.average_fill_price
+                fill_qty = receipt.filled_quantity
+            pnl = (fill_px - pos.entry_price) * fill_qty
             self._store.close_path_a_position(
                 position_id=pos.position_id,
                 exit_session_date=session_date,
-                exit_price=ref_px,
+                exit_price=fill_px,
                 exit_reason=PathAExitReason.EMERGENCY_FLATTEN.value,
                 exit_broker_order_id=broker_oid,
                 realized_pnl_usd=pnl,

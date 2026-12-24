@@ -528,7 +528,7 @@ def build_path_a_stylesheet(theme: str = "dark") -> str:
                 border: none;
                 border-bottom: 1px solid #cbd5e1;
             }
-            QLineEdit, QDoubleSpinBox, QComboBox {
+            QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
                 background-color: #ffffff;
                 color: #0f172a;
                 border: 1px solid #cbd5e1;
@@ -619,7 +619,7 @@ def build_path_a_stylesheet(theme: str = "dark") -> str:
             border: none;
             border-bottom: 1px solid #334155;
         }
-        QLineEdit, QDoubleSpinBox, QComboBox {
+        QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
             background-color: #0f172a;
             color: #f8fafc;
             border: 1px solid #475569;
@@ -935,7 +935,7 @@ def create_path_a_window(
             )
             slots_card, self.slots_label = _make_card("OPEN SLOTS", "Slots: 0/4")
             countdown_card, self.countdown_label = _make_card(
-                "15:50 ET SCHEDULE", "Next 15:50 ET Decision: --"
+                "DAILY SCHEDULE", "Next Decision: --"
             )
             conn_card, self.connections_label = _make_card(
                 "CONNECTIONS", "RH: OFF | Discord: OFF"
@@ -958,7 +958,7 @@ def create_path_a_window(
 
             action_row = QHBoxLayout()
             action_row.setSpacing(8)
-            self.start_stop_button = QPushButton("Start 15:50 ET Loop", dash_tab)
+            self.start_stop_button = QPushButton("Start Daily Loop", dash_tab)
             self.start_stop_button.setStyleSheet(
                 "background-color: #15803d; color: white; border: none; "
                 "font-weight: bold; padding: 9px 16px; border-radius: 6px;"
@@ -972,7 +972,7 @@ def create_path_a_window(
             self.clear_kill_button.setEnabled(False)
             self.clear_kill_button.clicked.connect(self._handle_clear_kill_click)
 
-            self.arm_live_button = QPushButton("Arm Live Pilot", dash_tab)
+            self.arm_live_button = QPushButton("Arm Live Trading", dash_tab)
             self.arm_live_button.setEnabled(
                 bool(
                     self._controller is not None
@@ -1104,7 +1104,7 @@ def create_path_a_window(
             )
             hist_layout.addWidget(self.closed_trades_table, stretch=1)
 
-            runs_hdr = QLabel("DAILY 15:50 ET CYCLE HISTORY", hist_tab)
+            runs_hdr = QLabel("DAILY CYCLE HISTORY", hist_tab)
             runs_hdr.setObjectName("SectionHeader")
             hist_layout.addWidget(runs_hdr)
             self.daily_runs_table = QTableWidget(0, 7, hist_tab)
@@ -1179,7 +1179,7 @@ def create_path_a_window(
             settings_layout.addWidget(discord_group)
 
             # Group 2: Capital & Allocation
-            cap_group = QGroupBox("Capital & Allocation (Path A)", settings_tab)
+            cap_group = QGroupBox("Capital && Allocation (Path A)", settings_tab)
             cap_form = QFormLayout(cap_group)
             cap_form.setSpacing(8)
 
@@ -1213,7 +1213,7 @@ def create_path_a_window(
             self.shadow_equity_spin.setValue(10000.0)
 
             self.save_settings_button = QPushButton(
-                "Save & Apply Capital Settings", cap_group
+                "Save && Apply Capital Settings", cap_group
             )
             self.save_settings_button.setStyleSheet(
                 "background-color: #15803d; color: white; border: none; "
@@ -1226,13 +1226,15 @@ def create_path_a_window(
             cap_form.addRow("Hard Capital Cap (USD):", self.hard_cap_input)
             cap_form.addRow("Order Sizing:", self.whole_shares_checkbox)
             cap_form.addRow("Watchlist Auto-Refresh (s):", self.refresh_interval_spin)
-            cap_form.addRow("Shadow Fallback Equity:", self.shadow_equity_spin)
+            cap_form.addRow(
+                "Shadow Fallback Equity (Offline Only):", self.shadow_equity_spin
+            )
             cap_form.addRow("", self.save_settings_button)
             cap_form.addRow("", self.settings_feedback_label)
             settings_layout.addWidget(cap_group)
 
             # Group 3: Appearance & Connections
-            conn_group = QGroupBox("Appearance & Robinhood MCP", settings_tab)
+            conn_group = QGroupBox("Appearance && Robinhood MCP", settings_tab)
             conn_form = QFormLayout(conn_group)
             conn_form.setSpacing(8)
 
@@ -1266,7 +1268,7 @@ def create_path_a_window(
             settings_layout.addWidget(conn_group)
 
             # Group 4: Windows Startup & Data Folder (matching Bot 1)
-            sys_group = QGroupBox("Windows Startup & Data Folder", settings_tab)
+            sys_group = QGroupBox("Windows Startup && Data Folder", settings_tab)
             sys_box = QVBoxLayout(sys_group)
             sys_box.setSpacing(8)
             self.startup_checkbox = QCheckBox(
@@ -1340,7 +1342,7 @@ def create_path_a_window(
             menu = QMenu(self)
             open_act = menu.addAction("Open Bot 2 Dashboard")
             open_act.triggered.connect(self._restore_from_tray)
-            loop_act = menu.addAction("Start 15:50 ET Loop")
+            loop_act = menu.addAction("Start Daily Loop")
             loop_act.triggered.connect(self._handle_start_stop_click)
             self._tray_loop_action = loop_act
             refresh_act = menu.addAction("Refresh Watchlist Now")
@@ -1671,21 +1673,21 @@ def create_path_a_window(
                 self._controller is not None and self._controller.loop_running  # type: ignore[attr-defined]
             )
             if running:
-                self.start_stop_button.setText("Stop 15:50 ET Loop")
+                self.start_stop_button.setText("Stop Daily Loop")
                 self.start_stop_button.setStyleSheet(
                     "background-color: #b45309; color: white; border: none; "
                     "font-weight: bold; padding: 9px 16px; border-radius: 6px;"
                 )
                 if self._tray_loop_action is not None:
-                    self._tray_loop_action.setText("Stop 15:50 ET Loop")  # type: ignore[attr-defined]
+                    self._tray_loop_action.setText("Stop Daily Loop")  # type: ignore[attr-defined]
             else:
-                self.start_stop_button.setText("Start 15:50 ET Loop")
+                self.start_stop_button.setText("Start Daily Loop")
                 self.start_stop_button.setStyleSheet(
                     "background-color: #15803d; color: white; border: none; "
                     "font-weight: bold; padding: 9px 16px; border-radius: 6px;"
                 )
                 if self._tray_loop_action is not None:
-                    self._tray_loop_action.setText("Start 15:50 ET Loop")  # type: ignore[attr-defined]
+                    self._tray_loop_action.setText("Start Daily Loop")  # type: ignore[attr-defined]
 
         def _run_in_background(
             self, work: Callable[[], PathADashboardSnapshot]
@@ -1724,7 +1726,7 @@ def create_path_a_window(
                 self.arm_live_button.setEnabled(
                     bool(getattr(self._controller, "can_arm_live", False))
                 )
-                self.arm_live_button.setText("Arm Live Pilot")
+                self.arm_live_button.setText("Arm Live Trading")
                 self.arm_live_button.setStyleSheet(
                     "background-color: #0f766e; color: white; border: none; "
                     "font-weight: bold; padding: 9px 14px; border-radius: 6px;"

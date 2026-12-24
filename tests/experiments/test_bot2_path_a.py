@@ -1960,3 +1960,215 @@ def test_bot2_live_fill_polling_mode_isolation_and_wheel_guard(
             win.close()  # type: ignore[attr-defined]
     finally:
         ctrl.close()
+
+
+def test_bot2_post_audit_fixes_discord_mode_idempotency_flatten_and_ui(
+    tmp_path: Path,
+) -> None:
+    """Verify live Discord emit, mode-isolated daily runs, flatten fills, and UI."""
+    import os
+    import sqlite3
+
+    from PySide6.QtWidgets import QApplication
+
+    from trading_bot.intraday_bot.desktop_app import (
+        build_path_a_stylesheet,
+        create_path_a_window,
+    )
+    from trading_bot.intraday_bot.execution_engine import BrokerOrderReceipt
+    from trading_bot.intraday_bot.path_a_strategy import PathAOpenPosition
+    from trading_bot.intraday_bot.state_store import IntradayStateStore
+
+    # 1. Composite-key DB migration preserves legacy single-column PK rows
+    legacy_db = tmp_path / "legacy_bot2.sqlite3"
+    conn = sqlite3.connect(str(legacy_db))
+    conn.executescript(
+        """
+        CREATE TABLE path_a_daily_runs (
+            session_date TEXT PRIMARY KEY,
+            plan_id TEXT NOT NULL,
+            execution_mode TEXT NOT NULL,
+            executed_at_utc TEXT NOT NULL,
+            exits_executed INTEGER NOT NULL DEFAULT 0,
+            entries_executed INTEGER NOT NULL DEFAULT 0,
+            realized_pnl_usd TEXT NOT NULL DEFAULT '0',
+            notes TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE path_a_equity_curve (
+            session_date TEXT PRIMARY KEY,
+            execution_mode TEXT NOT NULL,
+            recorded_at_utc TEXT NOT NULL,
+            bot2_equity_usd TEXT NOT NULL,
+            spy_price TEXT,
+            open_positions_count INTEGER NOT NULL DEFAULT 0,
+            cumulative_realized_pnl_usd TEXT NOT NULL DEFAULT '0'
+        );
+        INSERT INTO path_a_daily_runs VALUES (
+            '2026-12-24', 'plan-shadow', 'READ_ONLY_SHADOW',
+            '2026-12-24T17:50:00+00:00', 0, 1, '0', 'shadow'
+        );
+        INSERT INTO path_a_equity_curve VALUES (
+            '2026-12-24', 'READ_ONLY_SHADOW', '2026-12-24T17:50:00+00:00',
+            '5000.00', '735.00', 1, '0'
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = IntradayStateStore(legacy_db)
+    try:
+        assert store.has_completed_path_a_run(
+            date(2026, 12, 24), execution_mode=ExecutionMode.READ_ONLY_SHADOW
+        )
+        assert not store.has_completed_path_a_run(
+            date(2026, 12, 24), execution_mode=ExecutionMode.LIVE_ARMED
+        )
+        # Same calendar date can record LIVE_ARMED without colliding with SHADOW
+        store.record_path_a_daily_run(
+            session_date=date(2026, 12, 24),
+            plan_id="plan-live",
+            execution_mode=ExecutionMode.LIVE_ARMED,
+            executed_at_utc=datetime(2026, 12, 24, 17, 51, tzinfo=_UTC),
+            exits_executed=0,
+            entries_executed=2,
+            realized_pnl_usd=Decimal("0"),
+            notes="live",
+        )
+        store.record_path_a_equity_point(
+            session_date=date(2026, 12, 24),
+            execution_mode=ExecutionMode.LIVE_ARMED,
+            recorded_at_utc=datetime(2026, 12, 24, 17, 51, tzinfo=_UTC),
+            bot2_equity_usd=Decimal("1308.27"),
+            spy_price=Decimal("735.00"),
+            open_positions_count=2,
+            cumulative_realized_pnl_usd=Decimal("0"),
+        )
+        assert store.has_completed_path_a_run(
+            date(2026, 12, 24), execution_mode=ExecutionMode.LIVE_ARMED
+        )
+        assert (
+            len(store.list_path_a_daily_runs(execution_mode=ExecutionMode.LIVE_ARMED))
+            == 1
+        )
+        assert (
+            len(
+                store.list_path_a_equity_curve(
+                    execution_mode=ExecutionMode.READ_ONLY_SHADOW
+                )
+            )
+            == 1
+        )
+    finally:
+        store.close()
+
+    # 2. record_error & pre-decision health check call alert_sink.emit(...)
+    emitted: list[tuple[str, str, str]] = []
+
+    class _FakeAlertSink:
+        def emit(
+            self,
+            *,
+            event_type: str,
+            severity: str,
+            summary: str,
+            details: dict[str, str] | None = None,
+        ) -> bool:
+            del details
+            emitted.append((event_type, severity, summary))
+            return True
+
+    class _FillOverrideBroker:
+        def fetch_broker_share_quantities(self) -> dict[str, Decimal]:
+            return {"IWM": Decimal("1.50")}
+
+        def list_open_broker_order_ids(self) -> frozenset[str]:
+            return frozenset()
+
+        def submit_buy_limit(self, **kwargs: object) -> BrokerOrderReceipt:
+            raise AssertionError("not used")
+
+        def submit_sell_exit(
+            self,
+            *,
+            ref_id: str,
+            symbol: str,
+            quantity: Decimal,
+            reference_price: Decimal,
+            aggressive: bool,
+            now_utc: datetime,
+        ) -> BrokerOrderReceipt:
+            del quantity, reference_price, aggressive
+            return BrokerOrderReceipt(
+                broker_order_id="rh-emerg-99",
+                ref_id=ref_id,
+                symbol=symbol,
+                side="SELL",
+                filled_quantity=Decimal("1.50"),
+                average_fill_price=Decimal("270.00"),
+                recorded_at_utc=now_utc,
+            )
+
+    def _failing_equity() -> Decimal:
+        raise RuntimeError("oauth_expired")
+
+    ctrl = PathADesktopController(
+        data_root=tmp_path / "bot2_audit_ctrl",
+        mode=ExecutionMode.LIVE_ARMED,
+        broker_adapter=_FillOverrideBroker(),
+        equity_fetcher=_failing_equity,
+        snapshot_fetcher=lambda sd, ts: _universe_snapshots(sd),
+        alert_sink=_FakeAlertSink(),
+        order_registry_root=tmp_path / "shared_reg_audit",
+    )
+    try:
+        ctrl.start_loop()
+        ctrl.record_error("test_live_worker_boom")
+        assert any(
+            ev[0] == "PATH_A_WORKER_ERROR" and ev[1] == "CRITICAL" for ev in emitted
+        )
+
+        # Pre-decision health check on 2026-12-24 at 12:40 ET (10m before 12:50 ET)
+        res = ctrl.maybe_run_pre_decision_health_check(
+            datetime(2026, 12, 24, 17, 40, tzinfo=_UTC)
+        )
+        assert res is not None and res[0] is False
+        assert any(
+            ev[0] == "PATH_A_HEALTH_CHECK" and ev[1] == "WARNING" for ev in emitted
+        )
+
+        # 3. Emergency flatten uses actual receipt fill price ($270.00 vs ref $265.00)
+        ctrl.store.open_path_a_position(
+            PathAOpenPosition(
+                position_id="pos-emerg-1",
+                symbol="IWM",
+                shares=Decimal("1.50"),
+                entry_session_date=date(2026, 12, 24),
+                entry_price=Decimal("260.00"),
+                entry_broker_order_id="rh-buy-1",
+                trading_days_held=0,
+                shadow_only=False,
+            )
+        )
+        closed_n = ctrl.trigger_kill_switch(datetime(2026, 12, 24, 17, 45, tzinfo=_UTC))
+        assert closed_n == 1
+        closed_rows = ctrl.store.list_closed_path_a_positions(shadow_only=False)
+        assert len(closed_rows) == 1
+        assert closed_rows[0].exit_price == Decimal("270.00")
+        assert closed_rows[0].realized_pnl_usd == Decimal("15.00")
+
+        # 4. UI polish: Arm Live Trading, QSpinBox QSS, Daily Loop, escaped &&
+        assert "QSpinBox" in build_path_a_stylesheet("dark")
+        assert "QSpinBox" in build_path_a_stylesheet("light")
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        _app = QApplication.instance() or QApplication([])
+        ctrl.disarm_to_shadow_mode()
+        win = create_path_a_window(controller=ctrl)
+        try:
+            assert win.arm_live_button.text() == "Arm Live Trading"  # type: ignore[attr-defined]
+            assert win.start_stop_button.text() == "Start Daily Loop"  # type: ignore[attr-defined]
+            assert "&&" in win.save_settings_button.text()  # type: ignore[attr-defined]
+        finally:
+            win.close()  # type: ignore[attr-defined]
+    finally:
+        ctrl.close()

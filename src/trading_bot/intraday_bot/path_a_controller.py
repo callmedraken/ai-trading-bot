@@ -466,10 +466,14 @@ class PathADesktopController:
         self._append_headline(message)
         if self._mode is ExecutionMode.LIVE_ARMED and self._runner._alerts is not None:  # noqa: SLF001
             try:
-                self._runner._alerts.notify(  # noqa: SLF001
-                    message=f"LIVE WORKER ERROR: {message}",
-                    timestamp_utc=datetime.now(UTC),
+                self._runner._alerts.emit(  # noqa: SLF001
+                    event_type="PATH_A_WORKER_ERROR",
                     severity="CRITICAL",
+                    summary=f"LIVE WORKER ERROR: {message}",
+                    details={
+                        "mode": self._mode.value,
+                        "recorded_at_utc": datetime.now(UTC).isoformat(),
+                    },
                 )
             except Exception:
                 pass
@@ -506,10 +510,15 @@ class PathADesktopController:
             self._append_headline(msg)
             if self._runner._alerts is not None:  # noqa: SLF001
                 try:
-                    self._runner._alerts.notify(  # noqa: SLF001
-                        message=msg,
-                        timestamp_utc=now_norm,
+                    self._runner._alerts.emit(  # noqa: SLF001
+                        event_type="PATH_A_HEALTH_CHECK",
                         severity="WARNING",
+                        summary=msg,
+                        details={
+                            "mode": self._mode.value,
+                            "session_date": session_date.isoformat(),
+                            "recorded_at_utc": now_norm.isoformat(),
+                        },
                     )
                 except Exception:
                     pass
@@ -549,7 +558,9 @@ class PathADesktopController:
             account_equity_usd=self._last_equity,
             config=self._config,
         )
-        if self._store.has_completed_path_a_run(session_date):
+        if self._store.has_completed_path_a_run(
+            session_date, execution_mode=self._mode
+        ):
             countdown = f"{session_date.isoformat()} {decision_label} Cycle: COMPLETED"
         else:
             prefix = "[RUNNING] " if self._loop_running else "[STOPPED] "
@@ -640,7 +651,9 @@ class PathADesktopController:
         )
         if not (decision_utc <= now_norm < close_utc - timedelta(seconds=30)):
             return None
-        if self._store.has_completed_path_a_run(session_date):
+        if self._store.has_completed_path_a_run(
+            session_date, execution_mode=self._mode
+        ):
             return None
         is_open, clock_reason = self._schedule.verify_market_open_for_execution(
             require_live_clock=self._mode is ExecutionMode.LIVE_ARMED,

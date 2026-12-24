@@ -256,24 +256,26 @@ CREATE TABLE IF NOT EXISTS path_a_positions (
 );
 
 CREATE TABLE IF NOT EXISTS path_a_daily_runs (
-    session_date TEXT PRIMARY KEY,
+    session_date TEXT NOT NULL,
     plan_id TEXT NOT NULL,
     execution_mode TEXT NOT NULL,
     executed_at_utc TEXT NOT NULL,
     exits_executed INTEGER NOT NULL DEFAULT 0,
     entries_executed INTEGER NOT NULL DEFAULT 0,
     realized_pnl_usd TEXT NOT NULL DEFAULT '0',
-    notes TEXT NOT NULL DEFAULT ''
+    notes TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (session_date, execution_mode)
 );
 
 CREATE TABLE IF NOT EXISTS path_a_equity_curve (
-    session_date TEXT PRIMARY KEY,
+    session_date TEXT NOT NULL,
     execution_mode TEXT NOT NULL,
     recorded_at_utc TEXT NOT NULL,
     bot2_equity_usd TEXT NOT NULL,
     spy_price TEXT,
     open_positions_count INTEGER NOT NULL DEFAULT 0,
-    cumulative_realized_pnl_usd TEXT NOT NULL DEFAULT '0'
+    cumulative_realized_pnl_usd TEXT NOT NULL DEFAULT '0',
+    PRIMARY KEY (session_date, execution_mode)
 );
 """
 
@@ -300,6 +302,79 @@ class IntradayStateStore:
         self._conn.execute("PRAGMA synchronous=FULL;")
         self._conn.execute("PRAGMA foreign_keys=ON;")
         self._conn.executescript(_SCHEMA_SQL)
+        self._migrate_path_a_composite_keys()
+
+    def _migrate_path_a_composite_keys(self) -> None:
+        """Upgrade legacy single-column PK Path A tables to (session_date, mode)."""
+        runs_pk = [
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(path_a_daily_runs)")
+            if int(r["pk"]) > 0
+        ]
+        if runs_pk == ["session_date"]:
+            with self._write_tx() as cur:
+                cur.execute(
+                    """
+                    CREATE TABLE path_a_daily_runs_v2 (
+                        session_date TEXT NOT NULL,
+                        plan_id TEXT NOT NULL,
+                        execution_mode TEXT NOT NULL,
+                        executed_at_utc TEXT NOT NULL,
+                        exits_executed INTEGER NOT NULL DEFAULT 0,
+                        entries_executed INTEGER NOT NULL DEFAULT 0,
+                        realized_pnl_usd TEXT NOT NULL DEFAULT '0',
+                        notes TEXT NOT NULL DEFAULT '',
+                        PRIMARY KEY (session_date, execution_mode)
+                    )
+                    """
+                )
+                cur.execute(
+                    """
+                    INSERT OR REPLACE INTO path_a_daily_runs_v2
+                    SELECT session_date, plan_id, execution_mode, executed_at_utc,
+                           exits_executed, entries_executed, realized_pnl_usd, notes
+                    FROM path_a_daily_runs
+                    """
+                )
+                cur.execute("DROP TABLE path_a_daily_runs")
+                cur.execute(
+                    "ALTER TABLE path_a_daily_runs_v2 RENAME TO path_a_daily_runs"
+                )
+
+        eq_pk = [
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(path_a_equity_curve)")
+            if int(r["pk"]) > 0
+        ]
+        if eq_pk == ["session_date"]:
+            with self._write_tx() as cur:
+                cur.execute(
+                    """
+                    CREATE TABLE path_a_equity_curve_v2 (
+                        session_date TEXT NOT NULL,
+                        execution_mode TEXT NOT NULL,
+                        recorded_at_utc TEXT NOT NULL,
+                        bot2_equity_usd TEXT NOT NULL,
+                        spy_price TEXT,
+                        open_positions_count INTEGER NOT NULL DEFAULT 0,
+                        cumulative_realized_pnl_usd TEXT NOT NULL DEFAULT '0',
+                        PRIMARY KEY (session_date, execution_mode)
+                    )
+                    """
+                )
+                cur.execute(
+                    """
+                    INSERT OR REPLACE INTO path_a_equity_curve_v2
+                    SELECT session_date, execution_mode, recorded_at_utc,
+                           bot2_equity_usd, spy_price, open_positions_count,
+                           cumulative_realized_pnl_usd
+                    FROM path_a_equity_curve
+                    """
+                )
+                cur.execute("DROP TABLE path_a_equity_curve")
+                cur.execute(
+                    "ALTER TABLE path_a_equity_curve_v2 RENAME TO path_a_equity_curve"
+                )
 
     @property
     def db_path(self) -> Path:
@@ -892,12 +967,24 @@ class IntradayStateStore:
                 )
             return int(res.rowcount)
 
-    def has_completed_path_a_run(self, session_date: date) -> bool:
-        """Return True if the 15:50 ET Path A cycle completed for session_date."""
-        row = self._conn.execute(
-            "SELECT 1 FROM path_a_daily_runs WHERE session_date = ?",
-            (session_date.isoformat(),),
-        ).fetchone()
+    def has_completed_path_a_run(
+        self,
+        session_date: date,
+        *,
+        execution_mode: ExecutionMode | None = None,
+    ) -> bool:
+        """Return True if the daily Path A cycle completed for session_date."""
+        if execution_mode is None:
+            row = self._conn.execute(
+                "SELECT 1 FROM path_a_daily_runs WHERE session_date = ?",
+                (session_date.isoformat(),),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT 1 FROM path_a_daily_runs "
+                "WHERE session_date = ? AND execution_mode = ?",
+                (session_date.isoformat(), execution_mode.value),
+            ).fetchone()
         return row is not None
 
     def record_path_a_daily_run(
@@ -978,8 +1065,7 @@ class IntradayStateStore:
                     bot2_equity_usd, spy_price, open_positions_count,
                     cumulative_realized_pnl_usd
                 ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(session_date) DO UPDATE SET
-                    execution_mode = excluded.execution_mode,
+                ON CONFLICT(session_date, execution_mode) DO UPDATE SET
                     recorded_at_utc = excluded.recorded_at_utc,
                     bot2_equity_usd = excluded.bot2_equity_usd,
                     spy_price = excluded.spy_price,

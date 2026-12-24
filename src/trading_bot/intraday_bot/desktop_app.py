@@ -647,6 +647,7 @@ def create_path_a_window(
     theme: str = "dark",
     discord_backend: object | None = None,
     discord_transport: object | None = None,
+    confirm_arm_live_fn: Callable[[str], bool] | None = None,
 ) -> object:
     """Instantiate the polished PySide6 Path A (`E1c_All24`) Bot 2 window."""
     from PySide6.QtCore import QPointF, Qt, QTimer
@@ -655,7 +656,6 @@ def create_path_a_window(
         QAbstractItemView,
         QApplication,
         QComboBox,
-        QDialog,
         QDoubleSpinBox,
         QFormLayout,
         QFrame,
@@ -1607,58 +1607,44 @@ def create_path_a_window(
                 )
                 return
 
-            dlg = QDialog(self)
-            dlg.setWindowTitle("Arm Bot 2 Path A — Live Robinhood Pilot")
-            dlg.setMinimumWidth(480)
-            vlay = QVBoxLayout(dlg)
-            vlay.setSpacing(10)
             cfg = getattr(self._controller, "config", None)
             cap_str = (
                 f"${cfg.hard_capital_cap_usd:,.2f}"
                 if cfg is not None and cfg.hard_capital_cap_usd is not None
                 else "No hard cap (sleeve %)"
             )
-            info = QLabel(
-                f"You are about to arm LIVE real-money orders on your Robinhood "
-                f"Agentic (MCP) account.\n\n"
-                f"Current Budget: {self.budget_label.text()}\n"
-                f"Hard USD Cap: {cap_str}\n"
-                f"Bot 2 starts with an isolated live ledger (0/4 slots) and shares "
-                f"order-ownership reconciliation with Bot 1.\n\n"
-                f"Type the exact phrase below to confirm:\n"
-                f"{LIVE_ARM_INTERLOCK_PHRASE}",
-                dlg,
+            max_pos = cfg.max_positions if cfg is not None else 4
+            frac_text = (
+                "Enabled (>= $1.00)"
+                if cfg is None or cfg.allow_fractional_shares
+                else "Whole shares only"
             )
-            info.setWordWrap(True)
-            vlay.addWidget(info)
-
-            phrase_input = QLineEdit(dlg)
-            phrase_input.setPlaceholderText(LIVE_ARM_INTERLOCK_PHRASE)
-            vlay.addWidget(phrase_input)
-
-            btn_row = QHBoxLayout()
-            cancel_btn = QPushButton("Cancel", dlg)
-            confirm_btn = QPushButton("Arm LIVE Orders", dlg)
-            confirm_btn.setEnabled(False)
-            confirm_btn.setStyleSheet(
-                "background-color: #166534; color: white; border: none; "
-                "font-weight: bold; padding: 8px 14px; border-radius: 6px;"
+            summary = (
+                f"Arm Bot 2 Path A for LIVE Robinhood orders?\n\n"
+                f"  • Strategy: Path A (24-ETF IBS <= 0.20, max {max_pos} slots)\n"
+                f"  • Budget: {self.budget_label.text()}\n"
+                f"  • Hard USD Cap: {cap_str}\n"
+                f"  • Fractional Shares: {frac_text}\n"
+                f"  • Margin Borrowing: $0 (long-only cash sleeve, "
+                f"shared Bot 1 reconciliation)\n\n"
+                f"Bot 2 starts with an isolated live ledger (0/{max_pos} slots). "
+                f"Click Disarm to Shadow or Kill Switch at any time to stop."
             )
-            phrase_input.textChanged.connect(
-                lambda txt: confirm_btn.setEnabled(
-                    txt.strip() == LIVE_ARM_INTERLOCK_PHRASE
+            if confirm_arm_live_fn is not None:
+                confirmed = bool(confirm_arm_live_fn(summary))
+            else:
+                reply = QMessageBox.question(
+                    self,
+                    "Confirm Bot 2 Live Arming",
+                    summary,
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
                 )
-            )
-            cancel_btn.clicked.connect(dlg.reject)
-            confirm_btn.clicked.connect(dlg.accept)
-            btn_row.addWidget(cancel_btn)
-            btn_row.addWidget(confirm_btn)
-            vlay.addLayout(btn_row)
-
-            if dlg.exec() != int(QDialog.DialogCode.Accepted):
+                confirmed = reply == QMessageBox.StandardButton.Yes
+            if not confirmed:
                 return
             ok, msg = self._controller.arm_live_mode(  # type: ignore[attr-defined]
-                confirmation_phrase=phrase_input.text().strip(),
+                confirmation_phrase=LIVE_ARM_INTERLOCK_PHRASE,
                 expected_phrase=LIVE_ARM_INTERLOCK_PHRASE,
             )
             self._sync_arm_button()

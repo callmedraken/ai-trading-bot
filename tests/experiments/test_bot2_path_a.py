@@ -1705,5 +1705,42 @@ def test_path_a_controller_supervised_arm_disarm_and_shared_registry(
         ctrl.disarm_to_shadow_mode()
         assert ctrl.execution_mode is ExecutionMode.READ_ONLY_SHADOW
         assert ctrl.robinhood_status_label == "READ_ONLY"
+
+        # GUI Arm Live button uses a Yes/No confirmation modal (matching Bot 1)
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        from trading_bot.intraday_bot.desktop_app import create_path_a_window
+
+        _app = QApplication.instance() or QApplication([])
+        decisions: list[bool] = [False, True]
+        seen_summaries: list[str] = []
+
+        def _confirm(summary: str) -> bool:
+            seen_summaries.append(summary)
+            return decisions.pop(0)
+
+        win = create_path_a_window(controller=ctrl, confirm_arm_live_fn=_confirm)
+        try:
+            # First click declines -> remains disarmed
+            win.arm_live_button.click()  # type: ignore[attr-defined]
+            assert len(seen_summaries) == 1
+            assert "LIVE Robinhood orders" in seen_summaries[0]
+            assert ctrl.execution_mode is ExecutionMode.READ_ONLY_SHADOW
+
+            # Second click confirms -> transitions to LIVE_ARMED without typing
+            win.arm_live_button.click()  # type: ignore[attr-defined]
+            assert ctrl.execution_mode is ExecutionMode.LIVE_ARMED
+            assert "Disarm" in win.arm_live_button.text()  # type: ignore[attr-defined]
+            assert "LIVE_ARMED" in win.mode_banner.text()  # type: ignore[attr-defined]
+
+            # Third click disarms cleanly back to READ_ONLY_SHADOW
+            win.arm_live_button.click()  # type: ignore[attr-defined]
+            assert ctrl.execution_mode is ExecutionMode.READ_ONLY_SHADOW
+            assert "Arm Live" in win.arm_live_button.text()  # type: ignore[attr-defined]
+        finally:
+            win.close()  # type: ignore[attr-defined]
     finally:
         ctrl.close()

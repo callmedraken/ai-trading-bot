@@ -258,6 +258,26 @@ class _NoHoverWheelFilter(QObject):
         return super().eventFilter(obj, event)
 
 
+class _ContainScrollWheelFilter(QObject):
+    """Keep scroll-wheel events inside a scrollable QPlainTextEdit at boundaries."""
+
+    def __init__(self, viewer: QPlainTextEdit) -> None:
+        super().__init__(viewer)
+        self._viewer = viewer
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.Wheel and isinstance(event, QWheelEvent):
+            v_bar = self._viewer.verticalScrollBar()
+            if v_bar.maximum() > v_bar.minimum():
+                delta_y = event.angleDelta().y() or event.pixelDelta().y()
+                at_top = delta_y > 0 and v_bar.value() <= v_bar.minimum()
+                at_bottom = delta_y < 0 and v_bar.value() >= v_bar.maximum()
+                if at_top or at_bottom:
+                    event.accept()
+                    return True
+        return super().eventFilter(obj, event)
+
+
 class _BackgroundSignals(QObject):
     finished = Signal(object, object, object)
 
@@ -543,10 +563,14 @@ class _StableTableWidget(QTableWidget):
             self.verticalScrollBarPolicy() != Qt.ScrollBarPolicy.ScrollBarAlwaysOff
             and v_bar.maximum() > v_bar.minimum()
         )
-        at_top = delta_y > 0 and v_bar.value() <= v_bar.minimum()
-        at_bottom = delta_y < 0 and v_bar.value() >= v_bar.maximum()
-        if can_vscroll and not at_top and not at_bottom:
+        if can_vscroll:
+            at_top = delta_y > 0 and v_bar.value() <= v_bar.minimum()
+            at_bottom = delta_y < 0 and v_bar.value() >= v_bar.maximum()
+            if at_top or at_bottom:
+                event.accept()
+                return
             super().wheelEvent(event)
+            event.accept()
             return
 
         parent_scroll = self._parent_scroll_area()
@@ -1609,29 +1633,6 @@ class PortfolioManagerWindow(QMainWindow):
             )
             pilot_layout.addWidget(self._risk_peer_reserve_label)
             layout.addWidget(pilot_card)
-        qualification_card, qualification_layout = self._card(
-            "Operating composition and qualification", self._pages[4]
-        )
-        self._qualification_table = _table(
-            ("Operating composition", "Status", "Boundary and current reasons"),
-            qualification_card,
-        )
-        self._qualification_table.setObjectName("pmQualificationTable")
-        self._dependencies_summary = self._label(
-            "portfolioManagerDependencies", qualification_card
-        )
-        qualification_layout.addWidget(self._qualification_table)
-        qualification_layout.addWidget(self._dependencies_summary)
-        layout.addWidget(qualification_card)
-        reconciliation_card, reconciliation_layout = self._card(
-            "Reconciliation", self._pages[4]
-        )
-        self._reconciliation_summary = self._label(
-            "portfolioManagerReconciliation", reconciliation_card
-        )
-        reconciliation_layout.addWidget(self._reconciliation_summary)
-        layout.addWidget(reconciliation_card)
-
         if self._auto_refresh_enabled and self._data_root is not None:
             try:
                 grad_policy = load_graduation_policy(self._data_root)
@@ -1732,6 +1733,29 @@ class PortfolioManagerWindow(QMainWindow):
             layout.addWidget(grad_card)
             self._apply_graduation_cap_ceilings(grad_policy, restore_values=True)
 
+        qualification_card, qualification_layout = self._card(
+            "Operating composition and qualification", self._pages[4]
+        )
+        self._qualification_table = _table(
+            ("Operating composition", "Status", "Boundary and current reasons"),
+            qualification_card,
+        )
+        self._qualification_table.setObjectName("pmQualificationTable")
+        self._dependencies_summary = self._label(
+            "portfolioManagerDependencies", qualification_card
+        )
+        qualification_layout.addWidget(self._qualification_table)
+        qualification_layout.addWidget(self._dependencies_summary)
+        layout.addWidget(qualification_card)
+        reconciliation_card, reconciliation_layout = self._card(
+            "Reconciliation", self._pages[4]
+        )
+        self._reconciliation_summary = self._label(
+            "portfolioManagerReconciliation", reconciliation_card
+        )
+        reconciliation_layout.addWidget(self._reconciliation_summary)
+        layout.addWidget(reconciliation_card)
+
         layout.addStretch(1)
 
     def _build_settings_page(self) -> None:
@@ -1740,16 +1764,19 @@ class PortfolioManagerWindow(QMainWindow):
         self._mode_summary = self._label("portfolioManagerMode", mode_card)
         mode_help = self._label("pmModeSettingsHelp", mode_card)
         mode_help.setText(
-            "Changing mode requires stopped workers. Research and simulation are "
-            "separate synthetic compositions. Shadow and supervised execution "
-            "remain gated until their evidence is accepted."
+            "Changing mode requires stopped workers. The app always boots "
+            "safely disarmed in Read-Only Shadow; arm supervised live "
+            "execution from Risk & Safety."
         )
         mode_layout.addWidget(self._mode_summary)
         mode_layout.addWidget(mode_help)
         layout.addWidget(mode_card)
-        cadence_card, cadence_layout = self._card("Research cadence", self._pages[5])
+        cadence_card, cadence_layout = self._card(
+            "Local UI poll interval", self._pages[5]
+        )
         cadence_help = QLabel(
-            "Zero runs once immediately. A positive value repeats research locally.",
+            "0 runs once on demand. Weekly AI strategy research runs "
+            "automatically after market close.",
             cadence_card,
         )
         self._research_interval = QDoubleSpinBox(cadence_card)
@@ -1781,7 +1808,7 @@ class PortfolioManagerWindow(QMainWindow):
             pref_grid = QGridLayout()
             pref_grid.setHorizontalSpacing(10)
             pref_grid.setVerticalSpacing(6)
-            pref_grid.addWidget(QLabel("Shadow strategy", pref_card), 0, 0)
+            pref_grid.addWidget(QLabel("Default strategy", pref_card), 0, 0)
             self._pref_strategy = QComboBox(pref_card)
             self._pref_strategy.setObjectName("pmPrefStrategy")
             for strat in (
@@ -2013,7 +2040,7 @@ class PortfolioManagerWindow(QMainWindow):
             reconnect_row = QHBoxLayout()
             reconnect_row.setSpacing(10)
             self._reconnect_robinhood_button = QPushButton(
-                "Reconnect Robinhood (read-only)", sources_card
+                "Reconnect Robinhood OAuth", sources_card
             )
             self._reconnect_robinhood_button.setObjectName("pmReconnectRobinhood")
             self._reconnect_robinhood_button.clicked.connect(
@@ -2068,6 +2095,8 @@ class PortfolioManagerWindow(QMainWindow):
         self._recent_logs_viewer.setPlaceholderText(
             "No operational log entries recorded yet."
         )
+        self._logs_wheel_filter = _ContainScrollWheelFilter(self._recent_logs_viewer)
+        self._recent_logs_viewer.viewport().installEventFilter(self._logs_wheel_filter)
         logs_layout.addWidget(self._recent_logs_viewer)
         layout.addWidget(logs_card)
         layout.addStretch(1)
@@ -3608,17 +3637,25 @@ class PortfolioManagerWindow(QMainWindow):
             self._portfolio_value_provenance.setText(
                 "Monitoring is running; awaiting the first observation."
                 if running
-                else "Start monitoring to observe the fixture."
+                else (
+                    "Click 'Refresh live data' to observe your Robinhood account."
+                    if self._auto_refresh_enabled
+                    else "Start monitoring to observe the fixture."
+                )
             )
             self._holdings_provenance.setText("No portfolio observation is available.")
         else:
             equity = observation.broker_reported_equity
             self._portfolio_summary.setText(_money(equity))
-            equity_prefix = (
-                "Read-only shadow observed equity at "
-                if observation.provenance is ObservationProvenance.ROBINHOOD_READ_ONLY
-                else "Synthetic observed equity at "
-            )
+            live_armed = self._armed_live_display() is not None
+            if observation.provenance is ObservationProvenance.ROBINHOOD_READ_ONLY:
+                equity_prefix = (
+                    "Robinhood live observed equity at "
+                    if live_armed
+                    else "Read-only shadow observed equity at "
+                )
+            else:
+                equity_prefix = "Synthetic observed equity at "
             self._portfolio_value_provenance.setText(
                 f"{equity_prefix}{_format_timestamp(observation.observed_at)}"
             )

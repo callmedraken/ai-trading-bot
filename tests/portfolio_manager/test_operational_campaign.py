@@ -801,20 +801,22 @@ def test_table_wheel_propagation_bounded_height_and_hscroll_geometry(tmp_path):
         assert history_table.verticalScrollBar().value() > 0
         assert activity_scroll.verticalScrollBar().value() == 0
 
-        # At bottom boundary of table, downward wheel propagates to page scroll.
+        # At bottom boundary of scrollable table, downward wheel stays contained
+        # inside the table instead of jerking the outer page.
         history_table.verticalScrollBar().setValue(
             history_table.verticalScrollBar().maximum()
         )
         _send_wheel(history_table.viewport(), -120)
         application.processEvents()
-        assert activity_scroll.verticalScrollBar().value() > 0
+        assert activity_scroll.verticalScrollBar().value() == 0
 
-        # At top boundary of table, upward wheel propagates to page scroll.
+        # At top boundary of scrollable table, upward wheel also stays contained.
+        activity_scroll.verticalScrollBar().setValue(20)
         before_up = activity_scroll.verticalScrollBar().value()
         history_table.verticalScrollBar().setValue(0)
         _send_wheel(history_table.viewport(), 120)
         application.processEvents()
-        assert activity_scroll.verticalScrollBar().value() < before_up
+        assert activity_scroll.verticalScrollBar().value() == before_up
     finally:
         service.stop()
         _wait(application, service.shutdown_complete)

@@ -6,8 +6,8 @@ Following Arch 153 intraday research (`2016–2023` development, `2024–2026` s
 holdout) and a clean 10-year (`2017–2026`) apples-to-apples allocation audit vs.
 Bot 1 PM (`strategy_k`) and `SPY`, **Bot 2 (`src/trading_bot/intraday_bot/`)**
 has locked its production strategy and completed its standalone Windows desktop
-application through `develop` commit `3589109dad92456dd90489f42245ef02403b58c2`
-(tree `b85588ba65c3bb6cbda5ec3a2ce58d768c44c5ca`, hosted FULL CI `51661207395`
+application through `develop` commit `eea9d74f7fe2ae10acc0545e00d6aa5a3207887c`
+(tree `5710e8a48cab5112451c6a4bf66d6d41bdc149f1`, hosted FULL CI `51721724901`
 100% green) while leaving **Bot 1 (`src/trading_bot/portfolio_manager/`) 100%
 untouched**:
 
@@ -64,8 +64,9 @@ untouched**:
     resilience (`windows_resilience.py`: atomic armed-session crash marker,
     startup `UNEXPECTED_SHUTDOWN_DISARMED` Discord `WARNING` alert, durable
     `path_a_lifecycle_events` SQLite audit log, and market-hours
-    `Bot2WindowsSleepGuard`), early-close-aware regular-hours quote guard &
-    market-hours-only watchlist auto-refresh, and Bot 1 / Bot 2 co-resident
+    `Bot2WindowsSleepGuard`), early-close-aware regular-hours quote guard,
+    wall-clock market-hours watchlist auto-refresh with live status header and
+    Open Lots `Current Price` column, and Bot 1 / Bot 2 co-resident
     `SharedOrderOwnershipRegistry` alignment at
     `F:\AI\portfolio-manager-state\shared-order-registry\shared_order_ownership.sqlite3`.
   - Standalone PyInstaller packaging (`launcher.py`, `build_standalone.py`)
@@ -78,7 +79,7 @@ retained registered worktrees remain untouched.
 First `LIVE_ARMED` execution cycle completed cleanly on `2026-12-24` (`12:50 ET`
 Christmas Eve early close: `GLD`, `SMH`, `TLT` filled and registered in both
 `intraday_bot.sqlite3` and `shared_order_ownership.sqlite3`). Next: run the
-rebuilt `F:\AI\IntradayBot\IntradayBot.exe` (`3589109d`) for Monday `2026-12-28`
+rebuilt `F:\AI\IntradayBot\IntradayBot.exe` (`eea9d74f`) for Monday `2026-12-28`
 `15:50 ET` and retire the temporary feature worktree when ready.
 
 ## Historical milestone — BOT2-ISOLATION-CORE-Q1 Bot 1 unattended baseline sync and Bot 1 / Bot 2 multi-bot isolation contract

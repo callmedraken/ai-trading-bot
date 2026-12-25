@@ -2,12 +2,13 @@
 
 ## Current transition — BOT2-PATH-A-DESKTOP-Q1 Bot 2 Path A (`E1c_All24`) desktop app, Robinhood OAuth read-only, Discord alerts, and `IntradayBot.exe`
 
-Verified `develop` baseline `3589109dad92456dd90489f42245ef02403b58c2` / tree
-`b85588ba65c3bb6cbda5ec3a2ce58d768c44c5ca` (hosted FULL CI `51661207395`
-100% green; `32/32` Bot 2 tests passing; **zero changes to
+Verified `develop` baseline `eea9d74f7fe2ae10acc0545e00d6aa5a3207887c` / tree
+`5710e8a48cab5112451c6a4bf66d6d41bdc149f1` (hosted FULL CI `51721724901`
+100% green; `33/33` Bot 2 tests passing; **zero changes to
 `src/trading_bot/portfolio_manager/`**) completes the Bot 2 Path A desktop
-implementation, post-audit hardening, Windows resilience, and early-close
-hygiene fixes:
+implementation, post-audit hardening, Windows resilience, early-close
+hygiene, wall-clock watchlist auto-refresh, and Open Lots `Current Price`
+column:
 
 - **Strategy & Split Locked:** `BOT2_PATH_A_ETF_IBS_V1` (`E1c_All24`: 24-ETF
   `IBS <= 0.20` mean reversion, 4 equal slots with fractional shares enabled
@@ -70,7 +71,7 @@ remain untouched.
    close) succeeded cleanly (`GLD`, `SMH`, `TLT` filled & registered in
    `shared_order_ownership.sqlite3`).
 2. Ship the rebuilt `F:\AI\IntradayBot\IntradayBot.exe` from `develop`
-   (`3589109d`) for Monday `2026-12-28` (`15:50 ET`), verifying clean exit/entry
+   (`eea9d74f`) for Monday `2026-12-28` (`15:50 ET`), verifying clean exit/entry
    management on the 3 open live lots.
 3. Once no further Bot 2 source edits are pending on
    `feature/research-arch153-intraday-discovery-current`, retire the temporary

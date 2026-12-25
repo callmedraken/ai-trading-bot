@@ -106,6 +106,7 @@ class PortfolioManagerPreferences:
     close_buffer_minutes: int = 5
     whole_shares_only: bool = False
     poll_interval_seconds: float = 30.0
+    research_interval_seconds: float = 0.0
     peer_bot_reserve_mode: str = "auto_bot2"
     peer_bot_reserve_pct: Decimal = Decimal("0")
     peer_bot_reserve_cap_usd: Decimal | None = None
@@ -151,6 +152,13 @@ class PortfolioManagerPreferences:
             or self.poll_interval_seconds > 3600.0
         ):
             raise GuiPreferencesError("POLL_INTERVAL_SECONDS_OUT_OF_RANGE")
+        if (
+            isinstance(self.research_interval_seconds, bool)
+            or not isinstance(self.research_interval_seconds, (int, float))
+            or self.research_interval_seconds < 0.0
+            or self.research_interval_seconds > 3600.0
+        ):
+            raise GuiPreferencesError("RESEARCH_INTERVAL_SECONDS_OUT_OF_RANGE")
         if self.peer_bot_reserve_mode not in VALID_PEER_BOT_RESERVE_MODES:
             raise GuiPreferencesError(
                 f"INVALID_PEER_BOT_RESERVE_MODE:{self.peer_bot_reserve_mode!r}"
@@ -187,6 +195,7 @@ class PortfolioManagerPreferences:
             "close_buffer_minutes": self.close_buffer_minutes,
             "whole_shares_only": self.whole_shares_only,
             "poll_interval_seconds": float(self.poll_interval_seconds),
+            "research_interval_seconds": float(self.research_interval_seconds),
             "peer_bot_reserve_mode": self.peer_bot_reserve_mode,
             "peer_bot_reserve_pct": format(self.peer_bot_reserve_pct, "f"),
             "peer_bot_reserve_cap_usd": (
@@ -215,6 +224,11 @@ class PortfolioManagerPreferences:
         raw_poll = payload.get("poll_interval_seconds", 30.0)
         if isinstance(raw_poll, bool) or not isinstance(raw_poll, (int, float)):
             raise GuiPreferencesError("INVALID_POLL_INTERVAL_SECONDS")
+        raw_research_interval = payload.get("research_interval_seconds", 0.0)
+        if isinstance(raw_research_interval, bool) or not isinstance(
+            raw_research_interval, (int, float)
+        ):
+            raise GuiPreferencesError("INVALID_RESEARCH_INTERVAL_SECONDS")
         raw_peer_pct = payload.get("peer_bot_reserve_pct", "0")
         try:
             peer_pct = Decimal(str(raw_peer_pct))
@@ -236,6 +250,7 @@ class PortfolioManagerPreferences:
             close_buffer_minutes=payload.get("close_buffer_minutes", 5),
             whole_shares_only=payload.get("whole_shares_only", False),
             poll_interval_seconds=float(raw_poll),
+            research_interval_seconds=float(raw_research_interval),
             peer_bot_reserve_mode=str(
                 payload.get("peer_bot_reserve_mode", "auto_bot2")
             ),

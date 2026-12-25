@@ -430,6 +430,7 @@ class PathADashboardSnapshot:
     countdown_text: str
     open_positions: tuple[PathAOpenPosition, ...]
     watchlist_ibs: tuple[tuple[str, Decimal], ...] = ()
+    current_prices: tuple[tuple[str, Decimal], ...] = ()
     recent_alert_headlines: tuple[str, ...] = ()
     equity_curve: tuple[PathAEquityPoint, ...] = ()
     closed_positions: tuple[PathAClosedPosition, ...] = ()
@@ -887,6 +888,7 @@ def create_path_a_window(
             self._pending_rh_status: tuple[bool, str] | None = None
             self._pending_tray_toast: tuple[str, str, bool] | None = None
             self._tick_count = 0
+            self._last_auto_refresh_utc: datetime | None = None
             self._force_quit = False
             self._minimized_to_tray_notified = False
             self.tray_icon: QSystemTrayIcon | None = None
@@ -998,9 +1000,16 @@ def create_path_a_window(
             pos_hdr = QLabel("BOT 2 OPEN LOTS (ISOLATED LEDGER)", dash_tab)
             pos_hdr.setObjectName("SectionHeader")
             left_col.addWidget(pos_hdr)
-            self.positions_table = QTableWidget(0, 5, dash_tab)
+            self.positions_table = QTableWidget(0, 6, dash_tab)
             self.positions_table.setHorizontalHeaderLabels(
-                ["Symbol", "Bot 2 Shares", "Entry Price", "Entry Date", "Days Held"]
+                [
+                    "Symbol",
+                    "Bot 2 Shares",
+                    "Entry Price",
+                    "Current Price",
+                    "Entry Date",
+                    "Days Held",
+                ]
             )
             self.positions_table.horizontalHeader().setSectionResizeMode(
                 QHeaderView.ResizeMode.Stretch
@@ -1013,9 +1022,11 @@ def create_path_a_window(
             left_col.addWidget(self.positions_table)
 
             right_col = QVBoxLayout()
-            watch_hdr = QLabel("24-ETF WATCHLIST (LOWEST IBS | BUY <= 0.20)", dash_tab)
-            watch_hdr.setObjectName("SectionHeader")
-            right_col.addWidget(watch_hdr)
+            self.watchlist_header_label = QLabel(
+                "24-ETF WATCHLIST (LOWEST IBS | BUY <= 0.20)", dash_tab
+            )
+            self.watchlist_header_label.setObjectName("SectionHeader")
+            right_col.addWidget(self.watchlist_header_label)
             self.watchlist_table = QTableWidget(0, 3, dash_tab)
             self.watchlist_table.setHorizontalHeaderLabels(["ETF", "IBS", "Signal"])
             self.watchlist_table.horizontalHeader().setSectionResizeMode(
@@ -1203,6 +1214,10 @@ def create_path_a_window(
             self.refresh_interval_spin.setSuffix(" s")
             self.refresh_interval_spin.setSpecialValueText(
                 "0 s (Manual / Scheduled Only)"
+            )
+            self.refresh_interval_spin.setToolTip(
+                "Auto-refreshes 24-ETF watchlist and open-lot current prices "
+                "during regular US market hours (0 = manual only)."
             )
             self.refresh_interval_spin.setValue(0)
 
@@ -1580,6 +1595,7 @@ def create_path_a_window(
                     allow_fractional_shares=allow_frac,
                     watchlist_refresh_seconds=refresh_s,
                 )
+                self._last_auto_refresh_utc = None
                 self.apply_snapshot(
                     self._controller.build_snapshot(datetime.now(UTC))  # type: ignore[attr-defined]
                 )
@@ -1814,6 +1830,7 @@ def create_path_a_window(
             if self._controller is None:
                 return
             ctrl = self._controller
+            self._last_auto_refresh_utc = datetime.now(UTC)
             self._run_in_background(lambda: ctrl.refresh_watchlist(datetime.now(UTC)))  # type: ignore[attr-defined]
 
         def _handle_clear_kill_click(self) -> None:
@@ -1889,13 +1906,20 @@ def create_path_a_window(
                     if hasattr(self._controller, "is_in_regular_market_hours")
                     else True
                 )
-                if (
-                    self._controller.loop_running  # type: ignore[attr-defined]
-                    and in_mkt
+                self._update_watchlist_header(refresh_s=refresh_s, in_market=in_mkt)
+                elapsed_s = (
+                    None
+                    if self._last_auto_refresh_utc is None
+                    else (now - self._last_auto_refresh_utc).total_seconds()
+                )
+                auto_refresh_due = (
+                    in_mkt
                     and refresh_s > 0
-                    and self._tick_count % refresh_s == 0
-                ):
+                    and (elapsed_s is None or elapsed_s >= refresh_s)
+                )
+                if auto_refresh_due:
                     ctrl = self._controller
+                    self._last_auto_refresh_utc = now
                     self._run_in_background(
                         lambda: ctrl.refresh_watchlist(datetime.now(UTC))  # type: ignore[attr-defined]
                     )
@@ -1917,6 +1941,21 @@ def create_path_a_window(
                         return ctrl.build_snapshot(datetime.now(UTC))  # type: ignore[attr-defined]
 
                     self._run_in_background(_maybe_run)
+
+        def _update_watchlist_header(self, *, refresh_s: int, in_market: bool) -> None:
+            if refresh_s <= 0:
+                self.watchlist_header_label.setText(
+                    "24-ETF WATCHLIST (LOWEST IBS | BUY <= 0.20)"
+                )
+            elif in_market:
+                self.watchlist_header_label.setText(
+                    f"24-ETF WATCHLIST (BUY <= 0.20 | AUTO {refresh_s}s)"
+                )
+            else:
+                self.watchlist_header_label.setText(
+                    f"24-ETF WATCHLIST (BUY <= 0.20 | "
+                    f"AUTO {refresh_s}s — PAUSED: CLOSED)"
+                )
 
         def apply_snapshot(self, snapshot: PathADashboardSnapshot) -> None:
             self.clear_kill_button.setEnabled(snapshot.kill_switch_active)
@@ -1955,6 +1994,16 @@ def create_path_a_window(
             self.countdown_label.setText(snapshot.countdown_text)
             self._update_connections_card()
             self._sync_arm_button()
+            if self._controller is not None:
+                refresh_s = int(
+                    getattr(self._controller, "watchlist_refresh_seconds", 0)
+                )
+                in_mkt = (
+                    self._controller.is_in_regular_market_hours(datetime.now(UTC))  # type: ignore[attr-defined]
+                    if hasattr(self._controller, "is_in_regular_market_hours")
+                    else True
+                )
+                self._update_watchlist_header(refresh_s=refresh_s, in_market=in_mkt)
             if self.tray_icon is not None:
                 loop_tag = (
                     "RUNNING"
@@ -1970,6 +2019,7 @@ def create_path_a_window(
                     f"{snapshot.max_positions}"
                 )
 
+            price_by_symbol = dict(snapshot.current_prices)
             self.positions_table.setRowCount(len(snapshot.open_positions))
             for row_idx, pos in enumerate(snapshot.open_positions):
                 shares_text = (
@@ -1977,17 +2027,24 @@ def create_path_a_window(
                     if pos.shares == pos.shares.to_integral_value()
                     else format(pos.shares.normalize(), "f")
                 )
+                cur_px = price_by_symbol.get(pos.symbol)
+                cur_px_text = f"${cur_px:.2f}" if cur_px is not None else "--"
                 cells = (
                     pos.symbol,
                     shares_text,
                     f"${pos.entry_price:.2f}",
+                    cur_px_text,
                     pos.entry_session_date.isoformat(),
                     str(pos.trading_days_held),
                 )
                 for col_idx, text in enumerate(cells):
-                    self.positions_table.setItem(
-                        row_idx, col_idx, QTableWidgetItem(text)
-                    )
+                    item = QTableWidgetItem(text)
+                    if col_idx == 3 and cur_px is not None:
+                        if cur_px > pos.entry_price:
+                            item.setForeground(QColor("#10b981"))
+                        elif cur_px < pos.entry_price:
+                            item.setForeground(QColor("#ef4444"))
+                    self.positions_table.setItem(row_idx, col_idx, item)
 
             top_watch = snapshot.watchlist_ibs[:24]
             self.watchlist_table.setRowCount(len(top_watch))

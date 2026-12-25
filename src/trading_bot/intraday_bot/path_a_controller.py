@@ -688,6 +688,7 @@ class PathADesktopController:
             countdown_text=countdown,
             open_positions=open_pos,
             watchlist_ibs=self._last_watchlist,
+            current_prices=tuple(sorted(self._last_prices.items())),
             recent_alert_headlines=tuple(self._headlines),
             equity_curve=self._store.list_path_a_equity_curve(
                 execution_mode=self._mode

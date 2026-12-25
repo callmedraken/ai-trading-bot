@@ -2287,3 +2287,110 @@ def test_bot2_windows_resilience_crash_marker_discord_and_sleep_guard(
         )
     finally:
         ctrl2.close()
+
+
+def test_bot2_current_price_column_and_wall_clock_auto_refresh(
+    tmp_path: Path,
+) -> None:
+    """Verify Current Price column next to Entry Price and wall-clock auto-refresh."""
+    import os
+    from datetime import timedelta
+
+    from PySide6.QtWidgets import QApplication
+
+    from trading_bot.intraday_bot.desktop_app import create_path_a_window
+    from trading_bot.intraday_bot.path_a_strategy import PathAOpenPosition
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    _app = QApplication.instance() or QApplication([])
+
+    snaps = _universe_snapshots(date(2026, 12, 24))
+    refresh_calls = 0
+
+    def _fetch(sd: date, ts: datetime) -> dict[str, PathASymbolSnapshot]:
+        nonlocal refresh_calls
+        del sd, ts
+        refresh_calls += 1
+        return snaps
+
+    ctrl = PathADesktopController(
+        data_root=tmp_path / "bot2_cur_px",
+        snapshot_fetcher=_fetch,
+        order_registry_root=tmp_path / "shared_reg_cur_px",
+    )
+    try:
+        ctrl.store.open_path_a_position(
+            PathAOpenPosition(
+                position_id="pos-cur-px-1",
+                symbol="GLD",
+                shares=Decimal("1.0"),
+                entry_price=Decimal("95.00"),
+                entry_session_date=date(2026, 12, 24),
+                trading_days_held=0,
+                entry_broker_order_id="shadow-gld-1",
+                shadow_only=True,
+            )
+        )
+        ctrl.update_capital_settings(
+            allocation_pct=Decimal("50"),
+            hard_cap_usd=None,
+            shadow_equity_usd=Decimal("10000.00"),
+            watchlist_refresh_seconds=60,
+        )
+        win = create_path_a_window(controller=ctrl)
+        try:
+            win._timer.stop()  # type: ignore[attr-defined]
+            tbl = win.positions_table  # type: ignore[attr-defined]
+            headers = [
+                tbl.horizontalHeaderItem(c).text() for c in range(tbl.columnCount())
+            ]
+            assert headers == [
+                "Symbol",
+                "Bot 2 Shares",
+                "Entry Price",
+                "Current Price",
+                "Entry Date",
+                "Days Held",
+            ]
+            # Before any refresh, Current Price is '--'
+            assert tbl.item(0, 2).text() == "$95.00"
+            assert tbl.item(0, 3).text() == "--"
+
+            # After watchlist refresh, Current Price populates from snapshot
+            snap_after = ctrl.refresh_watchlist(
+                datetime(2026, 12, 24, 15, 30, tzinfo=_UTC)
+            )
+            win.apply_snapshot(snap_after)  # type: ignore[attr-defined]
+            expected_gld = snaps["GLD"].current_price
+            assert tbl.item(0, 3).text() == f"${expected_gld:.2f}"
+
+            # Header helper shows active vs paused-closed clearly
+            win._update_watchlist_header(refresh_s=60, in_market=True)  # type: ignore[attr-defined]
+            assert "AUTO 60s" in win.watchlist_header_label.text()  # type: ignore[attr-defined]
+            assert "PAUSED" not in win.watchlist_header_label.text()  # type: ignore[attr-defined]
+            win._update_watchlist_header(refresh_s=60, in_market=False)  # type: ignore[attr-defined]
+            assert "PAUSED: CLOSED" in win.watchlist_header_label.text()  # type: ignore[attr-defined]
+
+            # Wall-clock auto-refresh triggers in market hours even with loop stopped
+            # and recovers after an overdue tick (no modulo tick-skip).
+            bg_triggered: list[bool] = []
+            win._run_in_background = lambda work: bg_triggered.append(True)  # type: ignore[attr-defined]
+            ctrl.is_in_regular_market_hours = lambda _ts: True  # type: ignore[method-assign]
+            win._last_auto_refresh_utc = datetime.now(_UTC) - timedelta(seconds=65)  # type: ignore[attr-defined]
+            win._tick_count = 7  # intentionally NOT divisible by 60  # type: ignore[attr-defined]
+            win._on_tick()  # type: ignore[attr-defined]
+            assert len(bg_triggered) == 1
+
+            # Next tick immediately after does NOT re-trigger
+            win._on_tick()  # type: ignore[attr-defined]
+            assert len(bg_triggered) == 1
+
+            # Outside market hours, overdue refresh stays paused
+            ctrl.is_in_regular_market_hours = lambda _ts: False  # type: ignore[method-assign]
+            win._last_auto_refresh_utc = datetime.now(_UTC) - timedelta(seconds=120)  # type: ignore[attr-defined]
+            win._on_tick()  # type: ignore[attr-defined]
+            assert len(bg_triggered) == 1
+        finally:
+            win.close()  # type: ignore[attr-defined]
+    finally:
+        ctrl.close()

@@ -937,6 +937,14 @@ class PortfolioManagerWindow(QMainWindow):
         self._timer = QTimer(self)
         self._timer.setInterval(refresh_ms)
         self._timer.timeout.connect(self._refresh)
+        self._min_live_poll_seconds: float = 30.0
+        self._live_poll_timer = QTimer(self)
+        self._live_poll_timer.timeout.connect(self._on_live_poll_tick)
+        self._sync_live_poll_timer(
+            float(self._research_interval.value())
+            if hasattr(self, "_research_interval")
+            else self._preferences.research_interval_seconds
+        )
         self._init_system_tray()
         if self._data_root is not None:
             from trading_bot.portfolio_manager.windows_resilience import (
@@ -1785,13 +1793,16 @@ class PortfolioManagerWindow(QMainWindow):
         mode_layout.addWidget(mode_help)
         layout.addWidget(mode_card)
         cadence_card, cadence_layout = self._card(
-            "Local UI poll interval", self._pages[5]
+            "Local UI poll interval (live auto-refresh)", self._pages[5]
         )
         cadence_help = QLabel(
-            "0 runs once on demand. Weekly AI strategy research runs "
+            "0 = manual only. Values > 0 automatically refresh read-only "
+            "Robinhood balances, positions, and quotes on this cadence "
+            "(min 30 s, 0 orders). Weekly AI strategy research runs "
             "automatically after market close.",
             cadence_card,
         )
+        cadence_help.setWordWrap(True)
         self._research_interval = QDoubleSpinBox(cadence_card)
         self._research_interval.setObjectName("portfolioManagerResearchInterval")
         self._research_interval.setRange(0.0, 3600.0)
@@ -1810,8 +1821,12 @@ class PortfolioManagerWindow(QMainWindow):
             "Process-local research cadence in seconds"
         )
         self._research_interval.valueChanged.connect(self._set_research_interval)
+        self._live_poll_status = QLabel("", cadence_card)
+        self._live_poll_status.setObjectName("pmLivePollStatus")
+        self._live_poll_status.setWordWrap(True)
         cadence_layout.addWidget(cadence_help)
         cadence_layout.addWidget(self._research_interval)
+        cadence_layout.addWidget(self._live_poll_status)
         layout.addWidget(cadence_card)
         theme_card, theme_layout = self._card(
             "Appearance and accessibility", self._pages[5]
@@ -3407,8 +3422,55 @@ class PortfolioManagerWindow(QMainWindow):
         self._service.refresh()
         self._refresh()
 
+    def _sync_live_poll_timer(self, interval_seconds: float) -> None:
+        if not hasattr(self, "_live_poll_timer"):
+            return
+        value = float(interval_seconds)
+        if self._closing or not self._auto_refresh_enabled or value <= 0.0:
+            self._live_poll_timer.stop()
+            if hasattr(self, "_live_poll_status"):
+                self._live_poll_status.setText(
+                    "Live UI auto-refresh: off (manual Refresh live data only)."
+                )
+            return
+        effective = max(self._min_live_poll_seconds, value)
+        self._live_poll_timer.start(max(10, int(round(effective * 1000.0))))
+        if hasattr(self, "_live_poll_status"):
+            if effective > value:
+                self._live_poll_status.setText(
+                    f"Live UI auto-refresh: active every {effective:g} s "
+                    f"(min {self._min_live_poll_seconds:g} s; read-only, 0 orders)."
+                )
+            else:
+                self._live_poll_status.setText(
+                    f"Live UI auto-refresh: active every {effective:g} s "
+                    "(read-only, 0 orders)."
+                )
+
+    def _on_live_poll_tick(self) -> None:
+        if self._closing or not self._auto_refresh_enabled:
+            return
+        if self._busy.intersection(
+            {
+                "live-shadow-refresh",
+                "prime-live",
+                "pilot-cancel-orders",
+                "oauth-reconnect",
+            }
+        ):
+            return
+        snap = self._continuous_live_snapshot
+        if snap is not None and snap.state in {
+            ContinuousLiveState.PRE_OPEN_HEALTH_CHECK,
+            ContinuousLiveState.RUNNING_LIVE_SESSION,
+            ContinuousLiveState.POST_SESSION_MAINTENANCE,
+        }:
+            return
+        self._trigger_auto_refresh()
+
     def _set_research_interval(self, value: float) -> None:
         self._service.set_research_interval(value)
+        self._sync_live_poll_timer(value)
         try:
             updated = replace(self._preferences, research_interval_seconds=float(value))
             self._preferences = updated
@@ -3474,6 +3536,7 @@ class PortfolioManagerWindow(QMainWindow):
                 self._set_standby_status(self._continuous_snapshot.message)
         if self._closing and self._service.shutdown_complete():
             self._timer.stop()
+            self._live_poll_timer.stop()
             self.close()
 
     def _armed_live_display(self) -> tuple[str, str, str] | None:
@@ -5365,6 +5428,7 @@ class PortfolioManagerWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         if not self._closing:
             self._closing = True
+            self._live_poll_timer.stop()
             self._prime_live_cancel_event.set()
             if self._standby_controller is not None:
                 self._standby_controller.cancel()

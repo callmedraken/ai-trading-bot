@@ -13,6 +13,7 @@ Manager desktop application without requiring manual PowerShell commands:
 
 from __future__ import annotations
 
+import shutil
 from argparse import Namespace
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -40,6 +41,43 @@ from trading_bot.portfolio_manager.trading_window import (
 
 DEFAULT_OAUTH_REDIRECT_URI: Final[str] = "http://127.0.0.1:8765/robinhood/callback"
 DEFAULT_OAUTH_TIMEOUT_SECONDS: Final[float] = 120.0
+DEFAULT_SHADOW_REFRESH_RETENTION: Final[int] = 20
+
+
+def _prune_old_shadow_refresh_runs(
+    runs_dir: Path,
+    *,
+    keep: int = DEFAULT_SHADOW_REFRESH_RETENTION,
+) -> int:
+    """Remove oldest ``shadow-refresh-*`` directories beyond ``keep`` (best-effort)."""
+    if keep < 1 or not runs_dir.exists():
+        return 0
+    try:
+        candidates = [
+            entry
+            for entry in runs_dir.iterdir()
+            if entry.is_dir() and entry.name.startswith("shadow-refresh-")
+        ]
+    except OSError:
+        return 0
+    if len(candidates) <= keep:
+        return 0
+
+    def _mtime(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    candidates.sort(key=_mtime, reverse=True)
+    removed = 0
+    for stale_dir in candidates[keep:]:
+        try:
+            shutil.rmtree(stale_dir)
+            removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 class GuiAutoRefreshError(RuntimeError):
@@ -280,6 +318,7 @@ def refresh_live_shadow_inputs(
     )
     account_fingerprint = str(capture_summary.get("account_fingerprint", "unknown"))
     quotes_count = int(capture_summary.get("quotes_count", 0))
+    _prune_old_shadow_refresh_runs(dirs.runs_dir)
 
     return AutoRefreshResult(
         packet_dir=packet_dir,

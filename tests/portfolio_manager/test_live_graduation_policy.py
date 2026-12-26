@@ -582,6 +582,152 @@ def test_local_ui_poll_interval_persists_across_replace_service_and_restart(
         assert spin2 is not None
         assert spin2.value() == 45.0
         assert service3.research_interval == 45.0
+        assert window2._live_poll_timer.isActive()
+        assert window2._live_poll_timer.interval() == 45000
     finally:
         window2.close()
         app.processEvents()
+
+
+def test_live_poll_timer_triggers_auto_refresh_and_respects_guards(
+    tmp_path: Path,
+) -> None:
+    """Live UI poll timer fires read-only refresh and skips during live execution."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from argparse import Namespace
+
+    from PySide6.QtWidgets import QApplication, QDoubleSpinBox, QLabel
+
+    from trading_bot.portfolio_manager.application import build_application_service
+    from trading_bot.portfolio_manager.gui_autonomous_live_loop import (
+        ContinuousLiveSnapshot,
+        ContinuousLiveState,
+    )
+    from trading_bot.portfolio_manager.gui_preferences import (
+        PortfolioManagerPreferences,
+    )
+    from trading_bot.portfolio_manager.operational_window import (
+        PortfolioManagerWindow,
+    )
+
+    app = QApplication.instance() or QApplication([])
+    args = Namespace(
+        demo="pm1",
+        mode="shadow",
+        state_root=tmp_path / "state",
+        research_interval=0.0,
+        theme="dark",
+        market_inputs_dir=None,
+        shadow_observation_json=None,
+        shadow_strategy="strategy_k",
+        withdrawal_reserve_pct=Decimal("0"),
+        universe="SPY,QQQ,SHY,IEF",
+        open_buffer_minutes=5,
+        close_buffer_minutes=5,
+        whole_shares_only=False,
+        pivot_evidence_json=None,
+    )
+    service = build_application_service(args)
+    triggered: list[str] = []
+    window = PortfolioManagerWindow(
+        service,
+        data_root=tmp_path,
+        preferences=PortfolioManagerPreferences(
+            shadow_strategy="strategy_k",
+            research_interval_seconds=0.0,
+        ),
+    )
+    window._trigger_auto_refresh = lambda: triggered.append("refresh")  # type: ignore[method-assign]
+    try:
+        assert not window._live_poll_timer.isActive()
+        spin = window.findChild(QDoubleSpinBox, "portfolioManagerResearchInterval")
+        status_label = window.findChild(QLabel, "pmLivePollStatus")
+        assert spin is not None
+        assert status_label is not None
+        assert "off" in status_label.text().lower()
+
+        # Values below 30s clamp to the 30s production floor
+        spin.setValue(5.0)
+        app.processEvents()
+        assert window._live_poll_timer.isActive()
+        assert window._live_poll_timer.interval() == 30000
+        assert "30 s" in status_label.text()
+
+        # Value >= 30s uses the exact requested cadence
+        spin.setValue(300.0)
+        app.processEvents()
+        assert window._live_poll_timer.isActive()
+        assert window._live_poll_timer.interval() == 300000
+        assert "300 s" in status_label.text()
+
+        # Tick triggers auto-refresh when idle or WAITING_FOR_OPEN
+        window._continuous_live_snapshot = ContinuousLiveSnapshot(
+            state=ContinuousLiveState.WAITING_FOR_OPEN,
+            armed=True,
+            message="waiting",
+        )
+        window._on_live_poll_tick()
+        assert len(triggered) == 1
+
+        # Tick skips during active live execution or pre-open/post-session work
+        for busy_state in (
+            ContinuousLiveState.PRE_OPEN_HEALTH_CHECK,
+            ContinuousLiveState.RUNNING_LIVE_SESSION,
+            ContinuousLiveState.POST_SESSION_MAINTENANCE,
+        ):
+            window._continuous_live_snapshot = ContinuousLiveSnapshot(
+                state=busy_state,
+                armed=True,
+                message="busy",
+            )
+            window._on_live_poll_tick()
+        assert len(triggered) == 1
+
+        # Tick skips if a live refresh is already in flight
+        window._continuous_live_snapshot = None
+        window._busy.add("live-shadow-refresh")
+        window._on_live_poll_tick()
+        assert len(triggered) == 1
+        window._busy.discard("live-shadow-refresh")
+
+        # Setting back to 0 stops the timer
+        spin.setValue(0.0)
+        app.processEvents()
+        assert not window._live_poll_timer.isActive()
+        assert "off" in status_label.text().lower()
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_prune_old_shadow_refresh_runs_keeps_newest_and_preserves_other_dirs(
+    tmp_path: Path,
+) -> None:
+    """Pruning removes oldest shadow-refresh-* dirs without touching other runs."""
+    from trading_bot.portfolio_manager.gui_auto_refresh import (
+        _prune_old_shadow_refresh_runs,
+    )
+
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir(parents=True)
+    preserved = runs_dir / "pilot-live-2026-12-24"
+    preserved.mkdir()
+    (preserved / "audit.json").write_text("{}", encoding="utf-8")
+
+    created: list[Path] = []
+    for idx in range(5):
+        d = runs_dir / f"shadow-refresh-{idx:02d}"
+        d.mkdir()
+        (d / "obs.json").write_text("{}", encoding="utf-8")
+        ts = 1_700_000_000 + idx * 10
+        os.utime(d, (ts, ts))
+        created.append(d)
+
+    removed = _prune_old_shadow_refresh_runs(runs_dir, keep=2)
+    assert removed == 3
+    assert preserved.exists()
+    assert not created[0].exists()
+    assert not created[1].exists()
+    assert not created[2].exists()
+    assert created[3].exists()
+    assert created[4].exists()

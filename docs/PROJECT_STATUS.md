@@ -39,10 +39,13 @@ production mode** on the shared Robinhood MCP limited-margin account
   holdout) and a clean 10-year (`2017–2026`) apples-to-apples allocation audit vs.
   Bot 1 PM (`strategy_k`) and `SPY`, **Bot 2 (`src/trading_bot/intraday_bot/`)**
   has locked its production strategy and completed its standalone Windows desktop
-  application through `develop` commit `eea9d74f7fe2ae10acc0545e00d6aa5a3207887c`
-  (tree `5710e8a48cab5112451c6a4bf66d6d41bdc149f1`, hosted FULL CI `51721724901`
-  100% green) while leaving **Bot 1 (`src/trading_bot/portfolio_manager/`) 100%
-  untouched**:
+  application through `develop` commit `52f273c96b8f35271428a7f283c055d8f50f8e96`
+  (hosted FULL CI `51907054854` 100% green: 24/7 wall-clock watchlist
+  auto-refresh with live `NEXT MM:SS` countdown, Open Lots `Current Price`
+  column, dated `[YYYY-MM-DD HH:MM:SS ET]` Activity Log, 9-column Daily Cycle
+  History, and Option B standalone single-bot CI `bot-scoped-gates.yml` +
+  `scripts/admit_bot.py`) while leaving **Bot 1
+  (`src/trading_bot/portfolio_manager/`) 100% untouched**:
 
 - **Locked Strategy — Path A (`E1c_All24`, `BOT2_PATH_A_ETF_IBS_V1`):**
   - Diversified 24-ETF `IBS <= 0.20` mean reversion, 4 equal slots (fractional

@@ -51,6 +51,25 @@ complete admission, one push and one terminal CI result. Mapped canonical
 ROBINHOOD/FULL remains GitHub-owned. The bounded corrective ownership rule above
 has no C1/C2/C3 ceiling; published failed evidence is immutable.
 
+### Fast single-bot & non-duplicate pre-publication workflow — current normative rule
+
+To avoid repeating ~15-minute test cycles on routine Bot 1 / Bot 2 updates:
+
+- **Single-bot changes** (strictly `src/trading_bot/intraday_bot/` + Bot 2 tests
+  on `feature/bot2-*`, or strictly `src/trading_bot/portfolio_manager/` + Bot 1
+  tests on `feature/bot1-*`, plus optional docs):
+  - Local pre-push gate: `python -m scripts.admit_bot` (~5–30s; fail-closed if
+    any file outside that single bot is touched). Do **not** run the 7-minute
+    `ops.ps1 admit` meta-test suite for single-bot changes.
+  - Hosted CI gate: `.github/workflows/bot-scoped-gates.yml` (~1 min) — do
+    **not** trigger 9-lane `FULL` CI on routine single-bot tweaks.
+- **Cross-bot or shared-core changes:**
+  - Local pre-push gate: `git diff --check`, `ruff check --no-cache .`,
+    `ruff format --check --no-cache .`, and affected focused pytest (~10–30s).
+  - Hosted CI gate: GitHub Actions owns the canonical `FULL` run; do **not**
+    duplicate the 7-minute local `ops.ps1 admit` meta-test run before pushing
+    when GitHub CI is already running `FULL`.
+
 If mapped canonical CI finds a deterministic, locally reproducible
 stale-current, pin, fixture or ownership failure that the required
 prepublication gate did not exercise, classify it as

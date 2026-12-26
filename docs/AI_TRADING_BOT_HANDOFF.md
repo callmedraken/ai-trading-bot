@@ -1,12 +1,12 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — Bot 1 PM v1.1+ hardening (`58357caf`) & Bot 2 Path A (`eea9d74f`) dual-bot production coexistence
+## Current transition — Bot 1 PM v1.1+ hardening (`58357caf`) & Bot 2 Path A (`52f273c9`) dual-bot production coexistence
 
-Verified `develop` baseline `58357caf84d6ace7c9fdfa294ae6b998a67511b4` / tree
-`ce2612016cd67916e0c18744b145110169a25643` (hosted 9-lane FULL CI
-`51902609381` 100% green) brings **Bot 1 (`PortfolioManager.exe`)** and
-**Bot 2 (`IntradayBot.exe`)** into full 50/50 co-resident production
-readiness on Robinhood MCP account `f377529245bd`:
+Verified `develop` baseline `52f273c96b8f35271428a7f283c055d8f50f8e96` / tree
+`e3c68b2e` (hosted 9-lane FULL CI `51907054854` 100% green) brings **Bot 1
+(`PortfolioManager.exe`)** and **Bot 2 (`IntradayBot.exe`)** into full 50/50
+co-resident production readiness on Robinhood MCP account `f377529245bd`, plus
+Option B fast single-bot CI (`bot-scoped-gates.yml` + `scripts/admit_bot.py`):
 
 - **Bot 1 PM (`src/trading_bot/portfolio_manager/`, `16325ef4`–`58357caf`):**
   - v1.1 `SPY` buy-and-hold edge tracker, weekly after-hours AI research,
@@ -28,10 +28,14 @@ readiness on Robinhood MCP account `f377529245bd`:
     Continuous Live 7-day check-in before Monday `2026-12-28` `6:00 AM PST`
     pre-open check / `6:35 AM PST` execution).
 
-- **Bot 2 Path A (`src/trading_bot/intraday_bot/`, `eea9d74f` / tree `5710e8a4`, hosted FULL CI `51721724901` 100% green):**
+- **Bot 2 Path A (`src/trading_bot/intraday_bot/`, `52f273c9`, hosted FULL CI `51907054854` 100% green):**
   Completes the Bot 2 Path A desktop implementation, post-audit hardening,
-  Windows resilience, early-close hygiene, wall-clock watchlist auto-refresh,
-  and Open Lots `Current Price` column:
+  Windows resilience, early-close hygiene, 24/7 wall-clock watchlist
+  auto-refresh with live `NEXT MM:SS` countdown, Open Lots `Current Price`
+  column, dated `[YYYY-MM-DD HH:MM:SS ET]` Activity Log (100 entries),
+  9-column Daily Cycle History (`Executed (ET)` + `Notes`), and standalone
+  Option B fast single-bot CI (`.github/workflows/bot-scoped-gates.yml` +
+  `scripts/admit_bot.py`):
 
 - **Strategy & Split Locked:** `BOT2_PATH_A_ETF_IBS_V1` (`E1c_All24`: 24-ETF
   `IBS <= 0.20` mean reversion, 4 equal slots with fractional shares enabled

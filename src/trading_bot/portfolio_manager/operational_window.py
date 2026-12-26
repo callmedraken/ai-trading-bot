@@ -286,6 +286,7 @@ class _BackgroundSignals(QObject):
 class _BackgroundCall(QRunnable):
     def __init__(self, function, label: str, *, passive: bool = False) -> None:  # noqa: ANN001
         super().__init__()
+        self.setAutoDelete(False)
         self.function = function
         self.label = label
         self.passive = passive
@@ -4458,8 +4459,18 @@ class PortfolioManagerWindow(QMainWindow):
         )
         _set_label_text(self._oauth_expiry_label, oauth_text, tooltip=True)
         trading_window = snapshot.trading_window
+        tw_ref_year = (
+            trading_window.session_date.year
+            if trading_window is not None and trading_window.session_date is not None
+            else (
+                trading_window.next_window_open_utc.year
+                if trading_window is not None
+                and trading_window.next_window_open_utc is not None
+                else None
+            )
+        )
         if self._auto_refresh_enabled and (
-            trading_window is None or trading_window.session_date.year < 2025
+            trading_window is None or (tw_ref_year is not None and tw_ref_year < 2025)
         ):
             try:
                 trading_window = TradingWindowEvaluator().evaluate(datetime.now(UTC))
@@ -5074,9 +5085,9 @@ class PortfolioManagerWindow(QMainWindow):
         task = _BackgroundCall(function, label, passive=passive)
         task.signals.finished.connect(self._background_finished)
         self._background_calls.add(task)
+        QThreadPool.globalInstance().start(task)
         if not passive:
             self._refresh()
-        QThreadPool.globalInstance().start(task)
 
     def _background_finished(self, task, result, error) -> None:  # noqa: ANN001
         self._background_calls.discard(task)

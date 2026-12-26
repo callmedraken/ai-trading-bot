@@ -1,14 +1,37 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — BOT2-PATH-A-DESKTOP-Q1 Bot 2 Path A (`E1c_All24`) desktop app, Robinhood OAuth read-only, Discord alerts, and `IntradayBot.exe`
+## Current transition — Bot 1 PM v1.1+ hardening (`58357caf`) & Bot 2 Path A (`eea9d74f`) dual-bot production coexistence
 
-Verified `develop` baseline `eea9d74f7fe2ae10acc0545e00d6aa5a3207887c` / tree
-`5710e8a48cab5112451c6a4bf66d6d41bdc149f1` (hosted FULL CI `51721724901`
-100% green; `33/33` Bot 2 tests passing; **zero changes to
-`src/trading_bot/portfolio_manager/`**) completes the Bot 2 Path A desktop
-implementation, post-audit hardening, Windows resilience, early-close
-hygiene, wall-clock watchlist auto-refresh, and Open Lots `Current Price`
-column:
+Verified `develop` baseline `58357caf84d6ace7c9fdfa294ae6b998a67511b4` / tree
+`ce2612016cd67916e0c18744b145110169a25643` (hosted 9-lane FULL CI
+`51902609381` 100% green) brings **Bot 1 (`PortfolioManager.exe`)** and
+**Bot 2 (`IntradayBot.exe`)** into full 50/50 co-resident production
+readiness on Robinhood MCP account `f377529245bd`:
+
+- **Bot 1 PM (`src/trading_bot/portfolio_manager/`, `16325ef4`–`58357caf`):**
+  - v1.1 `SPY` buy-and-hold edge tracker, weekly after-hours AI research,
+    Diagnostics PST log parity, `PM-COEXIST-1` automatic Bot 2 reserve
+    (`auto_bot2`) & bidirectional `SharedOrderOwnershipRegistry` wiring,
+    modernized Activity/Holdings tables, `SCALED_PORTFOLIO` percentage caps
+    with explicit `Save caps`, `[BOT 1 PM]` Discord alerts, NYSE early-close
+    & holiday-week handling, and table/log scroll-wheel containment.
+  - Pre-open health check & sibling signature fixes with permanent AST
+    call-signature invariant test (`e21d82be`), held peer-bot quote capture
+    for non-universe holdings (`GLD`, `TLT`) & persisted `Local UI poll
+    interval` (`f5a71da8`/`0f3c1bfe`), live read-only UI auto-refresh
+    `QTimer` (`30 s` floor, `0` orders) with `shadow-refresh-*` pruning
+    (`f8b7e736`), and holiday/weekend `session_date=None` guard in
+    `_render_diagnostics()` plus `QThreadPool.start()` ordering with
+    `setAutoDelete(False)` (`58357caf`).
+  - Rebuilt standalone `F:\AI\PortfolioManager\PortfolioManager.exe` from
+    `58357caf` (boots safely disarmed in `Read-only / shadow`; operator arms
+    Continuous Live 7-day check-in before Monday `2026-12-28` `6:00 AM PST`
+    pre-open check / `6:35 AM PST` execution).
+
+- **Bot 2 Path A (`src/trading_bot/intraday_bot/`, `eea9d74f` / tree `5710e8a4`, hosted FULL CI `51721724901` 100% green):**
+  Completes the Bot 2 Path A desktop implementation, post-audit hardening,
+  Windows resilience, early-close hygiene, wall-clock watchlist auto-refresh,
+  and Open Lots `Current Price` column:
 
 - **Strategy & Split Locked:** `BOT2_PATH_A_ETF_IBS_V1` (`E1c_All24`: 24-ETF
   `IBS <= 0.20` mean reversion, 4 equal slots with fractional shares enabled

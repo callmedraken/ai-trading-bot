@@ -1,15 +1,48 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — BOT2-PATH-A-DESKTOP-Q1 Bot 2 Path A (`E1c_All24`) strategy lock, isolated Robinhood desktop app, and standalone `IntradayBot.exe`
+## Current milestone — Bot 1 PM v1.1+ production hardening (`58357caf`) & Bot 2 Path A (`E1c_All24`) dual-bot coexistence
 
-Following Arch 153 intraday research (`2016–2023` development, `2024–2026` sealed
-holdout) and a clean 10-year (`2017–2026`) apples-to-apples allocation audit vs.
-Bot 1 PM (`strategy_k`) and `SPY`, **Bot 2 (`src/trading_bot/intraday_bot/`)**
-has locked its production strategy and completed its standalone Windows desktop
-application through `develop` commit `eea9d74f7fe2ae10acc0545e00d6aa5a3207887c`
-(tree `5710e8a48cab5112451c6a4bf66d6d41bdc149f1`, hosted FULL CI `51721724901`
-100% green) while leaving **Bot 1 (`src/trading_bot/portfolio_manager/`) 100%
-untouched**:
+Both standalone Windows desktop bots now operate in **50% / 50% co-resident
+production mode** on the shared Robinhood MCP limited-margin account
+(`f377529245bd`, `$0` margin borrowing) with bidirectional
+`SharedOrderOwnershipRegistry` reconciliation
+(`F:\AI\portfolio-manager-state\shared-order-registry\shared_order_ownership.sqlite3`):
+
+- **Bot 1 — Portfolio Manager (`src/trading_bot/portfolio_manager/`, `F:\AI\PortfolioManager\PortfolioManager.exe`):**
+  Certified on `develop` through `58357caf84d6ace7c9fdfa294ae6b998a67511b4`
+  (tree `ce2612016cd67916e0c18744b145110169a25643`, hosted 9-lane FULL CI
+  `51902609381` 100% green):
+  - **v1.1 Analytics, Coexistence & Graduation (`16325ef4`–`bc7db0fe`):**
+    `SPY` buy-and-hold edge tracker, weekly after-hours AI research,
+    Diagnostics log parity with PST timestamps, `PM-COEXIST-1` automatic
+    Bot 2 budget reserve (`auto_bot2` from `bot2_preferences.json`), modernized
+    Activity tables with Bot 1/Bot 2 order ownership, `SCALED_PORTFOLIO`
+    percentage-of-equity graduation caps with explicit `Save caps` action,
+    Holdings value/weight columns, `[BOT 1 PM]` Discord alerts, NYSE
+    early-close & holiday-week propagation, and table/log scroll-wheel
+    containment.
+  - **Live Reliability & Holiday/Multi-Bot Hardening (`e21d82be`–`58357caf`):**
+    Fixed pre-open health check (`_run_live_shadow_refresh`) and sibling call
+    signatures backed by a permanent AST call-signature invariant test
+    (`5,635+` direct `trading_bot.*` calls); extended `live_shadow_capture.py`
+    to quote held peer-bot positions (`GLD`, `TLT`) while scoping strategy
+    signals strictly to Bot 1's 14-ETF `strategy_k` universe; persisted
+    `Local UI poll interval` (`research_interval_seconds`) and wired a
+    dedicated read-only `QTimer` (`_live_poll_timer`, `30 s` floor, `0`
+    orders) with `shadow-refresh-*` retention pruning (`keep=20`); guarded
+    holiday/weekend `TradingWindowAssessment(session_date=None)` in
+    `_render_diagnostics()` and ordered `QThreadPool.start()` ahead of
+    `_refresh()` with `setAutoDelete(False)`.
+
+- **Bot 2 — Intraday Bot (`src/trading_bot/intraday_bot/`, `F:\AI\IntradayBot\IntradayBot.exe`):**
+  Following Arch 153 intraday research (`2016–2023` development, `2024–2026` sealed
+  holdout) and a clean 10-year (`2017–2026`) apples-to-apples allocation audit vs.
+  Bot 1 PM (`strategy_k`) and `SPY`, **Bot 2 (`src/trading_bot/intraday_bot/`)**
+  has locked its production strategy and completed its standalone Windows desktop
+  application through `develop` commit `eea9d74f7fe2ae10acc0545e00d6aa5a3207887c`
+  (tree `5710e8a48cab5112451c6a4bf66d6d41bdc149f1`, hosted FULL CI `51721724901`
+  100% green) while leaving **Bot 1 (`src/trading_bot/portfolio_manager/`) 100%
+  untouched**:
 
 - **Locked Strategy — Path A (`E1c_All24`, `BOT2_PATH_A_ETF_IBS_V1`):**
   - Diversified 24-ETF `IBS <= 0.20` mean reversion, 4 equal slots (fractional

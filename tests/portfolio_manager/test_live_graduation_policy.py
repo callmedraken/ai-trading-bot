@@ -731,3 +731,81 @@ def test_prune_old_shadow_refresh_runs_keeps_newest_and_preserves_other_dirs(
     assert not created[2].exists()
     assert created[3].exists()
     assert created[4].exists()
+
+
+def test_holiday_trading_window_none_session_date_does_not_break_refresh_or_polling(
+    tmp_path: Path,
+) -> None:
+    """Weekend/holiday TradingWindowAssessment with session_date=None must not crash."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import time
+    from argparse import Namespace
+    from dataclasses import replace
+
+    from PySide6.QtWidgets import QApplication
+
+    from trading_bot.portfolio_manager.application import build_application_service
+    from trading_bot.portfolio_manager.gui_preferences import (
+        PortfolioManagerPreferences,
+    )
+    from trading_bot.portfolio_manager.operational_window import (
+        PortfolioManagerWindow,
+    )
+    from trading_bot.portfolio_manager.trading_window import TradingWindowEvaluator
+
+    app = QApplication.instance() or QApplication([])
+    args = Namespace(
+        demo="pm1",
+        mode="shadow",
+        state_root=tmp_path / "state",
+        research_interval=0.0,
+        theme="dark",
+        market_inputs_dir=None,
+        shadow_observation_json=None,
+        shadow_strategy="strategy_k",
+        withdrawal_reserve_pct=Decimal("0"),
+        universe="SPY,QQQ,SHY,IEF",
+        open_buffer_minutes=5,
+        close_buffer_minutes=5,
+        whole_shares_only=False,
+        pivot_evidence_json=None,
+    )
+    service = build_application_service(args)
+    # Christmas Day 2026 -> CLOSED_WEEKEND_OR_HOLIDAY with session_date=None
+    holiday_tw = TradingWindowEvaluator().evaluate(
+        datetime(2026, 12, 25, 16, 0, tzinfo=UTC)
+    )
+    assert holiday_tw.session_date is None
+    orig_snapshot = service.snapshot
+    service.snapshot = lambda: replace(orig_snapshot(), trading_window=holiday_tw)  # type: ignore[method-assign]
+
+    calls: list[int] = []
+
+    def _fake_refresh(_prefs: PortfolioManagerPreferences) -> object:
+        calls.append(1)
+        raise RuntimeError("expected_test_stop")
+
+    window = PortfolioManagerWindow(
+        service,
+        data_root=tmp_path,
+        preferences=PortfolioManagerPreferences(
+            shadow_strategy="strategy_k",
+            research_interval_seconds=300.0,
+        ),
+        auto_refresh_fn=_fake_refresh,  # type: ignore[arg-type]
+    )
+    try:
+        assert "CLOSED_WEEKEND_OR_HOLIDAY" in window._trading_window_label.text()
+        window._on_live_poll_tick()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and (
+            not calls or "live-shadow-refresh" in window._busy
+        ):
+            app.processEvents()
+            time.sleep(0.02)
+        assert len(calls) == 1
+        assert "live-shadow-refresh" not in window._busy
+        assert "expected_test_stop" in window._live_refresh_status
+    finally:
+        window.close()
+        app.processEvents()

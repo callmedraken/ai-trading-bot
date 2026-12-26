@@ -53,8 +53,7 @@ def static_toolchain_contract_failures(root: Path) -> tuple[str, ...]:
     workflow = (root / ".github/workflows/checkpoint-source-gates.yml").read_text(
         encoding="utf-8"
     )
-    ruff_pins = re.findall(r'"(ruff[^"]+)"', workflow)
-    if len(ruff_pins) < 5 or set(ruff_pins) != {f"ruff=={RUFF_VERSION}"}:
+    if re.findall(r'"(ruff[^"]+)"', workflow) != [f"ruff=={RUFF_VERSION}"] * 5:
         failures.append("current CI Ruff version drift")
     return tuple(failures)
 

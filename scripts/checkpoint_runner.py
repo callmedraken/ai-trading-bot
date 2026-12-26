@@ -27623,6 +27623,127 @@ def _ci_changes(repo_root: Path, head: str) -> dict[str, object]:
         return fallback
 
 
+def resolve_bot_scoped_ci_profile(changed_paths: Sequence[str]) -> str | None:
+    """Return 'bot2' or 'bot1' when all non-doc paths stay inside one bot.
+
+    Fail closed (return None) for empty, docs-only, malformed, mixed-bot, or
+    shared-core/infrastructure diffs so those always take the broader route.
+    """
+    if not changed_paths:
+        return None
+    seen_bot1 = False
+    seen_bot2 = False
+    for raw in changed_paths:
+        if type(raw) is not str or not raw or "\x00" in raw:
+            return None
+        normalized = raw.replace("\\", "/").removeprefix("./")
+        parts = normalized.split("/")
+        if (
+            not normalized
+            or normalized.startswith("/")
+            or any(part in {"", ".", ".."} for part in parts)
+        ):
+            return None
+        if classify_changed_paths([normalized]) == "DOCS_ONLY":
+            continue
+        is_bot2 = normalized.startswith("src/trading_bot/intraday_bot/") or (
+            normalized.startswith("tests/experiments/test_bot2_")
+            and normalized.endswith(".py")
+        )
+        is_bot1 = normalized.startswith(
+            "src/trading_bot/portfolio_manager/"
+        ) or normalized.startswith("tests/portfolio_manager/")
+        if is_bot2:
+            seen_bot2 = True
+        elif is_bot1:
+            seen_bot1 = True
+        else:
+            return None
+    if seen_bot1 == seen_bot2:
+        return None
+    return "bot2" if seen_bot2 else "bot1"
+
+
+def admit_bot_scoped(*, repo_root: Path) -> bool:
+    """Fast local pre-publication admission for strictly single-bot diffs."""
+    state = _git_state(repo_root)
+    if state["porcelain"]:
+        raise RuntimeError("BOT_SCOPED_ADMIT_REJECTED: working tree is dirty")
+    base_ref = "origin/develop"
+    ancestor = subprocess.run(
+        ("git", "merge-base", "--is-ancestor", base_ref, "HEAD"),
+        cwd=repo_root,
+        capture_output=True,
+        check=False,
+    )
+    if ancestor.returncode != 0:
+        raise RuntimeError(
+            "BOT_SCOPED_ADMIT_REJECTED: HEAD is not a descendant of origin/develop; "
+            "run 'git fetch origin develop && git merge origin/develop --no-edit'"
+        )
+    diff_proc = subprocess.run(
+        ("git", "diff", "--name-only", "--no-renames", "-z", f"{base_ref}..HEAD", "--"),
+        cwd=repo_root,
+        capture_output=True,
+        check=False,
+    )
+    if diff_proc.returncode != 0:
+        raise RuntimeError("BOT_SCOPED_ADMIT_REJECTED: unable to read develop diff")
+    raw = diff_proc.stdout.decode("utf-8")
+    paths = tuple(p for p in raw.removesuffix("\0").split("\0") if p) if raw else ()
+    profile = resolve_bot_scoped_ci_profile(paths)
+    if profile is None:
+        raise RuntimeError(
+            "BOT_SCOPED_ADMIT_REJECTED: diff is not strictly single-bot; "
+            "run full '.\\ops.ps1 admit'"
+        )
+    env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
+    env["PYTHONPATH"] = str(repo_root / "src")
+    steps: list[tuple[str, tuple[str, ...]]] = [
+        ("git_diff_check", ("git", "diff", "--check")),
+        ("ruff_check", (sys.executable, "-m", "ruff", "check", "--no-cache", ".")),
+        (
+            "ruff_format",
+            (sys.executable, "-m", "ruff", "format", "--check", "--no-cache", "."),
+        ),
+    ]
+    if profile == "bot2":
+        bot2_tests = tuple(
+            str(p)
+            for p in sorted(
+                (repo_root / "tests" / "experiments").glob("test_bot2_*.py")
+            )
+        )
+        if not bot2_tests:
+            raise RuntimeError("BOT_SCOPED_ADMIT_REJECTED: no Bot 2 tests found")
+        steps.append(
+            ("pytest_bot2", (sys.executable, "-m", "pytest", "-q", *bot2_tests))
+        )
+    else:
+        steps.append(
+            (
+                "pytest_bot1",
+                (
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-q",
+                    str(repo_root / "tests" / "portfolio_manager"),
+                ),
+            )
+        )
+    for name, cmd in steps:
+        res = subprocess.run(cmd, cwd=repo_root, env=env, check=False)
+        if res.returncode != 0:
+            print(f"BOT_SCOPED_ADMIT=FAIL STEP={name} PROFILE={profile}")
+            return False
+    print(
+        f"BOT_SCOPED_ADMIT=PASS PROFILE={profile} HEAD={state['head']} "
+        f"TREE={state['tree']} FILES={len(paths)}"
+    )
+    return True
+
+
 def resolve_hosted_source_gate_route(
     repo_root: Path,
     classification_report: Path,
@@ -27734,6 +27855,29 @@ def resolve_hosted_source_gate_route(
         ):
             return fallback
     changed_paths = _current_commit_changed_paths(repo_root)
+    report_mode: str | None = None
+    scoped_paths: Sequence[str] = changed_paths
+    try:
+        report_obj = json.loads(classification_report.read_text(encoding="utf-8"))
+        if isinstance(report_obj, dict):
+            raw_mode = report_obj.get("mode")
+            if isinstance(raw_mode, str):
+                report_mode = raw_mode
+            raw_paths = report_obj.get("changed_paths")
+            if isinstance(raw_paths, list) and all(
+                isinstance(item, str) for item in raw_paths
+            ):
+                scoped_paths = tuple(raw_paths)
+    except (OSError, UnicodeError, ValueError):
+        pass
+    if report_mode != "DOCS_ONLY":
+        bot_scope = resolve_bot_scoped_ci_profile(scoped_paths)
+        if bot_scope is not None:
+            return {
+                "route": "BOT_SCOPED",
+                "checkpoint": f"{bot_scope}-scoped",
+                "profile": bot_scope,
+            }
     checkpoint = resolve_ci_checkpoint(
         _checkpoint_specs(), branch, event_name, changed_paths=changed_paths
     )
@@ -29909,6 +30053,47 @@ def _project_current_pm_sync_workflow_to_predecessor(workflow: str) -> str:
     return projected
 
 
+def _project_current_bot_scoped_workflow_to_predecessor(workflow: str) -> str:
+    """Remove the additive bot-scoped-tests job before frozen workflow checks."""
+    job_marker = "\n  bot-scoped-tests:\n"
+    if job_marker not in workflow:
+        return workflow
+    before, _, after = workflow.partition(job_marker)
+    source_gates_marker = "\n  source-gates:\n"
+    if source_gates_marker not in after:
+        raise ValueError("bot-scoped-tests job is not followed by source-gates")
+    _, _, tail = after.partition(source_gates_marker)
+    projected = before + source_gates_marker + tail
+    replacements = (
+        (
+            "    needs: [source-static, active-tests, active-coverage-from-full, "
+            "full-tests, certification-tests, certification-full, bot-scoped-tests]\n",
+            "    needs: [source-static, active-tests, active-coverage-from-full, "
+            "full-tests, certification-tests, certification-full]\n",
+        ),
+        (
+            "          BOT_SCOPED_RESULT: ${{ needs.bot-scoped-tests.result }}\n",
+            "",
+        ),
+        (
+            '          elif [ "$ROUTE" = "BOT_SCOPED" ]; then\n'
+            '            test "$BOT_SCOPED_RESULT" = "success"\n'
+            '            test "$ACTIVE_RESULT" = "skipped"\n'
+            '            test "$ACTIVE_COVERAGE_RESULT" = "skipped"\n'
+            '            test "$FULL_RESULT" = "skipped"\n'
+            '            test "$CERT_RESULT" = "skipped"\n'
+            '            test "$FULL_CERT_RESULT" = "skipped"\n'
+            '          elif [ "$ROUTE" = "ACTIVE" ] && [ -n "$CERT_PROFILE" ]; then\n',
+            '          elif [ "$ROUTE" = "ACTIVE" ] && [ -n "$CERT_PROFILE" ]; then\n',
+        ),
+    )
+    for current, predecessor in replacements:
+        if projected.count(current) != 1:
+            raise ValueError("bot-scoped workflow projection is unavailable/ambiguous")
+        projected = projected.replace(current, predecessor, 1)
+    return projected
+
+
 def _arch147_current_batch_workflow_is_reviewed(workflow: str) -> bool:
     """Project the current route onto the frozen R3M predecessor predicate."""
     from scripts.distributed_full import (
@@ -29922,7 +30107,9 @@ def _arch147_current_batch_workflow_is_reviewed(workflow: str) -> bool:
         predecessor = _project_current_hosted_route_to_predecessor(
             predecessor_workflow(
                 _project_current_pm_sync_workflow_to_predecessor(
-                    project_active_coverage_workflow_to_predecessor(workflow)
+                    project_active_coverage_workflow_to_predecessor(
+                        _project_current_bot_scoped_workflow_to_predecessor(workflow)
+                    )
                 )
             )
         )
@@ -30922,6 +31109,11 @@ def _parser(specs: Mapping[str, CheckpointSpec]) -> argparse.ArgumentParser:
     )
     admission.add_argument("--evidence-root", type=Path)
 
+    subparsers.add_parser(
+        "admit-bot",
+        help="fast pre-publication admission for strictly single-bot diffs",
+    )
+
     preflight_specs = sorted(
         name for name, spec in specs.items() if spec.preflight is not None
     )
@@ -30991,6 +31183,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 repo_root=repo_root,
                 evidence_root=evidence_root,
             )
+            return 0 if passed else 1
+        if args.command == "admit-bot":
+            passed = admit_bot_scoped(repo_root=repo_root)
             return 0 if passed else 1
         spec = specs[args.checkpoint]
         if args.command == "verify":

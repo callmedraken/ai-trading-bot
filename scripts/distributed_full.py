@@ -733,9 +733,16 @@ def current_source_topology_failures(
             if workflow is not None
             else (repo_root / WORKFLOW_PATH).read_text(encoding="utf-8")
         )
-        if _source_full_topology(runner_source, workflow_source) != FULL_LANE_NAMES:
+        from scripts.checkpoint_runner import (
+            _project_current_bot_scoped_workflow_to_predecessor,
+        )
+
+        projected_workflow = _project_current_bot_scoped_workflow_to_predecessor(
+            workflow_source
+        )
+        if _source_full_topology(runner_source, projected_workflow) != FULL_LANE_NAMES:
             return ("current FULL source/workflow topology drift",)
-        predecessor_workflow(_project_pm_sync_route_for_topology(workflow_source))
+        predecessor_workflow(_project_pm_sync_route_for_topology(projected_workflow))
     except (OSError, UnicodeError, ValueError, TypeError):
         return ("current FULL source/workflow topology drift",)
     return ()

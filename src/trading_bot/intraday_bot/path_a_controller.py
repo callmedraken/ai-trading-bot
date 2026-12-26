@@ -237,11 +237,13 @@ class PathADesktopController:
         )
         self._unclean_shutdown_notice: Bot2PostRebootDisarmedNotice | None = None
         discord_tag = "ON" if discord_enabled else "OFF"
-        self._headlines: list[str] = [
-            f"Initialized Path A ({mode.value}) | RH={robinhood_status_label} | "
-            f"Discord={discord_tag} | DB={self._store.db_path}"
-        ]
         now_init = datetime.now(UTC)
+        init_stamp = now_init.astimezone(_ET).strftime("%Y-%m-%d %H:%M:%S ET")
+        self._headlines: list[str] = [
+            f"[{init_stamp}] Initialized Path A ({mode.value}) | "
+            f"RH={robinhood_status_label} | Discord={discord_tag} | "
+            f"DB={self._store.db_path}"
+        ]
         if mode is ExecutionMode.READ_ONLY_SHADOW:
             notice = consume_bot2_unclean_shutdown_notice(data_root)
             if notice is not None and notice.detected:
@@ -561,9 +563,9 @@ class PathADesktopController:
         self._append_headline("Kill switch cleared by operator")
 
     def _append_headline(self, text: str) -> None:
-        stamp = datetime.now(UTC).astimezone(_ET).strftime("%H:%M:%S ET")
+        stamp = datetime.now(UTC).astimezone(_ET).strftime("%Y-%m-%d %H:%M:%S ET")
         self._headlines.insert(0, f"[{stamp}] {text}")
-        del self._headlines[30:]
+        del self._headlines[100:]
 
     def record_error(self, message: str) -> None:
         """Persist a sanitized worker error and alert Discord if LIVE_ARMED."""

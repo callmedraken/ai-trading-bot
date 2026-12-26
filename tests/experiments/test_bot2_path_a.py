@@ -2364,18 +2364,39 @@ def test_bot2_current_price_column_and_wall_clock_auto_refresh(
             expected_gld = snaps["GLD"].current_price
             assert tbl.item(0, 3).text() == f"${expected_gld:.2f}"
 
-            # Header helper shows active vs paused-closed clearly
-            win._update_watchlist_header(refresh_s=60, in_market=True)  # type: ignore[attr-defined]
-            assert "AUTO 60s" in win.watchlist_header_label.text()  # type: ignore[attr-defined]
-            assert "PAUSED" not in win.watchlist_header_label.text()  # type: ignore[attr-defined]
-            win._update_watchlist_header(refresh_s=60, in_market=False)  # type: ignore[attr-defined]
-            assert "PAUSED: CLOSED" in win.watchlist_header_label.text()  # type: ignore[attr-defined]
+            # Header helper shows active interval and live countdown
+            win._update_watchlist_header(refresh_s=60, next_in_s=45)  # type: ignore[attr-defined]
+            assert "AUTO 60s — NEXT 00:45" in win.watchlist_header_label.text()  # type: ignore[attr-defined]
+            win._update_watchlist_header(refresh_s=0)  # type: ignore[attr-defined]
+            assert "AUTO" not in win.watchlist_header_label.text()  # type: ignore[attr-defined]
 
-            # Wall-clock auto-refresh triggers in market hours even with loop stopped
-            # and recovers after an overdue tick (no modulo tick-skip).
+            # Activity log headlines include full YYYY-MM-DD HH:MM:SS ET date stamps
+            assert snap_after.recent_alert_headlines
+            first_log = snap_after.recent_alert_headlines[0]
+            assert first_log.startswith("[20") and " ET] " in first_log
+
+            # Daily cycle history table includes Executed (ET) and Notes columns
+            run_tbl = win.daily_runs_table  # type: ignore[attr-defined]
+            run_headers = [
+                run_tbl.horizontalHeaderItem(c).text()
+                for c in range(run_tbl.columnCount())
+            ]
+            assert run_headers == [
+                "Session Date",
+                "Executed (ET)",
+                "Mode",
+                "Exits",
+                "Entries",
+                "Day PnL",
+                "Bot 2 Equity",
+                "SPY Price",
+                "Notes",
+            ]
+
+            # Wall-clock auto-refresh triggers whenever refresh_s > 0 (including
+            # off-hours and with loop stopped) and recovers after an overdue tick.
             bg_triggered: list[bool] = []
             win._run_in_background = lambda work: bg_triggered.append(True)  # type: ignore[attr-defined]
-            ctrl.is_in_regular_market_hours = lambda _ts: True  # type: ignore[method-assign]
             win._last_auto_refresh_utc = datetime.now(_UTC) - timedelta(seconds=65)  # type: ignore[attr-defined]
             win._tick_count = 7  # intentionally NOT divisible by 60  # type: ignore[attr-defined]
             win._on_tick()  # type: ignore[attr-defined]
@@ -2385,8 +2406,13 @@ def test_bot2_current_price_column_and_wall_clock_auto_refresh(
             win._on_tick()  # type: ignore[attr-defined]
             assert len(bg_triggered) == 1
 
-            # Outside market hours, overdue refresh stays paused
-            ctrl.is_in_regular_market_hours = lambda _ts: False  # type: ignore[method-assign]
+            # When refresh_s == 0 (manual only), overdue refresh does NOT trigger
+            ctrl.update_capital_settings(
+                allocation_pct=Decimal("50"),
+                hard_cap_usd=None,
+                shadow_equity_usd=Decimal("10000.00"),
+                watchlist_refresh_seconds=0,
+            )
             win._last_auto_refresh_utc = datetime.now(_UTC) - timedelta(seconds=120)  # type: ignore[attr-defined]
             win._on_tick()  # type: ignore[attr-defined]
             assert len(bg_triggered) == 1

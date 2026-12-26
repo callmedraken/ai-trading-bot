@@ -24,6 +24,7 @@ from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
 from typing import Final
+from zoneinfo import ZoneInfo
 
 from trading_bot.domain._validation import normalize_utc
 from trading_bot.intraday_bot.execution_engine import (
@@ -47,6 +48,7 @@ from trading_bot.intraday_bot.state_store import (
 DEFAULT_LOCK_FILENAME: Final[str] = "intraday_bot.lock"
 APP_DISPLAY_NAME: Final[str] = "Bot 2 — Intraday Trading Bot"
 LIVE_ARM_INTERLOCK_PHRASE: Final[str] = "ARM BOT2 PATH A LIVE ROBINHOOD ORDERS"
+_ET: Final[ZoneInfo] = ZoneInfo("America/New_York")
 
 
 class EodPhase(StrEnum):
@@ -1118,16 +1120,18 @@ def create_path_a_window(
             runs_hdr = QLabel("DAILY CYCLE HISTORY", hist_tab)
             runs_hdr.setObjectName("SectionHeader")
             hist_layout.addWidget(runs_hdr)
-            self.daily_runs_table = QTableWidget(0, 7, hist_tab)
+            self.daily_runs_table = QTableWidget(0, 9, hist_tab)
             self.daily_runs_table.setHorizontalHeaderLabels(
                 [
-                    "Date",
+                    "Session Date",
+                    "Executed (ET)",
                     "Mode",
                     "Exits",
                     "Entries",
                     "Day PnL",
                     "Bot 2 Equity",
                     "SPY Price",
+                    "Notes",
                 ]
             )
             self.daily_runs_table.horizontalHeader().setSectionResizeMode(
@@ -1216,8 +1220,8 @@ def create_path_a_window(
                 "0 s (Manual / Scheduled Only)"
             )
             self.refresh_interval_spin.setToolTip(
-                "Auto-refreshes 24-ETF watchlist and open-lot current prices "
-                "during regular US market hours (0 = manual only)."
+                "Auto-refreshes 24-ETF watchlist, account equity, and open-lot "
+                "current prices every N seconds (0 = manual only)."
             )
             self.refresh_interval_spin.setValue(0)
 
@@ -1901,22 +1905,20 @@ def create_path_a_window(
                 refresh_s = int(
                     getattr(self._controller, "watchlist_refresh_seconds", 0)
                 )
-                in_mkt = (
-                    self._controller.is_in_regular_market_hours(now)  # type: ignore[attr-defined]
-                    if hasattr(self._controller, "is_in_regular_market_hours")
-                    else True
-                )
-                self._update_watchlist_header(refresh_s=refresh_s, in_market=in_mkt)
                 elapsed_s = (
                     None
                     if self._last_auto_refresh_utc is None
                     else (now - self._last_auto_refresh_utc).total_seconds()
                 )
-                auto_refresh_due = (
-                    in_mkt
-                    and refresh_s > 0
-                    and (elapsed_s is None or elapsed_s >= refresh_s)
+                auto_refresh_due = refresh_s > 0 and (
+                    elapsed_s is None or elapsed_s >= refresh_s
                 )
+                next_in_s = (
+                    0
+                    if refresh_s <= 0 or elapsed_s is None
+                    else max(0, int(refresh_s - elapsed_s))
+                )
+                self._update_watchlist_header(refresh_s=refresh_s, next_in_s=next_in_s)
                 if auto_refresh_due:
                     ctrl = self._controller
                     self._last_auto_refresh_utc = now
@@ -1942,19 +1944,23 @@ def create_path_a_window(
 
                     self._run_in_background(_maybe_run)
 
-        def _update_watchlist_header(self, *, refresh_s: int, in_market: bool) -> None:
+        def _update_watchlist_header(
+            self, *, refresh_s: int, next_in_s: int | None = None
+        ) -> None:
             if refresh_s <= 0:
                 self.watchlist_header_label.setText(
                     "24-ETF WATCHLIST (LOWEST IBS | BUY <= 0.20)"
                 )
-            elif in_market:
+                return
+            if next_in_s is not None and next_in_s > 0:
+                mins, secs = divmod(int(next_in_s), 60)
                 self.watchlist_header_label.setText(
-                    f"24-ETF WATCHLIST (BUY <= 0.20 | AUTO {refresh_s}s)"
+                    f"24-ETF WATCHLIST (BUY <= 0.20 | "
+                    f"AUTO {refresh_s}s — NEXT {mins:02d}:{secs:02d})"
                 )
             else:
                 self.watchlist_header_label.setText(
-                    f"24-ETF WATCHLIST (BUY <= 0.20 | "
-                    f"AUTO {refresh_s}s — PAUSED: CLOSED)"
+                    f"24-ETF WATCHLIST (BUY <= 0.20 | AUTO {refresh_s}s)"
                 )
 
         def apply_snapshot(self, snapshot: PathADashboardSnapshot) -> None:
@@ -1998,12 +2004,13 @@ def create_path_a_window(
                 refresh_s = int(
                     getattr(self._controller, "watchlist_refresh_seconds", 0)
                 )
-                in_mkt = (
-                    self._controller.is_in_regular_market_hours(datetime.now(UTC))  # type: ignore[attr-defined]
-                    if hasattr(self._controller, "is_in_regular_market_hours")
-                    else True
-                )
-                self._update_watchlist_header(refresh_s=refresh_s, in_market=in_mkt)
+                next_in_s: int | None = None
+                if refresh_s > 0 and self._last_auto_refresh_utc is not None:
+                    elapsed = (
+                        datetime.now(UTC) - self._last_auto_refresh_utc
+                    ).total_seconds()
+                    next_in_s = max(0, int(refresh_s - elapsed))
+                self._update_watchlist_header(refresh_s=refresh_s, next_in_s=next_in_s)
             if self.tray_icon is not None:
                 loop_tag = (
                     "RUNNING"
@@ -2135,7 +2142,7 @@ def create_path_a_window(
                         )
                     self.closed_trades_table.setItem(row_idx, col_idx, item)
 
-            # History tab — Daily 15:50 ET Cycles
+            # History tab — Daily Cycles
             eq_by_date = {p.session_date: p for p in curve}
             runs = snapshot.daily_runs
             self.daily_runs_table.setRowCount(len(runs))
@@ -2147,14 +2154,19 @@ def create_path_a_window(
                     if eq_pt is not None and eq_pt.spy_price is not None
                     else "--"
                 )
+                exec_et = run.executed_at_utc.astimezone(_ET).strftime(
+                    "%Y-%m-%d %H:%M:%S ET"
+                )
                 run_cells = (
                     run.session_date.isoformat(),
+                    exec_et,
                     run.execution_mode.value,
                     str(run.exits_executed),
                     str(run.entries_executed),
                     f"${run.realized_pnl_usd:+.2f}",
                     eq_txt,
                     spy_txt,
+                    run.notes or "--",
                 )
                 for col_idx, text in enumerate(run_cells):
                     self.daily_runs_table.setItem(

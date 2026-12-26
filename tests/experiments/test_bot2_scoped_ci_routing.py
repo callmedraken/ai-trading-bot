@@ -73,7 +73,7 @@ def test_resolve_bot_scoped_ci_profile_strict_isolation() -> None:
 
 
 def test_current_workflow_passes_frozen_predecessor_projection() -> None:
-    repo_root = Path(__file__).resolve().parents[3]
+    repo_root = Path(__file__).resolve().parents[2]
     workflow = (
         repo_root / ".github" / "workflows" / "checkpoint-source-gates.yml"
     ).read_text(encoding="utf-8")

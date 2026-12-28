@@ -145,6 +145,42 @@ _OPEN_ORDER_STATES = frozenset(
 )
 
 
+def _parse_optional_utc_timestamp(raw: object) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return normalize_utc(parsed, "quote_timestamp")
+
+
+def _select_latest_trade_price(q_row: Mapping[str, object]) -> object | None:
+    """Pick whichever of regular vs. extended/24h trade price is more recent."""
+    reg_px = q_row.get("last_trade_price")
+    non_reg_px = q_row.get("last_non_reg_trade_price")
+    if reg_px is not None and non_reg_px is not None:
+        reg_ts = _parse_optional_utc_timestamp(q_row.get("venue_last_trade_time"))
+        non_reg_ts = _parse_optional_utc_timestamp(
+            q_row.get("venue_last_non_reg_trade_time")
+        )
+        if non_reg_ts is not None and (reg_ts is None or non_reg_ts > reg_ts):
+            return non_reg_px
+        return reg_px
+    return (
+        reg_px
+        or non_reg_px
+        or q_row.get("last_price")
+        or q_row.get("mark_price")
+        or q_row.get("price")
+    )
+
+
 def _parse_decimal(raw: object, field_name: str) -> Decimal:
     if isinstance(raw, Decimal):
         val = raw
@@ -314,12 +350,7 @@ class RobinhoodPathAAdapter:
                 if not isinstance(raw_sym, str) or not raw_sym.strip():
                     continue
                 sym = raw_sym.strip().upper()
-                last_raw = (
-                    q_row.get("last_trade_price")
-                    or q_row.get("last_price")
-                    or q_row.get("mark_price")
-                    or q_row.get("price")
-                )
+                last_raw = _select_latest_trade_price(q_row)
                 if last_raw is None:
                     continue
                 bid_raw = q_row.get("bid_price")

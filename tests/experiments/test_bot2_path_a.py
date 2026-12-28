@@ -2420,3 +2420,102 @@ def test_bot2_current_price_column_and_wall_clock_auto_refresh(
             win.close()  # type: ignore[attr-defined]
     finally:
         ctrl.close()
+
+
+def test_bot2_live_robinhood_position_prices_and_extended_hours_quote(
+    tmp_path: Path,
+) -> None:
+    """Verify extended/24h Robinhood quote selection and open-lot price refresh."""
+    from datetime import timedelta
+
+    from trading_bot.intraday_bot.path_a_strategy import PathAOpenPosition
+    from trading_bot.intraday_bot.robinhood_path_a_adapter import PathAQuoteSnapshot
+
+    class _ExtendedHoursTransport(_FakeRobinhoodTransport):
+        def get_equity_quotes(self, arguments: dict[str, object]) -> dict[str, object]:
+            del arguments
+            return {
+                "data": {
+                    "results": [
+                        {
+                            "symbol": "GLD",
+                            "quote": {
+                                "symbol": "GLD",
+                                "last_trade_price": "332.45",
+                                "venue_last_trade_time": "2026-12-24T17:59:59Z",
+                                "last_non_reg_trade_price": "328.94",
+                                "venue_last_non_reg_trade_time": "2026-12-28T03:46:40Z",
+                                "bid_price": "328.90",
+                                "ask_price": "329.00",
+                            },
+                        },
+                        {
+                            "symbol": "SMH",
+                            "quote": {
+                                "symbol": "SMH",
+                                "last_trade_price": "449.10",
+                                "venue_last_trade_time": "2026-12-28T15:00:05Z",
+                                "last_non_reg_trade_price": "442.50",
+                                "venue_last_non_reg_trade_time": "2026-12-28T13:00:00Z",
+                                "bid_price": "449.05",
+                                "ask_price": "449.15",
+                            },
+                        },
+                    ]
+                }
+            }
+
+    adapter = RobinhoodPathAAdapter(
+        transport=_ExtendedHoursTransport(equity="2616.15"),
+        account_number="RH-MCP-001",
+        read_only=True,
+    )
+    now_sunday = datetime(2026, 12, 28, 3, 47, tzinfo=_UTC)
+    quotes = adapter.fetch_live_quotes(["GLD", "SMH"], observed_at_utc=now_sunday)
+    # GLD non-regular timestamp is newer -> picks extended/24h price 328.94
+    assert quotes["GLD"].last_price == Decimal("328.94")
+    # SMH regular timestamp is newer -> picks regular trade price 449.10
+    assert quotes["SMH"].last_price == Decimal("449.10")
+
+    # Controller refresh_watchlist overlays live Robinhood quotes onto open lots
+    # even outside regular market hours (e.g., Sunday evening 24h market).
+    snaps = _universe_snapshots(date(2026, 12, 24))
+    live_price = {"GLD": Decimal("328.94")}
+    ctrl = PathADesktopController(
+        data_root=tmp_path / "bot2_live_px",
+        snapshot_fetcher=lambda _sd, _ts: snaps,
+        quote_fetcher=lambda syms, ts: {
+            s: PathAQuoteSnapshot(
+                symbol=s,
+                last_price=live_price[s],
+                bid_price=live_price[s],
+                ask_price=live_price[s],
+                observed_at_utc=ts,
+            )
+            for s in syms
+            if s in live_price
+        },
+        order_registry_root=tmp_path / "shared_reg_px",
+    )
+    try:
+        ctrl.store.open_path_a_position(
+            PathAOpenPosition(
+                position_id="pos-gld-live-px",
+                symbol="GLD",
+                shares=Decimal("0.984468"),
+                entry_price=Decimal("332.23"),
+                entry_session_date=date(2026, 12, 24),
+                trading_days_held=0,
+                entry_broker_order_id="shadow-gld-live-px",
+                shadow_only=True,
+            )
+        )
+        snap1 = ctrl.refresh_watchlist(now_sunday)
+        assert dict(snap1.current_prices)["GLD"] == Decimal("328.94")
+
+        # Subsequent refresh picks up updated live Robinhood quote
+        live_price["GLD"] = Decimal("330.12")
+        snap2 = ctrl.refresh_watchlist(now_sunday + timedelta(minutes=5))
+        assert dict(snap2.current_prices)["GLD"] == Decimal("330.12")
+    finally:
+        ctrl.close()

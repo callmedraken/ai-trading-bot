@@ -1816,6 +1816,7 @@ def create_path_a_window(
                 self._controller.build_snapshot(datetime.now(UTC))  # type: ignore[attr-defined]
             )
             if ok:
+                self._last_auto_refresh_utc = None
                 self._notify_tray("Bot 2 LIVE ARMED", msg)
             else:
                 QMessageBox.warning(self, "Live Arming Blocked", msg)

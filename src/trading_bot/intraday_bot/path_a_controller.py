@@ -723,6 +723,15 @@ class PathADesktopController:
         self._last_prices = {s: snap.current_price for s, snap in snapshots.items()}
         shadow_only = self._mode is ExecutionMode.READ_ONLY_SHADOW
         open_pos = self._store.list_open_path_a_positions(shadow_only=shadow_only)
+        if self._quote_fetcher is not None and open_pos:
+            open_syms = tuple(dict.fromkeys(p.symbol for p in open_pos))
+            try:
+                live_quotes = self._quote_fetcher(open_syms, now_norm)
+                for sym, quote in live_quotes.items():
+                    if quote.last_price > Decimal("0"):
+                        self._last_prices[sym] = quote.last_price
+            except Exception:
+                pass
         plan = evaluate_path_a_decision(
             session_date=ref_date,
             evaluated_at_utc=now_norm,

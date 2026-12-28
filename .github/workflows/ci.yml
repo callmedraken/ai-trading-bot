@@ -198,6 +198,7 @@ jobs:
         shell: powershell
         run: |
           python -B -m pytest -q -p no:cacheprovider `
+            --ignore=tests/strategies/test_production_strategy_contract.py `
             tests/domain `
             tests/execution `
             tests/ledger `

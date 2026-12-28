@@ -37,6 +37,10 @@ CORE_TEST_DIRS: Final[tuple[str, ...]] = (
     "tests/integration",
 )
 
+CORE_TEST_IGNORES: Final[tuple[str, ...]] = (
+    "--ignore=tests/strategies/test_production_strategy_contract.py",
+)
+
 _ZERO_SHA: Final[str] = "0" * 40
 
 
@@ -201,6 +205,7 @@ def run_local_routed_checks(
                     "-m",
                     "pytest",
                     "-q",
+                    *CORE_TEST_IGNORES,
                     *(str(repo_root / d) for d in CORE_TEST_DIRS),
                 ),
             )

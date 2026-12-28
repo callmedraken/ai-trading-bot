@@ -1,12 +1,13 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — Bot 1 PM v1.1+ hardening (`58357caf`) & Bot 2 Path A (`52f273c9`) dual-bot production coexistence
+## Current transition — Bot 1 PM v1.1+ hardening (`58357caf`), Bot 2 Path A live quotes (`278af743`) & modernized path-routed CI
 
-Verified `develop` baseline `52f273c96b8f35271428a7f283c055d8f50f8e96` / tree
-`e3c68b2e` (hosted 9-lane FULL CI `51907054854` 100% green) brings **Bot 1
-(`PortfolioManager.exe`)** and **Bot 2 (`IntradayBot.exe`)** into full 50/50
-co-resident production readiness on Robinhood MCP account `f377529245bd`, plus
-Option B fast single-bot CI (`bot-scoped-gates.yml` + `scripts/admit_bot.py`):
+Verified `develop` baseline brings **Bot 1 (`PortfolioManager.exe`)** and
+**Bot 2 (`IntradayBot.exe`)** into full 50/50 co-resident production readiness
+on Robinhood MCP account `f377529245bd`, backed by the modernized unified CI
+workflow (`.github/workflows/ci.yml` + `scripts/ci_router.py` +
+`scripts/admit_bot.py`, retiring legacy `checkpoint-source-gates.yml`,
+`bot-scoped-gates.yml`, and `gui-source-gates.yml`):
 
 - **Bot 1 PM (`src/trading_bot/portfolio_manager/`, `16325ef4`–`58357caf`):**
   - v1.1 `SPY` buy-and-hold edge tracker, weekly after-hours AI research,

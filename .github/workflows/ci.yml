@@ -1,0 +1,221 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - develop
+      - "feature/**"
+  pull_request:
+    branches:
+      - develop
+  workflow_dispatch:
+    inputs:
+      run_all:
+        description: "Run all 3 suites (Bot 1, Bot 2, Shared Core)"
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-route:
+    name: Lint, Format & Route
+    runs-on: windows-latest
+    timeout-minutes: 10
+    outputs:
+      run_bot1: ${{ steps.route.outputs.run_bot1 }}
+      run_bot2: ${{ steps.route.outputs.run_bot2 }}
+      run_core: ${{ steps.route.outputs.run_core }}
+      reason: ${{ steps.route.outputs.reason }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: "pip"
+          cache-dependency-path: |
+            pyproject.toml
+            .github/workflows/ci.yml
+
+      - name: Install lint dependencies
+        shell: powershell
+        run: |
+          python -m pip install --disable-pip-version-check "ruff==0.17.3"
+
+      - name: Run git diff, Ruff lint, and Ruff format checks
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git diff --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B -m ruff check --no-cache .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B -m ruff format --check --no-cache .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Route affected test suites
+        id: route
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git fetch --no-tags origin "+refs/heads/develop:refs/remotes/origin/develop"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $EventName = "${{ github.event_name }}"
+          if ($EventName -eq "workflow_dispatch") {
+            $RunAll = "${{ inputs.run_all }}"
+            if ($RunAll -eq "true") {
+              python -B -m scripts.ci_router --run-all --github-output "$env:GITHUB_OUTPUT"
+              exit $LASTEXITCODE
+            }
+          }
+          if ($EventName -eq "pull_request") {
+            $Base = "${{ github.event.pull_request.base.sha }}"
+          } elseif ("${{ github.ref }}" -eq "refs/heads/develop") {
+            $Base = "${{ github.event.before }}"
+          } else {
+            $Base = "origin/develop"
+          }
+          python -B -m scripts.ci_router --base "$Base" --github-output "$env:GITHUB_OUTPUT"
+          exit $LASTEXITCODE
+
+  test-bot2:
+    name: Test Bot 2 (Intraday)
+    needs: lint-and-route
+    if: needs.lint-and-route.outputs.run_bot2 == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONPATH: src
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: "pip"
+          cache-dependency-path: |
+            pyproject.toml
+            .github/workflows/ci.yml
+      - name: Install test dependencies
+        shell: powershell
+        run: |
+          python -m pip install --disable-pip-version-check `
+            "pytest>=8.0,<9.0" `
+            "tzdata>=2024.1,<2027.0" `
+            "PySide6>=6.10.1,<6.11"
+      - name: Run Bot 2 test suite
+        shell: powershell
+        run: |
+          $Tests = Get-ChildItem tests/experiments/test_bot2_*.py | ForEach-Object { $_.FullName }
+          python -B -m pytest -q -p no:cacheprovider $Tests
+          exit $LASTEXITCODE
+
+  test-bot1:
+    name: Test Bot 1 (Portfolio Manager)
+    needs: lint-and-route
+    if: needs.lint-and-route.outputs.run_bot1 == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONPATH: src
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: "pip"
+          cache-dependency-path: |
+            pyproject.toml
+            .github/workflows/ci.yml
+      - name: Install test dependencies
+        shell: powershell
+        run: |
+          python -m pip install --disable-pip-version-check `
+            "pytest>=8.0,<9.0" `
+            "tzdata>=2024.1,<2027.0" `
+            "PySide6>=6.10.1,<6.11"
+      - name: Run Bot 1 test suite
+        shell: powershell
+        run: |
+          python -B -m pytest -q -p no:cacheprovider tests/portfolio_manager
+          exit $LASTEXITCODE
+
+  test-core:
+    name: Test Shared Core
+    needs: lint-and-route
+    if: needs.lint-and-route.outputs.run_core == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONPATH: src
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: "pip"
+          cache-dependency-path: |
+            pyproject.toml
+            .github/workflows/ci.yml
+      - name: Install test dependencies
+        shell: powershell
+        run: |
+          python -m pip install --disable-pip-version-check `
+            "pytest>=8.0,<9.0" `
+            "tzdata>=2024.1,<2027.0" `
+            "PySide6>=6.10.1,<6.11"
+      - name: Run Shared Core test suite
+        shell: powershell
+        run: |
+          python -B -m pytest -q -p no:cacheprovider `
+            tests/domain `
+            tests/execution `
+            tests/ledger `
+            tests/risk `
+            tests/market_calendar `
+            tests/market_data `
+            tests/robinhood_mcp `
+            tests/portfolio `
+            tests/strategies `
+            tests/backtesting `
+            tests/integration
+          exit $LASTEXITCODE
+
+  ci-summary:
+    name: CI Gate Summary
+    needs: [lint-and-route, test-bot2, test-bot1, test-core]
+    if: always()
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - name: Enforce all required jobs passed
+        shell: powershell
+        run: |
+          $Lint = "${{ needs.lint-and-route.result }}"
+          $Bot2 = "${{ needs.test-bot2.result }}"
+          $Bot1 = "${{ needs.test-bot1.result }}"
+          $Core = "${{ needs.test-core.result }}"
+          Write-Output "ROUTE=${{ needs.lint-and-route.outputs.reason }} LINT=$Lint BOT2=$Bot2 BOT1=$Bot1 CORE=$Core"
+          if ($Lint -ne "success") { throw "Lint/route failed: $Lint" }
+          foreach ($res in @($Bot2, $Bot1, $Core)) {
+            if ($res -ne "success" -and $res -ne "skipped") {
+              throw "Required test job did not pass: $res"
+            }
+          }

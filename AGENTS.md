@@ -51,24 +51,31 @@ complete admission, one push and one terminal CI result. Mapped canonical
 ROBINHOOD/FULL remains GitHub-owned. The bounded corrective ownership rule above
 has no C1/C2/C3 ceiling; published failed evidence is immutable.
 
-### Fast single-bot & non-duplicate pre-publication workflow — current normative rule
+### Modernized path-routed CI & local testing — current normative rule
 
-To avoid repeating ~15-minute test cycles on routine Bot 1 / Bot 2 updates:
+GitHub Actions is unified in `.github/workflows/ci.yml` backed by
+`scripts/ci_router.py` (replacing the retired legacy `checkpoint-source-gates.yml`,
+`bot-scoped-gates.yml`, and `gui-source-gates.yml` workflows):
 
+- **Docs-only (`docs/**`, `*.md`):** `git diff --check`, `ruff check`, and
+  `ruff format --check` (~30s CI; 0 pytest jobs).
 - **Single-bot changes** (strictly `src/trading_bot/intraday_bot/` + Bot 2 tests
-  on `feature/bot2-*`, or strictly `src/trading_bot/portfolio_manager/` + Bot 1
-  tests on `feature/bot1-*`, plus optional docs):
-  - Local pre-push gate: `python -m scripts.admit_bot` (~5–30s; fail-closed if
-    any file outside that single bot is touched). Do **not** run the 7-minute
-    `ops.ps1 admit` meta-test suite for single-bot changes.
-  - Hosted CI gate: `.github/workflows/bot-scoped-gates.yml` (~1 min) — do
-    **not** trigger 9-lane `FULL` CI on routine single-bot tweaks.
-- **Cross-bot or shared-core changes:**
-  - Local pre-push gate: `git diff --check`, `ruff check --no-cache .`,
-    `ruff format --check --no-cache .`, and affected focused pytest (~10–30s).
-  - Hosted CI gate: GitHub Actions owns the canonical `FULL` run; do **not**
-    duplicate the 7-minute local `ops.ps1 admit` meta-test run before pushing
-    when GitHub CI is already running `FULL`.
+  or strictly `src/trading_bot/portfolio_manager/` + Bot 1 tests, plus optional
+  docs):
+  - Local pre-push gate: `python -m scripts.admit_bot` (~5s Bot 2 / ~30s Bot 1)
+    or `python -m scripts.ci_router --run-local`. Do **not** run the retired
+    7-minute `ops.ps1 admit` meta-test suite.
+  - Hosted CI gate: `.github/workflows/ci.yml` runs `lint-and-route` plus only
+    `test-bot2` (~50s total) or `test-bot1` (~1.5m total) on both feature
+    branches and `develop`.
+- **Cross-bot or shared-core changes** (`domain`, `execution`, `ledger`, `risk`,
+  `market_calendar`, `market_data`, `robinhood_mcp`, `scripts`, CI, etc.):
+  - Local pre-push gate: `python -m scripts.ci_router --run-local` (or `git diff
+    --check`, Ruff check/format, and affected focused pytest).
+  - Hosted CI gate: `.github/workflows/ci.yml` runs `test-bot1`, `test-bot2`,
+    and `test-core` in parallel (~2m wall-clock). Historical/legacy archive
+    tests (`tests/runtime/`, `tests/review_paper/`, `tests/live_prototype/`,
+    `tests/gui/`) are not part of routine CI.
 
 If mapped canonical CI finds a deterministic, locally reproducible
 stale-current, pin, fixture or ownership failure that the required

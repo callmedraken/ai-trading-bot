@@ -39,12 +39,14 @@ production mode** on the shared Robinhood MCP limited-margin account
   holdout) and a clean 10-year (`2017–2026`) apples-to-apples allocation audit vs.
   Bot 1 PM (`strategy_k`) and `SPY`, **Bot 2 (`src/trading_bot/intraday_bot/`)**
   has locked its production strategy and completed its standalone Windows desktop
-  application through `develop` commit `52f273c96b8f35271428a7f283c055d8f50f8e96`
-  (hosted FULL CI `51907054854` 100% green: 24/7 wall-clock watchlist
-  auto-refresh with live `NEXT MM:SS` countdown, Open Lots `Current Price`
-  column, dated `[YYYY-MM-DD HH:MM:SS ET]` Activity Log, 9-column Daily Cycle
-  History, and Option B standalone single-bot CI `bot-scoped-gates.yml` +
-  `scripts/admit_bot.py`) while leaving **Bot 1
+  application through `develop` commit `278af743b232a792f6efe123f96558ce5be31c9c`
+  (24/7 wall-clock watchlist auto-refresh with live `NEXT MM:SS` countdown,
+  Open Lots `Current Price` column refreshed 24/7 from live Robinhood regular
+  and extended/24h quotes, dated `[YYYY-MM-DD HH:MM:SS ET]` Activity Log,
+  9-column Daily Cycle History) plus modernized repo-wide path-routed CI
+  (`.github/workflows/ci.yml` + `scripts/ci_router.py` + `scripts/admit_bot.py`,
+  replacing retired legacy `checkpoint-source-gates.yml`, `bot-scoped-gates.yml`,
+  and `gui-source-gates.yml`) while leaving **Bot 1
   (`src/trading_bot/portfolio_manager/`) 100% untouched**:
 
 - **Locked Strategy — Path A (`E1c_All24`, `BOT2_PATH_A_ETF_IBS_V1`):**

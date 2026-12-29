@@ -794,11 +794,14 @@ class PathADesktopController:
         )
         if report.plan is not None:
             self._last_watchlist = report.plan.watchlist_ibs
-        self._append_headline(
+        headline = (
             f"Cycle {session_date.isoformat()} {report.status}: "
             f"exits={report.exits_executed} entries={report.entries_executed} "
             f"open={len(report.open_positions_after)}/{self._config.max_positions}"
         )
+        if report.notes:
+            headline = f"{headline} | {report.notes}"
+        self._append_headline(headline)
         return report
 
     def trigger_kill_switch(self, now_utc: datetime) -> int:

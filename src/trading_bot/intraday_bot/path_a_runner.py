@@ -233,8 +233,16 @@ class PathADailyRunner:
         )
 
         # 1. Execute exits first (strict lot isolation against Bot 1 PM shares)
+        def _fmt_shares(qty: Decimal) -> str:
+            return (
+                str(int(qty))
+                if qty == qty.to_integral_value()
+                else format(qty.normalize(), "f")
+            )
+
         exits_done = 0
         realized_pnl = _ZERO
+        trade_summaries: list[str] = []
         pos_by_id = {p.position_id: p for p in open_positions}
         for ex in plan.exit_intents:
             pos = pos_by_id[ex.position_id]
@@ -286,6 +294,10 @@ class PathADailyRunner:
             )
             realized_pnl += pnl
             exits_done += 1
+            trade_summaries.append(
+                f"SELL {_fmt_shares(fill_qty)} {ex.symbol} "
+                f"@ ${fill_px:.2f} (${pnl:+.2f})"
+            )
 
         # 2. Execute entries second (guarded by live available cash when armed)
         available_cash: Decimal | None = None
@@ -356,7 +368,16 @@ class PathADailyRunner:
                 )
             )
             entries_done += 1
+            trade_summaries.append(
+                f"BUY {_fmt_shares(fill_shares)} {ent.symbol} @ ${fill_px:.2f}"
+            )
 
+        trade_detail = ", ".join(trade_summaries)
+        run_notes = (
+            f"{trade_detail} | budget=${plan.allocated_budget_usd}"
+            if trade_detail
+            else f"No trades | budget=${plan.allocated_budget_usd}"
+        )
         self._store.record_path_a_daily_run(
             session_date=session_date,
             plan_id=plan.plan_id,
@@ -365,7 +386,7 @@ class PathADailyRunner:
             exits_executed=exits_done,
             entries_executed=entries_done,
             realized_pnl_usd=realized_pnl,
-            notes=f"budget=${plan.allocated_budget_usd}",
+            notes=run_notes,
         )
         after_positions = self._store.list_open_path_a_positions(
             shadow_only=shadow_only
@@ -397,13 +418,15 @@ class PathADailyRunner:
             open_positions_count=len(after_positions),
             cumulative_realized_pnl_usd=cum_realized,
         )
-        self._notify(
+        notify_msg = (
             f"Path A {session_date.isoformat()} ({self._mode.value}): "
             f"exits={exits_done} entries={entries_done} "
             f"open={len(after_positions)}/{self._config.max_positions} "
-            f"pnl=${realized_pnl:.2f}",
-            ts_utc,
+            f"pnl=${realized_pnl:.2f}"
         )
+        if trade_detail:
+            notify_msg = f"{notify_msg} | {trade_detail}"
+        self._notify(notify_msg, ts_utc)
         return PathADailyRunReport(
             session_date=session_date,
             executed_at_utc=ts_utc,
@@ -415,6 +438,7 @@ class PathADailyRunner:
             entries_executed=entries_done,
             realized_pnl_usd=realized_pnl,
             open_positions_after=after_positions,
+            notes=run_notes,
         )
 
     def trigger_emergency_flatten(

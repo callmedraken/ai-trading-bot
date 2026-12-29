@@ -2170,9 +2170,10 @@ def create_path_a_window(
                     run.notes or "--",
                 )
                 for col_idx, text in enumerate(run_cells):
-                    self.daily_runs_table.setItem(
-                        row_idx, col_idx, QTableWidgetItem(text)
-                    )
+                    cell_item = QTableWidgetItem(text)
+                    if col_idx == 8:
+                        cell_item.setToolTip(text)
+                    self.daily_runs_table.setItem(row_idx, col_idx, cell_item)
 
     return PathABot2Window()
 

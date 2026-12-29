@@ -2519,3 +2519,91 @@ def test_bot2_live_robinhood_position_prices_and_extended_hours_quote(
         assert dict(snap2.current_prices)["GLD"] == Decimal("330.12")
     finally:
         ctrl.close()
+
+
+def test_bot2_cycle_fill_details_in_discord_and_daily_run_history(
+    tmp_path: Path,
+) -> None:
+    """Verify BUY and SELL fill prices & quantities appear in Discord & History."""
+    from trading_bot.intraday_bot.path_a_runner import PathADailyRunner
+    from trading_bot.intraday_bot.state_store import IntradayStateStore
+    from trading_bot.portfolio_manager.bot_isolation import (
+        SharedOrderOwnershipRegistry,
+    )
+
+    alerts: list[str] = []
+
+    class _CaptureSink:
+        def emit(
+            self,
+            *,
+            event_type: str,
+            severity: str,
+            summary: str,
+            details: dict[str, object] | None = None,
+        ) -> bool:
+            del event_type, severity, details
+            alerts.append(summary)
+            return True
+
+    store = IntradayStateStore(tmp_path / "fill_details.sqlite3")
+    reg = SharedOrderOwnershipRegistry(tmp_path / "shared_reg_fills")
+    runner = PathADailyRunner(
+        account_fingerprint="0" * 64,
+        state_store=store,
+        order_registry=reg,
+        config=PathAConfig(),
+        mode=ExecutionMode.READ_ONLY_SHADOW,
+        alert_sink=_CaptureSink(),
+    )
+    try:
+        # Day 1: BUY GLD @ $95.00 (IBS <= 0.20)
+        d1 = date(2026, 12, 24)
+        snaps1 = _universe_snapshots(d1)
+        snaps1["GLD"] = _snap(
+            "GLD",
+            session_date=d1,
+            low="94.50",
+            high="104.50",
+            price="95.00",
+            prior_high="105.00",
+        )
+        rep1 = runner.run_daily_cycle(
+            session_date=d1,
+            now_utc=datetime(2026, 12, 24, 17, 50, tzinfo=_UTC),
+            account_equity_usd=Decimal("2000.00"),
+            snapshots_by_symbol=snaps1,
+        )
+        assert rep1.entries_executed == 1
+        assert "BUY " in rep1.notes and " GLD @ $" in rep1.notes
+        assert "BUY " in alerts[-1] and " GLD @ $" in alerts[-1]
+        runs1 = store.list_path_a_daily_runs(
+            execution_mode=ExecutionMode.READ_ONLY_SHADOW
+        )
+        assert "BUY " in runs1[0].notes and " GLD @ $" in runs1[0].notes
+
+        # Day 2: SELL GLD above prior_day_high -> appears with price & realized PnL
+        d2 = date(2026, 12, 28)
+        snaps2 = _universe_snapshots(d2)
+        gld_s = snaps2["GLD"]
+        snaps2["GLD"] = PathASymbolSnapshot(
+            symbol="GLD",
+            session_date=d2,
+            day_open=gld_s.day_open,
+            day_high=gld_s.prior_day_high + Decimal("5.00"),
+            day_low=gld_s.day_low,
+            current_price=gld_s.prior_day_high + Decimal("4.00"),
+            prior_day_high=gld_s.prior_day_high,
+            as_of_utc=datetime(2026, 12, 28, 20, 50, tzinfo=_UTC),
+        )
+        rep2 = runner.run_daily_cycle(
+            session_date=d2,
+            now_utc=datetime(2026, 12, 28, 20, 50, tzinfo=_UTC),
+            account_equity_usd=Decimal("2000.00"),
+            snapshots_by_symbol=snaps2,
+        )
+        assert rep2.exits_executed == 1
+        assert "SELL " in rep2.notes and " GLD @ $" in rep2.notes and "$+" in rep2.notes
+        assert "SELL " in alerts[-1] and " GLD @ $" in alerts[-1]
+    finally:
+        store.close()

@@ -2356,7 +2356,7 @@ def test_market_quotes_override_next_open_fresh_stale_and_validation() -> None:
 
 
 def test_strategy_k_deposit_topup_deadband_hold_and_overweight_trim() -> None:
-    """Cash deposits top up underweight targets; within +/-5% holds; overweight trims."""
+    """Deposits top up underweight targets; within +/-5% holds; overweight trims."""
     valuation = date(2026, 12, 7)
     close_utc = datetime(2026, 12, 7, 21, 0, 0, tzinfo=UTC)
     observed_at = datetime(2026, 12, 7, 21, 1, 0, tzinfo=UTC)
@@ -2424,7 +2424,7 @@ def test_strategy_k_deposit_topup_deadband_hold_and_overweight_trim() -> None:
     assert all(leg.side == "BUY" for leg in dep_legs.values())
     assert dep_legs["SHY"].quantity > Decimal("4.0")
 
-    # 2. Deadband scenario: held targets within +/-5% of target weights -> HOLD (0 legs).
+    # 2. Deadband scenario: targets within +/-5% of target weights -> HOLD (0 legs).
     snap_aligned = _make_q6_shadow_snapshot(
         observed_at=observed_at,
         cash=Decimal("10.00"),
@@ -2438,7 +2438,7 @@ def test_strategy_k_deposit_topup_deadband_hold_and_overweight_trim() -> None:
     preview_hold, _ = pipe.preview(snap_aligned, decision_at=decision_at)
     assert len(preview_hold.order_plan.legs) == 0
 
-    # 3. Overweight / withdrawal-reserve scenario: SHY at 70% vs 50% target -> REDUCE leg.
+    # 3. Overweight / withdrawal-reserve scenario: SHY at 70% vs 50% -> REDUCE leg.
     snap_overweight = _make_q6_shadow_snapshot(
         observed_at=observed_at,
         cash=Decimal("0.00"),

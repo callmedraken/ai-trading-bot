@@ -513,7 +513,7 @@ def test_load_bot2_open_lot_quantities_and_shared_symbol_sleeve_isolation(
     att = q6_accepted_account_scope_attestation()
     binding = AccountBinding(att.account_fingerprint)
     # Account = $1,000 (50% Bot 2 = $500):
-    # Broker holds GLD ($200 Bot 2), SMH ($300 = 0.7 sh Bot 2 + 0.3 sh Bot 1), cash $500.
+    # Broker holds GLD ($200 Bot 2), SMH ($300 = 0.7 Bot 2 + 0.3 Bot 1), cash $500.
     # Bot 2 has $200 GLD + $210 SMH = $410 invested -> $90 unallocated peer cash.
     # Bot 1 sleeve = $500 ($90 SMH + $410 cash).
     obs = PortfolioObservation(

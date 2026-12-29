@@ -1,6 +1,6 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — Bot 1 PM v1.1+ production hardening (`58357caf`) & Bot 2 Path A (`E1c_All24`) dual-bot coexistence
+## Current milestone — Bot 1 PM deposit/withdrawal rebalancing (`c86d979b`) & Bot 2 Path A (`E1c_All24`) dual-bot coexistence
 
 Both standalone Windows desktop bots now operate in **50% / 50% co-resident
 production mode** on the shared Robinhood MCP limited-margin account
@@ -9,9 +9,17 @@ production mode** on the shared Robinhood MCP limited-margin account
 (`F:\AI\portfolio-manager-state\shared-order-registry\shared_order_ownership.sqlite3`):
 
 - **Bot 1 — Portfolio Manager (`src/trading_bot/portfolio_manager/`, `F:\AI\PortfolioManager\PortfolioManager.exe`):**
-  Certified on `develop` through `58357caf84d6ace7c9fdfa294ae6b998a67511b4`
-  (tree `ce2612016cd67916e0c18744b145110169a25643`, hosted 9-lane FULL CI
-  `51902609381` 100% green):
+  Certified on `develop` through `c86d979b6029c03ac9299b67457ae94804856e4f`
+  (hosted Bot 1 CI `52622075976` 100% green, `1,195/1,195` Bot 1 tests):
+  - **Deposit/Withdrawal Rebalancing & Shared-Symbol Isolation (`c86d979b`):**
+    Added a `±5%` sleeve-equity drift deadband in `pm_shadow_strategy.py` so
+    cash deposits automatically top up held target ETFs that are `> 5%`
+    underweight and withdrawals/rallies trim targets that are `> 5%`
+    overweight (`REDUCE`) while preserving `HOLD` within `±5%` for low
+    turnover; added read-only `load_bot2_open_lot_quantities()` in
+    `bot_isolation.py` (`intraday_bot.sqlite3`, `status='OPEN' AND
+    shadow_only=0`) so Bot 1 subtracts Bot 2's live shares on any overlapping
+    symbol (e.g., `SMH`) before sizing or trimming.
   - **v1.1 Analytics, Coexistence & Graduation (`16325ef4`–`bc7db0fe`):**
     `SPY` buy-and-hold edge tracker, weekly after-hours AI research,
     Diagnostics log parity with PST timestamps, `PM-COEXIST-1` automatic

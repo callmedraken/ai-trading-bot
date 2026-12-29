@@ -1,6 +1,6 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — Bot 1 PM v1.1+ hardening (`58357caf`), Bot 2 Path A live quotes (`278af743`) & modernized path-routed CI
+## Current transition — Bot 1 PM deposit/withdrawal rebalancing (`c86d979b`), Bot 2 Path A live quotes (`5a6be94b`) & modernized path-routed CI
 
 Verified `develop` baseline brings **Bot 1 (`PortfolioManager.exe`)** and
 **Bot 2 (`IntradayBot.exe`)** into full 50/50 co-resident production readiness
@@ -9,7 +9,14 @@ workflow (`.github/workflows/ci.yml` + `scripts/ci_router.py` +
 `scripts/admit_bot.py`, retiring legacy `checkpoint-source-gates.yml`,
 `bot-scoped-gates.yml`, and `gui-source-gates.yml`):
 
-- **Bot 1 PM (`src/trading_bot/portfolio_manager/`, `16325ef4`–`58357caf`):**
+- **Bot 1 PM (`src/trading_bot/portfolio_manager/`, `16325ef4`–`c86d979b`):**
+  - Added `±5%` deposit top-up & overweight/withdrawal trim band in
+    `pm_shadow_strategy.py` plus read-only shared-symbol Bot 2 open-lot
+    isolation (`load_bot2_open_lot_quantities()` in `bot_isolation.py`,
+    filtering `status='OPEN' AND shadow_only=0`) so Bot 1 deploys newly
+    deposited cash into underweight held targets (`SHY`/`XLK`/`XLE`/`SMH`)
+    and trims overweight positions without touching Bot 2's shares on
+    overlapping symbols (`c86d979b`, hosted Bot 1 CI `52622075976` green).
   - v1.1 `SPY` buy-and-hold edge tracker, weekly after-hours AI research,
     Diagnostics PST log parity, `PM-COEXIST-1` automatic Bot 2 reserve
     (`auto_bot2`) & bidirectional `SharedOrderOwnershipRegistry` wiring,
@@ -25,9 +32,9 @@ workflow (`.github/workflows/ci.yml` + `scripts/ci_router.py` +
     `_render_diagnostics()` plus `QThreadPool.start()` ordering with
     `setAutoDelete(False)` (`58357caf`).
   - Rebuilt standalone `F:\AI\PortfolioManager\PortfolioManager.exe` from
-    `58357caf` (boots safely disarmed in `Read-only / shadow`; operator arms
-    Continuous Live 7-day check-in before Monday `2026-12-28` `6:00 AM PST`
-    pre-open check / `6:35 AM PST` execution).
+    `c86d979b` (boots safely disarmed in `Read-only / shadow`; operator arms
+    Continuous Live 7-day check-in before next NYSE open `2026-12-30`
+    `6:35 AM PST` to deploy Bot 1's full 50% sleeve).
 
 - **Bot 2 Path A (`src/trading_bot/intraday_bot/`, `52f273c9`, hosted FULL CI `51907054854` 100% green):**
   Completes the Bot 2 Path A desktop implementation, post-audit hardening,

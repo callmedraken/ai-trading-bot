@@ -2455,4 +2455,3 @@ def test_strategy_k_deposit_topup_deadband_hold_and_overweight_trim() -> None:
     assert "SHY" in trim_legs
     assert trim_legs["SHY"].side == "SELL"
     assert trim_legs["SHY"].quantity == Decimal("2.000000")
-

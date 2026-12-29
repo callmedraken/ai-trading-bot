@@ -167,6 +167,10 @@ _VALID_WEIGHTING_MODES: Final[tuple[str, ...]] = ("equal", "inverse_volatility")
 _MAX_LIMIT_COLLAR_BPS: Final[int] = 500
 _FRACTIONAL_SHARE_QUANT: Final[Decimal] = Decimal("0.000001")
 _MIN_FRACTIONAL_ORDER_NOTIONAL: Final[Decimal] = Decimal("1.00")
+# Asymmetric drift policy (Policy 1b): overweight trims require >5% excess
+# weight to avoid taxable churn, while underweight top-ups deploy any
+# available uninvested cash immediately (subject to minimum order notional
+# and RiskPolicy caps).
 _TARGET_DRIFT_DEADBAND_WEIGHT: Final[Decimal] = Decimal("0.05")
 _MAX_BALANCED_TARGET_WEIGHT: Final[Decimal] = Decimal("0.25")
 _MAX_BALANCED_EXPOSURE_WEIGHT: Final[Decimal] = Decimal("0.75")
@@ -3508,7 +3512,7 @@ def _prepare_target_weights_shadow_inputs(
         target_value = decimal_multiply(equity, effective_target_weight)
         with localcontext(_FIXED_DECIMAL_CONTEXT):
             weight_delta = (target_value - current_value) / equity
-        if weight_delta > _TARGET_DRIFT_DEADBAND_WEIGHT:
+        if weight_delta > _ZERO and remaining_buy_budget > _ZERO:
             delta_qty, gross, outflow = sizing_fn(
                 equity=equity,
                 price=price,

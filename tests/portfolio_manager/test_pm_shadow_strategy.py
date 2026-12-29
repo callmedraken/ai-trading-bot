@@ -2356,7 +2356,7 @@ def test_market_quotes_override_next_open_fresh_stale_and_validation() -> None:
 
 
 def test_strategy_k_deposit_topup_deadband_hold_and_overweight_trim() -> None:
-    """Deposits top up underweight targets; within +/-5% holds; overweight trims."""
+    """Policy 1b: cash deploys immediately; <=5% drift holds; >5% trims."""
     valuation = date(2026, 12, 7)
     close_utc = datetime(2026, 12, 7, 21, 0, 0, tzinfo=UTC)
     observed_at = datetime(2026, 12, 7, 21, 1, 0, tzinfo=UTC)
@@ -2405,8 +2405,8 @@ def test_strategy_k_deposit_topup_deadband_hold_and_overweight_trim() -> None:
             position_type=PositionType.LONG,
         )
 
-    # 1. Deposit scenario: tiny pilot positions ($100 total) + $900 new cash = $1,000.
-    # All 4 held targets are >5% underweight -> BUY top-up legs generated!
+    # 1. Large deposit: tiny pilot positions ($100 total) + $900 cash = $1,000.
+    # All 4 held targets receive BUY top-up legs.
     snap_deposit = _make_q6_shadow_snapshot(
         observed_at=observed_at,
         cash=Decimal("900.00"),
@@ -2424,21 +2424,41 @@ def test_strategy_k_deposit_topup_deadband_hold_and_overweight_trim() -> None:
     assert all(leg.side == "BUY" for leg in dep_legs.values())
     assert dep_legs["SHY"].quantity > Decimal("4.0")
 
-    # 2. Deadband scenario: targets within +/-5% of target weights -> HOLD (0 legs).
+    # 2. Small mid-month deposit (<5% per ETF): $60 cash on $1,000 equity (6% total,
+    # 3% shortfall on SHY and 1% each on XLK/XLE/SMH) deploys immediately via BUY
+    # with zero sells (Policy 1b asymmetric deadband).
+    snap_small_deposit = _make_q6_shadow_snapshot(
+        observed_at=observed_at,
+        cash=Decimal("60.00"),
+        positions=(
+            _pos("SHY", "4.70"),
+            _pos("XLK", "1.566667"),
+            _pos("XLE", "1.566667"),
+            _pos("SMH", "1.566666"),
+        ),
+    )
+    preview_small, _ = pipe.preview(snap_small_deposit, decision_at=decision_at)
+    assert not preview_small.order_plan.blocked
+    small_legs = {leg.symbol.value: leg for leg in preview_small.order_plan.legs}
+    assert set(small_legs) == {"SHY", "XLK", "XLE", "SMH"}
+    assert all(leg.side == "BUY" for leg in small_legs.values())
+    assert small_legs["SHY"].quantity > Decimal("0.25")
+
+    # 3. Fully-invested drift within +/-5% (zero excess cash): HOLD (0 legs, no churn).
     snap_aligned = _make_q6_shadow_snapshot(
         observed_at=observed_at,
-        cash=Decimal("10.00"),
+        cash=Decimal("0.00"),
         positions=(
-            _pos("SHY", "4.95"),
-            _pos("XLK", "1.65"),
-            _pos("XLE", "1.65"),
-            _pos("SMH", "1.65"),
+            _pos("SHY", "4.80"),
+            _pos("XLK", "1.80"),
+            _pos("XLE", "1.70"),
+            _pos("SMH", "1.70"),
         ),
     )
     preview_hold, _ = pipe.preview(snap_aligned, decision_at=decision_at)
     assert len(preview_hold.order_plan.legs) == 0
 
-    # 3. Overweight / withdrawal-reserve scenario: SHY at 70% vs 50% -> REDUCE leg.
+    # 4. Overweight / withdrawal reserve: SHY 70% vs 50% (>5%) -> REDUCE leg.
     snap_overweight = _make_q6_shadow_snapshot(
         observed_at=observed_at,
         cash=Decimal("0.00"),

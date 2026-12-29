@@ -42,6 +42,7 @@ from trading_bot.intraday_bot.state_store import (
     PathAClosedPosition,
     PathADailyRunRecord,
     PathAEquityPoint,
+    PathASlippageSummary,
     ShadowBurnInVerdict,
 )
 
@@ -437,6 +438,7 @@ class PathADashboardSnapshot:
     equity_curve: tuple[PathAEquityPoint, ...] = ()
     closed_positions: tuple[PathAClosedPosition, ...] = ()
     daily_runs: tuple[PathADailyRunRecord, ...] = ()
+    slippage_summary: PathASlippageSummary | None = None
 
 
 def compute_path_a_countdown(
@@ -1067,10 +1069,14 @@ def create_path_a_window(
             c_stats, self.perf_stats_label = _make_card(
                 "REALIZED PNL | WIN RATE", "$0.00 | --"
             )
+            c_slip, self.perf_slippage_label = _make_card(
+                "EXECUTION SLIPPAGE", "-- (0 fills)"
+            )
             perf_kpi_row.addWidget(c_bot, stretch=1)
             perf_kpi_row.addWidget(c_spy, stretch=1)
             perf_kpi_row.addWidget(c_alpha, stretch=1)
             perf_kpi_row.addWidget(c_stats, stretch=2)
+            perf_kpi_row.addWidget(c_slip, stretch=2)
             perf_layout.addLayout(perf_kpi_row)
 
             chart_hdr = QLabel(
@@ -2111,6 +2117,32 @@ def create_path_a_window(
             self.perf_spy_ret_label.setText(spy_ret_txt)
             self.perf_alpha_label.setText(alpha_txt)
             self.perf_stats_label.setText(f"${cum_pnl:+.2f} | Win: {win_txt}")
+            slip = snapshot.slippage_summary
+            if (
+                slip is not None
+                and slip.fill_count > 0
+                and slip.avg_slippage_bps is not None
+            ):
+                avg_bps = slip.avg_slippage_bps
+                self.perf_slippage_label.setText(
+                    f"{avg_bps:+.1f} bps avg | ${slip.total_slippage_usd:+.2f} "
+                    f"({slip.fill_count} fills)"
+                )
+                if avg_bps <= Decimal("2.5"):
+                    self.perf_slippage_label.setStyleSheet(
+                        "color: #10b981; font-size: 14px; font-weight: bold;"
+                    )
+                elif avg_bps <= Decimal("5.0"):
+                    self.perf_slippage_label.setStyleSheet(
+                        "color: #f59e0b; font-size: 14px; font-weight: bold;"
+                    )
+                else:
+                    self.perf_slippage_label.setStyleSheet(
+                        "color: #ef4444; font-size: 14px; font-weight: bold;"
+                    )
+            else:
+                self.perf_slippage_label.setText("-- (0 fills)")
+                self.perf_slippage_label.setStyleSheet("")
 
             # History tab — Closed Trades
             self.closed_trades_table.setRowCount(len(closed))

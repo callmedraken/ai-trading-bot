@@ -2604,6 +2604,76 @@ def test_bot2_cycle_fill_details_in_discord_and_daily_run_history(
         )
         assert rep2.exits_executed == 1
         assert "SELL " in rep2.notes and " GLD @ $" in rep2.notes and "$+" in rep2.notes
+        assert "bps)" in rep2.notes
         assert "SELL " in alerts[-1] and " GLD @ $" in alerts[-1]
+        assert "bps)" in alerts[-1]
+
+        # Verify persisted execution fills and slippage summary aggregation
+        fills = store.list_path_a_execution_fills(
+            execution_mode=ExecutionMode.READ_ONLY_SHADOW
+        )
+        assert len(fills) == 2
+        assert {f.side for f in fills} == {"BUY", "SELL"}
+        # Record synthetic live fills: BUY adverse (+2.0 bps) & SELL improved (-1.0 bps)
+        store.record_path_a_execution_fill(
+            recorded_at_utc=datetime(2026, 12, 24, 17, 50, tzinfo=_UTC),
+            session_date=d1,
+            execution_mode=ExecutionMode.LIVE_ARMED,
+            symbol="GLD",
+            side="BUY",
+            shares=Decimal("1.0"),
+            reference_price=Decimal("100.00"),
+            fill_price=Decimal("100.02"),
+            slippage_bps=Decimal("2.0"),
+            slippage_usd=Decimal("0.02"),
+            broker_order_id="rh-slip-1",
+        )
+        store.record_path_a_execution_fill(
+            recorded_at_utc=datetime(2026, 12, 28, 20, 50, tzinfo=_UTC),
+            session_date=d2,
+            execution_mode=ExecutionMode.LIVE_ARMED,
+            symbol="GLD",
+            side="SELL",
+            shares=Decimal("1.0"),
+            reference_price=Decimal("100.00"),
+            fill_price=Decimal("100.01"),
+            slippage_bps=Decimal("-1.0"),
+            slippage_usd=Decimal("-0.01"),
+            broker_order_id="rh-slip-2",
+        )
+        summary = store.get_path_a_slippage_summary(
+            execution_mode=ExecutionMode.LIVE_ARMED
+        )
+        assert summary.fill_count == 2
+        assert summary.avg_slippage_bps == Decimal("0.5")
+        assert summary.median_slippage_bps == Decimal("0.5")
+        assert summary.total_slippage_usd == Decimal("0.01")
+
+        # Verify Performance tab KPI card renders slippage summary
+        import os
+
+        from PySide6.QtWidgets import QApplication
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        _app = QApplication.instance() or QApplication([])
+        snap_ui = PathADashboardSnapshot(
+            execution_mode=ExecutionMode.LIVE_ARMED,
+            kill_switch_active=False,
+            kill_switch_reason="",
+            session_date_iso="2026-12-28",
+            account_equity_usd=Decimal("2616.15"),
+            allocated_budget_usd=Decimal("1308.08"),
+            allocation_pct=Decimal("50"),
+            max_positions=4,
+            countdown_text="COMPLETED",
+            open_positions=(),
+            slippage_summary=summary,
+        )
+        win = create_path_a_window(initial_snapshot=snap_ui)
+        try:
+            assert "+0.5 bps avg" in win.perf_slippage_label.text()  # type: ignore[attr-defined]
+            assert "(2 fills)" in win.perf_slippage_label.text()  # type: ignore[attr-defined]
+        finally:
+            win.close()  # type: ignore[attr-defined]
     finally:
         store.close()

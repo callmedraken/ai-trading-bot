@@ -178,6 +178,34 @@ class PathALifecycleEvent:
     summary: str
 
 
+@dataclass(frozen=True, slots=True)
+class PathAExecutionFill:
+    """Durable per-fill execution slippage record (signed bps vs signal price)."""
+
+    fill_id: int
+    recorded_at_utc: datetime
+    session_date: date
+    execution_mode: ExecutionMode
+    symbol: str
+    side: str
+    shares: Decimal
+    reference_price: Decimal
+    fill_price: Decimal
+    slippage_bps: Decimal
+    slippage_usd: Decimal
+    broker_order_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class PathASlippageSummary:
+    """Aggregate execution slippage metrics across recorded fills."""
+
+    fill_count: int
+    avg_slippage_bps: Decimal | None
+    median_slippage_bps: Decimal | None
+    total_slippage_usd: Decimal
+
+
 _SCHEMA_SQL: Final[str] = """
 CREATE TABLE IF NOT EXISTS bot2_runtime_state (
     singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
@@ -295,6 +323,21 @@ CREATE TABLE IF NOT EXISTS path_a_lifecycle_events (
     event_type TEXT NOT NULL,
     execution_mode TEXT NOT NULL,
     summary TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS path_a_execution_fills (
+    fill_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    recorded_at_utc TEXT NOT NULL,
+    session_date TEXT NOT NULL,
+    execution_mode TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    side TEXT NOT NULL,
+    shares TEXT NOT NULL,
+    reference_price TEXT NOT NULL,
+    fill_price TEXT NOT NULL,
+    slippage_bps TEXT NOT NULL,
+    slippage_usd TEXT NOT NULL,
+    broker_order_id TEXT
 );
 """
 
@@ -1248,4 +1291,109 @@ class IntradayStateStore:
                 summary=str(row["summary"]),
             )
             for row in rows
+        )
+
+    def record_path_a_execution_fill(
+        self,
+        *,
+        recorded_at_utc: datetime,
+        session_date: date,
+        execution_mode: ExecutionMode,
+        symbol: str,
+        side: str,
+        shares: Decimal,
+        reference_price: Decimal,
+        fill_price: Decimal,
+        slippage_bps: Decimal,
+        slippage_usd: Decimal,
+        broker_order_id: str | None = None,
+    ) -> None:
+        """Persist a single BUY/SELL fill with realized bps and USD slippage."""
+        rec_utc = normalize_utc(recorded_at_utc, "recorded_at_utc")
+        with self._write_tx() as cur:
+            cur.execute(
+                """
+                INSERT INTO path_a_execution_fills (
+                    recorded_at_utc, session_date, execution_mode, symbol, side,
+                    shares, reference_price, fill_price,
+                    slippage_bps, slippage_usd, broker_order_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rec_utc.isoformat(),
+                    session_date.isoformat(),
+                    execution_mode.value,
+                    symbol.strip().upper(),
+                    side.strip().upper(),
+                    format(shares, "f"),
+                    format(reference_price, "f"),
+                    format(fill_price, "f"),
+                    format(slippage_bps, "f"),
+                    format(slippage_usd, "f"),
+                    broker_order_id,
+                ),
+            )
+
+    def list_path_a_execution_fills(
+        self,
+        *,
+        execution_mode: ExecutionMode,
+        limit: int = 200,
+    ) -> tuple[PathAExecutionFill, ...]:
+        """Return recorded Path A fills for ``execution_mode`` newest first."""
+        rows = self._conn.execute(
+            "SELECT * FROM path_a_execution_fills "
+            "WHERE execution_mode = ? ORDER BY fill_id DESC LIMIT ?",
+            (execution_mode.value, limit),
+        ).fetchall()
+        return tuple(
+            PathAExecutionFill(
+                fill_id=int(row["fill_id"]),
+                recorded_at_utc=datetime.fromisoformat(str(row["recorded_at_utc"])),
+                session_date=date.fromisoformat(str(row["session_date"])),
+                execution_mode=ExecutionMode(str(row["execution_mode"])),
+                symbol=str(row["symbol"]),
+                side=str(row["side"]),
+                shares=Decimal(str(row["shares"])),
+                reference_price=Decimal(str(row["reference_price"])),
+                fill_price=Decimal(str(row["fill_price"])),
+                slippage_bps=Decimal(str(row["slippage_bps"])),
+                slippage_usd=Decimal(str(row["slippage_usd"])),
+                broker_order_id=row["broker_order_id"],
+            )
+            for row in rows
+        )
+
+    def get_path_a_slippage_summary(
+        self,
+        *,
+        execution_mode: ExecutionMode,
+    ) -> PathASlippageSummary:
+        """Compute aggregate mean/median bps and total USD slippage for mode."""
+        rows = self._conn.execute(
+            "SELECT slippage_bps, slippage_usd FROM path_a_execution_fills "
+            "WHERE execution_mode = ?",
+            (execution_mode.value,),
+        ).fetchall()
+        if not rows:
+            return PathASlippageSummary(
+                fill_count=0,
+                avg_slippage_bps=None,
+                median_slippage_bps=None,
+                total_slippage_usd=_ZERO,
+            )
+        bps_vals = sorted(Decimal(str(r["slippage_bps"])) for r in rows)
+        usd_vals = [Decimal(str(r["slippage_usd"])) for r in rows]
+        n = len(bps_vals)
+        avg_bps = sum(bps_vals, _ZERO) / Decimal(n)
+        mid = n // 2
+        if n % 2 == 1:
+            med_bps = bps_vals[mid]
+        else:
+            med_bps = (bps_vals[mid - 1] + bps_vals[mid]) / Decimal("2")
+        return PathASlippageSummary(
+            fill_count=n,
+            avg_slippage_bps=avg_bps,
+            median_slippage_bps=med_bps,
+            total_slippage_usd=sum(usd_vals, _ZERO),
         )

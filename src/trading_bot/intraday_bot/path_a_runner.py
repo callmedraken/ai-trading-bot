@@ -240,6 +240,24 @@ class PathADailyRunner:
                 else format(qty.normalize(), "f")
             )
 
+        def _compute_slippage(
+            *,
+            side: str,
+            reference_price: Decimal,
+            fill_price: Decimal,
+            shares: Decimal,
+        ) -> tuple[Decimal, Decimal]:
+            """Signed execution slippage: positive = cost, negative = improvement."""
+            if reference_price <= _ZERO:
+                return _ZERO, _ZERO
+            if side == "BUY":
+                diff = fill_price - reference_price
+            else:
+                diff = reference_price - fill_price
+            bps = (diff / reference_price) * Decimal("10000")
+            usd = diff * shares
+            return bps, usd
+
         exits_done = 0
         realized_pnl = _ZERO
         trade_summaries: list[str] = []
@@ -294,9 +312,28 @@ class PathADailyRunner:
             )
             realized_pnl += pnl
             exits_done += 1
+            slip_bps, slip_usd = _compute_slippage(
+                side="SELL",
+                reference_price=ex.reference_price,
+                fill_price=fill_px,
+                shares=fill_qty,
+            )
+            self._store.record_path_a_execution_fill(
+                recorded_at_utc=ts_utc,
+                session_date=session_date,
+                execution_mode=self._mode,
+                symbol=ex.symbol,
+                side="SELL",
+                shares=fill_qty,
+                reference_price=ex.reference_price,
+                fill_price=fill_px,
+                slippage_bps=slip_bps,
+                slippage_usd=slip_usd,
+                broker_order_id=broker_oid,
+            )
             trade_summaries.append(
                 f"SELL {_fmt_shares(fill_qty)} {ex.symbol} "
-                f"@ ${fill_px:.2f} (${pnl:+.2f})"
+                f"@ ${fill_px:.2f} (${pnl:+.2f}, {slip_bps:+.1f} bps)"
             )
 
         # 2. Execute entries second (guarded by live available cash when armed)
@@ -368,8 +405,28 @@ class PathADailyRunner:
                 )
             )
             entries_done += 1
+            slip_bps, slip_usd = _compute_slippage(
+                side="BUY",
+                reference_price=ent.reference_price,
+                fill_price=fill_px,
+                shares=fill_shares,
+            )
+            self._store.record_path_a_execution_fill(
+                recorded_at_utc=ts_utc,
+                session_date=session_date,
+                execution_mode=self._mode,
+                symbol=ent.symbol,
+                side="BUY",
+                shares=fill_shares,
+                reference_price=ent.reference_price,
+                fill_price=fill_px,
+                slippage_bps=slip_bps,
+                slippage_usd=slip_usd,
+                broker_order_id=broker_oid,
+            )
             trade_summaries.append(
-                f"BUY {_fmt_shares(fill_shares)} {ent.symbol} @ ${fill_px:.2f}"
+                f"BUY {_fmt_shares(fill_shares)} {ent.symbol} "
+                f"@ ${fill_px:.2f} ({slip_bps:+.1f} bps)"
             )
 
         trade_detail = ", ".join(trade_summaries)

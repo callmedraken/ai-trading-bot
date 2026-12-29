@@ -699,6 +699,9 @@ class PathADesktopController:
                 shadow_only=shadow_only
             ),
             daily_runs=self._store.list_path_a_daily_runs(execution_mode=self._mode),
+            slippage_summary=self._store.get_path_a_slippage_summary(
+                execution_mode=self._mode
+            ),
         )
 
     def refresh_watchlist(self, now_utc: datetime) -> PathADashboardSnapshot:

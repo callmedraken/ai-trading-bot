@@ -167,6 +167,7 @@ _VALID_WEIGHTING_MODES: Final[tuple[str, ...]] = ("equal", "inverse_volatility")
 _MAX_LIMIT_COLLAR_BPS: Final[int] = 500
 _FRACTIONAL_SHARE_QUANT: Final[Decimal] = Decimal("0.000001")
 _MIN_FRACTIONAL_ORDER_NOTIONAL: Final[Decimal] = Decimal("1.00")
+_TARGET_DRIFT_DEADBAND_WEIGHT: Final[Decimal] = Decimal("0.05")
 _MAX_BALANCED_TARGET_WEIGHT: Final[Decimal] = Decimal("0.25")
 _MAX_BALANCED_EXPOSURE_WEIGHT: Final[Decimal] = Decimal("0.75")
 _MIN_BALANCED_CASH_WEIGHT: Final[Decimal] = Decimal("0.25")
@@ -3475,24 +3476,74 @@ def _prepare_target_weights_shadow_inputs(
         else _bounded_whole_share_buy_qty
     )
     planned_buys: dict[str, Decimal] = {}
+    planned_topups: dict[str, tuple[Decimal, Decimal]] = {}
+    planned_trims: dict[str, tuple[Decimal, Decimal]] = {}
     for sym, target_weight in selected_targets:
-        if held_qty.get(sym, _ZERO) > _ZERO or equity is None:
+        if equity is None or equity <= _ZERO:
             continue
-        buy_qty, gross, outflow = sizing_fn(
-            equity=equity,
-            price=raw_closes[sym],
-            policy=active_policy,
-            max_pos_weight=min(target_weight, active_policy.maximum_position_weight),
-            remaining_buy_budget=remaining_buy_budget,
-            running_exposure=running_exposure,
-            limit_price_collar_bps=limit_price_collar_bps,
+        current = held_qty.get(sym, _ZERO)
+        effective_target_weight = min(
+            target_weight, active_policy.maximum_position_weight
         )
-        planned_buys[sym] = buy_qty
-        if buy_qty > _ZERO:
-            remaining_buy_budget = max(
-                _ZERO, decimal_sum([remaining_buy_budget, decimal_negate(outflow)])
+        if current <= _ZERO:
+            buy_qty, gross, outflow = sizing_fn(
+                equity=equity,
+                price=raw_closes[sym],
+                policy=active_policy,
+                max_pos_weight=effective_target_weight,
+                remaining_buy_budget=remaining_buy_budget,
+                running_exposure=running_exposure,
+                limit_price_collar_bps=limit_price_collar_bps,
             )
-            running_exposure = decimal_sum([running_exposure, gross])
+            planned_buys[sym] = buy_qty
+            if buy_qty > _ZERO:
+                remaining_buy_budget = max(
+                    _ZERO, decimal_sum([remaining_buy_budget, decimal_negate(outflow)])
+                )
+                running_exposure = decimal_sum([running_exposure, gross])
+            continue
+
+        price = raw_closes[sym]
+        current_value = decimal_multiply(current, price)
+        target_value = decimal_multiply(equity, effective_target_weight)
+        with localcontext(_FIXED_DECIMAL_CONTEXT):
+            weight_delta = (target_value - current_value) / equity
+        if weight_delta > _TARGET_DRIFT_DEADBAND_WEIGHT:
+            delta_qty, gross, outflow = sizing_fn(
+                equity=equity,
+                price=price,
+                policy=active_policy,
+                max_pos_weight=weight_delta,
+                remaining_buy_budget=remaining_buy_budget,
+                running_exposure=running_exposure,
+                limit_price_collar_bps=limit_price_collar_bps,
+            )
+            if delta_qty > _ZERO:
+                planned_topups[sym] = (
+                    decimal_sum([current, delta_qty]),
+                    weight_delta,
+                )
+                remaining_buy_budget = max(
+                    _ZERO, decimal_sum([remaining_buy_budget, decimal_negate(outflow)])
+                )
+                running_exposure = decimal_sum([running_exposure, gross])
+        elif decimal_negate(weight_delta) > _TARGET_DRIFT_DEADBAND_WEIGHT:
+            excess_value = decimal_sum([current_value, decimal_negate(target_value)])
+            with localcontext(_FIXED_DECIMAL_CONTEXT):
+                raw_trim = excess_value / price
+                if allow_fractional_shares:
+                    trim_qty = raw_trim.quantize(Decimal("0.000001"))
+                else:
+                    trim_qty = Decimal(int(raw_trim))
+            if (
+                trim_qty > _ZERO
+                and trim_qty < current
+                and decimal_multiply(trim_qty, price) >= _MIN_FRACTIONAL_ORDER_NOTIONAL
+            ):
+                planned_trims[sym] = (
+                    decimal_sum([current, decimal_negate(trim_qty)]),
+                    decimal_negate(weight_delta),
+                )
 
     base_diag = RecommendationDiagnostic(
         code="EXPLORATORY_UNCONFIRMED_SHADOW_ONLY",
@@ -3531,6 +3582,34 @@ def _prepare_target_weights_shadow_inputs(
                     f"{strategy_label} ({sig_date_iso}) selected {selected_label}; "
                     f"hold flat on {symbol}."
                 )
+        elif symbol in planned_topups:
+            new_target_qty, shortfall_weight = planned_topups[symbol]
+            action = (
+                Action.REBALANCE if (non_target_held or planned_trims) else Action.BUY
+            )
+            target_qty = new_target_qty
+            target_weight = selected_weight_by_symbol[symbol]
+            share_unit = "share(s)" if allow_fractional_shares else "whole share(s)"
+            rationale = (
+                f"{strategy_label} ({sig_date_iso}) tops up {symbol} from "
+                f"{_display_decimal(current)} to {_display_decimal(new_target_qty)} "
+                f"{share_unit} toward target weight {_display_weight(target_weight)} "
+                f"(underweight by {_display_weight(shortfall_weight)}; "
+                f"{price_source_note})."
+            )
+        elif symbol in planned_trims:
+            new_target_qty, excess_weight = planned_trims[symbol]
+            action = Action.REDUCE
+            target_qty = new_target_qty
+            target_weight = selected_weight_by_symbol[symbol]
+            share_unit = "share(s)" if allow_fractional_shares else "whole share(s)"
+            rationale = (
+                f"{strategy_label} ({sig_date_iso}) trims {symbol} from "
+                f"{_display_decimal(current)} to {_display_decimal(new_target_qty)} "
+                f"{share_unit} toward target weight {_display_weight(target_weight)} "
+                f"(overweight by {_display_weight(excess_weight)}; "
+                f"{price_source_note})."
+            )
         elif current > _ZERO:
             action = Action.HOLD
             target_qty = None

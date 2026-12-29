@@ -23,7 +23,7 @@ import json
 import os
 import re
 import sqlite3
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_DOWN, Decimal, InvalidOperation, localcontext
@@ -459,20 +459,68 @@ def resolve_peer_bot_reserve(
     )
 
 
+def load_bot2_open_lot_quantities(
+    bot2_data_root: str | Path = INTRADAY_BOT2_DEFAULT_DATA_ROOT,
+) -> dict[str, Decimal]:
+    """Read Bot 2's live open-lot share quantities from ``intraday_bot.sqlite3``.
+
+    Strictly read-only (``mode=ro``) and excludes shadow-only rows
+    (``shadow_only = 0``). Returns an empty dict if the database or table does
+    not exist yet.
+    """
+    db_path = Path(bot2_data_root) / "intraday_bot.sqlite3"
+    if not db_path.exists():
+        return {}
+    quantities: dict[str, Decimal] = {}
+    try:
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        with sqlite3.connect(uri, uri=True, timeout=2.0) as conn:
+            rows = conn.execute(
+                "SELECT UPPER(TRIM(symbol)), shares "
+                "FROM path_a_positions "
+                "WHERE status = 'OPEN' AND shadow_only = 0"
+            ).fetchall()
+    except sqlite3.Error:
+        return {}
+    with localcontext() as ctx:
+        ctx.prec = 28
+        for raw_symbol, raw_shares in rows:
+            sym = str(raw_symbol or "").strip().upper()
+            if not sym:
+                continue
+            try:
+                qty = Decimal(str(raw_shares))
+            except (InvalidOperation, ValueError, TypeError):
+                continue
+            if qty.is_finite() and qty > _ZERO:
+                quantities[sym] = quantities.get(sym, _ZERO) + qty
+    return quantities
+
+
 def compute_unallocated_peer_cash(
     *,
     reserved_cash_usd: Decimal,
     positions: Collection[object],
     bot1_managed_symbols: Collection[str],
+    peer_bot_open_quantities: Mapping[str, Decimal] | None = None,
 ) -> Decimal:
-    """Return Bot 2's remaining cash reserve not already held in non-Bot-1 symbols."""
+    """Return Bot 2's remaining cash reserve not already held in peer positions.
+
+    Counts both non-Bot-1 symbols and Bot 2's verified live share quantities on
+    any symbol shared with Bot 1's universe (e.g., ``SMH``).
+    """
     reserved = _require_finite_decimal(
         reserved_cash_usd, "reserved_cash_usd", allow_zero=True
     )
     if reserved == _ZERO:
         return _ZERO
     managed = {str(sym).strip().upper() for sym in bot1_managed_symbols}
-    non_bot1_market_value = _ZERO
+    peer_qty_map = {
+        str(k).strip().upper(): v
+        for k, v in (peer_bot_open_quantities or {}).items()
+        if isinstance(v, Decimal) and v.is_finite() and v > _ZERO
+    }
+    peer_market_value = _ZERO
     with localcontext() as ctx:
         ctx.prec = 28
         for pos in positions:
@@ -482,12 +530,23 @@ def compute_unallocated_peer_cash(
                 if sym_obj is not None
                 else ""
             )
-            if sym_str and sym_str in managed:
-                continue
             mv = getattr(pos, "market_value", None)
-            if isinstance(mv, Decimal) and mv.is_finite() and mv > _ZERO:
-                non_bot1_market_value += mv
-        return max(_ZERO, reserved - non_bot1_market_value).quantize(
+            if not (isinstance(mv, Decimal) and mv.is_finite() and mv > _ZERO):
+                continue
+            if sym_str and sym_str in managed:
+                peer_qty = peer_qty_map.get(sym_str, _ZERO)
+                pos_qty = getattr(pos, "quantity", _ZERO)
+                if (
+                    peer_qty > _ZERO
+                    and isinstance(pos_qty, Decimal)
+                    and pos_qty.is_finite()
+                    and pos_qty > _ZERO
+                ):
+                    owned_peer_qty = min(pos_qty, peer_qty)
+                    peer_market_value += mv * (owned_peer_qty / pos_qty)
+                continue
+            peer_market_value += mv
+        return max(_ZERO, reserved - peer_market_value).quantize(
             _CENT, rounding=ROUND_DOWN
         )
 
@@ -497,14 +556,18 @@ def build_bot1_sleeve_adjusted_snapshot(
     *,
     peer_bot_reserved_cash_usd: Decimal,
     bot1_managed_symbols: Collection[str],
+    peer_bot_open_quantities: Mapping[str, Decimal] | None = None,
 ) -> tuple[object, Decimal]:
     """Return ``(sizing_snapshot, unallocated_peer_cash_usd)`` for Bot 1 sizing.
 
     Reduces ``cash``, ``unleveraged_buying_power``, and ``equity`` on the sizing
-    snapshot by Bot 2's reserved slice while preserving Bot 1's positions and
-    attestation bindings. The original broker observation remains untouched for
-    reconciliation.
+    snapshot by Bot 2's reserved slice, excludes non-Bot-1 symbols, and subtracts
+    Bot 2's verified live open-lot shares on any overlapping symbol so Bot 1
+    sizes and trims strictly against its own sleeve. The original broker
+    observation remains untouched for reconciliation.
     """
+    from dataclasses import replace as _dc_replace
+
     from trading_bot.portfolio_manager.models import PortfolioObservation
     from trading_bot.portfolio_manager.shadow_preview import (
         ShadowPortfolioSnapshot,
@@ -520,20 +583,46 @@ def build_bot1_sleeve_adjusted_snapshot(
     if reserved == _ZERO:
         return shadow_snapshot, _ZERO
 
+    peer_qty_map = {
+        str(k).strip().upper(): v
+        for k, v in (peer_bot_open_quantities or {}).items()
+        if isinstance(v, Decimal) and v.is_finite() and v > _ZERO
+    }
     unallocated_peer_cash = compute_unallocated_peer_cash(
         reserved_cash_usd=reserved,
         positions=obs.positions,
         bot1_managed_symbols=bot1_managed_symbols,
+        peer_bot_open_quantities=peer_qty_map,
     )
     managed = {str(sym).strip().upper() for sym in bot1_managed_symbols}
-    bot1_positions = tuple(
-        pos
-        for pos in obs.positions
-        if getattr(getattr(pos, "symbol", None), "value", str(pos.symbol))
-        .strip()
-        .upper()
-        in managed
-    )
+    bot1_positions_list: list[object] = []
+    with localcontext() as ctx:
+        ctx.prec = 28
+        for pos in obs.positions:
+            sym_str = (
+                getattr(getattr(pos, "symbol", None), "value", str(pos.symbol))
+                .strip()
+                .upper()
+            )
+            if sym_str not in managed:
+                continue
+            peer_qty = peer_qty_map.get(sym_str, _ZERO)
+            if peer_qty > _ZERO and pos.quantity > _ZERO:
+                bot1_qty = max(_ZERO, pos.quantity - peer_qty)
+                if bot1_qty <= _ZERO:
+                    continue
+                avail = getattr(pos, "available_to_sell", None)
+                adj_avail = (
+                    min(avail, bot1_qty)
+                    if isinstance(avail, Decimal) and avail.is_finite()
+                    else avail
+                )
+                bot1_positions_list.append(
+                    _dc_replace(pos, quantity=bot1_qty, available_to_sell=adj_avail)
+                )
+            else:
+                bot1_positions_list.append(pos)
+    bot1_positions = tuple(bot1_positions_list)
     with localcontext() as ctx:
         ctx.prec = 28
         adj_cash = (

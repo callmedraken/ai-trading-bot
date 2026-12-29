@@ -473,3 +473,102 @@ def test_build_bot1_sleeve_adjusted_snapshot_accounts_for_peer_positions() -> No
     assert adj_snap.observation.locally_computed_equity == Decimal("800.00")
     assert adj_snap.observation.cash == Decimal("0.00")
     assert adj_snap.observation.unleveraged_buying_power == Decimal("0.00")
+
+
+def test_load_bot2_open_lot_quantities_and_shared_symbol_sleeve_isolation(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    from trading_bot.portfolio_manager.bot_isolation import (
+        load_bot2_open_lot_quantities,
+    )
+    from trading_bot.portfolio_manager.live_shadow_capture import (
+        q6_accepted_account_scope_attestation,
+    )
+    from trading_bot.portfolio_manager.models import PositionObservation
+    from trading_bot.portfolio_manager.shadow_preview import adopt_shadow_observation
+
+    bot2_root = tmp_path / "bot2_data"
+    bot2_root.mkdir()
+    db_path = bot2_root / "intraday_bot.sqlite3"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE path_a_positions ("
+            "symbol TEXT, shares REAL, status TEXT, shadow_only INTEGER)"
+        )
+        conn.executemany(
+            "INSERT INTO path_a_positions VALUES (?, ?, ?, ?)",
+            [
+                ("SMH", 0.70, "OPEN", 0),  # Live Bot 2 lot overlapping Bot 1 universe
+                ("GLD", 1.00, "OPEN", 0),  # Live Bot 2 lot outside Bot 1 universe
+                ("SMH", 0.50, "OPEN", 1),  # Shadow-only -> must be ignored
+                ("TLT", 2.00, "CLOSED", 0),  # Closed -> must be ignored
+            ],
+        )
+
+    loaded = load_bot2_open_lot_quantities(bot2_root)
+    assert loaded == {"SMH": Decimal("0.7"), "GLD": Decimal("1.0")}
+
+    att = q6_accepted_account_scope_attestation()
+    binding = AccountBinding(att.account_fingerprint)
+    # Account = $1,000 (50% Bot 2 = $500):
+    # Broker holds GLD ($200 Bot 2), SMH ($300 = 0.7 sh Bot 2 + 0.3 sh Bot 1), cash $500.
+    # Bot 2 has $200 GLD + $210 SMH = $410 invested -> $90 unallocated peer cash.
+    # Bot 1 sleeve = $500 ($90 SMH + $410 cash).
+    obs = PortfolioObservation(
+        account_fingerprint=att.account_fingerprint,
+        observed_account_fingerprint=att.account_fingerprint,
+        observed_at=_NOW,
+        provenance=ObservationProvenance.ROBINHOOD_READ_ONLY,
+        cash=Decimal("500.00"),
+        buying_power=Decimal("500.00"),
+        unleveraged_buying_power=Decimal("500.00"),
+        broker_reported_equity=Decimal("1000.00"),
+        positions=(
+            PositionObservation(
+                symbol=Symbol("SMH"),
+                quantity=Decimal("1.0"),
+                available_to_sell=Decimal("1.0"),
+                average_cost=Decimal("300.00"),
+                current_price=Decimal("300.00"),
+                price_observed_at=_NOW,
+            ),
+            PositionObservation(
+                symbol=Symbol("GLD"),
+                quantity=Decimal("1.0"),
+                available_to_sell=Decimal("1.0"),
+                average_cost=Decimal("200.00"),
+                current_price=Decimal("200.00"),
+                price_observed_at=_NOW,
+            ),
+        ),
+        orders=(),
+        coverage=ObservationCoverage(
+            account_bound=True,
+            portfolio_complete=True,
+            positions_complete=True,
+            quotes_complete=True,
+            pagination_complete=True,
+            order_scope=OrderCoverage.ROBINHOOD_ACCOUNT_SCOPE_UNQUALIFIED,
+        ),
+    )
+    snap = adopt_shadow_observation(
+        obs,
+        binding,
+        attestation=att,
+        as_of=_NOW,
+        allow_live_positions=True,
+    )
+    adj_snap, unalloc = build_bot1_sleeve_adjusted_snapshot(
+        snap,
+        peer_bot_reserved_cash_usd=Decimal("500.00"),
+        bot1_managed_symbols=("SPY", "SHY", "XLK", "XLE", "SMH"),
+        peer_bot_open_quantities=loaded,
+    )
+    assert unalloc == Decimal("90.00")
+    assert adj_snap.observation.cash == Decimal("410.00")
+    assert len(adj_snap.observation.positions) == 1
+    assert adj_snap.observation.positions[0].symbol.value == "SMH"
+    assert adj_snap.observation.positions[0].quantity == Decimal("0.3")
+    assert adj_snap.observation.positions[0].available_to_sell == Decimal("0.3")

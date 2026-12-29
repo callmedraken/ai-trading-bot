@@ -2353,3 +2353,106 @@ def test_market_quotes_override_next_open_fresh_stale_and_validation() -> None:
             admission,
             market_quotes=(fresh_quotes[0], fresh_quotes[0]),
         )
+
+
+def test_strategy_k_deposit_topup_deadband_hold_and_overweight_trim() -> None:
+    """Cash deposits top up underweight targets; within +/-5% holds; overweight trims."""
+    valuation = date(2026, 12, 7)
+    close_utc = datetime(2026, 12, 7, 21, 0, 0, tzinfo=UTC)
+    observed_at = datetime(2026, 12, 7, 21, 1, 0, tzinfo=UTC)
+    decision_at = datetime(2026, 12, 7, 21, 2, 0, tzinfo=UTC)
+    slopes = {
+        "SPY": Decimal("-0.10"),
+        "QQQ": Decimal("-0.10"),
+        "SHY": Decimal("0.02"),
+        "IEF": Decimal("0.01"),
+        "XLK": Decimal("0.30"),
+        "XLF": Decimal("0.05"),
+        "XLE": Decimal("0.28"),
+        "XLV": Decimal("0.04"),
+        "XLI": Decimal("0.03"),
+        "XLY": Decimal("0.02"),
+        "XLP": Decimal("0.01"),
+        "XLU": Decimal("-0.05"),
+        "XLB": Decimal("0.02"),
+        "SMH": Decimal("0.35"),
+    }
+    raw_closes = {sym: Decimal("100.00") for sym in pss.STRATEGY_K_UNIVERSE}
+    admission, packet = _make_dual_basis_packet_and_admission(
+        valuation_session=valuation,
+        as_of_utc=observed_at,
+        slopes_by_symbol=slopes,
+        raw_close_by_symbol=raw_closes,
+        universe=pss.STRATEGY_K_UNIVERSE,
+    )
+    pipe = pss.StrategyKShadowStrategyPipeline(
+        packet,
+        admission,
+        withdrawal_reserve_fraction=Decimal("0"),
+        allow_fractional_shares=True,
+    )
+
+    def _pos(sym: str, qty: str) -> PositionObservation:
+        q = Decimal(qty)
+        return PositionObservation(
+            symbol=Symbol(sym),
+            quantity=q,
+            available_to_sell=q,
+            average_cost=Decimal("100.00"),
+            current_price=Decimal("100.00"),
+            price_observed_at=close_utc,
+            supported=True,
+            position_type=PositionType.LONG,
+        )
+
+    # 1. Deposit scenario: tiny pilot positions ($100 total) + $900 new cash = $1,000.
+    # All 4 held targets are >5% underweight -> BUY top-up legs generated!
+    snap_deposit = _make_q6_shadow_snapshot(
+        observed_at=observed_at,
+        cash=Decimal("900.00"),
+        positions=(
+            _pos("SHY", "0.50"),
+            _pos("XLK", "0.17"),
+            _pos("XLE", "0.17"),
+            _pos("SMH", "0.16"),
+        ),
+    )
+    preview_dep, _ = pipe.preview(snap_deposit, decision_at=decision_at)
+    assert not preview_dep.order_plan.blocked
+    dep_legs = {leg.symbol.value: leg for leg in preview_dep.order_plan.legs}
+    assert set(dep_legs) == {"SHY", "XLK", "XLE", "SMH"}
+    assert all(leg.side == "BUY" for leg in dep_legs.values())
+    assert dep_legs["SHY"].quantity > Decimal("4.0")
+
+    # 2. Deadband scenario: held targets within +/-5% of target weights -> HOLD (0 legs).
+    snap_aligned = _make_q6_shadow_snapshot(
+        observed_at=observed_at,
+        cash=Decimal("10.00"),
+        positions=(
+            _pos("SHY", "4.95"),
+            _pos("XLK", "1.65"),
+            _pos("XLE", "1.65"),
+            _pos("SMH", "1.65"),
+        ),
+    )
+    preview_hold, _ = pipe.preview(snap_aligned, decision_at=decision_at)
+    assert len(preview_hold.order_plan.legs) == 0
+
+    # 3. Overweight / withdrawal-reserve scenario: SHY at 70% vs 50% target -> REDUCE leg.
+    snap_overweight = _make_q6_shadow_snapshot(
+        observed_at=observed_at,
+        cash=Decimal("0.00"),
+        positions=(
+            _pos("SHY", "7.00"),
+            _pos("XLK", "1.00"),
+            _pos("XLE", "1.00"),
+            _pos("SMH", "1.00"),
+        ),
+    )
+    preview_trim, _ = pipe.preview(snap_overweight, decision_at=decision_at)
+    assert not preview_trim.order_plan.blocked
+    trim_legs = {leg.symbol.value: leg for leg in preview_trim.order_plan.legs}
+    assert "SHY" in trim_legs
+    assert trim_legs["SHY"].side == "SELL"
+    assert trim_legs["SHY"].quantity == Decimal("2.000000")
+

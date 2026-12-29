@@ -55,6 +55,7 @@ from trading_bot.portfolio_manager.bot_isolation import (
     BotIsolationError,
     SharedOrderOwnershipRegistry,
     build_bot1_sleeve_adjusted_snapshot,
+    load_bot2_open_lot_quantities,
     resolve_peer_bot_reserve,
 )
 from trading_bot.portfolio_manager.live_order_lifecycle import (
@@ -1127,10 +1128,16 @@ def run_supervised_pilot(
             withdrawal_reserve_pct=withdrawal_reserve_pct,
             bot2_data_root=bot2_data_root,
         )
+        peer_open_quantities = (
+            load_bot2_open_lot_quantities(bot2_data_root)
+            if peer_reserve.reserved_cash_usd > _ZERO
+            else {}
+        )
         sizing_snapshot, unallocated_peer_cash = build_bot1_sleeve_adjusted_snapshot(
             shadow_snapshot,
             peer_bot_reserved_cash_usd=peer_reserve.reserved_cash_usd,
             bot1_managed_symbols=packet_universe,
+            peer_bot_open_quantities=peer_open_quantities,
         )
     except BotIsolationError as exc:
         raise SupervisedPilotCliError(f"PEER_BOT_ISOLATION_FAILED:{exc}") from None

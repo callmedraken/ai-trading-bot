@@ -64,6 +64,7 @@ from trading_bot.portfolio_manager.live_order_lifecycle import (
 )
 from trading_bot.portfolio_manager.live_shadow_capture import (
     LiveShadowCaptureError,
+    align_decision_clock_for_broker_skew,
     load_market_quotes_from_capture_json,
 )
 from trading_bot.portfolio_manager.models import AccountBinding, PortfolioObservation
@@ -1014,6 +1015,40 @@ def run_supervised_pilot(
     else:
         expected_universe = None
 
+    obs_path = Path(observation_file)
+    try:
+        observation = load_shadow_observation_from_json(
+            obs_path,
+            account_binding=account_binding,
+            attestation=active_attestation,
+        )
+    except ShadowPreviewError as exc:
+        raise SupervisedPilotCliError(f"OBSERVATION_LOAD_FAILED:{exc}") from None
+
+    market_quotes = None
+    try:
+        market_quotes = load_market_quotes_from_capture_json(
+            obs_path,
+            expected_symbols=expected_universe,
+        )
+    except LiveShadowCaptureError:
+        market_quotes = None
+
+    # Align local UTC clock to minor Robinhood server clock skew (<=10s) so
+    # 1–2s of Windows NTP drift cannot trigger false STALE_PRICE blocks.
+    now = align_decision_clock_for_broker_skew(
+        now,
+        (
+            observation.observed_at,
+            *(
+                pos.price_observed_at
+                for pos in observation.positions
+                if pos.quantity > _ZERO
+            ),
+            *(q.observed_at for q in (market_quotes or ())),
+        ),
+    )
+
     try:
         admission, packet = admit_operational_market_input_packet(
             Path(packet_dir),
@@ -1025,13 +1060,7 @@ def run_supervised_pilot(
     except OperationalMarketInputError as exc:
         raise SupervisedPilotCliError(f"PACKET_ADMISSION_FAILED:{exc}") from None
 
-    obs_path = Path(observation_file)
     try:
-        observation = load_shadow_observation_from_json(
-            obs_path,
-            account_binding=account_binding,
-            attestation=active_attestation,
-        )
         shadow_snapshot = adopt_shadow_observation(
             observation,
             account_binding,
@@ -1144,14 +1173,14 @@ def run_supervised_pilot(
 
     withdrawal_reserve_fraction = withdrawal_reserve_pct / Decimal("100")
 
-    market_quotes = None
-    try:
-        market_quotes = load_market_quotes_from_capture_json(
-            obs_path,
-            expected_symbols=packet_universe,
-        )
-    except LiveShadowCaptureError:
-        market_quotes = None
+    if market_quotes is None and expected_universe is None:
+        try:
+            market_quotes = load_market_quotes_from_capture_json(
+                obs_path,
+                expected_symbols=packet_universe,
+            )
+        except LiveShadowCaptureError:
+            market_quotes = None
 
     try:
         if strategy == "low_turn_dual_trend":
@@ -1257,6 +1286,13 @@ def run_supervised_pilot(
         peer_bot_order_ids=peer_order_ids,
     )
 
+    order_plan = getattr(preview, "order_plan", None)
+    blocked_evals = getattr(order_plan, "blocked", ()) if order_plan is not None else ()
+    blocked_leg_count = len(blocked_evals)
+    blocked_leg_reasons = sorted(
+        {code.value for ev in blocked_evals for code in ev.codes}
+    )
+
     if action in {"review-only", "prime-review"}:
         broker_reviews: list[dict[str, object]] = []
         do_broker_review = broker_review or action == "prime-review"
@@ -1292,6 +1328,8 @@ def run_supervised_pilot(
             "reconciliation_clean": reconciliation.clean,
             "reconciliation_blockers": list(reconciliation.blockers),
             "intents": [_intent_summary_dict(intent) for intent in intents],
+            "blocked_leg_count": blocked_leg_count,
+            "blocked_leg_reasons": blocked_leg_reasons,
             "broker_reviews": broker_reviews,
             "orders_placed": 0,
             "live_order_dispatch_enabled": False,
@@ -1623,6 +1661,8 @@ def run_supervised_pilot(
         ),
         "peer_bot_order_ids": list(reconciliation.peer_bot_order_ids),
         "intents": [_intent_summary_dict(intent) for intent in intents],
+        "blocked_leg_count": blocked_leg_count,
+        "blocked_leg_reasons": blocked_leg_reasons,
         "dispatch_results": dispatch_results,
         "orders_placed": orders_placed,
         "two_phase_rebalance": two_phase_rebalance,

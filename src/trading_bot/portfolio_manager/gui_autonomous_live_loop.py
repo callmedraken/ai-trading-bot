@@ -1108,6 +1108,20 @@ class ContinuousLiveController:
             sessions_completed += 1
             last_completed_session = current_session
 
+            blocked_leg_count = int(session_result.get("blocked_leg_count", 0) or 0)
+            raw_blocked_reasons = session_result.get("blocked_leg_reasons")
+            blocked_reasons = (
+                [str(item) for item in raw_blocked_reasons]
+                if isinstance(raw_blocked_reasons, (list, tuple))
+                else []
+            )
+            blocked_suffix = (
+                f", {blocked_leg_count} order(s) BLOCKED "
+                f"[{', '.join(blocked_reasons) or 'RISK_BLOCKED'}]"
+                if orders_placed == 0 and blocked_leg_count > 0
+                else ""
+            )
+
             done_snapshot = self._publish(
                 ContinuousLiveSnapshot(
                     state=ContinuousLiveState.WAITING_FOR_OPEN,
@@ -1115,7 +1129,8 @@ class ContinuousLiveController:
                     message=(
                         "Continuous live completed session "
                         f"{current_session.isoformat()} "
-                        f"({sessions_completed} total, {orders_placed} order(s), "
+                        f"({sessions_completed} total, {orders_placed} order(s)"
+                        f"{blocked_suffix}, "
                         f"backup verified [{last_backup_files} DB(s)])."
                     ),
                     sessions_completed=sessions_completed,
@@ -1129,15 +1144,27 @@ class ContinuousLiveController:
                     last_result=last_result,
                 )
             )
+            has_blocked_orders = orders_placed == 0 and blocked_leg_count > 0
             self._log_ops(
-                "CONTINUOUS_LIVE_SESSION_DONE",
+                (
+                    "CONTINUOUS_LIVE_BLOCKED_ORDERS"
+                    if has_blocked_orders
+                    else "CONTINUOUS_LIVE_SESSION_DONE"
+                ),
                 done_snapshot.message,
+                level="WARNING" if has_blocked_orders else "INFO",
                 at_utc=post_now,
             )
             self._emit_alert(
                 category=AlertCategory.SESSION_SUMMARY,
-                severity=AlertSeverity.INFO,
-                title=f"Session {current_session.isoformat()} Completed",
+                severity=(
+                    AlertSeverity.WARNING if has_blocked_orders else AlertSeverity.INFO
+                ),
+                title=(
+                    f"Session {current_session.isoformat()} Completed (Orders Blocked)"
+                    if has_blocked_orders
+                    else f"Session {current_session.isoformat()} Completed"
+                ),
                 message=done_snapshot.message,
             )
             if (

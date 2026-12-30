@@ -960,3 +960,32 @@ def test_capture_fetches_quotes_for_held_symbols_when_universe_omitted(
     )
     assert [str(pos.symbol) for pos in obs.positions] == ["GLD"]
     assert obs.positions[0].market_value == Decimal("225.50")
+
+
+def test_align_decision_clock_for_broker_skew_bounds() -> None:
+    """Small broker-ahead clock skew (<=10s) aligns; >10s stays unaligned."""
+    from datetime import timedelta
+
+    from trading_bot.portfolio_manager.live_shadow_capture import (
+        align_decision_clock_for_broker_skew,
+    )
+
+    local_now = datetime(2026, 12, 30, 14, 35, 42, tzinfo=UTC)
+    past = local_now - timedelta(seconds=13)
+    minor_ahead = local_now + timedelta(seconds=2)
+    large_ahead = local_now + timedelta(seconds=30)
+
+    # Past timestamps leave local_now unchanged.
+    assert align_decision_clock_for_broker_skew(local_now, [past, None]) == local_now
+
+    # Minor skew (+2s <= 10s) advances decision clock to broker UTC timestamp.
+    assert (
+        align_decision_clock_for_broker_skew(local_now, [past, minor_ahead])
+        == minor_ahead
+    )
+
+    # Large future timestamp (+30s > 10s) is NOT aligned so risk fails closed.
+    assert (
+        align_decision_clock_for_broker_skew(local_now, [minor_ahead, large_ahead])
+        == local_now
+    )

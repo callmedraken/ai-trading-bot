@@ -1949,7 +1949,21 @@ class PortfolioManagerApplicationService:
                     )
 
                 try:
-                    decision_at = normalize_utc(self._clock(), "decision_at")
+                    from trading_bot.portfolio_manager.live_shadow_capture import (
+                        align_decision_clock_for_broker_skew,
+                    )
+
+                    decision_at = align_decision_clock_for_broker_skew(
+                        normalize_utc(self._clock(), "decision_at"),
+                        (
+                            observation.observed_at,
+                            *(
+                                pos.price_observed_at
+                                for pos in observation.positions
+                                if pos.quantity > 0
+                            ),
+                        ),
+                    )
                     evaluation = self._pipeline(observation, decision_at=decision_at)
                 except Exception:
                     with self._condition:

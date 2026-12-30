@@ -14,10 +14,10 @@ import json
 import os
 import sys
 import tempfile
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import TracebackType
@@ -56,6 +56,7 @@ from trading_bot.robinhood_mcp.parsing import parse_equity_quotes_response
 DEFAULT_REDIRECT_URI: Final[str] = "http://127.0.0.1:8765/robinhood/callback"
 DEFAULT_MAX_PAGES: Final[int] = 20
 MAX_QUOTE_SYMBOLS: Final[int] = 50
+MAX_BROKER_CLOCK_SKEW: Final[timedelta] = timedelta(seconds=10)
 _QUOTE_BATCH_SIZE: Final[int] = 20
 _ZERO: Final[Decimal] = Decimal("0")
 _MARKET_QUOTE_SOURCE_ID: Final[str] = "robinhood_mcp:get_equity_quotes"
@@ -532,6 +533,57 @@ def _filter_quote_payloads_for_symbols(
     return filtered
 
 
+def align_decision_clock_for_broker_skew(
+    local_now: datetime,
+    timestamps: Iterable[datetime | None],
+    *,
+    max_skew: timedelta = MAX_BROKER_CLOCK_SKEW,
+) -> datetime:
+    """Align a local UTC decision clock to minor broker-server clock skew.
+
+    Windows PC clocks commonly drift 1-3 seconds behind Robinhood's market-data
+    venue timestamps. Advancing ``decision_at`` by up to ``max_skew`` (default
+    10 seconds) prevents false ``STALE_PRICE`` / ``PRICE_SOURCE_CONFLICT``
+    blocks without delaying order dispatch, widening limit collars, or relaxing
+    staleness bounds. Any timestamp more than ``max_skew`` ahead of
+    ``local_now`` is left unaligned so genuine clock corruption still fails
+    closed.
+    """
+    base = normalize_utc(local_now, "local_now")
+    latest: datetime | None = None
+    for raw_ts in timestamps:
+        if raw_ts is None:
+            continue
+        ts = normalize_utc(raw_ts, "broker_timestamp")
+        if latest is None or ts > latest:
+            latest = ts
+    if latest is not None and latest > base and (latest - base) <= max_skew:
+        return latest
+    return base
+
+
+def _extract_provider_quote_timestamps(
+    quote_payloads: Sequence[Mapping[str, object]],
+) -> tuple[datetime, ...]:
+    """Extract valid provider UTC quote timestamps from raw quote payloads."""
+    extracted: list[datetime] = []
+    for quote_payload in quote_payloads:
+        try:
+            parsed = parse_equity_quotes_response(quote_payload)
+        except (RobinhoodMcpSchemaError, TypeError, ValueError):
+            continue
+        for entry in parsed.results:
+            if entry is None or entry.quote is None:
+                continue
+            try:
+                _, provider_ts = _validate_usable_quote(entry.quote)
+            except LiveShadowCaptureError:
+                continue
+            if provider_ts is not None:
+                extracted.append(provider_ts)
+    return tuple(extracted)
+
+
 def load_market_quotes_from_capture_json(
     path: str | Path,
     *,
@@ -678,7 +730,11 @@ def capture_live_shadow_observation_json(
             _validate_captured_quotes(all_quote_payloads, all_quote_symbols)
 
     if stamp is None:
-        stamp = normalize_utc(datetime.now(UTC), "observed_at")
+        local_now = normalize_utc(datetime.now(UTC), "observed_at")
+        stamp = align_decision_clock_for_broker_skew(
+            local_now,
+            _extract_provider_quote_timestamps(all_quote_payloads),
+        )
 
     market_quote_payloads = _filter_quote_payloads_for_symbols(
         all_quote_payloads, frozenset(normalized_symbols)
@@ -882,11 +938,13 @@ def main(
 __all__ = [
     "DEFAULT_MAX_PAGES",
     "DEFAULT_REDIRECT_URI",
+    "MAX_BROKER_CLOCK_SKEW",
     "MAX_QUOTE_SYMBOLS",
     "READ_ONLY_CAPTURE_TOOLS",
     "LiveShadowCaptureError",
     "LiveShadowCaptureSummary",
     "RobinhoodReadOnlyShadowTransport",
+    "align_decision_clock_for_broker_skew",
     "capture_live_shadow_observation_json",
     "load_market_quotes_from_capture_json",
     "main",

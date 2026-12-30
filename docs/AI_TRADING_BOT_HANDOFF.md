@@ -1,6 +1,6 @@
 # AI Trading Bot - Current Handoff
 
-## Current transition — Bot 1 PM immediate cash deployment (`5f97ae86`), Bot 2 Path A live quotes (`5a6be94b`) & modernized path-routed CI
+## Current transition — Bot 1 PM clock-skew guard (`d0bef9e8`), Bot 2 Path A live quotes (`5a6be94b`) & modernized path-routed CI
 
 Verified `develop` baseline brings **Bot 1 (`PortfolioManager.exe`)** and
 **Bot 2 (`IntradayBot.exe`)** into full 50/50 co-resident production readiness
@@ -9,7 +9,14 @@ workflow (`.github/workflows/ci.yml` + `scripts/ci_router.py` +
 `scripts/admit_bot.py`, retiring legacy `checkpoint-source-gates.yml`,
 `bot-scoped-gates.yml`, and `gui-source-gates.yml`):
 
-- **Bot 1 PM (`src/trading_bot/portfolio_manager/`, `16325ef4`–`5f97ae86`):**
+- **Bot 1 PM (`src/trading_bot/portfolio_manager/`, `16325ef4`–`d0bef9e8`):**
+  - Added bounded broker clock-skew alignment (`align_decision_clock_for_broker_skew()`,
+    `<= 10 s`, zero slippage impact; `> 10 s` still fails closed) across
+    `live_shadow_capture.py`, `supervised_pilot_cli.py`, and
+    `application_service.py` plus `blocked_leg_count` / `blocked_leg_reasons`
+    `WARNING` alerts in `gui_autonomous_live_loop.py` so 1–3 s Windows NTP
+    drift cannot falsely block live orders as `STALE_PRICE` (`d0bef9e8`,
+    hosted Bot 1 CI `52850718047` green).
   - Upgraded `pm_shadow_strategy.py` to Policy 1b asymmetric drift handling
     (`5f97ae86`, hosted Bot 1 CI `52626616842` green): uninvested cash deploys
     immediately into underweight active month-end targets (no `5%` buy
@@ -34,8 +41,8 @@ workflow (`.github/workflows/ci.yml` + `scripts/ci_router.py` +
     `_render_diagnostics()` plus `QThreadPool.start()` ordering with
     `setAutoDelete(False)` (`58357caf`).
   - Rebuilt standalone `F:\AI\PortfolioManager\PortfolioManager.exe` from
-    `5f97ae86` (boots safely disarmed in `Read-only / shadow`; operator arms
-    Continuous Live 7-day check-in before next NYSE open `2026-12-30`
+    `d0bef9e8` (boots safely disarmed in `Read-only / shadow`; operator arms
+    Continuous Live 7-day check-in before next NYSE open `2026-12-31`
     `6:35 AM PST` to deploy Bot 1's full 50% sleeve).
 
 - **Bot 2 Path A (`src/trading_bot/intraday_bot/`, `52f273c9`, hosted FULL CI `51907054854` 100% green):**

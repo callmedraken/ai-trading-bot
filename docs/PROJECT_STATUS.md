@@ -1,6 +1,6 @@
 # AI Trading Bot - Project Status
 
-## Current milestone — Bot 1 PM immediate cash deployment (`5f97ae86`) & Bot 2 Path A (`E1c_All24`) dual-bot coexistence
+## Current milestone — Bot 1 PM clock-skew guard & immediate cash deployment (`d0bef9e8`) & Bot 2 Path A (`E1c_All24`) dual-bot coexistence
 
 Both standalone Windows desktop bots now operate in **50% / 50% co-resident
 production mode** on the shared Robinhood MCP limited-margin account
@@ -9,8 +9,17 @@ production mode** on the shared Robinhood MCP limited-margin account
 (`F:\AI\portfolio-manager-state\shared-order-registry\shared_order_ownership.sqlite3`):
 
 - **Bot 1 — Portfolio Manager (`src/trading_bot/portfolio_manager/`, `F:\AI\PortfolioManager\PortfolioManager.exe`):**
-  Certified on `develop` through `5f97ae8630e2c3fa064425e954ae9c71bf6728be`
-  (hosted Bot 1 CI `52626616842` 100% green, `1,195/1,195` Bot 1 tests):
+  Certified on `develop` through `d0bef9e84db01bff6db3f333a7950f2ca2744dfa`
+  (hosted Bot 1 CI `52850718047` 100% green, `1,196/1,196` Bot 1 tests):
+  - **Broker Clock-Skew Guard & Blocked-Order Alerting (`d0bef9e8`):**
+    Added `align_decision_clock_for_broker_skew()` (`<= 10 s` bounded skew
+    alignment, zero slippage impact; `> 10 s` still fails closed) across
+    `live_shadow_capture.py`, `supervised_pilot_cli.py`, and
+    `application_service.py` so 1–3 s Windows NTP drift behind Robinhood's
+    quote server clock never triggers false `STALE_PRICE` /
+    `PRICE_SOURCE_CONFLICT` order blocks; added `blocked_leg_count` /
+    `blocked_leg_reasons` reporting and `WARNING` Discord alerts in
+    `gui_autonomous_live_loop.py`.
   - **Deposit/Withdrawal Rebalancing (Policy 1b Asymmetric Deadband) & Shared-Symbol Isolation (`c86d979b`–`5f97ae86`):**
     Upgraded `pm_shadow_strategy.py` to Policy 1b asymmetric drift handling:
     any available uninvested cash deploys immediately into underweight active

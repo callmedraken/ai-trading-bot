@@ -456,7 +456,8 @@ def _make_mock_robinhood_oauth_env(
 def test_oauth_401_silently_refreshes_without_browser_redirect() -> None:
     import json
 
-    import httpx2
+    httpx2 = pytest.importorskip("httpx2")
+    pytest.importorskip("mcp.client.auth")
 
     def refresh_ok(_params: dict[str, str]) -> httpx2.Response:
         return httpx2.Response(
@@ -500,10 +501,11 @@ def test_oauth_401_silently_refreshes_without_browser_redirect() -> None:
 
 
 def test_oauth_401_adopts_peer_process_refreshed_token_on_rotation_race() -> None:
-    import httpx2
-    from mcp.shared.auth import OAuthToken
+    httpx2 = pytest.importorskip("httpx2")
+    auth_models = pytest.importorskip("mcp.shared.auth")
+    pytest.importorskip("mcp.client.auth")
 
-    peer_token = OAuthToken(
+    peer_token = auth_models.OAuthToken(
         access_token="peer-refreshed-token",
         token_type="Bearer",
         expires_in=769453,
@@ -538,7 +540,8 @@ def test_oauth_401_adopts_peer_process_refreshed_token_on_rotation_race() -> Non
 
 
 def test_oauth_401_falls_back_to_interactive_auth_when_refresh_rejected() -> None:
-    import httpx2
+    httpx2 = pytest.importorskip("httpx2")
+    pytest.importorskip("mcp.client.auth")
 
     factory, storage, redirects, token_reqs, mcp_hdrs, handler = (
         _make_mock_robinhood_oauth_env(
@@ -568,7 +571,8 @@ def test_oauth_401_falls_back_to_interactive_auth_when_refresh_rejected() -> Non
 
 
 def test_oauth_403_step_up_skips_refresh_and_runs_interactive_auth() -> None:
-    import httpx2
+    httpx2 = pytest.importorskip("httpx2")
+    pytest.importorskip("mcp.client.auth")
 
     factory, _storage, redirects, token_reqs, mcp_hdrs, handler = (
         _make_mock_robinhood_oauth_env(

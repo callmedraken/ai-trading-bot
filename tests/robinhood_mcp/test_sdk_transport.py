@@ -304,3 +304,291 @@ def test_forbidden_capabilities_never_reach_caller(name):
     with pytest.raises(RobinhoodMcpToolUnavailableError):
         asyncio.run(transport._call_tool_once(name, {}))
     assert not hasattr(transport, name)
+
+
+def _make_mock_robinhood_oauth_env(
+    *,
+    refresh_handler,
+    peer_tokens_after_refresh=None,
+    initial_status: int = 401,
+    initial_www_auth: str = 'Bearer error="invalid_token"',
+):
+    import json
+    from urllib.parse import parse_qs, urlsplit
+
+    import httpx2
+    from mcp.shared.auth import (
+        AuthorizationCodeResult,
+        OAuthClientInformationFull,
+        OAuthToken,
+    )
+
+    class _MemoryStorage:
+        def __init__(self) -> None:
+            self.tokens: OAuthToken | None = OAuthToken(
+                access_token="expired-access-token",
+                token_type="Bearer",
+                expires_in=3600,
+                scope="internal",
+                refresh_token="stored-refresh-token",
+            )
+            self.client_info: OAuthClientInformationFull | None = (
+                OAuthClientInformationFull(
+                    client_id="rh-client-123",
+                    client_name="Robinhood Trading",
+                    redirect_uris=["http://127.0.0.1:8765/robinhood/callback"],
+                    token_endpoint_auth_method="none",
+                    grant_types=["authorization_code", "refresh_token"],
+                    response_types=["code"],
+                    issuer=ROBINHOOD_TRADING_MCP_URL,
+                )
+            )
+            self.set_tokens_calls: list[str] = []
+
+        async def get_tokens(self) -> OAuthToken | None:
+            return self.tokens
+
+        async def set_tokens(self, value: OAuthToken) -> None:
+            self.tokens = value
+            self.set_tokens_calls.append(value.access_token)
+
+        async def get_client_info(self) -> OAuthClientInformationFull | None:
+            return self.client_info
+
+        async def set_client_info(self, value: OAuthClientInformationFull) -> None:
+            self.client_info = value
+
+    storage = _MemoryStorage()
+    redirects: list[str] = []
+    token_requests: list[dict[str, str]] = []
+    mcp_auth_headers: list[str | None] = []
+    captured_state: dict[str, str] = {}
+
+    async def redirect_handler(url: str) -> None:
+        redirects.append(url)
+        qs = parse_qs(urlsplit(url).query)
+        captured_state["state"] = qs["state"][0]
+
+    async def callback_handler() -> AuthorizationCodeResult:
+        return AuthorizationCodeResult(
+            code="interactive-auth-code",
+            state=captured_state["state"],
+            iss=ROBINHOOD_TRADING_MCP_URL,
+        )
+
+    def http_handler(request: httpx2.Request) -> httpx2.Response:
+        url = str(request.url)
+        if url.endswith("/.well-known/oauth-protected-resource/mcp/trading"):
+            return httpx2.Response(
+                200,
+                json={
+                    "authorization_servers": [ROBINHOOD_TRADING_MCP_URL],
+                    "bearer_methods_supported": ["header"],
+                    "resource": ROBINHOOD_TRADING_MCP_URL,
+                    "scopes_supported": ["internal"],
+                },
+            )
+        if url.endswith("/.well-known/oauth-authorization-server/mcp/trading"):
+            return httpx2.Response(
+                200,
+                json={
+                    "authorization_endpoint": "https://robinhood.com/oauth",
+                    "authorization_response_iss_parameter_supported": True,
+                    "code_challenge_methods_supported": ["S256"],
+                    "grant_types_supported": ["authorization_code", "refresh_token"],
+                    "issuer": ROBINHOOD_TRADING_MCP_URL,
+                    "registration_endpoint": "https://agent.robinhood.com/oauth/trading/register",
+                    "response_types_supported": ["code"],
+                    "scopes_supported": ["internal"],
+                    "token_endpoint": "https://api.robinhood.com/oauth2/token/",
+                    "token_endpoint_auth_methods_supported": ["none"],
+                },
+            )
+        if url == "https://api.robinhood.com/oauth2/token/":
+            body = parse_qs(request.content.decode("utf-8"))
+            flat = {k: v[0] for k, v in body.items()}
+            token_requests.append(flat)
+            if flat.get("grant_type") == "refresh_token":
+                resp = refresh_handler(flat)
+                if peer_tokens_after_refresh is not None:
+                    storage.tokens = peer_tokens_after_refresh
+                return resp
+            if flat.get("grant_type") == "authorization_code":
+                return httpx2.Response(
+                    200,
+                    content=json.dumps(
+                        {
+                            "access_token": "interactive-fresh-token",
+                            "token_type": "Bearer",
+                            "expires_in": 769453,
+                            "scope": "internal",
+                            "refresh_token": "interactive-refresh-token",
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+            return httpx2.Response(400, json={"error": "unsupported_grant_type"})
+        if url == ROBINHOOD_TRADING_MCP_URL:
+            auth_hdr = request.headers.get("Authorization")
+            mcp_auth_headers.append(auth_hdr)
+            if auth_hdr in {
+                "Bearer refreshed-access-token",
+                "Bearer peer-refreshed-token",
+                "Bearer interactive-fresh-token",
+            }:
+                return httpx2.Response(200, json={"ok": True})
+            return httpx2.Response(
+                initial_status,
+                headers={"WWW-Authenticate": initial_www_auth},
+                json={"error": "unauthorized"},
+            )
+        return httpx2.Response(404)
+
+    factory = create_robinhood_oauth_factory(
+        storage=storage,
+        redirect_handler=redirect_handler,
+        callback_handler=callback_handler,
+        redirect_uri="http://127.0.0.1:8765/robinhood/callback",
+    )
+    return factory, storage, redirects, token_requests, mcp_auth_headers, http_handler
+
+
+def test_oauth_401_silently_refreshes_without_browser_redirect() -> None:
+    import json
+
+    import httpx2
+
+    def refresh_ok(_params: dict[str, str]) -> httpx2.Response:
+        return httpx2.Response(
+            200,
+            content=json.dumps(
+                {
+                    "access_token": "refreshed-access-token",
+                    "token_type": "Bearer",
+                    "expires_in": 769453,
+                    "refresh_token": "rotated-refresh-token",
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+
+    factory, storage, redirects, token_reqs, mcp_hdrs, handler = (
+        _make_mock_robinhood_oauth_env(refresh_handler=refresh_ok)
+    )
+
+    async def _run() -> httpx2.Response:
+        async with httpx2.AsyncClient(
+            auth=factory(),
+            transport=httpx2.MockTransport(handler),
+        ) as client:
+            return await client.post(ROBINHOOD_TRADING_MCP_URL, json={"ping": 1})
+
+    resp = asyncio.run(_run())
+    assert resp.status_code == 200
+    assert redirects == []
+    assert len(token_reqs) == 1
+    assert token_reqs[0]["grant_type"] == "refresh_token"
+    assert token_reqs[0]["refresh_token"] == "stored-refresh-token"
+    assert mcp_hdrs == [
+        "Bearer expired-access-token",
+        "Bearer refreshed-access-token",
+    ]
+    assert storage.tokens is not None
+    assert storage.tokens.access_token == "refreshed-access-token"
+    assert storage.tokens.refresh_token == "rotated-refresh-token"
+    assert storage.tokens.scope == "internal"
+
+
+def test_oauth_401_adopts_peer_process_refreshed_token_on_rotation_race() -> None:
+    import httpx2
+    from mcp.shared.auth import OAuthToken
+
+    peer_token = OAuthToken(
+        access_token="peer-refreshed-token",
+        token_type="Bearer",
+        expires_in=769453,
+        scope="internal",
+        refresh_token="peer-refresh-token",
+    )
+
+    factory, _storage, redirects, token_reqs, mcp_hdrs, handler = (
+        _make_mock_robinhood_oauth_env(
+            refresh_handler=lambda _p: httpx2.Response(
+                400, json={"error": "invalid_grant"}
+            ),
+            peer_tokens_after_refresh=peer_token,
+        )
+    )
+
+    async def _run() -> httpx2.Response:
+        async with httpx2.AsyncClient(
+            auth=factory(),
+            transport=httpx2.MockTransport(handler),
+        ) as client:
+            return await client.post(ROBINHOOD_TRADING_MCP_URL, json={"ping": 1})
+
+    resp = asyncio.run(_run())
+    assert resp.status_code == 200
+    assert redirects == []
+    assert [req["grant_type"] for req in token_reqs] == ["refresh_token"]
+    assert mcp_hdrs == [
+        "Bearer expired-access-token",
+        "Bearer peer-refreshed-token",
+    ]
+
+
+def test_oauth_401_falls_back_to_interactive_auth_when_refresh_rejected() -> None:
+    import httpx2
+
+    factory, storage, redirects, token_reqs, mcp_hdrs, handler = (
+        _make_mock_robinhood_oauth_env(
+            refresh_handler=lambda _p: httpx2.Response(
+                400, json={"error": "invalid_grant"}
+            ),
+        )
+    )
+
+    async def _run() -> httpx2.Response:
+        async with httpx2.AsyncClient(
+            auth=factory(),
+            transport=httpx2.MockTransport(handler),
+        ) as client:
+            return await client.post(ROBINHOOD_TRADING_MCP_URL, json={"ping": 1})
+
+    resp = asyncio.run(_run())
+    assert resp.status_code == 200
+    assert len(redirects) == 1
+    assert [req["grant_type"] for req in token_reqs] == [
+        "refresh_token",
+        "authorization_code",
+    ]
+    assert mcp_hdrs[-1] == "Bearer interactive-fresh-token"
+    assert storage.tokens is not None
+    assert storage.tokens.access_token == "interactive-fresh-token"
+
+
+def test_oauth_403_step_up_skips_refresh_and_runs_interactive_auth() -> None:
+    import httpx2
+
+    factory, _storage, redirects, token_reqs, mcp_hdrs, handler = (
+        _make_mock_robinhood_oauth_env(
+            refresh_handler=lambda _p: (_ for _ in ()).throw(
+                AssertionError("step-up must not call refresh_token")
+            ),
+            initial_status=403,
+            initial_www_auth='Bearer error="insufficient_scope", scope="internal"',
+        )
+    )
+
+    async def _run() -> httpx2.Response:
+        async with httpx2.AsyncClient(
+            auth=factory(),
+            transport=httpx2.MockTransport(handler),
+        ) as client:
+            return await client.post(ROBINHOOD_TRADING_MCP_URL, json={"ping": 1})
+
+    resp = asyncio.run(_run())
+    assert resp.status_code == 200
+    assert len(redirects) == 1
+    assert [req["grant_type"] for req in token_reqs] == ["authorization_code"]
+    assert mcp_hdrs[-1] == "Bearer interactive-fresh-token"

@@ -185,6 +185,99 @@ def _accounts_structured_result(result: object) -> Mapping[str, object]:
     return dict(structured)
 
 
+class _RefreshTokenRejected(BaseException):
+    """Internal signal when silent refresh fails and interactive auth is needed."""
+
+
+def _build_robinhood_oauth_provider_cls(base_cls: type) -> type:
+    """Return an OAuthClientProvider subclass that silently refreshes on 401.
+
+    The upstream MCP SDK leaves ``token_expiry_time`` unset when loading stored
+    tokens in a fresh per-operation provider instance, so ``is_token_valid()``
+    treats expired tokens as valid and a 401 jumps straight to interactive
+    browser OAuth. After upstream metadata discovery populates
+    ``oauth_metadata`` (including Robinhood's ``token_endpoint``), this
+    subclass attempts one silent ``refresh_token`` grant—and checks storage for
+    a concurrent peer-process refresh—before falling back to interactive
+    browser authorization.
+    """
+
+    class _RobinhoodRefreshOAuthProvider(base_cls):  # type: ignore[valid-type, misc]
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)
+            self._skip_refresh_fallback = False
+            self._refresh_in_flight = False
+            self._failed_access_token: str | None = None
+
+        async def _auth_flow(self, request: object):
+            self._skip_refresh_fallback = False
+            self._refresh_in_flight = False
+            self._failed_access_token = None
+            while True:
+                flow = super()._auth_flow(request)
+                try:
+                    outgoing = await flow.__anext__()
+                    while True:
+                        response = yield outgoing
+                        if (
+                            outgoing is request
+                            and getattr(response, "status_code", None) == 403
+                        ):
+                            self._skip_refresh_fallback = True
+                        outgoing = await flow.asend(response)
+                except StopAsyncIteration:
+                    return
+                except _RefreshTokenRejected:
+                    self._skip_refresh_fallback = True
+                    self._refresh_in_flight = False
+                    self._failed_access_token = None
+                    headers = getattr(request, "headers", None)
+                    if headers is not None and "Authorization" in headers:
+                        del headers["Authorization"]
+                    continue
+                finally:
+                    await flow.aclose()
+
+        async def _perform_authorization(self) -> object:
+            if not self._skip_refresh_fallback and self.context.can_refresh_token():
+                self._refresh_in_flight = True
+                current = self.context.current_tokens
+                self._failed_access_token = (
+                    current.access_token if current is not None else None
+                )
+                return await self._refresh_token()
+            self._refresh_in_flight = False
+            self._failed_access_token = None
+            return await super()._perform_authorization()
+
+        async def _handle_token_response(self, response: object) -> None:
+            if not self._refresh_in_flight:
+                await super()._handle_token_response(response)
+                return
+            self._refresh_in_flight = False
+            failed_token = self._failed_access_token
+            self._failed_access_token = None
+            if await self._handle_refresh_response(response):
+                return
+            # Another local bot process (Bot 1 / Bot 2) may have just rotated
+            # the shared refresh token in Windows Credential Manager.
+            try:
+                stored = await self.context.storage.get_tokens()
+            except Exception:
+                stored = None
+            if (
+                stored is not None
+                and getattr(stored, "access_token", None)
+                and stored.access_token != failed_token
+            ):
+                self.context.current_tokens = stored
+                self.context.update_token_expiry(stored)
+                return
+            raise _RefreshTokenRejected
+
+    return _RobinhoodRefreshOAuthProvider
+
+
 def create_robinhood_oauth_factory(
     *,
     storage: object,
@@ -219,7 +312,8 @@ def create_robinhood_oauth_factory(
             client_name=client_name,
             redirect_uris=[local_redirect],
         )
-        return OAuthClientProvider(
+        provider_cls = _build_robinhood_oauth_provider_cls(OAuthClientProvider)
+        return provider_cls(
             server_url=ROBINHOOD_TRADING_MCP_URL,
             client_metadata=metadata,
             storage=storage,
